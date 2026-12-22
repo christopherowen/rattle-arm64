@@ -1,0 +1,15 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- Changed for ARM64: only this definition of Rattle's file names no processor.
+
+from Prim.Native.Nat use ℕ
+from Rattle.link.specs.Link use is_from_linux
+from Rattle.object.types use symbol-Symbol as Symbol
+from std.Bool use false
+from std.Path use ◌≡◌
+
+-- What is known of where each symbol is.
+abbrev pub HasOffsets : (Known : Symbol → (offset : ℕ) → Type 0) (offset : Symbol → ℕ) → Type 0
+HasOffsets Known offset =
+    (symbol : Symbol) → is_from_linux symbol ≡ false → Known symbol (offset symbol)

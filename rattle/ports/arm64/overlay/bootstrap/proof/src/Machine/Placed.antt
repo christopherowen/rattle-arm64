@@ -1,0 +1,184 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- The parts of Rattle's `Machine/Placed.antt` that mention no processor.
+
+-- Code that is in memory.
+
+from Prim.Native.Nat use Ordering, compare, ℕ, ◌+◌, ◌-◌, ◌<◌
+from Rattle.assembler.specs.Loaded use HasText, IsUserAddress, Text
+from Rattle.object.specs.Code use little_endian
+from Rattle.object.specs.Lemmas.Relocate use length-little_endian
+from RattleMini.Code use
+    Code, Parts, ahead_of, before, both, bytes_before, bytes_in, bytes_of, failure, given, invalid,
+    is_valid, longest_piece, merged, need, nothing, of_size, parts_of, piece, size_of, ◌++◌
+from RattleMiniProof.Machine.Encoder use two_parts
+from native.List use get_or, get_or-append, get_or-append_right, length, length-append
+from std.Bool use Bool, false, true
+from std.List use List, [], append-nil, append_assoc, ◌++◌ as append
+from std.Option use some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub record At (text : Text) (code : Code) (from : ℕ) : Type 0 where
+  pub is_valid : is_valid code ≡ true
+  pub has_text : HasText text from (bytes_of code)
+
+-- Where this code ends.
+abbrev pub past : Code → (from : ℕ) → ℕ
+past code from = from + size_of code
+
+pub bytes_before-append :
+    (code : Code) (rest : List ℕ) → bytes_before code rest ≡ append (bytes_of code) rest
+unfolding bytes_before
+bytes_before-append (of_size size (bytes_in n)) rest =
+    ap (λ it. append it rest) (sym (append-nil (little_endian size n)))
+bytes_before-append (of_size _ (both a b)) rest =
+    bytes_before-append a (bytes_before b rest)
+    ∙ ap (append (bytes_of a)) (bytes_before-append b rest)
+    ∙ sym (append_assoc (bytes_of a) (bytes_of b) rest)
+    ∙ ap (λ it. append it rest) (sym (bytes_before-append a (bytes_of b)))
+bytes_before-append (of_size _ (need _)) _ = refl
+bytes_before-append (of_size _ failure) _ = refl
+
+pub has_size : (code : Code) → is_valid code ≡ true → length (bytes_of code) ≡ size_of code
+unfolding bytes_before is_valid
+has_size (of_size size (bytes_in n)) _ =
+    ap length (append-nil (little_endian size n)) ∙ length-little_endian size n
+has_size (of_size _ (both a b)) valid =
+    let first = has_size a (grind_qf only valid) in
+    let second = has_size b (grind_qf only valid) in
+    ap length (bytes_before-append a (bytes_of b))
+    ∙ grind_qf only (valid, first, second, length-append (bytes_of a) (bytes_of b))
+has_size (of_size _ (need _)) valid = grind_qf only valid
+has_size (of_size _ failure) never = absurd (cc only never)
+
+pub size_of-join : (a b : Code) → size_of (a ++ b) ≡ size_of a + size_of b
+unfolding ◌++◌
+size_of-join _ _ = refl
+
+-- All that matters of two parts that are joined.
+record Joins (a b : Code) (parts : Parts) : Type 0 where
+  are_valid :
+      is_valid (of_size (size_of a + size_of b) parts) ≡ true
+      → (is_valid a ≡ true) × (is_valid b ≡ true)
+  bytes : bytes_of (of_size (size_of a + size_of b) parts) ≡ append (bytes_of a) (bytes_of b)
+
+plainly : (a b : Code) → Joins a b (both a b)
+unfolding is_valid bytes_before
+plainly a b = record {
+  are_valid = λ valid. grind_qf only valid;
+  bytes = bytes_before-append a (bytes_of b);
+}
+
+merges : (size n more high : ℕ) (rest : List ℕ)
+    → append (little_endian (size + more) (merged size n high)) rest
+      ≡ append (append (little_endian size n) []) (append (little_endian more high) rest)
+merges size n more high rest =
+    ap (λ it. append it rest) (two_parts size more n high)
+    ∙ append_assoc (little_endian size n) (little_endian more high) rest
+    ∙ ap (λ it. append it (append (little_endian more high) rest))
+        (sym (append-nil (little_endian size n)))
+
+either_way : (a b : Code) (short long : Parts) (order : Ordering)
+    → Joins a b short
+    → Joins a b long
+    → Joins a b (elim order as (λ _. Parts) [ Ordering.lt ↦ short | _ ↦ long ])
+either_way _ _ _ _ Ordering.lt first _ = first
+either_way _ _ _ _ _ _ second = second
+
+joins_ahead : (size n total : ℕ) (first rest : Code)
+    → Joins
+        (piece size n)
+        (of_size total (both first rest))
+        (ahead_of size n first rest (of_size total (both first rest)))
+unfolding ahead_of is_valid bytes_before
+joins_ahead size n total (of_size more (bytes_in high)) rest =
+    either_way _ _ _ _ (compare more longest_piece)
+      (record {
+        are_valid = λ valid. (refl, grind_qf only valid);
+        bytes = merges size n more high (bytes_of rest);
+      })
+      (plainly (piece size n) (of_size total (both (piece more high) rest)))
+joins_ahead size n total first rest = plainly (piece size n) (of_size total (both first rest))
+
+joins_before : (size n : ℕ) (b : Code) → Joins (piece size n) b (before size n b)
+unfolding before is_valid bytes_before
+joins_before size n (of_size more (bytes_in high)) =
+    either_way _ _ _ _ (compare more longest_piece)
+      (record { are_valid = λ _. (refl, refl); bytes = merges size n more high [] })
+      (plainly (piece size n) (piece more high))
+joins_before size n (of_size total (both first rest)) = joins_ahead size n total first rest
+joins_before size n other = plainly (piece size n) other
+
+joins : (a b : Code) → Joins a b (parts_of a b)
+unfolding parts_of
+joins (of_size size (bytes_in n)) b = joins_before size n b
+joins a b = plainly a b
+
+pub size_of-nothing : size_of nothing ≡ 0
+unfolding nothing
+size_of-nothing = refl
+
+pub past-join : (a b : Code) (from : ℕ) → past (a ++ b) from ≡ past b (past a from)
+past-join a b from = omega only (size_of-join a b)
+
+mod _ {text : Text} {from : ℕ} where
+  text_before : (a b : List ℕ) → HasText text from (append a b) → HasText text from a
+  text_before a b has = record {
+    in_user_space = omega only (has.in_user_space, length-append a b);
+    byte = λ i inside.
+        has.byte i (omega only (inside, length-append a b))
+        ∙ ap (λ n. some n) (get_or-append a b 0 i inside);
+  }
+
+  text_after : (a b : List ℕ) → HasText text from (append a b) → HasText text (from + length a) b
+  text_after a b has = record {
+    in_user_space = omega only (has.in_user_space, length-append a b);
+    byte = λ i inside.
+        let shifted : from + length a + i ≡ from + (length a + i) = omega only in
+        let back : length a + i - length a ≡ i = omega only in
+        ap text shifted
+        ∙ has.byte (length a + i) (omega only (inside, length-append a b))
+        ∙ ap (λ n. some n)
+            (get_or-append_right a b 0 (length a + i) (omega only) ∙ ap (λ k. get_or b k 0) back);
+  }
+
+  pub split : (a b : Code) → At text (a ++ b) from → At text a from × At text b (past a from)
+  unfolding ◌++◌
+  split a b at =
+      let (first, second) = (joins a b).are_valid at.is_valid in
+      let whole = subst (HasText text from) (joins a b).bytes at.has_text in
+      (record { is_valid = first; has_text = text_before _ _ whole },
+        record {
+          is_valid = second;
+          has_text =
+              subst (λ n. HasText text (from + n) (bytes_of b)) (has_size a first)
+                (text_after _ _ whole);
+        })
+
+  pub first_of : {a b : Code} → At text (a ++ b) from → At text a from
+  first_of {a} {b} at = (split a b at).0
+
+  pub rest_of : {a b : Code} → At text (a ++ b) from → At text b (past a from)
+  rest_of {a} {b} at = (split a b at).1
+
+  pub not_invalid : ¬ At text invalid from
+  unfolding is_valid
+  not_invalid at = cc only at.is_valid
+
+  -- The test passed, so this is just the code.
+  pub was_given : (test : Bool) (code : Code)
+      → At text (given test code) from
+      → (test ≡ true) × (given test code ≡ code)
+  unfolding given
+  was_given true _ _ = (refl, refl)
+  was_given false _ at = absurd (not_invalid at)
+
+  pub given_code : (test : Bool) (code : Code) → At text (given test code) from → At text code from
+  given_code test code at = subst (λ it. At text it from) (was_given test code at).1 at
+
+  pub ends_low : {code : Code} → At text code from → IsUserAddress (past code from)
+  ends_low {code} at = omega only (at.has_text.in_user_space, has_size code at.is_valid)
+
+  pub moved_to : {code : Code} {other : ℕ} → from ≡ other → At text code from → At text code other
+  moved_to {code} = subst (At text code)

@@ -1,0 +1,12 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- Changed for ARM64 from Rattle's `compiler/backend/link/specs/Lemmas.antt`.
+
+pub mod Addresses
+pub mod Alignment
+pub mod Bytes
+pub mod Lists
+pub mod Mapping
+pub mod References
+pub mod Sections

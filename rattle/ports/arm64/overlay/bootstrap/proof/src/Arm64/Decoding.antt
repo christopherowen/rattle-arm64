@@ -1,0 +1,447 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- New for ARM64, and in part follows Rattle's code and proofs for x86-64.
+
+-- `decode` and `encode` are inverses, on the instructions that fit.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌
+from Rattle.assembler.specs.Arm64.Decoding use
+    by_top, checked, condition_with, decode, from_fields, guess, mapped, or_else, pick, size_with,
+    three_with, two_with
+from Rattle.assembler.specs.Arm64.Instructions use
+    Condition, Instruction, Size, Three, Two, add_imm, jump, jump_if, call, call_to, jump_to, cbnz, cbz, cmp, code_of,
+    cset, encode, fields, fits, load, load_under, movk, movz, msub, opposite_of, ret, store,
+    store_top, store_under, sub_imm, svc, three, three_mid, three_top, two, two_mid, two_top
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, false, true
+from std.Option use Option, none, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- What `decode` finds is what the word encodes.
+pub decode_is : (w : ℕ) (i : Instruction)
+    → decode w ≡ some i
+    → (fits i ≡ true) × (encode i ≡ w)
+unfolding decode checked
+decode_is w i found = by_guess (guess w) found
+  where
+    by_guess : (it : Option Instruction)
+        → checked w it ≡ some i
+        → (fits i ≡ true) × (encode i ≡ w)
+    by_guess none never = absurd (cc only never)
+    by_guess (some j) it = grind_qf only it
+
+mod _ (top rm mid rn rd : ℕ) (rm_fits : rm < 32) (mid_fits : mid < 64) (rn_fits : rn < 32)
+    (rd_fits : rd < 32) where
+  pub guess_fields : guess (fields top rm mid rn rd) ≡ from_fields top rm mid rn rd
+  unfolding guess
+  guess_fields =
+      let w = fields top rm mid rn rd in
+      let is_top : w / 0x200000 ≡ top = omega in
+      let is_rm : w / 0x10000 % 32 ≡ rm = omega in
+      let is_mid : w / 0x400 % 64 ≡ mid = omega in
+      let is_rn : w / 0x20 % 32 ≡ rn = omega in
+      let is_rd : w % 32 ≡ rd = omega in
+      rw (is_top, is_rm, is_mid, is_rn, is_rd) refl
+
+-- ---- Every row of the tables, by computation
+
+finds_jump_if : (c : Condition) (rm mid rn : ℕ) (high : ℕ) → high < 8
+    → from_fields (0x2A0 + high) rm mid rn (code_of c)
+      ≡ some (jump_if c (0x10000 * high + (0x800 * rm + 0x20 * mid + rn)))
+unfolding from_fields pick mapped condition_with
+finds_jump_if c rm mid rn high fits =
+    let above : (0x2A0 + high) / 32 ≡ 21 = omega in
+    let is_branch : (0x2A0 + high) / 8 ≡ 0x54 = omega in
+    let is_high : (0x2A0 + high) % 8 ≡ high = omega in
+    let not_movz : eqb ((0x2A0 + high) / 4) 0x1A5 ≡ false = grind_qf only fits in
+    let not_movk : eqb ((0x2A0 + high) / 4) 0x1E5 ≡ false = grind_qf only fits in
+    rw (above, is_branch, is_high, not_movz, not_movk) (by_condition c)
+  where
+    by_condition : (c : Condition)
+        → mapped (λ it. jump_if it (0x10000 * high + (0x800 * rm + 0x20 * mid + rn))) (condition_with code_of (code_of c))
+          ≡ some (jump_if c (0x10000 * high + (0x800 * rm + 0x20 * mid + rn)))
+    by_condition Condition.eq = refl
+    by_condition Condition.ne = refl
+    by_condition Condition.hs = refl
+    by_condition Condition.lo = refl
+    by_condition Condition.mi = refl
+    by_condition Condition.pl = refl
+    by_condition Condition.vs = refl
+    by_condition Condition.vc = refl
+    by_condition Condition.hi = refl
+    by_condition Condition.ls = refl
+    by_condition Condition.ge = refl
+    by_condition Condition.lt = refl
+    by_condition Condition.gt = refl
+    by_condition Condition.le = refl
+
+finds_cset : (c : Condition) (rd : ℕ) → from_fields 0x4D4 31 (4 * opposite_of c + 1) 31 rd ≡ some (cset c rd)
+unfolding from_fields by_top pick mapped condition_with
+finds_cset Condition.eq _ = refl
+finds_cset Condition.ne _ = refl
+finds_cset Condition.hs _ = refl
+finds_cset Condition.lo _ = refl
+finds_cset Condition.mi _ = refl
+finds_cset Condition.pl _ = refl
+finds_cset Condition.vs _ = refl
+finds_cset Condition.vc _ = refl
+finds_cset Condition.hi _ = refl
+finds_cset Condition.ls _ = refl
+finds_cset Condition.ge _ = refl
+finds_cset Condition.lt _ = refl
+finds_cset Condition.gt _ = refl
+finds_cset Condition.le _ = refl
+
+-- `subs` into register 31 would be `cmp`.
+finds_three : (op : Three) (rd rn rm : ℕ)
+    → eqb rd 31 ≡ false
+    → from_fields (three_top op) rm (three_mid op) rn rd ≡ some (three op rd rn rm)
+unfolding from_fields by_top pick mapped or_else size_with two_with three_with
+finds_three Three.add _ _ _ _ = refl
+finds_three Three.adds _ _ _ _ = refl
+finds_three Three.sub _ _ _ _ = refl
+finds_three Three.subs _ _ _ other = rw other refl
+finds_three Three.adc _ _ _ _ = refl
+finds_three Three.adcs _ _ _ _ = refl
+finds_three Three.sbc _ _ _ _ = refl
+finds_three Three.sbcs _ _ _ _ = refl
+finds_three Three.and _ _ _ _ = refl
+finds_three Three.orr _ _ _ _ = refl
+finds_three Three.eor _ _ _ _ = refl
+finds_three Three.mul _ _ _ _ = refl
+finds_three Three.umulh _ _ _ _ = refl
+finds_three Three.udiv _ _ _ _ = refl
+finds_three Three.lsl _ _ _ _ = refl
+finds_three Three.lsr _ _ _ _ = refl
+finds_three Three.asr _ _ _ _ = refl
+
+finds_two : (op : Two) (rd rn : ℕ) → from_fields (two_top op) 0 (two_mid op) rn rd ≡ some (two op rd rn)
+unfolding from_fields by_top pick mapped or_else size_with two_with
+finds_two Two.rbit _ _ = refl
+finds_two Two.clz _ _ = refl
+finds_two Two.uxtb _ _ = refl
+finds_two Two.uxth _ _ = refl
+finds_two Two.uxtw _ _ = refl
+finds_two Two.sxtb _ _ = refl
+finds_two Two.sxth _ _ = refl
+finds_two Two.sxtw _ _ = refl
+
+finds_store : (size : Size) (rm mid rn rd : ℕ)
+    → from_fields (store_top size) rm mid rn rd ≡ some (store size rd rn (0x40 * rm + mid))
+unfolding from_fields by_top pick mapped or_else size_with
+finds_store Size.bits8 _ _ _ _ = refl
+finds_store Size.bits16 _ _ _ _ = refl
+finds_store Size.bits32 _ _ _ _ = refl
+finds_store Size.bits64 _ _ _ _ = refl
+
+finds_load : (size : Size) (rm mid rn rd : ℕ)
+    → from_fields (store_top size + 2) rm mid rn rd ≡ some (load size rd rn (0x40 * rm + mid))
+unfolding from_fields by_top pick mapped or_else size_with
+finds_load Size.bits8 _ _ _ _ = refl
+finds_load Size.bits16 _ _ _ _ = refl
+finds_load Size.bits32 _ _ _ _ = refl
+finds_load Size.bits64 _ _ _ _ = refl
+
+-- ---- The branches and the 16-bit immediates, whose fields run into bits 21 to 25
+
+mod _ (top rm mid rn rd : ℕ) where
+  abbrev near : ℕ
+  near = 0x800 * rm + 0x20 * mid + rn
+
+  finds_jump : top / 32 ≡ 5
+      → from_fields top rm mid rn rd ≡ some (jump (0x200000 * (top % 32) + (0x20 * near + rd)))
+  unfolding from_fields pick
+  finds_jump is = rw is refl
+
+  finds_call : top / 32 ≡ 37
+      → from_fields top rm mid rn rd ≡ some (call (0x200000 * (top % 32) + (0x20 * near + rd)))
+  unfolding from_fields pick
+  finds_call is = rw is refl
+
+  finds_cbz : top / 8 ≡ 0xB4
+      → from_fields top rm mid rn rd ≡ some (cbz rd (0x10000 * (top % 8) + near))
+  unfolding from_fields pick
+  finds_cbz is =
+      let above : top / 32 ≡ 45 = omega only is in
+      rw (above, is) refl
+
+  finds_cbnz : top / 8 ≡ 0xB5
+      → from_fields top rm mid rn rd ≡ some (cbnz rd (0x10000 * (top % 8) + near))
+  unfolding from_fields pick
+  finds_cbnz is =
+      let above : top / 32 ≡ 45 = omega only is in
+      rw (above, is) refl
+
+  finds_movz : top / 4 ≡ 0x1A5 → from_fields top rm mid rn rd ≡ some (movz rd near (top % 4))
+  unfolding from_fields pick
+  finds_movz is =
+      let above : top / 32 ≡ 52 = omega only is in
+      let next : top / 8 ≡ 210 = omega only is in
+      rw (above, next, is) refl
+
+  finds_movk : top / 4 ≡ 0x1E5 → from_fields top rm mid rn rd ≡ some (movk rd near (top % 4))
+  unfolding from_fields pick
+  finds_movk is =
+      let above : top / 32 ≡ 60 = omega only is in
+      let next : top / 8 ≡ 242 = omega only is in
+      rw (above, next, is) refl
+
+finds_msub : (rd rn rm ra : ℕ)
+    → ra < 31
+    → from_fields 0x4D8 rm (32 + ra) rn rd ≡ some (msub rd rn rm ra)
+unfolding from_fields by_top pick
+finds_msub rd rn rm ra fits =
+    let is_high : leb 32 (32 + ra) ≡ true = grind_qf in
+    let same : 32 + ra - 32 ≡ ra = omega in
+    rw (is_high, same) refl
+
+finds_cmp : (rn rm : ℕ) → from_fields 0x758 rm 0 rn 31 ≡ some (cmp rn rm)
+unfolding from_fields by_top pick
+finds_cmp _ _ = refl
+
+mod _ (rm mid rn rd : ℕ) where
+  finds_add_imm : from_fields 0x488 rm mid rn rd ≡ some (add_imm rd rn (0x40 * rm + mid))
+  unfolding from_fields by_top pick
+  finds_add_imm = refl
+
+  finds_sub_imm : from_fields 0x688 rm mid rn rd ≡ some (sub_imm rd rn (0x40 * rm + mid))
+  unfolding from_fields by_top pick
+  finds_sub_imm = refl
+
+  finds_load_under :
+      from_fields 0x7C2 rm mid rn rd ≡ some (load_under rd rn (512 - (0x40 * rm + mid) / 4))
+  unfolding from_fields by_top pick
+  finds_load_under = refl
+
+  finds_store_under :
+      from_fields 0x7C0 rm mid rn rd ≡ some (store_under rd rn (512 - (0x40 * rm + mid) / 4))
+  unfolding from_fields by_top pick
+  finds_store_under = refl
+
+  finds_jump_to : from_fields 0x6B0 rm mid rn rd ≡ some (jump_to rn)
+  unfolding from_fields by_top pick
+  finds_jump_to = refl
+
+  finds_call_to : from_fields 0x6B1 rm mid rn rd ≡ some (call_to rn)
+  unfolding from_fields by_top pick
+  finds_call_to = refl
+
+  finds_ret : from_fields 0x6B2 rm mid rn rd ≡ some (ret rn)
+  unfolding from_fields by_top pick
+  finds_ret = refl
+
+  finds_svc : from_fields 0x6A0 rm mid rn rd ≡ some svc
+  unfolding from_fields by_top pick
+  finds_svc = refl
+
+-- ---- All of them
+
+finds : (i : Instruction) (top rm mid rn rd : ℕ)
+    → fits i ≡ true
+    → (rm < 32) × (mid < 64) × (rn < 32) × (rd < 32)
+    → encode i ≡ fields top rm mid rn rd
+    → from_fields top rm mid rn rd ≡ some i
+    → decode (encode i) ≡ some i
+unfolding decode checked
+finds i top rm mid rn rd fit bounds same found =
+    let (one, two', three', four) = bounds in
+    let guessed : guess (encode i) ≡ some i =
+      ap guess same ∙ guess_fields top rm mid rn rd one two' three' four ∙ found in
+    let equal : eqb (encode i) (encode i) ≡ true = grind_qf in
+    rw (guessed, fit, equal) refl
+
+-- What our code emits is read back as itself.
+pub decode_encode : (i : Instruction) → fits i ≡ true → decode (encode i) ≡ some i
+decode_encode (three op rd rn rm) fit =
+    let bounds : (rd < 31) × (rn < 31) × (rm < 31) = grind_qf only fit in
+    finds _ (three_top op) rm (three_mid op) rn rd fit
+      (omega only bounds, mids op, omega only bounds, omega only bounds) refl
+      (finds_three op rd rn rm (grind_qf only bounds))
+  where
+    mids : (op : Three) → three_mid op < 64
+    mids Three.mul = omega
+    mids Three.umulh = omega
+    mids Three.udiv = omega
+    mids Three.lsl = omega
+    mids Three.lsr = omega
+    mids Three.asr = omega
+    mids _ = omega
+decode_encode (two op rd rn) fit =
+    let bounds : (rd < 31) × (rn < 31) = grind_qf only fit in
+    finds _ (two_top op) 0 (two_mid op) rn rd fit
+      (omega, mids op, omega only bounds, omega only bounds) refl (finds_two op rd rn)
+  where
+    mids : (op : Two) → two_mid op < 64
+    mids Two.rbit = omega
+    mids Two.clz = omega
+    mids Two.uxtb = omega
+    mids Two.uxth = omega
+    mids Two.uxtw = omega
+    mids Two.sxtb = omega
+    mids Two.sxth = omega
+    mids Two.sxtw = omega
+decode_encode (msub rd rn rm ra) fit =
+    let bounds : (rd < 31) × (rn < 31) × (rm < 31) × (ra < 31) = grind_qf only fit in
+    finds _ 0x4D8 rm (32 + ra) rn rd fit
+      (omega only bounds, omega only bounds, omega only bounds, omega only bounds) refl
+      (finds_msub rd rn rm ra (omega only bounds))
+decode_encode (cmp rn rm) fit =
+    let bounds : (rn < 31) × (rm < 31) = grind_qf only fit in
+    finds _ 0x758 rm 0 rn 31 fit (omega only bounds, omega, omega only bounds, omega) refl (finds_cmp rn rm)
+decode_encode (cset c rd) fit =
+    let bound : rd < 31 = grind_qf only fit in
+    finds _ 0x4D4 31 (4 * opposite_of c + 1) 31 rd fit (omega, mids c, omega, omega only bound) refl
+      (finds_cset c rd)
+  where
+    small : (c : Condition) → opposite_of c < 14
+    small Condition.eq = omega
+    small Condition.ne = omega
+    small Condition.hs = omega
+    small Condition.lo = omega
+    small Condition.mi = omega
+    small Condition.pl = omega
+    small Condition.vs = omega
+    small Condition.vc = omega
+    small Condition.hi = omega
+    small Condition.ls = omega
+    small Condition.ge = omega
+    small Condition.lt = omega
+    small Condition.gt = omega
+    small Condition.le = omega
+    mids : (c : Condition) → 4 * opposite_of c + 1 < 64
+    mids c = omega only (small c)
+decode_encode (movz rd imm place) fit =
+    let bounds : (rd < 31) × (imm < 0x10000) × (place < 4) = grind_qf only fit in
+    let top = 0x694 + place in
+    let is_top : (top / 4 ≡ 0x1A5) × (top % 4 ≡ place) = omega only bounds in
+    let whole : 0x800 * (imm / 0x800) + 0x20 * (imm / 32 % 64) + imm % 32 ≡ imm = omega in
+    finds _ top (imm / 0x800) (imm / 32 % 64) (imm % 32) rd fit
+      (omega only bounds, omega, omega, omega only bounds) omega
+      (finds_movz top (imm / 0x800) (imm / 32 % 64) (imm % 32) rd is_top.0
+        ∙ rw (whole, is_top.1) refl)
+decode_encode (movk rd imm place) fit =
+    let bounds : (rd < 31) × (imm < 0x10000) × (place < 4) = grind_qf only fit in
+    let top = 0x794 + place in
+    let is_top : (top / 4 ≡ 0x1E5) × (top % 4 ≡ place) = omega only bounds in
+    let whole : 0x800 * (imm / 0x800) + 0x20 * (imm / 32 % 64) + imm % 32 ≡ imm = omega in
+    finds _ top (imm / 0x800) (imm / 32 % 64) (imm % 32) rd fit
+      (omega only bounds, omega, omega, omega only bounds) omega
+      (finds_movk top (imm / 0x800) (imm / 32 % 64) (imm % 32) rd is_top.0
+        ∙ rw (whole, is_top.1) refl)
+decode_encode (add_imm rd rn imm) fit =
+    let bounds : (rd < 32) × (rn < 32) × (imm < 2048) = grind_qf only fit in
+    let whole : 0x40 * (imm / 64) + imm % 64 ≡ imm = omega in
+    finds _ 0x488 (imm / 64) (imm % 64) rn rd fit
+      (omega only bounds, omega, omega only bounds, omega only bounds) omega
+      (finds_add_imm (imm / 64) (imm % 64) rn rd ∙ rw whole refl)
+decode_encode (sub_imm rd rn imm) fit =
+    let bounds : (rd < 32) × (rn < 32) × (imm < 2048) = grind_qf only fit in
+    let whole : 0x40 * (imm / 64) + imm % 64 ≡ imm = omega in
+    finds _ 0x688 (imm / 64) (imm % 64) rn rd fit
+      (omega only bounds, omega, omega only bounds, omega only bounds) omega
+      (finds_sub_imm (imm / 64) (imm % 64) rn rd ∙ rw whole refl)
+decode_encode (load size rt rn units) fit =
+    let bounds : (rt < 31) × (rn < 32) × (units < 2048) = grind_qf only fit in
+    let whole : 0x40 * (units / 64) + units % 64 ≡ units = omega in
+    finds _ (store_top size + 2) (units / 64) (units % 64) rn rt fit
+      (omega only bounds, omega, omega only bounds, omega only bounds) omega
+      (finds_load size (units / 64) (units % 64) rn rt ∙ rw whole refl)
+decode_encode (store size rt rn units) fit =
+    let bounds : (rt < 31) × (rn < 32) × (units < 2048) = grind_qf only fit in
+    let whole : 0x40 * (units / 64) + units % 64 ≡ units = omega in
+    finds _ (store_top size) (units / 64) (units % 64) rn rt fit
+      (omega only bounds, omega, omega only bounds, omega only bounds) omega
+      (finds_store size (units / 64) (units % 64) rn rt ∙ rw whole refl)
+decode_encode (load_under rt rn under) fit =
+    let bounds : (rt < 31) × (rn < 32) × (0 < under) × (under < 257) = grind_qf only fit in
+    let near' = 512 - under in
+    let whole : 512 - (0x40 * (near' / 16) + 4 * (near' % 16)) / 4 ≡ under = omega only bounds in
+    finds _ 0x7C2 (near' / 16) (4 * (near' % 16)) rn rt fit
+      (omega only bounds, omega, omega only bounds, omega only bounds) omega
+      (finds_load_under (near' / 16) (4 * (near' % 16)) rn rt ∙ rw whole refl)
+decode_encode (store_under rt rn under) fit =
+    let bounds : (rt < 31) × (rn < 32) × (0 < under) × (under < 257) = grind_qf only fit in
+    let near' = 512 - under in
+    let whole : 512 - (0x40 * (near' / 16) + 4 * (near' % 16)) / 4 ≡ under = omega only bounds in
+    finds _ 0x7C0 (near' / 16) (4 * (near' % 16)) rn rt fit
+      (omega only bounds, omega, omega only bounds, omega only bounds) omega
+      (finds_store_under (near' / 16) (4 * (near' % 16)) rn rt ∙ rw whole refl)
+decode_encode (jump words) fit =
+    let bound : words < 0x4000000 = grind_qf only fit in
+    let top = 160 + words / 0x200000 in
+    let rm = words / 0x10000 % 32 in
+    let mid = words / 0x400 % 64 in
+    let rn = words / 32 % 32 in
+    let is_top : top / 32 ≡ 5 = omega only bound in
+    let whole : 0x200000 * (top % 32) + (0x20 * (0x800 * rm + 0x20 * mid + rn) + words % 32) ≡ words =
+      omega only bound in
+    finds _ top rm mid rn (words % 32) fit (omega, omega, omega, omega) omega
+      (finds_jump top rm mid rn (words % 32) is_top ∙ rw whole refl)
+decode_encode (call words) fit =
+    let bound : words < 0x4000000 = grind_qf only fit in
+    let top = 1184 + words / 0x200000 in
+    let rm = words / 0x10000 % 32 in
+    let mid = words / 0x400 % 64 in
+    let rn = words / 32 % 32 in
+    let is_top : top / 32 ≡ 37 = omega only bound in
+    let whole : 0x200000 * (top % 32) + (0x20 * (0x800 * rm + 0x20 * mid + rn) + words % 32) ≡ words =
+      omega only bound in
+    finds _ top rm mid rn (words % 32) fit (omega, omega, omega, omega) omega
+      (finds_call top rm mid rn (words % 32) is_top ∙ rw whole refl)
+decode_encode (jump_if c words) fit =
+    let bound : words < 0x80000 = grind_qf only fit in
+    let high = words / 0x10000 in
+    let rm = words / 0x800 % 32 in
+    let mid = words / 32 % 64 in
+    let rn = words % 32 in
+    let whole : 0x10000 * high + (0x800 * rm + 0x20 * mid + rn) ≡ words = omega in
+    finds _ (0x2A0 + high) rm mid rn (code_of c) fit (omega, omega, omega, small c) omega
+      (finds_jump_if c rm mid rn high (omega only bound) ∙ rw whole refl)
+  where
+    small : (c : Condition) → code_of c < 32
+    small Condition.eq = omega
+    small Condition.ne = omega
+    small Condition.hs = omega
+    small Condition.lo = omega
+    small Condition.mi = omega
+    small Condition.pl = omega
+    small Condition.vs = omega
+    small Condition.vc = omega
+    small Condition.hi = omega
+    small Condition.ls = omega
+    small Condition.ge = omega
+    small Condition.lt = omega
+    small Condition.gt = omega
+    small Condition.le = omega
+decode_encode (cbz rt words) fit =
+    let bounds : (rt < 31) × (words < 0x80000) = grind_qf only fit in
+    let top = 0x5A0 + words / 0x10000 in
+    let rm = words / 0x800 % 32 in
+    let mid = words / 32 % 64 in
+    let rn = words % 32 in
+    let is_top : top / 8 ≡ 0xB4 = omega only bounds in
+    let whole : 0x10000 * (top % 8) + (0x800 * rm + 0x20 * mid + rn) ≡ words = omega only bounds in
+    finds _ top rm mid rn rt fit (omega, omega, omega, omega only bounds) omega
+      (finds_cbz top rm mid rn rt is_top ∙ rw whole refl)
+decode_encode (cbnz rt words) fit =
+    let bounds : (rt < 31) × (words < 0x80000) = grind_qf only fit in
+    let top = 0x5A8 + words / 0x10000 in
+    let rm = words / 0x800 % 32 in
+    let mid = words / 32 % 64 in
+    let rn = words % 32 in
+    let is_top : top / 8 ≡ 0xB5 = omega only bounds in
+    let whole : 0x10000 * (top % 8) + (0x800 * rm + 0x20 * mid + rn) ≡ words = omega only bounds in
+    finds _ top rm mid rn rt fit (omega, omega, omega, omega only bounds) omega
+      (finds_cbnz top rm mid rn rt is_top ∙ rw whole refl)
+decode_encode (jump_to rn) fit =
+    let bound : rn < 31 = grind_qf only fit in
+    finds _ 0x6B0 31 0 rn 0 fit (omega, omega, omega only bound, omega) refl (finds_jump_to 31 0 rn 0)
+decode_encode (call_to rn) fit =
+    let bound : rn < 31 = grind_qf only fit in
+    finds _ 0x6B1 31 0 rn 0 fit (omega, omega, omega only bound, omega) refl (finds_call_to 31 0 rn 0)
+decode_encode (ret rn) fit =
+    let bound : rn < 31 = grind_qf only fit in
+    finds _ 0x6B2 31 0 rn 0 fit (omega, omega, omega only bound, omega) refl (finds_ret 31 0 rn 0)
+decode_encode svc fit =
+    finds _ 0x6A0 0 0 0 1 fit (omega, omega, omega, omega) refl (finds_svc 0 0 0 1)

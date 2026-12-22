@@ -1,0 +1,109 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- New for ARM64, and in part follows Rattle's code and proofs for x86-64.
+
+-- The loop that counts the bits of `x0` that are one.
+
+from Prim.Native.Nat use bit_and, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Words use wrap
+from RattleMini.Arm64.Code use emit, until_zero
+from Rattle.assembler.specs.Arm64.Instructions use add_imm, lsr, movz, three
+use Rattle.assembler.specs.Arm64.Instructions as A64
+from Rattle.assembler.specs.Arm64.Machine use Around, Core
+from RattleMiniProof.Arm64.Leaves use apart
+from RattleMiniProof.Arm64.Loops use loops
+from RattleMiniProof.Arm64.Running use Goal, Runs, assume_words, run, same_place
+from RattleMini.Arm64.Words use count_step, counting, is_working
+from RattleLemmas.Bits use count_low_ones
+from RattleMini.Code use ◌++◌
+from RattleMiniProof.Machine.Placed use At, first_of, past, past-join, rest_of
+from native.Bits use bit_and-two-pow-sub-one
+from native.Bool use eqb
+from native.Nat use pow-succ'
+from std.Bool use false, true
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+
+mod _ {around : Around} (goal : Goal around) where
+  -- `x0` still has bits to count, all of them low, and `x16` has counted the others.
+  record Counted (total : ℕ) (s : Core) (left : ℕ) (t : Core) : Type 0 where
+    is_low : t.register 0 < 2 ^ left
+    sums : t.register 16 + count_low_ones left (t.register 0) ≡ total
+    one : t.register 15 ≡ 1
+    others : (r : ℕ) → is_working r ≡ false → t.register r ≡ s.register r
+    bytes : (a : ℕ) → t.bytes a ≡ s.bytes a
+
+  at_most : (width n : ℕ) → count_low_ones width n ≤ width
+  unfolding count_low_ones
+  at_most zero _ = omega
+  at_most (suc width) n = omega only (at_most width (n / 2))
+
+  none_low : (width : ℕ) → count_low_ones width 0 ≡ 0
+  unfolding count_low_ones
+  none_low zero = refl
+  none_low (suc width) = omega only (none_low width)
+
+  lowest : (n : ℕ) → bit_and n 1 ≡ n % 2
+  lowest n = bit_and-two-pow-sub-one 1 n
+
+  counts_one : {s t : Core} (left total : ℕ) {from : ℕ}
+      → total ≤ 64
+      → Counted total s (suc left) t
+      → At around.text count_step from
+      → Runs goal count_step from t (Counted total s left)
+  unfolding count_low_ones
+  counts_one {s} {t} left total {from} few it at rest = assume_words λ words.
+      let x = t.register 0 in
+      let second = rest_of at in
+      let ends = past-join _ _ from ∙ past-join _ _ _ in
+      let low : wrap (bit_and x (t.register 15)) ≡ x % 2 = rw (it.one, lowest x) omega in
+      let half : wrap (x / 2 ^ (t.register 15 % 64)) ≡ x / 2 = rw it.one (omega only (words 0)) in
+      run (three A64.and 17 0 15) (first_of at) refl refl (
+        run (three A64.add 16 16 17) (first_of second) refl refl (
+          run (three lsr 0 0 15) (rest_of second) refl refl (
+            same_place ends (
+              rest _ (
+                record {
+                  is_low = rw it.one (omega only (it.is_low, pow-succ' 2 left));
+                  sums = rw (low, half) (omega only (it.sums, few));
+                  one = it.one;
+                  others = λ r kept.
+                    rw (apart r 0 refl kept, apart r 16 refl kept, apart r 17 refl kept)
+                      (it.others r kept);
+                  bytes = it.bytes;
+                })))))
+
+  pub counts : {from : ℕ} (s : Core)
+      → At around.text counting from
+      → Runs goal counting from s λ t.
+        (t.register 0 ≡ count_low_ones 64 (s.register 0))
+        × ((r : ℕ) → is_working r ≡ false → t.register r ≡ s.register r)
+        × ((a : ℕ) → t.bytes a ≡ s.bytes a)
+  unfolding counting
+  counts {from} s at rest = assume_words λ words.
+      let x = s.register 0 in
+      let total = count_low_ones 64 x in
+      let few : total ≤ 64 = at_most 64 x in
+      let second = rest_of at in
+      let third = rest_of second in
+      let ends = past-join _ _ from ∙ past-join _ _ _ ∙ past-join (until_zero 0 count_step) _ _ in
+      run (movz 16 0 0) (first_of at) refl refl (
+        run (movz 15 1 0) (first_of second) refl refl (
+          loops goal 0 count_step
+            {Then = λ t. (t.register 16 ≡ total)
+              × ((r : ℕ) → is_working r ≡ false → t.register r ≡ s.register r)
+              × ((a : ℕ) → t.bytes a ≡ s.bytes a)}
+            (Counted total s) (first_of third)
+            (λ k t it done. (omega only (it.sums, ap (count_low_ones k) done, none_low k), it.others, it.bytes))
+            (λ t it. omega only it.is_low)
+            (λ k start t it _ code. counts_one k total few it code)
+            64
+            (record {
+              is_low = words 0;
+              sums = omega;
+              one = refl;
+              others = λ r kept. rw (apart r 15 refl kept, apart r 16 refl kept) refl;
+              bytes = λ _. refl;
+            })
+            λ t it. run (add_imm 0 16 0) (rest_of third) refl refl (
+              same_place ends (rest _ (omega only (it.0, few), (λ r kept. rw (apart r 0 refl kept) (it.1 r kept)), it.2)))))

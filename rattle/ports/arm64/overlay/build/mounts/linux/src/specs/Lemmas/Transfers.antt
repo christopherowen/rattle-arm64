@@ -1,0 +1,122 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- New for ARM64, and in part follows Rattle's code and proofs for x86-64.
+
+-- What a routine for a transferring call has to put in the registers.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌/◌, ◌<◌, ◌^◌
+from Prim.Native.String use String
+from Rattle.assembler.specs.Arm64.Decoding use or_else, pick
+from Rattle.linux.specs.Kernel use arm_calls, own_service, row_named, service_of, svc_word, transfer_in
+from Rattle.linux.specs.Lemmas.Operands use
+    counts_in, find_transfer, for_rows, itself, may_ask, service_for
+from Rattle.linux.specs.Lemmas.SystemCalls use is_cleared
+from RattleCallTable.Std.List use ◌∈◌
+from RattleFunction.Processor use Image
+from RattleLanguage.Options use bind, find, only_if
+from RattleLinux.Proofs use
+    Indirect, Row, by_attribute, by_header, by_list, indirect_row, kinds_of, rows
+from RattleLinux.Row use narrow_bits
+from RattleLinux.SystemCalls use same_name
+from RattleLinux.Vectored use at_cursor, at_offset, with_flags
+from RattleThreads.Kernel use Service, finds_transfer
+from native.Bool use eqb, ltb
+from native.List use get_or
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], map, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+
+-- A call's name, its number on ARM64, and the bits of the arguments that are a `u32`.
+abbrev pub Numbered : Type 0
+Numbered = String × ℕ × ℕ
+
+abbrev pub numbered_calls : List Numbered
+numbered_calls = [ ("close", 57, 1), ("lseek", 62, 5), ("read", 63, 1), ("write", 64, 1),
+    ("pread64", 67, 1), ("pwrite64", 68, 1), ("ppoll", 73, 2), ("fsync", 82, 1),
+    ("fdatasync", 83, 1), ("clock_gettime", 113, 1), ("getrandom", 278, 4) ]
+
+-- They are the kernel's calls.
+pub are_the_calls :
+    map (λ (it : ℕ × String). bind (row_named it.1) λ row. some (it.1, it.0, narrow_bits row.params))
+      arm_calls
+    ≡ map (λ (it : Numbered). some it) numbered_calls
+are_the_calls = refl
+
+abbrev pub call_numbered : String → Option Numbered
+call_numbered name = find (λ (it : Numbered). same_name it.0 name) numbered_calls
+
+abbrev pub IsRow : Row → Type 0
+IsRow row = row ∈ rows
+
+-- A call with a list or a header of buffers has no routine yet.
+pub no_indirect_call : (it : Indirect) → call_numbered (indirect_row it).name ≡ none
+no_indirect_call (by_list (false, at_cursor)) = refl
+no_indirect_call (by_list (true, at_cursor)) = refl
+no_indirect_call (by_list (false, at_offset)) = refl
+no_indirect_call (by_list (true, at_offset)) = refl
+no_indirect_call (by_list (false, with_flags)) = refl
+no_indirect_call (by_list (true, with_flags)) = refl
+no_indirect_call (by_header false) = refl
+no_indirect_call (by_header true) = refl
+no_indirect_call (by_attribute false) = refl
+no_indirect_call (by_attribute true) = refl
+
+abbrev pub narrowed : (bits : ℕ) (word : ℕ → ℕ) (index : ℕ) → ℕ
+narrowed bits word index = cond (eqb (bits / 2 ^ index % 2) 1) (word index % 2 ^ 32) (word index)
+
+abbrev six : (word : ℕ → ℕ) (index : ℕ) → ℕ
+six word index = get_or [ word 0, word 1, word 2, word 3, word 4, word 5 ] index 0
+
+same_six : (a b : ℕ → ℕ) → ((i : ℕ) → i < 6 → a i ≡ b i) → six a ≡ six b
+same_six a b same = λ j index.
+    get_or [ same 0 omega j, same 1 omega j, same 2 omega j, same 3 omega j, same 4 omega j,
+        same 5 omega j ] index 0
+
+abbrev if_numbered : {A : Type 0} → Option Numbered → (Numbered → Option A) → Option A
+if_numbered none _ = none
+if_numbered (some it) f = f it
+
+pub small_number : {row : Row} {it : Numbered}
+    → row ∈ rows
+    → call_numbered row.name ≡ some it
+    → it.1 < 0x10000
+small_number {row} {it} member found =
+    let same =
+      for_rows member (λ (own : Row). if_numbered (call_numbered own.name) λ it. some (ltb it.1 0x10000))
+        (λ (own : Row). if_numbered (call_numbered own.name) λ _. some true) refl in
+    grind_qf only (rw found at same)
+
+mod _ (image : Image) (register word : ℕ → ℕ) where
+  pub asks_to_transfer : {row : Row} {it : Numbered}
+      → row ∈ rows
+      → call_numbered row.name ≡ some it
+      → register 8 ≡ it.1
+      → ((i : ℕ) → i < 6 → register i ≡ narrowed it.2 word i)
+      → may_ask row (counts_in (kinds_of row) word) ≡ true
+      → service_of image (some svc_word) register
+        ≡ some (finds_transfer (find_transfer itself row (counts_in (kinds_of row) word)))
+  unfolding own_service or_else pick
+  asks_to_transfer {row} {it} member found is_number are_words may =
+      let first =
+        for_rows member
+          (λ (own : Row).
+            if_numbered (call_numbered own.name)
+              λ it. or_else (own_service image it.1 register) (transfer_in it.1 register))
+          (λ (own : Row). if_numbered (call_numbered own.name) λ _. service_for own (six register))
+          refl in
+      let second =
+        for_rows member
+          (λ (own : Row).
+            if_numbered (call_numbered own.name) λ it. service_for own (six (narrowed it.2 word)))
+          (λ (own : Row).
+            if_numbered (call_numbered own.name) λ _. service_for own (counts_in (kinds_of own) word))
+          refl in
+      rw is_number (
+        (rw found at first)
+        ∙ ap (service_for row) (same_six register (narrowed it.2 word) are_words)
+        ∙ (rw found at second)
+        ∙ λ i.
+        only_if (is_cleared word member i && may i)
+          (finds_transfer (find_transfer itself row (counts_in (kinds_of row) word))))

@@ -1,0 +1,9 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- New for ARM64, and in part follows Rattle's code and proofs for x86-64.
+
+pub mod Decoding
+pub mod Instructions
+pub mod Machine
+pub mod Processor

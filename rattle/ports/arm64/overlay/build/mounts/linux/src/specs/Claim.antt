@@ -1,0 +1,117 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- Changed for ARM64 from Rattle's `compiler/backend/refinement/linux/specs/Claim.antt`.
+
+-- What it means for an executable to keep `main`'s contract.
+
+from Prim.Native.Nat use ℕ, ◌≤◌
+from Prim.Native.String use String
+from Rattle.assembler.specs.Arm64.Processor use arm_chip
+from Rattle.assembler.specs.Running use Abi, processor_of
+from Rattle.base.specs.Text use Bytes
+from Rattle.link.specs.Loading use IsExecutable, IsLoaded, ProcessImage
+from Rattle.linux.specs.Executable use IsFirst, IsHostOf, config_at
+from RattleBehavior.Behavior use
+    Explains, HangingCalls, Snapshot, Source, StartsIn, crashed, exited, panicked, running
+from RattleBehavior.Budget use RuntimeConfig
+from RattleBehavior.Locals use LocalsNeed
+from RattleDenotation.Operations use Builtin, abort
+from RattleDenotation.Program use Program
+from RattleFunction.Processor use Processor
+from RattleGuarantees.Calls use calls_of, count
+from RattleGuarantees.Guarantee use Assumptions, Claim, main_call
+from RattleGuarantees.Limit use RequestsOnly
+from RattleGuarantees.Verified use Loader
+from RattleLanguage.Syntax use FunctionId, user_abort
+from RattleLinux.SystemCalls use linux_calls
+from RattleMachine.Fairness use Run
+from RattleMemory.Memory use ThreadId
+from RattleThreads.Machine use Host, Label, Process
+from RattleThreads.Runs use FairRun, IsSound, ProcessSteps
+from std.Bool use Bool, false, true
+from std.List use List, []
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+-- The program gets no arguments and no environment.
+abbrev pub bare_loader : Loader (Unit {0})
+bare_loader = record { may_give = λ _. true; statics = λ _. []; exports = [] }
+
+abbrev pub snapshot : {processor : Processor} → Process processor → Snapshot
+snapshot now = record {
+  status = elim now.ended [ none ↦ running | some status ↦ status ];
+  trace = now.trace;
+  ledger = now.ledger;
+}
+
+-- What shows of `KeepsWithin`. An exit looks like a return, and the heap's abort like any overflow.
+abbrev pub ShowsOnly : (limit : Option (Builtin → Type 0)) → Snapshot → Type 0
+ShowsOnly none _ = Unit {0}
+ShowsOnly (some Allowed) seen =
+    (may : Builtin → Bool)
+    → ((operation : Builtin) → Allowed operation → may operation ≡ true)
+    → ∥ RequestsOnly linux_calls (λ operation. may operation ≡ true) seen.trace ∥₁
+      × (seen.status ≡ panicked → may (abort user_abort) ≡ true)
+
+pub record KeepsClaim {κ μ} (claim : Claim {κ, μ}) (seen : Snapshot) : Type (κ ⊔ μ) where
+  pub has_not_crashed : ¬ (seen.status ≡ crashed)
+  pub may_panic : seen.status ≡ panicked → claim.may_panic ≡ true
+  pub always : ∥ claim.always seen.trace ∥₁
+  pub ensures : (code : ℕ) → seen.status ≡ exited code → ∥ claim.ensures code seen.trace ∥₁
+  pub limit : ShowsOnly claim.limit seen
+
+pub record RunsWell {κ μ} {processor : Processor} (claim : Claim {κ, μ}) (host : Host processor)
+    (first : Process processor) : Type (κ ⊔ μ) where
+  -- No thread traps, or uses memory that it doesn't have, or races with the kernel.
+  pub is_sound : (labels : List Label) (now : Process processor)
+      → ProcessSteps host first labels now
+      → now.ended ≡ none
+      → (id : ThreadId) → IsSound host now id
+  -- Under any scheduler, fair or not.
+  pub keeps : (labels : List Label) (now : Process processor)
+      → ProcessSteps host first labels now
+      → KeepsClaim claim (snapshot now)
+  -- A fair run ends if the calls that the claim assumes to return do, and those it counts stop.
+  pub ends : (assumed : Assumptions)
+      → claim.total ≡ some assumed
+      → (may_hang : HangingCalls)
+      → ((name : String) (arguments : List ℕ)
+          → assumed.returns name arguments ≡ true
+          → may_hang name arguments ≡ false)
+      → (run : FairRun host may_hang) → run.state 0 ≡ first
+      → (since : ℕ)
+      → ((time : ℕ)
+          → since ≤ time
+          → count assumed.finitely_many (calls_of (run.state time).trace)
+            ≡ count assumed.finitely_many (calls_of (run.state since).trace))
+      → ¬ ((time : ℕ) → (run.state time).ended ≡ none)
+
+abbrev pub source_of : RuntimeConfig → Program → (main : FunctionId) → Source
+source_of config program main = record { program = program; main = main_call main; config = config }
+
+-- Some run of MIR looks like this at some time.
+abbrev pub MayShow : Source → Snapshot → Type 0
+MayShow source seen = ∥ (
+    (run : Run source.program) × (time : ℕ) × StartsIn source (run.state 0)
+    × Explains source run time seen) ∥₁
+
+pub record MeetsClaim {κ μ} (defaults : RuntimeConfig) (program : Program) (main : FunctionId)
+    (claim : Claim {κ, μ}) (bytes : Bytes) : Type (1 ⊔ κ ⊔ μ) where
+  -- Linux loads it.
+  pub is_executable : IsExecutable bytes
+  pub locals_size : ℕ
+  pub locals_need_it : LocalsNeed program.declarations locals_size
+  -- Its stack, heap and threads may run out, and then it stops. Otherwise it does as `main` says.
+  pub runs : (process : ProcessImage) (stack_limit : ℕ)
+      → IsLoaded bytes process
+      → (abi : Abi arm_chip) × (host : Host (processor_of arm_chip abi))
+        × IsHostOf process stack_limit host
+        × ((first : Process (processor_of arm_chip abi))
+            → IsFirst process first
+            → RunsWell claim host first
+              × ((labels : List Label) (now : Process (processor_of arm_chip abi))
+                  → ProcessSteps host first labels now
+                  → now.ended ≡ none
+                  → MayShow (source_of (config_at locals_size defaults) program main)
+                      (snapshot now)))

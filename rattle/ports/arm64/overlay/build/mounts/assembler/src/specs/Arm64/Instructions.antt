@@ -1,0 +1,195 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- New for ARM64, and in part follows Rattle's code and proofs for x86-64.
+
+-- The A64 instructions that our code uses. Everything about them is trusted to match the Arm manual:
+-- these encodings, and what `Machine.antt` says that they do.
+
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌-◌
+from native.Bool use ltb
+from std.Bool use Bool, true, ◌&&◌
+
+-- A register's number. 31 is `sp` where an address or an immediate is added, and nowhere else: no
+-- instruction here takes the zero register as an operand.
+abbrev pub sp : ℕ
+sp = 31
+
+-- `rd` gets `rn` op `rm`.
+pub data Three : Type 0 where
+  add adds sub subs adc adcs sbc sbcs and orr eor mul umulh udiv lsl lsr asr : Three
+
+-- `rd` gets op `rn`.
+pub data Two : Type 0 where
+  rbit clz uxtb uxth uxtw sxtb sxth sxtw : Two
+
+pub data Condition : Type 0 where
+  eq ne hs lo mi pl vs vc hi ls ge lt gt le : Condition
+
+pub data Size : Type 0 where
+  bits8 bits16 bits32 bits64 : Size
+
+-- A branch counts in words from its own address, modulo the size of its field.
+pub data Instruction : Type 0 where
+  three : Three → (rd rn rm : ℕ) → Instruction
+  two : Two → (rd rn : ℕ) → Instruction
+  msub : (rd rn rm ra : ℕ) → Instruction  -- `ra - rn * rm`
+  cmp : (rn rm : ℕ) → Instruction
+  cset : Condition → (rd : ℕ) → Instruction
+  movz movk : (rd imm place : ℕ) → Instruction  -- 16 bits, at `16 * place`
+  add_imm sub_imm : (rd rn imm : ℕ) → Instruction
+  load store : Size → (rt rn units : ℕ) → Instruction  -- `units` counts in the access's size
+  load_under store_under : (rt rn under : ℕ) → Instruction  -- 8 bytes, at `rn - under`
+  jump call : (words : ℕ) → Instruction
+  jump_if : Condition → (words : ℕ) → Instruction
+  cbz cbnz : (rt words : ℕ) → Instruction
+  jump_to call_to ret : (rn : ℕ) → Instruction
+  svc : Instruction
+
+-- ---- Encodings
+
+-- Bits 21 to 31, and bits 10 to 15.
+abbrev pub three_top : Three → ℕ
+three_top add = 0x458
+three_top adds = 0x558
+three_top sub = 0x658
+three_top subs = 0x758
+three_top adc = 0x4D0
+three_top adcs = 0x5D0
+three_top sbc = 0x6D0
+three_top sbcs = 0x7D0
+three_top and = 0x450
+three_top orr = 0x550
+three_top eor = 0x650
+three_top mul = 0x4D8
+three_top umulh = 0x4DE
+three_top udiv = 0x4D6
+three_top lsl = 0x4D6
+three_top lsr = 0x4D6
+three_top asr = 0x4D6
+
+abbrev pub three_mid : Three → ℕ
+three_mid mul = 31
+three_mid umulh = 31
+three_mid udiv = 2
+three_mid lsl = 8
+three_mid lsr = 9
+three_mid asr = 10
+three_mid _ = 0
+
+abbrev pub two_top : Two → ℕ
+two_top rbit = 0x6D6
+two_top clz = 0x6D6
+two_top uxtb = 0x69A
+two_top uxth = 0x69A
+two_top uxtw = 0x69A
+two_top sxtb = 0x49A
+two_top sxth = 0x49A
+two_top sxtw = 0x49A
+
+abbrev pub two_mid : Two → ℕ
+two_mid rbit = 0
+two_mid clz = 4
+two_mid uxtb = 7
+two_mid uxth = 15
+two_mid uxtw = 31
+two_mid sxtb = 7
+two_mid sxth = 15
+two_mid sxtw = 31
+
+abbrev pub code_of : Condition → ℕ
+code_of eq = 0
+code_of ne = 1
+code_of hs = 2
+code_of lo = 3
+code_of mi = 4
+code_of pl = 5
+code_of vs = 6
+code_of vc = 7
+code_of hi = 8
+code_of ls = 9
+code_of ge = 10
+code_of lt = 11
+code_of gt = 12
+code_of le = 13
+
+-- The field of `cset`, which holds the opposite condition.
+abbrev pub opposite_of : Condition → ℕ
+opposite_of eq = 1
+opposite_of ne = 0
+opposite_of hs = 3
+opposite_of lo = 2
+opposite_of mi = 5
+opposite_of pl = 4
+opposite_of vs = 7
+opposite_of vc = 6
+opposite_of hi = 9
+opposite_of ls = 8
+opposite_of ge = 11
+opposite_of lt = 10
+opposite_of gt = 13
+opposite_of le = 12
+
+abbrev pub store_top : Size → ℕ
+store_top bits8 = 0x1C8
+store_top bits16 = 0x3C8
+store_top bits32 = 0x5C8
+store_top bits64 = 0x7C8
+
+abbrev pub fields : (top rm mid rn rd : ℕ) → ℕ
+fields top rm mid rn rd = 0x200000 * top + 0x10000 * rm + 0x400 * mid + 0x20 * rn + rd
+
+abbrev pub encode : Instruction → ℕ
+encode (three op rd rn rm) = fields (three_top op) rm (three_mid op) rn rd
+encode (two op rd rn) = fields (two_top op) 0 (two_mid op) rn rd
+encode (msub rd rn rm ra) = fields 0x4D8 rm (32 + ra) rn rd
+encode (cmp rn rm) = fields 0x758 rm 0 rn 31
+encode (cset c rd) = fields 0x4D4 31 (4 * opposite_of c + 1) 31 rd
+encode (movz rd imm place) = 0x800000 * 0x1A5 + 0x200000 * place + 0x20 * imm + rd
+encode (movk rd imm place) = 0x800000 * 0x1E5 + 0x200000 * place + 0x20 * imm + rd
+encode (add_imm rd rn imm) = 0x200000 * 0x488 + 0x400 * imm + 0x20 * rn + rd
+encode (sub_imm rd rn imm) = 0x200000 * 0x688 + 0x400 * imm + 0x20 * rn + rd
+encode (load size rt rn units) = 0x200000 * (store_top size + 2) + 0x400 * units + 0x20 * rn + rt
+encode (store size rt rn units) = 0x200000 * store_top size + 0x400 * units + 0x20 * rn + rt
+encode (load_under rt rn under) = 0x200000 * 0x7C2 + 0x1000 * (512 - under) + 0x20 * rn + rt
+encode (store_under rt rn under) = 0x200000 * 0x7C0 + 0x1000 * (512 - under) + 0x20 * rn + rt
+encode (jump words) = 0x4000000 * 5 + words
+encode (call words) = 0x4000000 * 37 + words
+encode (jump_if c words) = 0x1000000 * 0x54 + 0x20 * words + code_of c
+encode (cbz rt words) = 0x1000000 * 0xB4 + 0x20 * words + rt
+encode (cbnz rt words) = 0x1000000 * 0xB5 + 0x20 * words + rt
+encode (jump_to rn) = fields 0x6B0 31 0 rn 0
+encode (call_to rn) = fields 0x6B1 31 0 rn 0
+encode (ret rn) = fields 0x6B2 31 0 rn 0
+encode svc = 0xD4000001
+
+-- The operands that fit their fields, and that mean what `Machine.antt` says.
+abbrev pub is_general : ℕ → Bool
+is_general r = ltb r 31
+
+abbrev pub is_base : ℕ → Bool
+is_base r = ltb r 32
+
+abbrev pub fits : Instruction → Bool
+fits (three _ rd rn rm) = is_general rd && (is_general rn && is_general rm)
+fits (two _ rd rn) = is_general rd && is_general rn
+fits (msub rd rn rm ra) = is_general rd && (is_general rn && (is_general rm && is_general ra))
+fits (cmp rn rm) = is_general rn && is_general rm
+fits (cset _ rd) = is_general rd
+fits (movz rd imm place) = is_general rd && (ltb imm 0x10000 && ltb place 4)
+fits (movk rd imm place) = is_general rd && (ltb imm 0x10000 && ltb place 4)
+fits (add_imm rd rn imm) = is_base rd && (is_base rn && ltb imm 2048)
+fits (sub_imm rd rn imm) = is_base rd && (is_base rn && ltb imm 2048)
+fits (load _ rt rn units) = is_general rt && (is_base rn && ltb units 2048)
+fits (store _ rt rn units) = is_general rt && (is_base rn && ltb units 2048)
+fits (load_under rt rn under) = is_general rt && (is_base rn && (ltb 0 under && ltb under 257))
+fits (store_under rt rn under) = is_general rt && (is_base rn && (ltb 0 under && ltb under 257))
+fits (jump words) = ltb words 0x4000000
+fits (call words) = ltb words 0x4000000
+fits (jump_if _ words) = ltb words 0x80000
+fits (cbz rt words) = is_general rt && ltb words 0x80000
+fits (cbnz rt words) = is_general rt && ltb words 0x80000
+fits (jump_to rn) = is_general rn
+fits (call_to rn) = is_general rn
+fits (ret rn) = is_general rn
+fits svc = true

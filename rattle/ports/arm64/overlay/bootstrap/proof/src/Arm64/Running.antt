@@ -1,0 +1,196 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- New for ARM64, and in part follows Rattle's code and proofs for x86-64.
+
+-- One instruction at a time, and code that is in memory.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌
+from Rattle.assembler.specs.Words use stored, wrap
+from Rattle.object.specs.Code use little_endian
+from RattleMini.Arm64.Code use emit
+from Rattle.assembler.specs.Arm64.Instructions use
+    Instruction, add_imm, call, call_to, cbnz, cbz, cmp, cset, encode, fits, jump, jump_if, jump_to,
+    load, load_under, movk, movz, msub, ret, store, store_under, sub_imm, svc, three, two
+from Rattle.assembler.specs.Arm64.Machine use
+    Around, Core, byte_count, execute, fetch, fetched, may_run, next, set_register, step
+from RattleMiniProof.Arm64.Decoding use decode_encode
+from RattleMini.Code use Code, bytes_before, piece, size_of
+from RattleMiniProof.Machine.Placed use At, given_code, past, was_given
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, true
+from std.Option use Option, some
+from std.Path use ap, refl, subst, ◌∙◌, ◌≡◌
+
+-- What is to be reached. It holds of a state if it holds after the state's next step.
+pub record Goal (around : Around) : Type 1 where
+  pub Holds : (pc : ℕ) → Core → Type 0
+  pub back : {pc after : ℕ} {s t : Core}
+      → step around pc s ≡ some (after, t)
+      → after % 4 ≡ 0
+      → Holds after t
+      → Holds pc s
+
+abbrev pub AreWords : Core → Type 0
+AreWords s = (r : ℕ) → s.register r < 2 ^ 64
+
+abbrev pub AreBytes : Core → Type 0
+AreBytes s = (address : ℕ) → s.bytes address < 256
+
+mod _ {around : Around} (goal : Goal around) where
+  pub record From (pc : ℕ) (s : Core) : Type 0 where
+    pub reaches : AreWords s → AreBytes s → pc % 4 ≡ 0 → goal.Holds pc s
+
+  -- The code runs to its end, where this holds.
+  abbrev pub Runs : Code → (from : ℕ) → Core → (Then : Core → Type 0) → Type 0
+  Runs code from s Then = ((t : Core) → Then t → From (past code from) t) → From from s
+
+-- ---- Instructions in memory
+
+mod _ {text : ℕ → Option ℕ} {from : ℕ} where
+  pub word_fetched : (w : ℕ) → w < 0x100000000 → At text (piece 4 w) from → fetched text 4 from ≡ some w
+  unfolding fetched bytes_before little_endian
+  word_fetched w small at =
+      let same : from + 0 ≡ from = omega in
+      let one : text from ≡ some (w % 256) =
+        subst (λ a. text a ≡ some (w % 256)) same (at.has_text.byte 0 omega) in
+      let two' : text (from + 1) ≡ some (w / 256 % 256) = at.has_text.byte 1 omega in
+      let three' : text (from + 1 + 1) ≡ some (w / 256 / 256 % 256) =
+        subst (λ a. text a ≡ some (w / 256 / 256 % 256)) omega (at.has_text.byte 2 omega) in
+      let four : text (from + 1 + 1 + 1) ≡ some (w / 256 / 256 / 256 % 256) =
+        subst (λ a. text a ≡ some (w / 256 / 256 / 256 % 256)) omega (at.has_text.byte 3 omega) in
+      let whole :
+        w % 256
+        + 256 * (w / 256 % 256 + 256 * (w / 256 / 256 % 256 + 256 * (w / 256 / 256 / 256 % 256 + 256 * 0)))
+        ≡ w = omega only small in
+      rw (one, two', three', four) (ap some whole)
+
+  pub emitted : (i : Instruction)
+      → At text (emit i) from
+      → (fits i ≡ true) × (size_of (emit i) ≡ 4) × (fetched text 4 from ≡ some (encode i))
+  unfolding emit
+  emitted i at =
+      let (passes, same) = was_given _ _ at in
+      let own = given_code _ _ at in
+      let (fit, small) : (fits i ≡ true) × (encode i < 0x100000000) = grind_qf only passes in
+      (fit, ap size_of same, word_fetched (encode i) small own)
+
+-- ---- Steps
+
+pub set_words : (s : Core) (r word : ℕ) → AreWords s → AreWords (set_register r word s)
+set_words s r word words other = by_test (eqb other r)
+  where
+    by_test : (test : Bool) → cond test (wrap word) (s.register other) < 2 ^ 64
+    by_test true = omega
+    by_test false = words other
+
+-- No instruction puts more than a word in a register.
+pub execute_words : (i : Instruction) (pc : ℕ) {s : Core} → AreWords s → AreWords (execute i pc s)
+execute_words (three op rd rn rm) _ {s} words = set_words s rd _ words
+execute_words (two _ rd _) _ {s} words = set_words s rd _ words
+execute_words (msub rd _ _ _) _ {s} words = set_words s rd _ words
+execute_words (cset _ rd) _ {s} words = set_words s rd _ words
+execute_words (movz rd _ _) _ {s} words = set_words s rd _ words
+execute_words (movk rd _ _) _ {s} words = set_words s rd _ words
+execute_words (add_imm rd _ _) _ {s} words = set_words s rd _ words
+execute_words (sub_imm rd _ _) _ {s} words = set_words s rd _ words
+execute_words (load _ rt _ _) _ {s} words = set_words s rt _ words
+execute_words (load_under rt _ _) _ {s} words = set_words s rt _ words
+execute_words (call _) _ {s} words = set_words s 30 _ words
+execute_words (call_to _) _ {s} words = set_words s 30 _ words
+execute_words (cmp _ _) _ words = words
+execute_words (store _ _ _ _) _ words = words
+execute_words (store_under _ _ _) _ words = words
+execute_words (jump _) _ words = words
+execute_words (jump_if _ _) _ words = words
+execute_words (cbz _ _) _ words = words
+execute_words (cbnz _ _) _ words = words
+execute_words (jump_to _) _ words = words
+execute_words (ret _) _ words = words
+execute_words svc _ words = words
+
+pub stored_small : (count address word : ℕ) (bytes : ℕ → ℕ)
+    → ((a : ℕ) → bytes a < 256)
+    → (a : ℕ) → stored count address word bytes a < 256
+unfolding stored
+stored_small zero _ _ _ small a = small a
+stored_small (suc count) address word bytes small a =
+    by_part (eqb a address) (stored_small count (address + 1) (word / 256) bytes small a)
+  where
+    by_part : (test : Bool) {rest : ℕ} → rest < 256 → cond test (word % 256) rest < 256
+    by_part true _ = omega
+    by_part false rest = rest
+
+-- And none puts more than a byte in a place in memory.
+pub execute_bytes : (i : Instruction) (pc : ℕ) {s : Core} → AreBytes s → AreBytes (execute i pc s)
+execute_bytes (three _ _ _ _) _ bytes = bytes
+execute_bytes (two _ _ _) _ bytes = bytes
+execute_bytes (msub _ _ _ _) _ bytes = bytes
+execute_bytes (cset _ _) _ bytes = bytes
+execute_bytes (movz _ _ _) _ bytes = bytes
+execute_bytes (movk _ _ _) _ bytes = bytes
+execute_bytes (add_imm _ _ _) _ bytes = bytes
+execute_bytes (sub_imm _ _ _) _ bytes = bytes
+execute_bytes (load _ _ _ _) _ bytes = bytes
+execute_bytes (load_under _ _ _) _ bytes = bytes
+execute_bytes (call _) _ bytes = bytes
+execute_bytes (call_to _) _ bytes = bytes
+execute_bytes (cmp _ _) _ bytes = bytes
+execute_bytes (store size _ _ _) _ bytes = stored_small (byte_count size) _ _ _ bytes
+execute_bytes (store_under _ _ _) _ bytes = stored_small 8 _ _ _ bytes
+execute_bytes (jump _) _ bytes = bytes
+execute_bytes (jump_if _ _) _ bytes = bytes
+execute_bytes (cbz _ _) _ bytes = bytes
+execute_bytes (cbnz _ _) _ bytes = bytes
+execute_bytes (jump_to _) _ bytes = bytes
+execute_bytes (ret _) _ bytes = bytes
+execute_bytes svc _ bytes = bytes
+
+pub steps_to : {around : Around} {from : ℕ} {s : Core} (i : Instruction) {to : ℕ}
+    → At around.text (emit i) from
+    → may_run around i s ≡ true
+    → next i from s ≡ to
+    → from % 4 ≡ 0
+    → step around from s ≡ some (to, execute i from s)
+unfolding step fetch
+steps_to {from} i at may goes is_whole =
+    let (fit, _, found) = emitted i at in
+    let test : eqb (from % 4) 0 ≡ true = grind_qf only is_whole in
+    rw (test, found, decode_encode i fit, may) (rw goes refl)
+
+mod _ {around : Around} {goal : Goal around} {from : ℕ} {s : Core} where
+  -- For any instruction, wherever it goes next.
+  pub step_to : (i : Instruction) {to : ℕ}
+      → At around.text (emit i) from
+      → may_run around i s ≡ true
+      → next i from s ≡ to
+      → (from % 4 ≡ 0 → to % 4 ≡ 0)
+      → From goal to (execute i from s)
+      → From goal from s
+  step_to i at may goes whole rest = record {
+    reaches = λ words bytes is_whole.
+        goal.back (steps_to i at may goes is_whole) (whole is_whole)
+          (rest.reaches (execute_words i from words) (execute_bytes i from bytes) (whole is_whole));
+  }
+
+  -- For one that goes on to the next.
+  pub run : (i : Instruction)
+      → At around.text (emit i) from
+      → may_run around i s ≡ true
+      → next i from s ≡ from + 4
+      → From goal (past (emit i) from) (execute i from s)
+      → From goal from s
+  run i at may goes rest =
+      let (_, size, _) = emitted i at in
+      step_to i at may (goes ∙ omega only size) (λ whole. omega only (whole, size)) rest
+
+  -- Registers hold words wherever code runs.
+  pub assume_words : (AreWords s → From goal from s) → From goal from s
+  assume_words rest = record { reaches = λ words. (rest words).reaches words }
+
+  -- And memory holds bytes.
+  pub assume_bytes : (AreBytes s → From goal from s) → From goal from s
+  assume_bytes rest = record { reaches = λ words bytes. (rest bytes).reaches words bytes }
+
+  pub same_place : {other : ℕ} → from ≡ other → From goal from s → From goal other s
+  same_place same rest = subst (λ pc. From goal pc s) same rest

@@ -1,0 +1,149 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- New for ARM64, and in part follows Rattle's code and proofs for x86-64.
+
+-- Jumps by a distance in bytes, from their own end.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleMini.Arm64.Code use ahead, ahead_if, ahead_if_zero, behind, emit
+from Rattle.assembler.specs.Arm64.Instructions use Condition, Instruction, cbz, jump, jump_if
+from Rattle.assembler.specs.Arm64.Machine use Around, Core, holds, target
+from RattleMiniProof.Arm64.Running use From, Goal, emitted, step_to
+from RattleFunction.Proofs.Blocks use by_test
+from RattleMini.Code use given, size_of
+from RattleMiniProof.Machine.Placed use At, ends_low, given_code, past, was_given
+from native.Bool use eqb, ltb
+from std.Bool use Bool, cond, false, true
+from std.Option use Option
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+
+forward : (limit distance from : ℕ)
+    → distance / 4 + 1 < limit / 2
+    → distance % 4 ≡ 0
+    → from + 4 + distance < 2 ^ 64
+    → target limit (distance / 4 + 1) from ≡ from + 4 + distance
+forward limit distance from near whole low =
+    let is_near : ltb (distance / 4 + 1) (limit / 2) ≡ true = grind_qf only near in
+    rw is_near (omega only (whole, low))
+
+backward : (distance from to : ℕ)
+    → 7 < distance
+    → distance / 4 < 0x2000000
+    → distance % 4 ≡ 0
+    → from + 4 < 2 ^ 48
+    → to + distance ≡ from + 4
+    → target 0x4000000 (0x4000001 - distance / 4) from ≡ to
+backward distance from to some_way near whole low there =
+    let far : 0x2000000 ≤ 0x4000001 - distance / 4 = omega only near in
+    let is_far : ltb (0x4000001 - distance / 4) (0x4000000 / 2) ≡ false = grind_qf only far in
+    rw is_far (omega only (some_way, near, whole, low, there))
+
+mod _ {text : ℕ → Option ℕ} {from : ℕ} where
+  -- What guards the instruction holds, it has 4 bytes, and it lies in user space.
+  guarded : (test : Bool) (i : Instruction)
+      → At text (given test (emit i)) from
+      → (test ≡ true)
+        × At text (emit i) from
+        × (size_of (given test (emit i)) ≡ 4)
+        × (from + 4 < 2 ^ 48)
+  guarded test i at =
+      let (passes, same) = was_given test _ at in
+      let own = given_code test _ at in
+      let (_, size, _) = emitted i own in
+      (passes, own, ap size_of same ∙ size, omega only (size, ends_low own))
+
+  pub ahead_size : (distance : ℕ) → At text (ahead distance) from → size_of (ahead distance) ≡ 4
+  unfolding ahead
+  ahead_size distance at = (guarded _ (jump (distance / 4 + 1)) at).2
+
+  pub ahead_if_size : (c : Condition) (distance : ℕ)
+      → At text (ahead_if c distance) from
+      → size_of (ahead_if c distance) ≡ 4
+  unfolding ahead_if
+  ahead_if_size c distance at = (guarded _ (jump_if c (distance / 4 + 1)) at).2
+
+  pub ahead_if_zero_size : (r distance : ℕ)
+      → At text (ahead_if_zero r distance) from
+      → size_of (ahead_if_zero r distance) ≡ 4
+  unfolding ahead_if_zero
+  ahead_if_zero_size r distance at = (guarded _ (cbz r (distance / 4 + 1)) at).2
+
+  pub behind_size : (distance : ℕ) → At text (behind distance) from → size_of (behind distance) ≡ 4
+  unfolding behind
+  behind_size distance at = (guarded _ (jump (0x4000001 - distance / 4)) at).2
+
+mod _ {text : ℕ → Option ℕ} {from : ℕ} where
+  pub is_behind : (distance : ℕ) {to : ℕ}
+      → At text (behind distance) from
+      → to + distance ≡ past (behind distance) from
+      → (words : ℕ) × At text (emit (jump words)) from × (target 0x4000000 words from ≡ to)
+        × (from % 4 ≡ 0 → to % 4 ≡ 0)
+  unfolding behind
+  is_behind distance {to} at there =
+      let (passes, own, size, low) = guarded _ (jump (0x4000001 - distance / 4)) at in
+      let (whole, some_way, near) : (distance % 4 ≡ 0) × (7 < distance) × (distance / 4 < 0x2000000) =
+        grind_qf only passes in
+      (_, own, backward distance from to some_way near whole low (omega only (there, size)),
+        λ it. omega only (it, whole, size, there))
+
+mod _ {around : Around} {goal : Goal around} {from : ℕ} {s : Core} where
+  pub jumps : (distance : ℕ)
+      → At around.text (ahead distance) from
+      → From goal (past (ahead distance) from + distance) s
+      → From goal from s
+  unfolding ahead
+  jumps distance at rest =
+      let (passes, own, size, low) = guarded _ (jump (distance / 4 + 1)) at in
+      let (whole, near) : (distance % 4 ≡ 0) × (distance / 4 + 1 < 0x2000000) =
+        grind_qf only passes in
+      let there = forward 0x4000000 distance from (omega only near) whole (omega only (near, low)) in
+      step_to (jump (distance / 4 + 1)) own refl (there ∙ omega only size)
+        (λ it. omega only (it, whole, size)) rest
+
+  pub jumps_if : (c : Condition) (distance : ℕ)
+      → At around.text (ahead_if c distance) from
+      → (holds c s.flags ≡ true → From goal (past (ahead_if c distance) from + distance) s)
+      → (holds c s.flags ≡ false → From goal (past (ahead_if c distance) from) s)
+      → From goal from s
+  unfolding ahead_if
+  jumps_if c distance at is_true is_false =
+      let i = jump_if c (distance / 4 + 1) in
+      let (passes, own, size, low) = guarded _ i at in
+      let (whole, near) : (distance % 4 ≡ 0) × (distance / 4 + 1 < 0x40000) =
+        grind_qf only passes in
+      let there = forward 0x80000 distance from (omega only near) whole (omega only (near, low)) in
+      by_test (holds c s.flags)
+        (λ yes.
+          step_to i own refl (rw yes (there ∙ omega only size)) (λ it. omega only (it, whole, size))
+            (is_true yes))
+        λ no. step_to i own refl (rw no (omega only size)) (λ it. omega only (it, size)) (is_false no)
+
+  pub jumps_if_zero : (r distance : ℕ)
+      → At around.text (ahead_if_zero r distance) from
+      → (s.register r ≡ 0 → From goal (past (ahead_if_zero r distance) from + distance) s)
+      → (¬ (s.register r ≡ 0) → From goal (past (ahead_if_zero r distance) from) s)
+      → From goal from s
+  unfolding ahead_if_zero
+  jumps_if_zero r distance at is_true is_false =
+      let i = cbz r (distance / 4 + 1) in
+      let (passes, own, size, low) = guarded _ i at in
+      let (whole, near) : (distance % 4 ≡ 0) × (distance / 4 + 1 < 0x40000) =
+        grind_qf only passes in
+      let there = forward 0x80000 distance from (omega only near) whole (omega only (near, low)) in
+      by_test (eqb (s.register r) 0)
+        (λ yes.
+          step_to i own refl (rw yes (there ∙ omega only size)) (λ it. omega only (it, whole, size))
+            (is_true (grind_qf only yes)))
+        λ no.
+          step_to i own refl (rw no (omega only size)) (λ it. omega only (it, size))
+            (is_false (grind_qf only no))
+
+  pub jumps_back : (distance : ℕ) {to : ℕ}
+      → At around.text (behind distance) from
+      → to + distance ≡ past (behind distance) from
+      → From goal to s
+      → From goal from s
+  jumps_back distance at there rest =
+      let (words, own, lands, whole) = is_behind distance at there in
+      step_to (jump words) own refl lands whole rest

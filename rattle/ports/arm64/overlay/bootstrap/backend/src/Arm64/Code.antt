@@ -1,0 +1,53 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- New for ARM64, and in part follows Rattle's code and proofs for x86-64.
+
+-- Instructions and jumps, as pieces of code. `RattleMini.Code` puts pieces together: it knows only
+-- bytes, so it is the same for every processor.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌/◌
+from Rattle.assembler.specs.Arm64.Instructions use Condition, Instruction, cbz, encode, fits, jump, jump_if
+from RattleMini.Code use Code, given, nothing, piece, size_of, ◌++◌
+from native.Bool use eqb, ltb
+from std.Bool use ◌&&◌
+
+-- Where every program is loaded: a multiple of the largest page.
+abbrev pub image_start : ℕ
+image_start = 0x400000
+
+unfoldable pub emit : Instruction → Code
+emit i = given (fits i && ltb (encode i) 0x100000000) (piece 4 (encode i))
+
+-- ---- Jumps, which count in bytes from their own end
+
+unfoldable pub ahead : (distance : ℕ) → Code
+ahead distance =
+    given (eqb (distance % 4) 0 && ltb (distance / 4 + 1) 0x2000000) (emit (jump (distance / 4 + 1)))
+
+unfoldable pub ahead_if : Condition → (distance : ℕ) → Code
+ahead_if condition distance =
+    given (eqb (distance % 4) 0 && ltb (distance / 4 + 1) 0x40000)
+      (emit (jump_if condition (distance / 4 + 1)))
+
+unfoldable pub ahead_if_zero : (r distance : ℕ) → Code
+ahead_if_zero r distance =
+    given (eqb (distance % 4) 0 && ltb (distance / 4 + 1) 0x40000)
+      (emit (cbz r (distance / 4 + 1)))
+
+unfoldable pub behind : (distance : ℕ) → Code
+behind distance =
+    given (eqb (distance % 4) 0 && (ltb 7 distance && ltb (distance / 4) 0x2000000))
+      (emit (jump (0x4000001 - distance / 4)))
+
+-- Runs the body until the register is zero.
+unfoldable pub until_zero : (r : ℕ) (body : Code) → Code
+until_zero r body =
+    ahead_if_zero r (size_of body + 4) ++ body ++ behind (4 + size_of body + 4)
+
+abbrev pub jump_size : ℕ
+jump_size = 4
+
+unfoldable pub jump_over : (distance : ℕ) → Code
+jump_over zero = nothing
+jump_over (suc less) = ahead (suc less)

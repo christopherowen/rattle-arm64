@@ -1,0 +1,162 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- New for ARM64, and in part follows Rattle's code and proofs for x86-64.
+
+-- The processor of `Arm64/Processor.antt` follows the small machine.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌
+from Rattle.assembler.specs.Arm64.Decoding use decode
+from Rattle.assembler.specs.Arm64.Instructions use Instruction
+from Rattle.assembler.specs.Arm64.Machine use
+    Around, Core, execute, fetch, fetched, may_run, next, step
+from Rattle.assembler.specs.Arm64.Processor use Is, Registers, arm_chip, around, code_text, core_in
+from Rattle.assembler.specs.Follows use Follows, HasText, Shows
+from Rattle.assembler.specs.Loaded use Text
+from RattleFunction.Processor use Cpu, Image
+from RattleLists.Cases use same_some
+from native.Bool use eqb
+from std.Bool use Bool, false, true
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+mod _ {image : Image} {text : Text} (has : HasText image text) where
+  same_byte : (address n : ℕ) → text address ≡ some n → code_text image address ≡ some n
+  same_byte address n found = let (is_there, inside) = has address n found in rw inside is_there
+
+  -- What the linked program's text gives, the image's code gives too.
+  same_fetched : (count address word : ℕ)
+      → fetched text count address ≡ some word
+      → fetched (code_text image) count address ≡ some word
+  unfolding fetched
+  same_fetched zero _ _ found = found
+  same_fetched (suc count) address word found =
+      by_first (same_fetched count (address + 1)) (text address) refl found
+    where
+      Later : Type 0
+      Later = (own : ℕ)
+          → fetched text count (address + 1) ≡ some own
+          → fetched (code_text image) count (address + 1) ≡ some own
+
+      by_rest : Later → (low : ℕ) (rest : Option ℕ)
+          → fetched text count (address + 1) ≡ rest
+          → elim rest [ none ↦ none | some high ↦ some (low + 256 * high) ] ≡ some word
+          → elim (fetched (code_text image) count (address + 1))
+              [ none ↦ none | some high ↦ some (low + 256 * high) ]
+            ≡ some word
+      by_rest _ _ none _ never = absurd (cc only never)
+      by_rest later _ (some high) is_rest gives = rw (later high is_rest) gives
+
+      by_first : Later → (first : Option ℕ)
+          → text address ≡ first
+          → elim first [
+              | none ↦ none
+              | some low ↦ elim (fetched text count (address + 1)) [
+                | none ↦ none
+                | some high ↦ some (low + 256 * high)
+              ]
+            ]
+            ≡ some word
+          → elim (code_text image address) [
+              | none ↦ none
+              | some low ↦ elim (fetched (code_text image) count (address + 1)) [
+                | none ↦ none
+                | some high ↦ some (low + 256 * high)
+              ]
+            ]
+            ≡ some word
+      by_first _ none _ never = absurd (cc only never)
+      by_first later (some low) is_first gives =
+          rw (same_byte address low is_first) (by_rest later low _ refl gives)
+
+  same_fetch : (readable writable : ℕ → Bool) (pc : ℕ) (i : Instruction)
+      → let own : Around = record { text = text; may_read = readable; may_write = writable } in
+        fetch own pc ≡ some i
+        → fetch (around image readable writable) pc ≡ some i
+  unfolding fetch
+  same_fetch _ _ pc i found = by_whole (eqb (pc % 4) 0) found
+    where
+      by_word : (word : Option ℕ)
+          → fetched text 4 pc ≡ word
+          → elim word [ none ↦ none | some it ↦ decode it ] ≡ some i
+          → elim (fetched (code_text image) 4 pc) [ none ↦ none | some it ↦ decode it ] ≡ some i
+      by_word none _ never = absurd (cc only never)
+      by_word (some it) is_word gives = rw (same_fetched 4 pc it is_word) gives
+
+      by_whole : (whole : Bool)
+          → elim whole [
+              | false ↦ none
+              | true ↦ elim (fetched text 4 pc) [ none ↦ none | some it ↦ decode it ]
+            ]
+            ≡ some i
+          → elim whole [
+              | false ↦ none
+              | true ↦ elim (fetched (code_text image) 4 pc) [ none ↦ none | some it ↦ decode it ]
+            ]
+            ≡ some i
+      by_whole false never = absurd (cc only never)
+      by_whole true gives = by_word _ refl gives
+
+  pub same_step : (readable writable : ℕ → Bool) (pc : ℕ) (s : Core) (result : ℕ × Core)
+      → step (record { text = text; may_read = readable; may_write = writable }) pc s ≡ some result
+      → step (around image readable writable) pc s ≡ some result
+  unfolding step
+  same_step readable writable pc s result found = by_instruction _ refl found
+    where
+      own : Around
+      own = record { text = text; may_read = readable; may_write = writable }
+
+      by_instruction : (it : Option Instruction)
+          → fetch own pc ≡ it
+          → elim it [
+              | none ↦ none
+              | some i ↦ elim (may_run own i s) [
+                | true ↦ some (next i pc s, execute i pc s)
+                | false ↦ none
+              ]
+            ]
+            ≡ some result
+          → elim (fetch (around image readable writable) pc) [
+              | none ↦ none
+              | some i ↦ elim (may_run (around image readable writable) i s) [
+                | true ↦ some (next i pc s, execute i pc s)
+                | false ↦ none
+              ]
+            ]
+            ≡ some result
+      by_instruction none _ never = absurd (cc only never)
+      by_instruction (some i) is_it gives = rw (same_fetch readable writable pc i is_it) gives
+
+shown_core : {registers : Registers} {pc : ℕ} {s : Core}
+    → Shows arm_chip registers pc s
+    → core_in (record { registers = registers; bytes = s.bytes }) ≡ s
+shown_core {s} shows i = record {
+  register = shows.register i;
+  flags = shows.flags i;
+  bytes = s.bytes;
+}
+
+pub arm_follows : Follows arm_chip
+arm_follows = record {
+  are_words = λ _ _. omega;
+  is_whole = λ _. omega;
+  steps = λ image text readable writable registers pc after s t has shows goes is_whole.
+      let same : step (around image readable writable) (4 * registers.place)
+          (core_in (record { registers = registers; bytes = s.bytes }))
+        ≡ some (after, t) =
+        ap (λ (at : ℕ). step (around image readable writable) at
+              (core_in (record { registers = registers; bytes = s.bytes }))) shows.is_at
+        ∙ ap (step (around image readable writable) pc) (shown_core shows)
+        ∙ same_step {image = image} has readable writable pc s (after, t) goes in
+      ((after, t, same, is_whole),
+        λ _ went.
+          let (to, end, gives, is_next) = went in
+          let is_same : (to, end) ≡ (after, t) = same_some (sym gives ∙ same) in
+          let its = is_next in
+          (record {
+            is_at = its.is_at ∙ ap (λ (it : ℕ × Core). it.0) is_same;
+            register = its.register ∙ ap (λ (it : ℕ × Core). it.1.register) is_same;
+            flags = its.flags ∙ ap (λ (it : ℕ × Core). it.1.flags) is_same;
+          },
+            its.bytes ∙ ap (λ (it : ℕ × Core). it.1.bytes) is_same));
+}

@@ -1,0 +1,15 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- The parts of Rattle's `assembler/specs/Instructions.antt` that mention no processor. The
+-- instructions are in `Rattle.assembler.specs.Arm64.Instructions`.
+
+from Prim.Native.Nat use ℕ
+pub from Rattle.assembler.types use
+    Bits16, Bits32, Bits64, Bits8, Double, Single, TiesEven, TowardNegative, TowardPositive,
+    TowardZero, instruction-FloatOp as FloatOp, instruction-Precision as Precision,
+    instruction-Rounding as Rounding, instruction-Width as Width
+
+-- 31 is `sp`.
+abbrev pub Register : Type 0
+Register = ℕ

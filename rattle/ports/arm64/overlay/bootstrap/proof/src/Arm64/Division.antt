@@ -1,0 +1,310 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- New for ARM64, and in part follows Rattle's code and proofs for x86-64.
+
+-- The loop that divides 128-bit numbers.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Words use invert, wrap
+from RattleMini.Arm64.Code use ahead_if, emit, until_zero
+from Rattle.assembler.specs.Arm64.Instructions use add_imm, adcs, adds, lo, movz, sbcs, sub_imm, subs, three
+from Rattle.assembler.specs.Arm64.Machine use Around, Core, bit, flags_of, holds
+from RattleMiniProof.Arm64.Divided use Divided, at_first, at_last, doubled, has_room, kept_back, taken
+from RattleMiniProof.Arm64.Jumps use ahead_if_size, jumps_if
+from RattleMiniProof.Arm64.Leaves use apart, chain
+from RattleMiniProof.Arm64.Loops use loops
+from RattleMiniProof.Arm64.Running use From, Goal, Runs, assume_words, run, same_place
+from RattleMini.Arm64.Words use division_step, double, is_working, long_division, take_divisor, try_divisor
+from RattleMini.Code use Code, size_of, ◌++◌
+from RattleMiniProof.Machine.Meaning use joined
+from RattleMiniProof.Machine.Placed use At, first_of, past, past-join, rest_of
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, false, true
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- Words
+
+abbrev carry_of : (total : ℕ) → ℕ
+carry_of total = bit (leb (2 ^ 64) total)
+
+carries : (a carry : ℕ)
+    → a < 2 ^ 64
+    → carry ≤ 1
+    → (wrap (a + a + carry) + 2 ^ 64 * carry_of (a + a + carry) ≡ a + a + carry)
+      × (carry_of (a + a + carry) ≤ 1)
+carries _ _ fits is_bit = grind_qf only (fits, is_bit)
+
+doubles : (a b' c d : ℕ)
+    → a < 2 ^ 64 × b' < 2 ^ 64 × c < 2 ^ 64 × d < 2 ^ 64
+    → joined c d < 2 ^ 127
+    → let first = a + a + 0 in
+      let second = b' + b' + carry_of first in
+      let third = c + c + carry_of second in
+      let fourth = d + d + carry_of third in
+      joined (wrap (a + a)) (wrap second) + 2 ^ 128 * joined (wrap third) (wrap fourth)
+      ≡ 2 * (joined a b' + 2 ^ 128 * joined c d)
+doubles a b' c d fit small =
+    let first = carries a 0 fit.0 omega in
+    let second = carries b' _ fit.1 first.1 in
+    let third = carries c _ fit.2 second.1 in omega only (first, second, third, small)
+
+-- The carry out of a subtraction says that nothing was borrowed.
+borrows : (a b' c d : ℕ)
+    → a < 2 ^ 64 × b' < 2 ^ 64 × c < 2 ^ 64 × d < 2 ^ 64
+    → holds lo (flags_of b' (invert d) (bit (leb (2 ^ 64) (a + invert c + 1))))
+      ≡ ltb (joined a b') (joined c d)
+borrows _ _ _ _ fit = grind_qf only fit
+
+subtracts : (a b' c d : ℕ)
+    → a < 2 ^ 64 × b' < 2 ^ 64 × c < 2 ^ 64 × d < 2 ^ 64
+    → joined c d ≤ joined a b'
+    → joined (wrap (a + invert c + 1))
+        (wrap (b' + invert d + bit (leb (2 ^ 64) (a + invert c + 1))))
+      + joined c d
+      ≡ joined a b'
+subtracts _ _ _ _ fit order = grind_qf only (fit, order)
+
+-- ---- Code
+
+-- The dividend's bits not used yet, above the quotient's.
+abbrev both_in : Core → ℕ
+both_in s = joined (s.register 0) (s.register 2)
+
+abbrev remainder_in : Core → ℕ
+remainder_in s = joined (s.register 3) (s.register 4)
+
+abbrev divisor_in : Core → ℕ
+divisor_in s = joined (s.register 1) (s.register 5)
+
+record Spares (s t : Core) : Type 0 where
+  registers : (r : ℕ) → is_working r ≡ false → t.register r ≡ s.register r
+  bytes : (a : ℕ) → t.bytes a ≡ s.bytes a
+  low : t.register 1 ≡ s.register 1
+  high : t.register 5 ≡ s.register 5
+
+spares_more : {s t u : Core} → Spares s t → Spares t u → Spares s u
+spares_more first second = record {
+  registers = λ r idle. second.registers r idle ∙ first.registers r idle;
+  bytes = λ a. second.bytes a ∙ first.bytes a;
+  low = second.low ∙ first.low;
+  high = second.high ∙ first.high;
+}
+
+mod _ {around : Around} (goal : Goal around) where
+  runs_double : {from : ℕ} (s : Core)
+      → At around.text double from
+      → remainder_in s < 2 ^ 127
+      → Runs goal double from s λ t.
+        (both_in t + 2 ^ 128 * remainder_in t ≡ 2 * (both_in s + 2 ^ 128 * remainder_in s))
+        × (both_in t < 2 ^ 128)
+        × (t.register 0 + 1 < 2 ^ 64)
+        × (t.register 6 ≡ s.register 6)
+        × Spares s t
+  runs_double {from} s at small rest = assume_words λ words.
+      let second = rest_of at in
+      let third = rest_of second in
+      let ends = past-join _ _ from ∙ past-join _ _ _ ∙ past-join _ _ _ in
+      run (three adds 0 0 0) (first_of at) refl refl (
+        run (three adcs 2 2 2) (first_of second) refl refl (
+          run (three adcs 3 3 3) (first_of third) refl refl (
+            run (three adcs 4 4 4) (rest_of third) refl refl (
+              same_place ends (
+                rest _
+                  (doubles _ _ _ _ (words 0, words 2, words 3, words 4) small, omega only, omega only,
+                    refl,
+                    record {
+                      registers = λ r kept.
+                        rw (apart r 0 refl kept, apart r 2 refl kept, apart r 3 refl kept,
+                          apart r 4 refl kept) refl;
+                      bytes = λ _. refl;
+                      low = refl;
+                      high = refl;
+                    }))))))
+
+  -- `x17:x7` is the remainder less the divisor, and the flags say whether that borrowed.
+  runs_try : {from : ℕ} (s : Core)
+      → At around.text try_divisor from
+      → Runs goal try_divisor from s λ t.
+        (holds lo t.flags ≡ ltb (remainder_in s) (divisor_in s))
+        × (divisor_in s ≤ remainder_in s
+          → joined (t.register 7) (t.register 17) + divisor_in s ≡ remainder_in s)
+        × ((r : ℕ) → eqb r 7 ≡ false → eqb r 17 ≡ false → t.register r ≡ s.register r)
+        × ((a : ℕ) → t.bytes a ≡ s.bytes a)
+  runs_try {from} s at rest = assume_words λ words.
+      let all : s.register 3 < 2 ^ 64 × s.register 4 < 2 ^ 64
+        × s.register 1 < 2 ^ 64 × s.register 5 < 2 ^ 64 =
+        (words 3, words 4, words 1, words 5) in
+      run (three subs 7 3 1) (first_of at) refl refl (
+        run (three sbcs 17 4 5) (rest_of at) refl refl (
+          same_place (past-join _ _ from) (
+            rest _
+              (borrows _ _ _ _ all, λ order. subtracts _ _ _ _ all order,
+                λ r not_7 not_17. rw (not_7, not_17) refl, λ _. refl))))
+
+  runs_take : {from : ℕ} (s : Core)
+      → At around.text take_divisor from
+      → s.register 0 + 1 < 2 ^ 64
+      → Runs goal take_divisor from s λ t.
+        (both_in t ≡ both_in s + 1)
+        × (remainder_in t ≡ joined (s.register 7) (s.register 17))
+        × (t.register 6 ≡ s.register 6)
+        × Spares s t
+  runs_take {from} s at room rest = assume_words λ words.
+      let second = rest_of at in
+      let ends = past-join _ _ from ∙ past-join _ _ _ in
+      run (add_imm 3 7 0) (first_of at) refl refl (
+        run (add_imm 4 17 0) (first_of second) refl refl (
+          run (add_imm 0 0 1) (rest_of second) refl refl (
+            same_place ends (
+              rest _
+                (omega only room, omega only (words 7, words 17), refl,
+                  record {
+                    registers = λ r kept.
+                      rw (apart r 0 refl kept, apart r 3 refl kept, apart r 4 refl kept) refl;
+                    bytes = λ _. refl;
+                    low = refl;
+                    high = refl;
+                  })))))
+
+  runs_count : {from : ℕ} (left : ℕ) (s : Core)
+      → At around.text (emit (sub_imm 6 6 1)) from
+      → s.register 6 ≡ suc left
+      → Runs goal (emit (sub_imm 6 6 1)) from s λ t.
+        (both_in t ≡ both_in s)
+        × (remainder_in t ≡ remainder_in s)
+        × (t.register 6 ≡ left)
+        × Spares s t
+  runs_count left s at count rest = assume_words λ words.
+      run (sub_imm 6 6 1) at refl refl (
+        rest _ (refl, refl, omega only (count, words 6),
+          record {
+            registers = λ r kept. rw (apart r 6 refl kept) refl;
+            bytes = λ _. refl;
+            low = refl;
+            high = refl;
+          }))
+
+  record IsDivided (a divisor : ℕ) (s : Core) (left : ℕ) (t : Core) : Type 0 where
+    divided : Divided left a divisor (both_in t) (remainder_in t) divisor
+    count : t.register 6 ≡ left
+    spares : Spares s t
+
+  runs_step : {from : ℕ} (left a : ℕ) (s t : Core)
+      → At around.text division_step from
+      → IsDivided a (divisor_in s) s (suc left) t
+      → Runs goal division_step from t (IsDivided a (divisor_in s) s left)
+  unfolding division_step
+  runs_step {from} left a s t at it rest =
+      let b' = divisor_in s in
+      let second = rest_of at in
+      let third = rest_of second in
+      let fourth = rest_of third in
+      let skip = ahead_if lo (size_of take_divisor) in
+      let last = emit (sub_imm 6 6 1) in
+      let at_skip = past try_divisor (past double from) in
+      let at_last = past take_divisor (past skip at_skip) in
+      let ends : past division_step from ≡ past last at_last =
+        past-join double _ from
+        ∙ past-join try_divisor _ _
+        ∙ past-join skip _ _
+        ∙ past-join take_divisor _ _ in
+      let finish : (u : Core)
+          → Divided left a b' (both_in u) (remainder_in u) b'
+          → u.register 6 ≡ suc left
+          → Spares s u
+          → From goal at_last u =
+        λ u now still spares.
+          runs_count left u (rest_of fourth) still λ v (both, remainder, fewer, more).
+            same_place ends (
+              rest v (
+                record {
+                  divided = rw (both, remainder) now;
+                  count = fewer;
+                  spares = spares_more spares more;
+                })) in
+      runs_double t (first_of at) (has_room it.divided) λ u (twice, fits, room, same_count, one).
+        let middle = doubled it.divided fits twice in
+        let still = same_count ∙ it.count in
+        let so_far = spares_more it.spares one in
+        let same_divisor : divisor_in u ≡ b' =
+          ap (λ n. joined n (u.register 5)) so_far.low ∙ ap (joined (s.register 1)) so_far.high in
+        runs_try u (first_of second) λ v (is_below, less, others, same_bytes).
+          let tried : Spares u v =
+            record {
+              registers = λ r kept. others r (apart r 7 refl kept) (apart r 17 refl kept);
+              bytes = same_bytes;
+              low = others 1 refl refl;
+              high = others 5 refl refl;
+            } in
+          let both : both_in v ≡ both_in u =
+            ap (λ n. joined n (v.register 2)) (others 0 refl refl)
+            ∙ ap (joined (u.register 0)) (others 2 refl refl) in
+          let remainder : remainder_in v ≡ remainder_in u =
+            ap (λ n. joined n (v.register 4)) (others 3 refl refl)
+            ∙ ap (joined (u.register 3)) (others 4 refl refl) in
+          let still_v = others 6 refl refl ∙ still in
+          jumps_if lo (size_of take_divisor) (first_of third)
+            (λ below.
+              finish v
+                (rw (both, remainder)
+                  (kept_back middle (grind_qf only (below, is_below, same_divisor))))
+                still_v (spares_more so_far tried))
+            λ above.
+              let order : divisor_in u ≤ remainder_in u = grind_qf only (above, is_below) in
+              runs_take v (first_of fourth) (rw (others 0 refl refl) room)
+                λ w (counted, new_remainder, last_count, most).
+                  finish w
+                    (taken middle (counted ∙ ap (◌+ 1) both)
+                      (omega only (new_remainder, less order, same_divisor)))
+                    (last_count ∙ still_v) (spares_more (spares_more so_far tried) most)
+
+  pub divides : {from : ℕ} (s : Core)
+      → At around.text long_division from
+      → 0 < divisor_in s
+      → let a = both_in s in
+        let b' = divisor_in s in
+        Runs goal long_division from s λ t.
+          (t.register 0 ≡ a / b' % 2 ^ 64)
+          × (t.register 2 ≡ a / b' / 2 ^ 64)
+          × (t.register 3 ≡ a % b' % 2 ^ 64)
+          × (t.register 4 ≡ a % b' / 2 ^ 64)
+          × ((r : ℕ) → is_working r ≡ false → t.register r ≡ s.register r)
+          × ((address : ℕ) → t.bytes address ≡ s.bytes address)
+  unfolding long_division
+  divides {from} s at positive rest = assume_words λ words.
+      let second = rest_of at in
+      let third = rest_of second in
+      let ends = past-join _ _ from ∙ past-join _ _ _ ∙ past-join _ _ _ in
+      let a = both_in s in
+      let b' = divisor_in s in
+      run (movz 3 0 0) (first_of at) refl refl (
+        run (movz 4 0 0) (first_of second) refl refl (
+          run (movz 6 128 0) (first_of third) refl refl (
+            loops goal 6 division_step
+              {Then = IsDivided a b' s 0}
+              (IsDivided a b' s) (rest_of third)
+              (λ k t it done.
+                let none' : k ≡ 0 = sym it.count ∙ done in subst (λ n. IsDivided a b' s n t) none' it)
+              (λ t it. it.count)
+              (λ k start t it _ code. runs_step k a s t code it)
+              128
+              (record {
+                divided = at_first a b' (omega only (words 0, words 2)) positive;
+                count = refl;
+                spares =
+                  record {
+                    registers = λ r kept.
+                      rw (apart r 3 refl kept, apart r 4 refl kept, apart r 6 refl kept) refl;
+                    bytes = λ _. refl;
+                    low = refl;
+                    high = refl;
+                  };
+              })
+              λ t it. assume_words λ last.
+                let (quotient, remainder) = at_last it.divided in
+                same_place ends (
+                  rest t
+                    (omega only (quotient, last 0), omega only (quotient, last 0),
+                      omega only (remainder, last 3), omega only (remainder, last 3),
+                      it.spares.registers, it.spares.bytes)))))

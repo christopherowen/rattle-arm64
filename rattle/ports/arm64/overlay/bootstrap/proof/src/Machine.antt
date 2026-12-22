@@ -1,0 +1,12 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- Changed for ARM64 from Rattle's `bootstrap/proof/src/Machine.antt`.
+
+pub mod Meaning
+pub mod Scene
+pub mod Encoder
+pub mod Placed
+pub mod Words
+pub mod Processor
+pub mod Commands

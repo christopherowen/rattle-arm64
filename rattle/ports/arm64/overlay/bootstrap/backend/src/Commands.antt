@@ -1,0 +1,8 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- Changed for ARM64 from Rattle's `bootstrap/backend/src/Commands.antt`.
+
+-- The code of a command, for ARM64.
+
+pub from RattleMini.Arm64.Commands use command_code

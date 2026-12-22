@@ -1,0 +1,252 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- New for ARM64, and in part follows Rattle's code and proofs for x86-64.
+
+-- What the instructions do, on one thread that nothing interrupts.
+--
+-- Trusted, with the encodings: it says what the Arm manual does of these instructions, for a program
+-- that starts no thread and installs no signal handler. `step` is none where nothing is claimed: a
+-- word that isn't one of our instructions, an access that isn't allowed, a misaligned `sp`, or `svc`.
+
+from Prim.Native.Nat use
+    bit_and, bit_or, bit_xor, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+from Rattle.assembler.specs.Loaded use sign_extend
+from Rattle.assembler.specs.Words use invert, load as read, signed_shr, stored, wrap
+from Rattle.assembler.specs.Arm64.Decoding use decode
+from Rattle.assembler.specs.Arm64.Instructions use
+    Condition, Instruction, Size, Three, Two, adc, adcs, add, add_imm, adds, and, asr, jump, jump_if, call,
+    call_to, jump_to, bits8, cbnz, cbz, clz, cmp, cset, bits64, eor, eq, ge, gt, bits16, hi, hs, le, lo, load,
+    load_under, ls, lsl, lsr, lt, mi, movk, movz, msub, mul, ne, orr, pl, rbit, ret, sbc, sbcs,
+    store, store_under, sub, sub_imm, subs, svc, sxtb, sxth, sxtw, three, two, udiv, umulh, uxtb,
+    uxth, uxtw, vc, vs, bits32
+from RattleLemmas.Bits use count_leading_zeros
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.Option use Option, none, some
+
+pub record Flags : Type 0 where
+  pub negative : Bool
+  pub zero : Bool
+  pub carry : Bool
+  pub overflow : Bool
+
+pub record Core : Type 0 where
+  pub register : (r : ℕ) → ℕ  -- 31 is `sp`
+  pub flags : Flags
+  pub bytes : (address : ℕ) → ℕ
+
+abbrev pub set_register : (r word : ℕ) → Core → Core
+set_register r word s =
+    record s { register = λ other. cond (eqb other r) (wrap word) (s.register other) }
+
+abbrev pub set_flags : Flags → Core → Core
+set_flags flags s = record s { flags = flags }
+
+abbrev pub byte_count : Size → ℕ
+byte_count bits8 = 1
+byte_count bits16 = 2
+byte_count bits32 = 4
+byte_count bits64 = 8
+
+abbrev pub set_bytes : (count address word : ℕ) → Core → Core
+set_bytes count address word s = record s { bytes = stored count address word s.bytes }
+
+-- ---- Arithmetic
+
+abbrev pub is_high : ℕ → Bool
+is_high word = leb (2 ^ 63) word
+
+abbrev pub same : Bool → Bool → Bool
+same true b = b
+same false b = not b
+
+-- The manual's `AddWithCarry`.
+abbrev pub flags_of : (x y carry : ℕ) → Flags
+flags_of x y carry =
+    let total = wrap (x + y + carry) in
+    record {
+      negative = is_high total;
+      zero = eqb total 0;
+      carry = leb (2 ^ 64) (x + y + carry);
+      overflow = same (is_high x) (is_high y) && not (same (is_high total) (is_high x));
+    }
+
+abbrev pub bit : Bool → ℕ
+bit b = cond b 1 0
+
+abbrev pub divided : (a b : ℕ) → ℕ
+divided a b = cond (eqb b 0) 0 (a / b)
+
+-- `count` bits, the other way around.
+unfoldable pub reversed : (count a : ℕ) → ℕ
+reversed zero _ = 0
+reversed (suc count) a = a % 2 * 2 ^ count + reversed count (a / 2)
+
+abbrev pub result_of : Three → (carry : Bool) (x y : ℕ) → ℕ
+result_of add _ x y = x + y
+result_of adds _ x y = x + y
+result_of sub _ x y = x + invert y + 1
+result_of subs _ x y = x + invert y + 1
+result_of adc carry x y = x + y + bit carry
+result_of adcs carry x y = x + y + bit carry
+result_of sbc carry x y = x + invert y + bit carry
+result_of sbcs carry x y = x + invert y + bit carry
+result_of and _ x y = bit_and x y
+result_of orr _ x y = bit_or x y
+result_of eor _ x y = bit_xor x y
+result_of mul _ x y = x * y
+result_of umulh _ x y = x * y / 2 ^ 64
+result_of udiv _ x y = divided x y
+result_of lsl _ x y = x * 2 ^ (y % 64)
+result_of lsr _ x y = x / 2 ^ (y % 64)
+result_of asr _ x y = signed_shr x (y % 64)
+
+abbrev pub flags_after : Three → (x y : ℕ) → Flags → Flags
+flags_after adds x y _ = flags_of x y 0
+flags_after subs x y _ = flags_of x (invert y) 1
+flags_after adcs x y flags = flags_of x y (bit flags.carry)
+flags_after sbcs x y flags = flags_of x (invert y) (bit flags.carry)
+flags_after _ _ _ flags = flags
+
+abbrev pub changed : Two → (x : ℕ) → ℕ
+changed rbit x = reversed 64 x
+changed clz x = count_leading_zeros 64 x
+changed uxtb x = x % 2 ^ 8
+changed uxth x = x % 2 ^ 16
+changed uxtw x = x % 2 ^ 32
+changed sxtb x = sign_extend 8 x
+changed sxth x = sign_extend 16 x
+changed sxtw x = sign_extend 32 x
+
+abbrev pub holds : Condition → Flags → Bool
+holds eq it = it.zero
+holds ne it = not it.zero
+holds hs it = it.carry
+holds lo it = not it.carry
+holds mi it = it.negative
+holds pl it = not it.negative
+holds vs it = it.overflow
+holds vc it = not it.overflow
+holds hi it = it.carry && not it.zero
+holds ls it = not it.carry || it.zero
+holds ge it = same it.negative it.overflow
+holds lt it = not (same it.negative it.overflow)
+holds gt it = not it.zero && same it.negative it.overflow
+holds le it = it.zero || not (same it.negative it.overflow)
+
+-- ---- Accesses
+
+pub data Access : Type 0 where
+  no_access : Access
+  reads writes : (start count : ℕ) → Access
+
+abbrev pub at_units : Size → (rn units : ℕ) → Core → ℕ
+at_units size rn units s = wrap (s.register rn + byte_count size * units)
+
+abbrev pub at_under : (rn under : ℕ) → Core → ℕ
+at_under rn under s = wrap (s.register rn + (2 ^ 64 - under))
+
+abbrev pub access_of : Instruction → Core → Access
+access_of (load size _ rn units) s = reads (at_units size rn units s) (byte_count size)
+access_of (store size _ rn units) s = writes (at_units size rn units s) (byte_count size)
+access_of (load_under _ rn under) s = reads (at_under rn under s) 8
+access_of (store_under _ rn under) s = writes (at_under rn under s) 8
+access_of _ _ = no_access
+
+-- An access through `sp` needs it to be a multiple of 16.
+abbrev pub is_aligned : Instruction → Core → Bool
+is_aligned (load _ _ rn _) s = not (eqb rn 31) || eqb (s.register 31 % 16) 0
+is_aligned (store _ _ rn _) s = not (eqb rn 31) || eqb (s.register 31 % 16) 0
+is_aligned (load_under _ rn _) s = not (eqb rn 31) || eqb (s.register 31 % 16) 0
+is_aligned (store_under _ rn _) s = not (eqb rn 31) || eqb (s.register 31 % 16) 0
+is_aligned _ _ = true
+
+-- ---- Steps
+
+-- The state, but for the program counter. A `svc` leaves this machine, so it does nothing here.
+abbrev pub execute : Instruction → (pc : ℕ) → Core → Core
+execute (three op rd rn rm) _ s =
+    let (x, y) : ℕ × ℕ = (s.register rn, s.register rm) in
+    set_flags (flags_after op x y s.flags) (set_register rd (result_of op s.flags.carry x y) s)
+execute (two op rd rn) _ s = set_register rd (changed op (s.register rn)) s
+execute (msub rd rn rm ra) _ s =
+    set_register rd (s.register ra + (2 ^ 64 - wrap (s.register rn * s.register rm))) s
+execute (cmp rn rm) _ s = set_flags (flags_of (s.register rn) (invert (s.register rm)) 1) s
+execute (cset c rd) _ s = set_register rd (bit (holds c s.flags)) s
+execute (movz rd imm place) _ s = set_register rd (imm * 2 ^ (16 * place)) s
+execute (movk rd imm place) _ s =
+    let old = s.register rd in
+    let unit = 2 ^ (16 * place) in
+    set_register rd (old / (unit * 0x10000) * (unit * 0x10000) + imm * unit + old % unit) s
+execute (add_imm rd rn imm) _ s = set_register rd (s.register rn + imm) s
+execute (sub_imm rd rn imm) _ s = set_register rd (s.register rn + (2 ^ 64 - imm)) s
+execute (load size rt rn units) _ s =
+    set_register rt (read (byte_count size) (at_units size rn units s) s.bytes) s
+execute (store size rt rn units) _ s =
+    set_bytes (byte_count size) (at_units size rn units s) (s.register rt) s
+execute (load_under rt rn under) _ s = set_register rt (read 8 (at_under rn under s) s.bytes) s
+execute (store_under rt rn under) _ s = set_bytes 8 (at_under rn under s) (s.register rt) s
+execute (call _) pc s = set_register 30 (pc + 4) s
+execute (call_to _) pc s = set_register 30 (pc + 4) s
+execute _ _ s = s
+
+-- A branch of this many words, from a field that counts up to `limit` and then from below zero.
+abbrev pub target : (limit words pc : ℕ) → ℕ
+target limit words pc =
+    wrap (cond (ltb words (limit / 2)) (pc + 4 * words) (pc + (2 ^ 64 - 4 * (limit - words))))
+
+abbrev pub next : Instruction → (pc : ℕ) → Core → ℕ
+next (jump words) pc _ = target 0x4000000 words pc
+next (call words) pc _ = target 0x4000000 words pc
+next (jump_if c words) pc s = cond (holds c s.flags) (target 0x80000 words pc) (pc + 4)
+next (cbz rt words) pc s = cond (eqb (s.register rt) 0) (target 0x80000 words pc) (pc + 4)
+next (cbnz rt words) pc s = cond (eqb (s.register rt) 0) (pc + 4) (target 0x80000 words pc)
+next (jump_to rn) _ s = s.register rn
+next (call_to rn) _ s = s.register rn
+next (ret rn) _ s = s.register rn
+next _ pc _ = pc + 4
+
+-- What a thread has around it, which its steps can't change.
+pub record Around : Type 0 where
+  pub text : (address : ℕ) → Option ℕ  -- the code's bytes
+  pub may_read : (address : ℕ) → Bool
+  pub may_write : (address : ℕ) → Bool
+
+unfoldable pub all_from : (test : ℕ → Bool) (count start : ℕ) → Bool
+all_from _ zero _ = true
+all_from test (suc count) start = test start && all_from test count (start + 1)
+
+abbrev pub is_allowed : Around → Access → Bool
+is_allowed _ no_access = true
+is_allowed around (reads start count) = all_from around.may_read count start
+is_allowed around (writes start count) = all_from around.may_write count start
+
+unfoldable pub fetched : (text : ℕ → Option ℕ) (count address : ℕ) → Option ℕ
+fetched _ zero _ = some 0
+fetched text (suc count) address = elim (text address) [
+  | none ↦ none
+  | some low ↦ elim (fetched text count (address + 1)) [
+    | none ↦ none
+    | some high ↦ some (low + 256 * high)
+  ]
+]
+
+abbrev pub is_call : Instruction → Bool
+is_call svc = true
+is_call _ = false
+
+unfoldable pub fetch : Around → (pc : ℕ) → Option Instruction
+fetch around pc = elim (eqb (pc % 4) 0) [
+  | false ↦ none
+  | true ↦ elim (fetched around.text 4 pc) [ none ↦ none | some it ↦ decode it ]
+]
+
+abbrev pub may_run : Around → Instruction → Core → Bool
+may_run around i s = not (is_call i) && (is_aligned i s && is_allowed around (access_of i s))
+
+unfoldable pub step : Around → (pc : ℕ) → Core → Option (ℕ × Core)
+step around pc s = elim (fetch around pc) [
+  | none ↦ none
+  | some i ↦ elim (may_run around i s) [ true ↦ some (next i pc s, execute i pc s) | false ↦ none ]
+]

@@ -1,0 +1,128 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- New for ARM64, and in part follows Rattle's code and proofs for x86-64.
+
+-- Facts about 64-bit numbers: counts of bits, bounds, and what the flags say after a comparison.
+
+from Prim.Native.Nat use
+    bit_and, bit_or, bit_xor, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Loaded use sign_extend
+from Rattle.assembler.specs.Words use flip_sign, invert, is_negative, signed_shr, wrap
+from Rattle.assembler.specs.Arm64.Instructions use Condition, eq, hi, lo, lt
+from Rattle.assembler.specs.Arm64.Machine use bit, flags_of, holds, reversed
+from RattleFunction.Proofs.Blocks use by_test
+from RattleLemmas.Bits use count_leading_zeros, count_low_ones, count_trailing_zeros
+from native.Bits use bit_and-le_left, bit_or-lt-two-pow, bit_xor-lt-two-pow
+from native.Bool use eqb, leb, ltb
+from native.Nat use div-le_self, pow-succ'
+from std.Bool use Bool, cond, false, true
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+
+-- ---- Counts of bits
+
+pub leading_at_most : (width n : ℕ) → count_leading_zeros width n ≤ width
+unfolding count_leading_zeros
+leading_at_most zero _ = omega
+leading_at_most (suc width) zero = omega
+leading_at_most (suc width) (suc n) = omega only (leading_at_most width (suc n / 2))
+
+-- A zero in front adds one.
+leading_more : (width n : ℕ)
+    → n < 2 ^ width
+    → count_leading_zeros (suc width) n ≡ suc (count_leading_zeros width n)
+unfolding count_leading_zeros
+leading_more zero zero _ = refl
+leading_more (suc _) zero _ = refl
+leading_more zero (suc _) small = absurd (omega only small)
+leading_more (suc width) (suc n) small =
+    leading_more width (suc n / 2) (omega only (small, pow-succ' 2 width))
+
+leading_none : (width n : ℕ)
+    → 2 ^ width ≤ n
+    → n < 2 ^ suc width
+    → count_leading_zeros (suc width) n ≡ 0
+unfolding count_leading_zeros
+leading_none zero zero some_bit _ = absurd (omega only some_bit)
+leading_none zero (suc _) _ _ = refl
+leading_none (suc width) zero some_bit _ =
+    absurd (omega only (some_bit, pow-succ' 2 width, positive width))
+  where
+    positive : (k : ℕ) → 0 < 2 ^ k
+    positive zero = omega
+    positive (suc k) = omega only (positive k, pow-succ' 2 k)
+leading_none (suc width) (suc n) some_bit small =
+    leading_none width (suc n / 2) (omega only (some_bit, pow-succ' 2 width))
+      (omega only (small, pow-succ' 2 (suc width)))
+
+pub reversed_small : (width n : ℕ) → reversed width n < 2 ^ width
+unfolding reversed
+reversed_small zero _ = omega
+reversed_small (suc width) n =
+    let rest = reversed_small width (n / 2) in
+    by_test (eqb (n % 2) 0)
+      (λ even.
+        let none' : n % 2 ≡ 0 = grind_qf only even in
+        rw none' (omega only (rest, pow-succ' 2 width)))
+      λ odd.
+        let some' : ¬ (n % 2 ≡ 0) = grind_qf only odd in
+        let one : n % 2 ≡ 1 = omega only some' in
+        rw one (omega only (rest, pow-succ' 2 width))
+
+pub reversed_leading : (width n : ℕ)
+    → count_leading_zeros width (reversed width n) ≡ count_trailing_zeros width n
+unfolding count_leading_zeros count_trailing_zeros reversed
+reversed_leading zero _ = refl
+reversed_leading (suc width) n =
+    let rest = reversed_small width (n / 2) in
+    by_test (eqb (n % 2) 0)
+      (λ even.
+        let none' : n % 2 ≡ 0 = grind_qf only even in
+        let gone : 0 * 2 ^ width + reversed width (n / 2) ≡ reversed width (n / 2) = omega in
+        rw (none', gone) (leading_more width _ rest ∙ ap suc (reversed_leading width (n / 2))))
+      λ odd.
+        let some' : ¬ (n % 2 ≡ 0) = grind_qf only odd in
+        let one : n % 2 ≡ 1 = omega only some' in
+        rw one (leading_none width _ (omega only) (omega only (rest, pow-succ' 2 width)))
+
+-- ---- Bounds
+
+pub shifted_small : (a amount : ℕ) → a < 2 ^ 64 → signed_shr a amount < 2 ^ 64
+unfolding signed_shr
+shifted_small a amount small =
+    by_test (is_negative a) (λ negative. rw negative (omega only))
+      λ positive. rw positive (omega only (small, div-le_self a (2 ^ amount)))
+
+pub and_small : (a b : ℕ) → a < 2 ^ 64 → bit_and a b < 2 ^ 64
+and_small a b small = omega only (small, bit_and-le_left a b)
+
+pub or_small : (a b : ℕ) → a < 2 ^ 64 → b < 2 ^ 64 → bit_or a b < 2 ^ 64
+or_small = bit_or-lt-two-pow 64
+
+pub xor_small : (a b : ℕ) → a < 2 ^ 64 → b < 2 ^ 64 → bit_xor a b < 2 ^ 64
+xor_small = bit_xor-lt-two-pow 64
+
+pub extended_small : (a : ℕ)
+    → (sign_extend 8 a < 2 ^ 64) × (sign_extend 16 a < 2 ^ 64) × (sign_extend 32 a < 2 ^ 64)
+unfolding sign_extend
+extended_small a = (grind_qf, grind_qf, grind_qf)
+
+-- Extending from all 64 bits changes nothing.
+pub extends_whole : (a : ℕ) → a < 2 ^ 64 → a ≡ sign_extend 64 a
+unfolding sign_extend
+extends_whole a small = grind_qf only small
+
+-- ---- Comparisons
+
+mod _ (a b : ℕ) (a_small : a < 2 ^ 64) (b_small : b < 2 ^ 64) where
+  pub tests_equal : holds eq (flags_of a (invert b) 1) ≡ eqb a b
+  tests_equal = grind_qf only (a_small, b_small)
+
+  pub tests_below : holds lo (flags_of a (invert b) 1) ≡ ltb a b
+  tests_below = grind_qf only (a_small, b_small)
+
+  pub tests_above : holds hi (flags_of a (invert b) 1) ≡ ltb b a
+  tests_above = grind_qf only (a_small, b_small)
+
+  pub tests_less : holds lt (flags_of a (invert b) 1) ≡ ltb (flip_sign a) (flip_sign b)
+  tests_less = grind_qf only (a_small, b_small)

@@ -1,0 +1,137 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- Adapted from Rattle's `assembler/specs/Lemmas/Running.antt`, which runs x86-64.
+
+-- Code runs in a fixed world until MIR moves. This goes from one to the other.
+
+from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Arm64.Instructions use Instruction
+from Rattle.assembler.specs.Arm64.Machine use Around, Core, execute, may_run, next, step
+from Rattle.assembler.specs.Follows use Shows
+from Rattle.assembler.specs.Lemmas.Running use
+    From, Goal, Runner, World, after_an_instruction, forget_instruction, may_read, state_of,
+    the_processor
+from Rattle.assembler.specs.Loaded use Linked
+from RattleFunction.Agreement use IsWellFormed, has_byte
+from RattleFunction.Operations use is_writable
+from RattleFunction.Proofs.Blocks use any_at, any_found, by_test
+from RattleFunction.Simulation use Reaches, assumes, by_instruction
+from RattleLanguage.Bytes use in_range
+from RattleLanguage.Options use any
+use RattleMachine.History
+from RattleMemory.Memory use Block
+from RattleMini.Arm64.Code use emit
+use RattleMiniProof.Arm64.Running as Arm
+from RattleMiniProof.Arm64.Running use steps_to
+from RattleMiniProof.Machine.Placed use At
+from std.Bool use Bool, not, true, ◌&&◌
+from std.Option use some
+from std.Path use subst, subst⁻¹, ◌≡◌
+
+-- What the code has around it while MIR stands still.
+abbrev pub around : {linked : Linked} (runner : Runner linked) → World runner → Around
+around {linked} runner w = record {
+  text = linked.text;
+  may_read = may_read w;
+  may_write = is_writable runner.setting w.memory w.touched;
+}
+
+mod _ {linked : Linked} {runner : Runner linked} (w : World runner) where
+  abbrev pub may_write : (address : ℕ) → Bool
+  may_write = is_writable runner.setting w.memory w.touched
+
+  pub writable_is_readable : (address : ℕ) → may_write address ≡ true → may_read w address ≡ true
+  writable_is_readable a can_write =
+      by_test
+        (any (λ (it : History.Access). it.writes && in_range it.location.addresses a) w.touched)
+        (λ is_written.
+          let (index, it, is_at, has_it) =
+            any_found (λ (it : History.Access). it.writes && in_range it.location.addresses a)
+              w.touched is_written in
+          grind_qf only (can_write,
+            any_at (λ (other : History.Access). in_range other.location.addresses a) w.touched index
+              it is_at (grind_qf only has_it)))
+        λ is_not. grind_qf only (is_not, can_write)
+
+  mod _ {bytes : ℕ → ℕ} (well_formed : IsWellFormed runner.setting w.memory bytes) where
+    pub readable_is_low : (address : ℕ) → may_read w address ≡ true → address + 1 < 2 ^ 64
+    readable_is_low address can_read =
+        omega only ((well_formed.is_mapped address (
+          by_test (any (λ (it : Block). has_byte address it && not it.writable) w.memory)
+            (λ is_constant.
+              let (id, it, is_at, has_it) = any_found _ w.memory is_constant in
+              grind_qf only (any_at (has_byte address) w.memory id it is_at (grind_qf only has_it)))
+            λ is_not. grind_qf only (is_not, can_read))).1)
+
+    pub writable_is_low : (address : ℕ) → may_write address ≡ true → address + 1 < 2 ^ 64
+    writable_is_low address can_write =
+        omega only ((well_formed.is_mapped address (grind_qf only can_write)).1)
+
+mod _ {linked : Linked} {runner : Runner linked} (goal : Goal runner) (w : World runner) where
+  pub by_one : {pc after : ℕ} {s t : Core}
+      → step (around runner w) pc s ≡ some (after, t)
+      → after % 4 ≡ 0
+      → From (after_an_instruction goal) w after t
+      → From goal w pc s
+  by_one {pc} {after} {s} {t} taken is_whole rest = record {
+    reaches = λ registers steps count shows counts.
+        let (may_run, goes) =
+          runner.follows.steps runner.setting.image linked.text (may_read w)
+            (is_writable runner.setting w.memory w.touched) registers pc after s t runner.has_code
+            shows taken is_whole in
+        by_instruction may_run λ cpu went.
+          let (now_shows, has_bytes) = goes cpu went in
+          subst⁻¹
+            (λ bytes.
+              Reaches (the_processor runner) runner.setting goal.Holds
+                (state_of w cpu.registers bytes steps (suc count)))
+            has_bytes (rest.reaches cpu.registers steps (suc count) now_shows (omega only counts));
+  }
+
+  -- Afterwards the goal is known to be an instruction away.
+  pub counted : {from to : ℕ} {s : Core} (i : Instruction)
+      → At linked.text (emit i) from
+      → may_run (around runner w) i s ≡ true
+      → next i from s ≡ to
+      → (from % 4 ≡ 0 → to % 4 ≡ 0)
+      → (from % 4 ≡ 0 → From (after_an_instruction goal) w to (execute i from s))
+      → From goal w from s
+  counted {from} i at may goes whole rest = record {
+    reaches = λ registers steps count shows counts.
+        let is_whole : from % 4 ≡ 0 =
+          subst (λ pc. pc % 4 ≡ 0) shows.is_at (runner.follows.is_whole registers) in
+        (by_one (steps_to i at may goes is_whole) (whole is_whole) (rest is_whole)).reaches
+          registers steps count shows counts;
+  }
+
+  -- Code runs to a goal in a fixed world.
+  abbrev pub code_goal : Arm.Goal (around runner w)
+  code_goal = record {
+    Holds = λ pc s.
+        (registers : runner.chip.Registers) (steps instructions : ℕ)
+        → Shows runner.chip registers pc s
+        → (goal.steps ≤ steps) × (goal.instructions ≤ instructions)
+        → Reaches (the_processor runner) runner.setting goal.Holds
+            (state_of w registers s.bytes steps instructions);
+    back = λ taken is_whole rest.
+        (by_one taken is_whole (forget_instruction (record { reaches = rest }))).reaches;
+  }
+
+mod _ {linked : Linked} {runner : Runner linked} {goal : Goal runner} {w : World runner} {pc : ℕ}
+    {s : Core} where
+  -- From one to the other, and back.
+  pub run_code : Arm.From (code_goal goal w) pc s → From goal w pc s
+  run_code code = record {
+    reaches = λ registers steps count shows counts. assumes λ valid.
+        code.reaches
+          (λ r.
+            subst (λ (all : ℕ → ℕ). all r < 2 ^ 64) shows.register
+              (runner.follows.are_words registers r))
+          valid.0.has_bytes
+          (subst (λ at. at % 4 ≡ 0) shows.is_at (runner.follows.is_whole registers))
+          registers steps count shows counts;
+  }
+
+  pub then_mir : From goal w pc s → Arm.From (code_goal goal w) pc s
+  then_mir rest = record { reaches = λ _ _ _. rest.reaches }

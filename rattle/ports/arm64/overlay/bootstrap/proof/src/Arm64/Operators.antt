@@ -1,0 +1,201 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- New for ARM64, and in part follows Rattle's code and proofs for x86-64.
+
+-- The code of each operator but those with loops.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Instructions use Bits16, Bits32, Bits64, Bits8
+from Rattle.assembler.specs.Words use flip_sign, invert, wrap
+from RattleMini.Arm64.Code use emit
+from Rattle.assembler.specs.Arm64.Instructions use
+    Condition, Three, Two, asr, clz, cmp, cset, eor, eq, lo, lsl, lsr, lt, msub, mul, orr, rbit,
+    sxtb, sxth, sxtw, three, two, udiv, umulh, uxtb, uxth, uxtw
+use Rattle.assembler.specs.Arm64.Instructions as A64
+from Rattle.assembler.specs.Arm64.Machine use Around, Core, bit, changed, divided, flags_of, holds, result_of, reversed
+from RattleMiniProof.Arm64.Counting use counts
+from RattleMiniProof.Arm64.Leaves use apart, chain, runs_nothing
+from RattleMiniProof.Arm64.Numbers use
+    and_small, extended_small, extends_whole, leading_at_most, or_small, reversed_leading,
+    reversed_small, shifted_small, tests_below, tests_equal, tests_less, xor_small
+from RattleMiniProof.Arm64.Running use From, Goal, Runs, assume_words, run, same_place
+from RattleMini.Arm64.Words use binary_code, is_working, unary_code
+from RattleLemmas.Bits use count_trailing_zeros
+from RattleMini.Code use ◌++◌
+from RattleMini.Words use
+    Binary, Unary, add, and, count_ones, divide, is_below, is_equal, is_less, leading_zeros,
+    multiply, multiply_high, or, remainder, shift_left, shift_right, shift_right_signed,
+    sign_extend_from, subtract, trailing_zeros, xor, zero_extend
+from RattleMiniProof.Machine.Meaning use CanApply, apply, apply_unary
+from RattleMiniProof.Machine.Placed use At, first_of, past, past-join, rest_of
+from native.Bool use eqb, ltb
+from native.Nat use div-add-mod, div-le_self, mod-le, mod-lt, mul-le-mul, mul_comm
+from std.Bool use Bool, cond, false, true
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+
+-- `x0` has this number, only working registers are changed, and memory is as it was.
+pub record Gives (n : ℕ) (s t : Core) : Type 0 where
+  pub has : t.register 0 ≡ n
+  pub registers : (r : ℕ) → is_working r ≡ false → t.register r ≡ s.register r
+  pub bytes : (address : ℕ) → t.bytes address ≡ s.bytes address
+
+pub then_gives : {m n : ℕ} {s t u : Core} → Gives m s t → Gives n t u → Gives n s u
+then_gives first second = record {
+  has = second.has;
+  registers = λ r kept. second.registers r kept ∙ first.registers r kept;
+  bytes = λ a. second.bytes a ∙ first.bytes a;
+}
+
+gives : (n m : ℕ) (s t : Core)
+    → ((r : ℕ) → t.register r ≡ cond (eqb r 0) (wrap n) (s.register r))
+    → ((a : ℕ) → t.bytes a ≡ s.bytes a)
+    → wrap n ≡ m
+    → Gives m s t
+gives n m s t set same_bytes same = record {
+  has = set 0 ∙ same;
+  registers = λ r kept. let other = apart r 0 refl kept in set r ∙ rw other refl;
+  bytes = same_bytes;
+}
+
+bit_small : (b : Bool) → wrap (bit b) ≡ bit b
+bit_small true = refl
+bit_small false = refl
+
+less_itself : (a b : ℕ) → a < 2 ^ 64 → a + (2 ^ 64 - wrap (wrap (a / b) * b)) ≡ 2 ^ 64 + a % b
+less_itself a b small =
+    let whole = div-add-mod a b in
+    let turned : b * (a / b) ≡ a / b * b = mul_comm b (a / b) in
+    let same : wrap (a / b) ≡ a / b = omega only (small, div-le_self a b) in
+    rw same (omega only (small, whole, turned))
+
+remainder_small : (a b : ℕ) → a < 2 ^ 64 → a % b < 2 ^ 64
+remainder_small a b small = omega only (small, mod-le a b)
+
+high_small : (a b : ℕ) → a < 2 ^ 64 → b < 2 ^ 64 → a * b / 2 ^ 64 < 2 ^ 64
+high_small a b x y =
+    let most : a * b ≤ (2 ^ 64 - 1) * (2 ^ 64 - 1) =
+      mul-le-mul {n₂ = 2 ^ 64 - 1} {m₂ = 2 ^ 64 - 1} (omega only x) (omega only y) in
+    omega only most
+
+divides : (a b : ℕ) → a < 2 ^ 64 → 0 < b → wrap (divided a b) ≡ a / b
+divides a b small positive =
+    let some' : eqb b 0 ≡ false = grind_qf only positive in
+    rw some' (omega only (small, div-le_self a b))
+
+mod _ {around : Around} (goal : Goal around) where
+  two_runs : (op : Two) (n : ℕ) {from : ℕ} (s : Core)
+      → wrap (changed op (s.register 0)) ≡ n
+      → At around.text (emit (two op 0 0)) from
+      → Runs goal (emit (two op 0 0)) from s (Gives n s)
+  two_runs op n s same at rest =
+      run (two op 0 0) at refl refl (rest _ (gives _ n s _ (λ _. refl) (λ _. refl) same))
+
+  three_runs : (op : Three) (n r : ℕ) {from : ℕ} (s : Core)
+      → wrap (result_of op s.flags.carry (s.register 0) (s.register r)) ≡ n
+      → At around.text (emit (three op 0 0 r)) from
+      → Runs goal (emit (three op 0 0 r)) from s (Gives n s)
+  three_runs op n r s same at rest =
+      run (three op 0 0 r) at refl refl (rest _ (gives _ n s _ (λ _. refl) (λ _. refl) same))
+
+  compare_runs : (c : Condition) (test : Bool) (r : ℕ) {from : ℕ} (s : Core)
+      → holds c (flags_of (s.register 0) (invert (s.register r)) 1) ≡ test
+      → At around.text (emit (cmp 0 r) ++ emit (cset c 0)) from
+      → Runs goal (emit (cmp 0 r) ++ emit (cset c 0)) from s (Gives (bit test) s)
+  compare_runs c test r {from} s same at rest =
+      run (cmp 0 r) (first_of at) refl refl (
+        run (cset c 0) (rest_of at) refl refl (
+          same_place (past-join _ _ from) (
+            rest _ (gives _ (bit test) s _ (λ _. refl) (λ _. refl) (ap (λ b. wrap (bit b)) same ∙ bit_small test)))))
+
+  pub unary_runs : (op : Unary) {from : ℕ} (s : Core)
+      → At around.text (unary_code op) from
+      → Runs goal (unary_code op) from s (Gives (apply_unary op (s.register 0)) s)
+  unfolding unary_code
+  unary_runs (zero_extend Bits8) s at rest = two_runs uxtb _ s omega at rest
+  unary_runs (zero_extend Bits16) s at rest = two_runs uxth _ s omega at rest
+  unary_runs (zero_extend Bits32) s at rest = two_runs uxtw _ s omega at rest
+  unary_runs (zero_extend Bits64) s at rest = assume_words λ words.
+      runs_nothing goal
+        (record { has = omega only (words 0); registers = λ _ _. refl; bytes = λ _. refl }) rest
+  unary_runs (sign_extend_from Bits8) s at rest =
+      two_runs sxtb _ s (omega only (extended_small (s.register 0)).0) at rest
+  unary_runs (sign_extend_from Bits16) s at rest =
+      two_runs sxth _ s (omega only (extended_small (s.register 0)).1) at rest
+  unary_runs (sign_extend_from Bits32) s at rest =
+      two_runs sxtw _ s (omega only (extended_small (s.register 0)).2) at rest
+  unary_runs (sign_extend_from Bits64) s at rest = assume_words λ words.
+      runs_nothing goal
+        (record {
+          has = extends_whole (s.register 0) (words 0);
+          registers = λ _ _. refl;
+          bytes = λ _. refl;
+        }) rest
+  unary_runs leading_zeros s at rest =
+      two_runs clz _ s (omega only (leading_at_most 64 (s.register 0))) at rest
+  unary_runs trailing_zeros {from} s at rest =
+      let x = s.register 0 in
+      let small = reversed_small 64 x in
+      chain goal
+        (two_runs rbit (reversed 64 x) s (omega only small) (first_of at))
+        (λ t it after.
+          two_runs clz (count_trailing_zeros 64 x) t
+            (rw it.has (
+              omega only (leading_at_most 64 (reversed 64 x), reversed_leading 64 x)))
+            (rest_of at) λ u last. after u (then_gives it last))
+        rest
+  unary_runs count_ones s at rest =
+      counts goal s at λ t it. rest t (record { has = it.0; registers = it.1; bytes = it.2 })
+
+  pub binary_runs : (op : Binary) (r : ℕ) {from : ℕ} (s : Core)
+      → is_working r ≡ true
+      → eqb r 17 ≡ false
+      → CanApply op (s.register r)
+      → At around.text (binary_code op r) from
+      → Runs goal (binary_code op r) from s (Gives (apply op (s.register 0) (s.register r)) s)
+  unfolding binary_code
+  binary_runs op r s works apart_17 can at rest = assume_words λ words.
+      each op can at rest (words 0) (words r)
+    where
+      a : ℕ
+      a = s.register 0
+
+      b' : ℕ
+      b' = s.register r
+
+      each : (op : Binary) {from : ℕ}
+          → CanApply op b'
+          → At around.text (binary_code op r) from
+          → ((t : Core) → Gives (apply op a b') s t → From goal (past (binary_code op r) from) t)
+          → a < 2 ^ 64
+          → b' < 2 ^ 64
+          → From goal from s
+      each add _ at rest _ _ = three_runs A64.add _ r s refl at rest
+      each subtract _ at rest _ y = three_runs A64.sub _ r s (omega only y) at rest
+      each multiply _ at rest _ _ = three_runs mul _ r s refl at rest
+      each multiply_high _ at rest x y = three_runs umulh _ r s (omega only (high_small a b' x y)) at rest
+      each divide can at rest x _ = three_runs udiv _ r s (divides a b' x can) at rest
+      each remainder {from} can at rest x _ =
+          run (three udiv 17 0 r) (first_of at) refl refl (
+            run (msub 0 17 r 0) (rest_of at) refl refl (
+              same_place (past-join _ _ from) (
+                rest _ (record {
+                  has =
+                    rw (apart_17, divides a b' x can)
+                      (omega only (less_itself a b' x, mod-lt a can, remainder_small a b' x));
+                  registers = λ other kept.
+                    rw (apart other 0 refl kept, apart other 17 refl kept) refl;
+                  bytes = λ _. refl;
+                }))))
+      each and _ at rest x _ = three_runs A64.and _ r s (omega only (and_small a b' x)) at rest
+      each or _ at rest x y = three_runs orr _ r s (omega only (or_small a b' x y)) at rest
+      each xor _ at rest x y = three_runs eor _ r s (omega only (xor_small a b' x y)) at rest
+      each shift_left _ at rest _ _ = three_runs lsl _ r s refl at rest
+      each shift_right _ at rest x _ =
+          three_runs lsr _ r s (omega only (x, div-le_self a (2 ^ (b' % 64)))) at rest
+      each shift_right_signed _ at rest x _ =
+          three_runs asr _ r s (omega only (shifted_small a (b' % 64) x)) at rest
+      each is_equal _ at rest x y = compare_runs eq (eqb a b') r s (tests_equal a b' x y) at rest
+      each is_below _ at rest x y = compare_runs lo (ltb a b') r s (tests_below a b' x y) at rest
+      each is_less _ at rest x y =
+          compare_runs lt (ltb (flip_sign a) (flip_sign b')) r s (tests_less a b' x y) at rest

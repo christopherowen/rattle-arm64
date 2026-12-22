@@ -1,0 +1,53 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- Changed for ARM64 from Rattle's `bootstrap/proof/src/Machine/Processor.antt`.
+
+-- What running words and commands needs of the processor.
+
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.assembler.specs.Machine use Core
+from RattleMini.Frames use temporary_bytes
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, false, true, ◌&&◌, ◌||◌
+from std.Logic use ◌⊎◌
+from std.Path use refl, ◌∙◌, ◌≡◌
+
+-- The address isn't among the temporaries from this depth on.
+abbrev pub IsAside : (stack depth address : ℕ) → Type 0
+IsAside stack depth address = (address + temporary_bytes < stack) ⊎ (stack ≤ address + 8 * depth)
+
+-- `x19` to `x29`, and `sp`.
+abbrev pub is_saved : ℕ → Bool
+is_saved r = (leb 19 r && ltb r 30) || eqb r 31
+
+abbrev pub SameBut : (may_change : ℕ → Bool) (s t : Core) → Type 0
+SameBut may_change s t = (r : ℕ) → may_change r ≡ false → t.register r ≡ s.register r
+
+abbrev pub KeepsSaved : (s t : Core) → Type 0
+KeepsSaved s t = (r : ℕ) → is_saved r ≡ true → t.register r ≡ s.register r
+
+pub record Kept (stack depth : ℕ) (s t : Core) : Type 0 where
+  pub registers : KeepsSaved s t
+  pub bytes : (address : ℕ) → IsAside stack depth address → t.bytes address ≡ s.bytes address
+
+pub kept_reflexive : {stack depth : ℕ} {s : Core} → Kept stack depth s s
+kept_reflexive = record { registers = λ _ _. refl; bytes = λ _ _. refl }
+
+pub kept_transitive : {stack depth : ℕ} {s t u : Core}
+    → Kept stack depth s t
+    → Kept stack depth t u
+    → Kept stack depth s u
+kept_transitive first second = record {
+  registers = λ r saved. second.registers r saved ∙ first.registers r saved;
+  bytes = λ address aside. second.bytes address aside ∙ first.bytes address aside;
+}
+
+pub kept_shallower : {stack depth deeper : ℕ} {s t : Core}
+    → depth ≤ deeper
+    → Kept stack deeper s t
+    → Kept stack depth s t
+kept_shallower order kept = record {
+  registers = kept.registers;
+  bytes = λ address aside. kept.bytes address (omega only (order, aside));
+}

@@ -1,0 +1,451 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- Changed for ARM64 from Rattle's `bootstrap/proof/src/Control/Returning.antt`.
+
+-- Returning a value.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌<◌, ◌^◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Arm64.Instructions use add_imm, ret
+from Rattle.assembler.specs.Instructions use Bits64
+from Rattle.assembler.specs.Lemmas.Running use assume_valid
+from Rattle.assembler.specs.Loaded use Linked
+from Rattle.assembler.specs.Machine use Core, load as read_bytes, set_register
+from Rattle.assembler.specs.Running use From, Goal, state_of, the_processor
+from Rattle.x64_refinement.specs.Convention use
+    HasReturned, Holds, IsInCaller, Passing, Signature, by_address, bytes_from, in_word, padded,
+    result_bytes, result_place, type_size, word_passing
+from Rattle.x64_refinement.specs.Lemmas.Values use holds_moves, size_of_layout
+from RattleDenotation.Context use has_type
+from RattleFunction.Agreement use Encodes, IsWellFormed, has_byte, is_private
+from RattleFunction.Function use IsExit, routine_of
+from RattleFunction.Processor use Setting, function
+from RattleFunction.Proofs.Blocks use by_test, any_at
+from RattleFunction.Proofs.Frame use InFrame, Slots, Start, callers_stay_private, frame_at_exit
+from RattleFunction.Simulation use State, arrives
+from RattleLanguage.Bytes use in_range, range
+from RattleLanguage.Options use bind
+from RattleLanguage.Proofs.Options use bind_found
+from RattleLanguage.Syntax use Ty, i128, u128
+from RattleLanguage.Types use Concrete, scalar
+from RattleLanguage.Value use BlockId, Provenance, Value
+from RattleMachine.Thread use at_node
+from RattleMemory.Memory use Memory
+from RattleMini.Code use ◌++◌
+from RattleMini.Commands use command_code
+from RattleMini.Frames use result_depth
+from RattleMini.Objects use object
+from RattleMini.Operands use write
+from RattleMini.Statements.Calls use as_word, is_word, leave, put, return_code
+from RattleMini.Words use below, load
+from RattleMiniProof.Activation.Assigning use Poised, scene_at, temporary_is_scratch, view_of
+from RattleMiniProof.Activation.Changes use
+    IsOwn, IsScratch, arguments_top, frame_is_readable, home_facts, is_ordered, is_unreachable,
+    same_load
+from RattleMiniProof.Arm64.Accesses use loads
+from RattleMiniProof.Arm64.Leaves use read_small
+from RattleMiniProof.Arm64.Running use run, step_to
+from RattleMiniProof.Arm64.Worlds use run_code, then_mir
+from RattleMiniProof.Control.Claims use IsAt
+from RattleMiniProof.Control.Passing use puts_word
+from RattleMiniProof.Control.Position use Returns
+from RattleMiniProof.Control.Running use run_command
+from RattleMiniProof.Host use runner_of, signature_for
+from RattleMiniProof.Invariant use
+    Activation, At, Described, HasRegisters, Heap, Scope, encoding_in, entry_core, frame_pointer,
+    is_temporary, stack_pointer, the_start, world_at
+from RattleMiniProof.Machine.Meaning use CanCompute, value as value_of
+from RattleMiniProof.Machine.Placed use first_of, rest_of
+from RattleMiniProof.Machine.Scene use Is
+from RattleMiniProof.Objects.Layouts use has_size
+from RattleMiniProof.Objects.Typing use encoding_of, is_of_type
+from RattleMiniProof.Operands.Reading use write_writes
+from RattleTrees.Node use ret
+from RattleTrees.Proofs.Tree use root-node
+from RattleTrees.Tree use pure
+from native.Bool use eqb
+from std.Bool use Bool, false, true
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use none, some, some-injective
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+pub passes_word : (ty : Concrete) → is_word ty ≡ true → word_passing ty ≡ in_word
+passes_word (scalar (Ty.int u128)) never = absurd (cc only never)
+passes_word (scalar (Ty.int i128)) never = absurd (cc only never)
+passes_word (scalar (Ty.int _)) _ = refl
+passes_word (scalar _) _ = refl
+passes_word _ never = absurd (cc only never)
+
+pub passes_address : (ty : Concrete) → is_word ty ≡ false → word_passing ty ≡ by_address
+passes_address (scalar (Ty.int u128)) _ = refl
+passes_address (scalar (Ty.int i128)) _ = refl
+passes_address (scalar (Ty.int _)) never = absurd (cc only never)
+passes_address (scalar _) never = absurd (cc only never)
+passes_address _ _ = refl
+
+frame_after_writes :
+    {setting : Setting} {start : Start setting} {Describes : Provenance → Type 0} {slots : Slots}
+    {memory : Memory} {bytes : ℕ → ℕ}
+    → InFrame start Describes slots memory bytes
+    → (new : ℕ → ℕ)
+    → ((a : ℕ)
+        → (new a ≡ bytes a)
+          ⊎ ((is_private setting memory a ≡ true) × ((a < start.top) ⊎ (start.is_lent a ≡ true))))
+    → InFrame start Describes slots memory new
+frame_after_writes {Describes} {memory} frame new changes = record {
+  agree = λ id found address is_found has.
+      subst⁻¹ (Encodes Describes memory (found.contents address))
+        (elim (changes address) [
+          | inl same ↦ same
+          | inr written ↦
+              absurd
+                (grind_qf only (written.0, any_at (has_byte address) memory id found is_found has))
+        ])
+        (frame.agree id found address is_found has);
+  grows = frame.grows;
+  blocks = frame.blocks;
+  are_new = frame.are_new;
+  keeps_callers = λ address is_above is_theirs.
+      grind_qf only
+        (changes address, is_above, is_theirs, frame.keeps_callers address is_above is_theirs);
+}
+
+stays_small : (word : ℕ) → word < 2 ^ 64 → word % 2 ^ 64 ≡ word
+stays_small word small = omega only small
+
+mod _ {linked : Linked} (this : Activation linked) (goal : Goal (runner_of this.host))
+    (scope : Scope this) (value : Value) (h : Heap)
+    (has_no_blocks : (id : BlockId) → scope.blocks id ≡ none)
+    (exits : (now : State (the_processor (runner_of this.host)))
+      → IsExit (the_processor (runner_of this.host)) this.host.setting this.site this.start now
+      → goal.Holds now) where
+  limits :
+      (this.host.setting.stack.start + 4112 ≤ stack_pointer this)
+      × (stack_pointer this + this.plan.size ≡ frame_pointer this)
+      × (frame_pointer this + 16 ≤ arguments_top this)
+      × (frame_pointer this + 16 < 2 ^ 48)
+      × (64 ≤ this.plan.homes_end)
+      × (this.plan.homes_end ≤ scope.top)
+      × (scope.top ≤ this.plan.size)
+  limits =
+      let order = is_ordered this in
+      (order.has_reserve, order.has_frame, order.has_return, order.is_low,
+        omega only order.has_plan, scope.has_top.0, omega only (order.has_plan, scope.has_top))
+
+  abbrev signature : Signature
+  signature = signature_for this.host.setting (routine_of this.site) this.site.arguments
+
+  has_passing : signature.result ≡ word_passing this.site.result_type
+  has_passing =
+      ap
+        (λ way.
+          (signature_for this.host.setting (function this.site.callee this.site.result_type way)
+            this.site.arguments).result)
+        this.by_words
+
+  abbrev Reaching : (pc : ℕ) → Core → Type 0
+  Reaching = From goal (world_at this this.start.frames (pure value) h)
+
+  abbrev HasResult : Passing → Core → Type 0
+  HasResult passing t =
+      Holds this.host.setting.program.declarations (encoding_in this h.memory) value
+        (result_bytes this.host.setting (record signature { result = passing }) (entry_core this) t)
+
+  abbrev HasGone : (pc : ℕ) → Core → Type 0
+  HasGone pc t =
+      HasReturned this.host.setting signature (entry_core this) (encoding_in this h.memory) value pc t
+
+  is_out : (pc : ℕ) (t : Core)
+      → InFrame (the_start this) (Described this) scope.blocks h.memory t.bytes
+      → HasGone pc t
+      → Reaching pc t
+  is_out pc t in_frame has_gone = record {
+    reaches = λ registers steps count shows _.
+        arrives (
+          exits
+            (state_of (world_at this this.start.frames (pure value) h) registers t.bytes steps
+              count)
+            (record {
+              result = value;
+              is_returning = ap (λ n. at_node n this.site.callers) (root-node (ret value));
+              is_return = record {
+                in_sync = in_frame.agree;
+                returns =
+                    subst⁻¹ (λ (it : ℕ × Core). HasGone it.0 it.1)
+                      (λ i. (shows.is_at i,
+                        record t {
+                          register = shows.register i;
+                          flags = shows.flags i;
+                        }))
+                      has_gone;
+                memory = frame_at_exit in_frame has_no_blocks;
+                tables = RattleFunction.Cache.no_updates;
+              };
+              same_frames = refl;
+            }));
+  }
+
+  record IsLeaving (t : Core) : Type 0 where
+    registers : HasRegisters this t
+    in_frame : InFrame (the_start this) (Described this) scope.blocks h.memory t.bytes
+    has_return_address :
+        read_bytes 8 (frame_pointer this + 8) t.bytes ≡ (entry_core this).register 30
+    saves_rbp : read_bytes 8 (frame_pointer this) t.bytes ≡ (entry_core this).register 29
+    is_hidden :
+        (address : ℕ) → IsOwn this address → is_private this.host.setting h.memory address ≡ true
+
+  -- The caller's `x29`, `x30` and `sp`.
+  abbrev restored : Core → Core
+  restored t =
+      set_register 29 (read_bytes 8 (frame_pointer this) t.bytes)
+        (set_register 31 (frame_pointer this + 16)
+          (set_register 30 (read_bytes 8 (frame_pointer this + 8) t.bytes) t))
+
+  same_result : (t : Core)
+      → HasResult signature.result t
+      → HasResult signature.result (restored t)
+  same_result t it =
+      by_test (is_word this.site.result_type)
+        (λ is. let passing = has_passing ∙ passes_word _ is in rw passing (rw passing at it))
+        λ is. let passing = has_passing ∙ passes_address _ is in rw passing (rw passing at it)
+
+  leaves : (from : ℕ) (t : Core)
+      → IsAt this leave from
+      → IsLeaving t
+      → HasResult signature.result t
+      → Reaching from t
+  unfolding leave
+  leaves from t code leaving has_result =
+      let pointer = frame_pointer this in
+      let has_rbp = leaving.registers.rbp in
+      let is_ours = λ (a : ℕ) (low : pointer ≤ a) (high : a < pointer + 16).
+        leaving.is_hidden a (inr (omega only (low, high, limits))) in
+      let back = read_bytes 8 (pointer + 8) t.bytes in
+      let base = read_bytes 8 pointer t.bytes in
+      let is_back : back % 2 ^ 64 ≡ (entry_core this).register 30 =
+        omega only (read_small 8 (pointer + 8) t.bytes, leaving.has_return_address) in
+      let is_base : base % 2 ^ 64 ≡ (entry_core this).register 29 =
+        omega only (read_small 8 pointer t.bytes, leaving.saves_rbp) in
+      let after = rest_of code in
+      run_code (
+        loads 30 29 1 (pointer + 8) refl (omega only has_rbp) (omega only limits)
+          (λ a low high. grind_qf only (is_ours a (omega only low) (omega only high)))
+          (first_of code) (
+          run (add_imm 31 29 16) (first_of after) refl refl (
+            loads 29 29 0 pointer refl (omega only has_rbp) (omega only limits)
+              (λ a low high. grind_qf only (is_ours a (omega only low) (omega only high)))
+              (first_of (rest_of after)) (
+              step_to (ret 30) (rest_of (rest_of after)) refl is_back
+                (λ _. this.is_entry.is_call.passes.can_return.1)
+                (rw has_rbp (then_mir (
+                  is_out ((entry_core this).register 30) (restored t) leaving.in_frame
+                    (record {
+                      has_result = same_result t has_result;
+                      is_back = (refl, omega only limits);
+                      keeps_registers = λ r is_saved.
+                          by_test (eqb r 29)
+                            (λ is.
+                              let same : r ≡ 29 = grind_qf only is in
+                              rw same is_base)
+                            λ is_not.
+                              let others : (eqb r 31 ≡ false) × (eqb r 30 ≡ false) =
+                                grind_qf only (is_not, is_saved) in
+                              rw (is_not, others.0, others.1)
+                                (leaving.registers.others r (grind_qf only (is_not, is_saved)));
+                    }))))))))
+
+  mod _ (pc : ℕ) (s : Core) (it : Returns this scope value h.memory pc s)
+      (is_typed : has_type this.context value this.f.result ≡ true)
+      (well_formed : IsWellFormed this.host.setting h.memory s.bytes) where
+    as_declared : {actual : ℕ → ℕ}
+        → Holds this.context.declarations (encoding_in this h.memory) value actual
+        → Holds this.host.setting.program.declarations (encoding_in this h.memory) value actual
+    as_declared {actual} =
+        subst (λ own. Holds own (encoding_in this h.memory) value actual) this.same_declarations
+
+    is_hidden : (address : ℕ)
+        → IsOwn this address ⊎ IsScratch this scope address
+        → is_private this.host.setting h.memory address ≡ true
+    is_hidden = is_unreachable it.ready.frame.is_laid_out well_formed
+
+    by_word :
+        is_word this.site.result_type ≡ true
+        → bind (as_word this.context this.plan it.source) (λ own. some (put 0 own ++ leave))
+          ≡ some it.code
+        → Reaching pc s
+    by_word is found =
+        let (own, is_own, same) = bind_found (as_word this.context this.plan it.source) _ found in
+        let code = subst⁻¹ (λ c. IsAt this c pc) (some-injective _ _ same) it.is_at in
+        let frame = it.ready.frame.is_laid_out in
+        puts_word {scope = scope} 0 it.source own value (refl, refl) is_own it.reads (first_of code)
+          it.ready.registers.rbp it.ready.frame
+          λ word holds small.
+            leaves _ (set_register 0 word s) (rest_of code)
+              (record {
+                registers = record {
+                  rsp = it.ready.registers.rsp;
+                  rbp = it.ready.registers.rbp;
+                  others = λ r is_kept.
+                      let differs : eqb r 0 ≡ false = grind_qf only is_kept in
+                      rw differs (it.ready.registers.others r is_kept);
+                };
+                in_frame = frame.in_frame;
+                has_return_address = frame.has_return_address;
+                saves_rbp = frame.saves_rbp;
+                is_hidden = λ a own_it. is_hidden a (inl own_it);
+              })
+              (subst⁻¹ (λ passing. HasResult passing (set_register 0 word s))
+                (has_passing ∙ passes_word _ is) (rw (stays_small word small) (as_declared holds)))
+
+    abbrev now : Poised this scope it.locals h s
+    now = record {
+      registers = it.ready.registers;
+      frame = it.ready.frame;
+      well_formed = well_formed;
+    }
+
+    finds_place :
+        Is (scene_at now) (load Bits64 (below result_depth)) ((entry_core this).register 8)
+    unfolding CanCompute value_of
+    finds_place = record {
+      can_compute = (omega only limits,
+          frame_is_readable it.ready.frame.is_laid_out well_formed h refl _ 8 (omega only limits)
+            λ a low high. inl (inr (omega only (limits, low, high))));
+      has_value = it.ready.frame.is_laid_out.has_result_address;
+    }
+
+    by_place :
+        is_word this.site.result_type ≡ false
+        → bind
+            (write this.context this.plan this.host.places it.source
+              (object (load Bits64 (below result_depth)) this.site.result_type))
+            (λ writes. some (command_code this.host.places writes ++ leave))
+          ≡ some it.code
+        → Reaching pc s
+    by_place is found =
+        let ty = this.site.result_type in
+        let setting = this.host.setting in
+        let to = object (load Bits64 (below result_depth)) ty in
+        let (command, is_command, same) =
+          bind_found (write this.context this.plan this.host.places it.source to) _ found in
+        let code = subst⁻¹ (λ c. IsAt this c pc) (some-injective _ _ same) it.is_at in
+        let frame = it.ready.frame.is_laid_out in
+        let is_of = is_of_type this.context value this.f.result ty this.has_result is_typed in
+        let (layout, _, has_layout, _) = encoding_of this.context.declarations value ty is_of in
+        let sized = has_size this.context.declarations ty layout has_layout in
+        let target = (entry_core this).register 8 in
+        let passing = has_passing ∙ passes_address _ is in
+        let is_size : type_size setting.program.declarations ty ≡ layout.size =
+          ap (λ own. type_size own ty) (sym this.same_declarations)
+          ∙ size_of_layout this.context.declarations ty layout has_layout in
+        let is_place : result_place setting signature (entry_core this) ty
+            ≡ range target (padded layout.size) =
+          ap (λ own. result_place setting (record signature { result = own }) (entry_core this) ty)
+            passing
+          ∙ ap (λ n. range target (padded n)) is_size in
+        let in_caller =
+          subst (IsInCaller setting signature (entry_core this) _ _) is_place
+            this.is_entry.is_call.passes.has_result_place in
+        let is_above : arguments_top this ≤ target = in_caller.is_above.0 in
+        let inside : (a : ℕ)
+            → (target ≤ a) × (a < target + layout.size)
+            → in_range (range target (padded layout.size)) a ≡ true =
+          λ a within. grind_qf only within in
+        let is_lent : (a : ℕ)
+            → (target ≤ a) × (a < target + layout.size)
+            → (is_private setting h.memory a ≡ true) × ((the_start this).is_lent a ≡ true) =
+          λ a within.
+            (stays_private a (omega only (is_above, within)) (in_caller.each a (inside a within)),
+              ap (λ part. in_range part a) is_place ∙ inside a within) in
+        let done =
+          write_writes (view_of now) it.source to command target layout.size value is_command
+            it.reads is_of sized finds_place
+            (λ a low high. grind_qf only ((is_lent a (low, high)).0, limits, is_above, low))
+            λ index home _ is_home. inr (inr
+                (omega only (limits, is_above, (home_facts this index home is_home).is_inside))) in
+        let changes : (t : Core)
+            → ((a : ℕ) → is_temporary this a ≡ false → t.bytes a ≡ _)
+            → (a : ℕ)
+            → (t.bytes a ≡ s.bytes a)
+              ⊎ IsScratch this scope a
+              ⊎ ((target ≤ a) × (a < target + layout.size)) =
+          λ t agrees a. elim (temporary_is_scratch now a) [
+            | inr is_scratch ↦ inr (inl is_scratch)
+            | inl is_not ↦
+                let cases : ((a < target) ⊎ (target + layout.size ≤ a))
+                    ⊎ ((target ≤ a) × (a < target + layout.size)) =
+                  omega in
+                elim cases [
+                  | inl outside ↦ inl (agrees a is_not ∙ done.changes.only a outside)
+                  | inr within ↦ inr (inr within)
+                ]
+          ] in
+        run_command command frame (first_of code) it.ready.registers frame.has_image
+          done.changes.can_run
+          λ t registers agrees.
+            let keeps : (a : ℕ)
+                → (frame_pointer this ≤ a) × (a < frame_pointer this + 16)
+                → t.bytes a ≡ s.bytes a =
+              λ a within. elim (changes t agrees a) [
+                | inl kept ↦ kept
+                | inr other ↦ absurd (omega only (other, within, limits, is_above))
+              ] in
+            leaves _ t (rest_of code)
+              (record {
+                registers = registers;
+                in_frame = frame_after_writes frame.in_frame t.bytes λ a.
+                    elim (changes t agrees a) [
+                      | inl kept ↦ inl kept
+                      | inr (inl is_scratch) ↦
+                          inr (is_hidden a (inr is_scratch), inl (omega only (is_scratch, limits)))
+                      | inr (inr within) ↦ inr ((is_lent a within).0, inr (is_lent a within).1)
+                    ];
+                has_return_address =
+                    same_load 8 _ t.bytes s.bytes (λ a low high. keeps a (omega only (low, high)))
+                    ∙ frame.has_return_address;
+                saves_rbp =
+                    same_load 8 _ t.bytes s.bytes (λ a low high. keeps a (omega only (low, high)))
+                    ∙ frame.saves_rbp;
+                is_hidden = λ a own_it. is_hidden a (inl own_it);
+              })
+              (subst⁻¹ (λ own. HasResult own t) passing
+                (as_declared (
+                  holds_moves (bytes_from target t.bytes) done.holds
+                    λ i _. agrees (target + i) (grind_qf only (limits, is_above)))))
+      where
+        stays_private : (a : ℕ)
+            → arguments_top this ≤ a
+            → is_private this.host.setting this.start.memory a ≡ true
+            → is_private this.host.setting h.memory a ≡ true
+        stays_private =
+            let frame = it.ready.frame.is_laid_out.in_frame in
+            let unlent : InFrame (record (the_start this) { is_lent = λ _. false; bytes = s.bytes })
+                (Described this) scope.blocks h.memory s.bytes =
+              record {
+                agree = frame.agree;
+                grows = frame.grows;
+                blocks = frame.blocks;
+                are_new = frame.are_new;
+                keeps_callers = λ _ _ _. refl;
+              } in
+            callers_stay_private unlent well_formed
+
+    returns : (test : Bool) → is_word this.site.result_type ≡ test → Reaching pc s
+    unfolding return_code
+    returns true is = by_word is (rw is at it.is_code)
+    returns false is = by_place is (rw is at it.is_code)
+
+pub return_runs :
+    {linked : Linked} (this : Activation linked) (goal : Goal (runner_of this.host))
+    (scope : Scope this) (value : Value) (h : Heap) (pc : ℕ) (s : Core)
+    → ((id : BlockId) → scope.blocks id ≡ none)
+    → Returns this scope value h.memory pc s
+    → has_type this.context value this.f.result ≡ true
+    → ((now : State (the_processor (runner_of this.host)))
+        → IsExit (the_processor (runner_of this.host)) this.host.setting this.site this.start now
+        → goal.Holds now)
+    → At this goal this.start.frames (pure value) h pc s
+return_runs this goal scope value h pc s has_no_blocks it is_typed exits = record {
+  from = assume_valid {runner = runner_of this.host} λ valid.
+      returns this goal scope value h has_no_blocks exits pc s it is_typed valid.well_formed _ refl;
+}

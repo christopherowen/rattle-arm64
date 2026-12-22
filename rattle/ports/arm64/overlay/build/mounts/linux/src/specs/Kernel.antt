@@ -1,0 +1,136 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- New for ARM64, and in part follows Rattle's code and proofs for x86-64.
+
+-- What Linux does for a process on ARM64 that has one thread, handles no signal, and has pages of
+-- 64 KiB and addresses of 48 bits.
+--
+-- Trusted: it says which service a thread asks for, by its next instruction and its registers.
+-- `RattleThreads.Machine` says what each service does, for any processor. Where nothing is claimed
+-- there is no service, so the proofs show that a program never gets there.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌, ◌^◌
+from Prim.Native.String use String
+from Rattle.assembler.specs.Arm64.Decoding use or_else, pick
+from Rattle.assembler.specs.Arm64.Machine use fetched
+from Rattle.assembler.specs.Arm64.Processor use
+    Registers, arm_chip, code_text, counter_in, register_in
+from Rattle.assembler.specs.Running use Abi, processor_of
+from Rattle.linux.specs.Lemmas.Operands use service_for
+from RattleBehavior.Behavior use exited, overflowed, panicked
+from RattleFunction.Processor use Image
+from RattleIntegers.Integer use ℤ
+from RattleLanguage.Bytes use range
+from RattleLanguage.Options use bind, find
+from RattleLanguage.Syntax use i64
+from RattleLanguage.Value use from_bits
+from RattleLinux.Proofs use Row, rows
+from RattleLinux.SystemCalls use same_name
+from RattleThreads.Kernel use
+    Kernel, Service, claims_stack, ends_process, maps, reads_size, sets_up, stack_limit, unmaps
+from native.Bool use eqb, ltb
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+-- ## Calls that transfer data
+
+-- ARM64's number for a call, and the call's name in Rattle's table. Only calls are here whose
+-- arguments, structures, flags and results are the same on both processors. `open`, for one, isn't:
+-- its flags have other values on ARM64.
+abbrev pub arm_calls : List (ℕ × String)
+arm_calls = [ (57, "close"), (62, "lseek"), (63, "read"), (64, "write"), (67, "pread64"),
+    (68, "pwrite64"), (73, "ppoll"), (82, "fsync"), (83, "fdatasync"), (113, "clock_gettime"),
+    (278, "getrandom") ]
+
+abbrev pub row_named : String → Option Row
+row_named name = find (λ (it : Row). same_name it.name name) rows
+
+abbrev pub transfer_in : (number : ℕ) (word : ℕ → ℕ) → Option Service
+transfer_in number word =
+    bind (find (λ (it : ℕ × String). eqb it.0 number) arm_calls)
+      λ it. bind (row_named it.1) λ row. service_for row word
+
+-- ## Calls that start and stop the process, and those for memory
+
+abbrev pub holds_long : Image → (address n : ℕ) → Bool
+holds_long image address n = elim (fetched (code_text image) 8 address) [
+  | some it ↦ eqb it n
+  | none ↦ false
+]
+
+-- A `struct sigaction` whose handler is `SIG_IGN`, with no flags. It is among the code, which never
+-- changes.
+abbrev pub holds_ignore : Image → (address : ℕ) → Bool
+holds_ignore image address =
+    holds_long image address 1
+    && (holds_long image (address + 8) 0
+        && (holds_long image (address + 16) 0 && holds_long image (address + 24) 0))
+
+-- `word i` is what `x0` to `x5` hold.
+unfoldable pub own_service : Image → (number : ℕ) (word : ℕ → ℕ) → Option Service
+own_service image number word =
+    pick
+      [ -- mmap(0, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS [| MAP_STACK], -1, 0)
+        (eqb number 222
+          && (eqb (word 0) 0
+              && (ltb 0 (word 1)
+                  && (eqb (word 2) 3
+                      && ((eqb (word 3) 0x22 || eqb (word 3) 0x2_0022)
+                          && (eqb (word 4) (2 ^ 64 - 1) && eqb (word 5) 0))))),
+          maps (word 1)),
+        -- munmap(start, size)
+        (eqb number 215 && (eqb (word 0 % 65536) 0 && ltb 0 (word 1)),
+          unmaps (range (word 0) (word 1))),
+        -- getrlimit(RLIMIT_STACK, place)
+        (eqb number 163 && (eqb (word 0) 3 && ltb 0 (word 1)), reads_size stack_limit (word 1)),
+        -- rt_sigprocmask(3, probe, 0, 8), which reads the probe and then fails, as there is no
+        -- operation 3. To read below the stack, the kernel grows it.
+        (eqb number 135
+          && (eqb (word 0) 3
+              && (ltb 0 (word 1) && (eqb (word 1 % 8) 0 && (eqb (word 2) 0 && eqb (word 3) 8)))),
+          claims_stack (word 1)),
+        -- rt_sigaction(SIGPIPE, action, 0, 8)
+        (eqb number 134
+          && (eqb (word 0) 13
+              && (ltb 0 (word 1)
+                  && (eqb (word 2) 0 && (eqb (word 3) 8 && holds_ignore image (word 1))))),
+          sets_up (range (word 1) 32)),
+        -- exit_group(code)
+        (eqb number 94, ends_process (exited (word 0 % 256))) ]
+      none
+
+-- ## The next instruction
+
+abbrev pub svc_word : ℕ  -- `svc #0`, which calls Linux
+svc_word = 0xD400_0001
+
+abbrev pub udf_word : ℕ  -- `udf #0`, which isn't an instruction: SIGILL
+udf_word = 0
+
+abbrev pub brk_word : ℕ  -- `brk #0`: SIGTRAP
+brk_word = 0xD420_0000
+
+abbrev pub service_of : Image → (next : Option ℕ) (register : ℕ → ℕ) → Option Service
+service_of _ none _ = none
+service_of image (some next) register =
+    cond (eqb next svc_word)
+      (or_else (own_service image (register 8) register) (transfer_in (register 8) register))
+      (cond (eqb next udf_word) (some (ends_process panicked))
+        (cond (eqb next brk_word) (some (ends_process overflowed)) none))
+
+-- After a call only `x0` has changed, but for the flags.
+pub record Resumed (before : Registers) (result : ℤ) (after : Registers) : Type 0 where
+  pub is_next : counter_in after ≡ counter_in before + 4
+  pub has_result : from_bits i64 (register_in after 0) ≡ result
+  pub keeps : (r : ℕ) → eqb r 0 ≡ false → register_in after r ≡ register_in before r
+
+abbrev pub linux_for : (abi : Abi arm_chip) → Image → Kernel (processor_of arm_chip abi)
+linux_for _ image = record {
+  service_at = λ registers.
+      service_of image (fetched (code_text image) 4 (counter_in registers)) (register_in registers);
+  Resumes = Resumed;
+  Forks = λ _ _. ⊥;  -- no thread is ever started
+}

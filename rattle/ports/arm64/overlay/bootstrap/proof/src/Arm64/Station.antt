@@ -1,0 +1,222 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- New for ARM64, and in part follows Rattle's code and proofs for x86-64.
+
+-- Where a function's code stands while it computes: its frame, its temporaries, and what it keeps.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Instructions use Bits16, Bits32, Bits64, Bits8, Width
+from Rattle.assembler.specs.Words use load as read, stored, wrap
+use Rattle.assembler.specs.Words as Mini
+from RattleMini.Arm64.Code use emit
+from Rattle.assembler.specs.Arm64.Instructions use Size, load, load_under, store_under
+from Rattle.assembler.specs.Arm64.Machine use Around, Core, all_from, at_under, byte_count, set_bytes, set_register
+from RattleMiniProof.Arm64.Jumps use jumps
+from RattleMiniProof.Arm64.Running use AreWords, From, Goal, Runs, assume_words, run, same_place
+from RattleMini.Arm64.Words use depth_under, is_working, reload, size_for, spill
+from RattleFunction.Proofs.Blocks use by_test
+from RattleMini.Code use Code, size_of, ◌++◌
+from RattleMini.Frames use image_depth, temporary_bytes
+from RattleMiniProof.Machine.Meaning use AllIn, Frame, Rights
+from RattleMiniProof.Machine.Placed use At, first_of, given_code, past, past-join, rest_of, was_given
+from RattleMiniProof.Machine.Processor use IsAside
+from RattleMiniProof.Machine.Scene use Fits
+from native.Bool use eqb, leb, ltb
+from native.Nat use pow-succ'
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- What stays true while MIR stands still. `stack` is `sp`.
+pub record Station (around : Around) : Type 0 where
+  pub frame : Frame
+  pub fits : Fits frame
+  pub rights : Rights
+  pub stack : ℕ
+  pub is_whole : stack % 16 ≡ 0
+  pub has_room : temporary_bytes ≤ stack × stack + image_depth ≤ frame.pointer
+  pub reads_temporaries : AllIn around.may_read (stack - temporary_bytes) temporary_bytes
+  pub writes_temporaries : AllIn around.may_write (stack - temporary_bytes) temporary_bytes
+  pub reads_image : AllIn around.may_read (frame.pointer - image_depth) 8
+  pub reads : (address : ℕ)
+      → rights.may_read address ≡ true
+      → (around.may_read address ≡ true) × IsAside stack 0 address
+  pub is_low : (address : ℕ) → around.may_read address ≡ true → address + 1 < 2 ^ 64
+  pub writes : (address : ℕ)
+      → rights.may_write address ≡ true
+      → (around.may_write address ≡ true)
+        × IsAside stack 0 address
+        × ((address + image_depth < frame.pointer) ⊎ (frame.pointer ≤ address))
+  pub writes_low : (address : ℕ) → around.may_write address ≡ true → address + 1 < 2 ^ 64
+
+-- The core has these bytes, but for the temporaries.
+pub record IsAt (frame : Frame) (stack : ℕ) (bytes : ℕ → ℕ) (s : Core) : Type 0 where
+  pub pointer : s.register 29 ≡ frame.pointer
+  pub thread : s.register 28 ≡ frame.thread
+  pub stack_pointer : s.register 31 ≡ stack
+  pub image : read 8 (frame.pointer - image_depth) bytes ≡ frame.image
+  pub has_bytes : (address : ℕ) → IsAside stack 0 address → s.bytes address ≡ bytes address
+
+pub record Changed (stack depth : ℕ) (s t : Core) : Type 0 where
+  pub registers : (r : ℕ) → is_working r ≡ false → t.register r ≡ s.register r
+  pub bytes : (address : ℕ) → IsAside stack depth address → t.bytes address ≡ s.bytes address
+
+mod _ {stack depth : ℕ} where
+  pub unchanged : {s : Core} → Changed stack depth s s
+  unchanged = record { registers = λ _ _. refl; bytes = λ _ _. refl }
+
+  pub then_changed : {s t u : Core}
+      → Changed stack depth s t
+      → Changed stack depth t u
+      → Changed stack depth s u
+  then_changed first second = record {
+    registers = λ r kept. second.registers r kept ∙ first.registers r kept;
+    bytes = λ address aside. second.bytes address aside ∙ first.bytes address aside;
+  }
+
+  -- A deeper change is a change.
+  pub shallower : {deeper : ℕ} {s t : Core}
+      → depth ≤ deeper
+      → Changed stack deeper s t
+      → Changed stack depth s t
+  shallower order it = record {
+    registers = it.registers;
+    bytes = λ address aside. it.bytes address (omega only (order, aside));
+  }
+
+pub still_at : {frame : Frame} {stack depth : ℕ} {bytes : ℕ → ℕ} {s t : Core}
+    → IsAt frame stack bytes s
+    → Changed stack depth s t
+    → IsAt frame stack bytes t
+still_at at it = record {
+  pointer = it.registers 29 refl ∙ at.pointer;
+  thread = it.registers 28 refl ∙ at.thread;
+  stack_pointer = it.registers 31 refl ∙ at.stack_pointer;
+  image = at.image;
+  has_bytes = λ address aside. it.bytes address (omega only aside) ∙ at.has_bytes address aside;
+}
+
+-- ---- Bytes
+
+pub all_allowed : (test : ℕ → Bool) (count start : ℕ) → AllIn test start count → all_from test count start ≡ true
+unfolding all_from
+all_allowed _ zero _ _ = refl
+all_allowed test (suc count) start all =
+    rw (all start omega omega) (all_allowed test count (start + 1) λ a above below. all a (omega only above) (omega only below))
+
+pub read_same : (count start : ℕ) (one other : ℕ → ℕ)
+    → ((a : ℕ) → start ≤ a → a < start + count → one a ≡ other a)
+    → read count start one ≡ read count start other
+unfolding read
+read_same zero _ _ _ _ = refl
+read_same (suc count) start one other same =
+    rw (same start omega omega,
+      read_same count (start + 1) one other λ a above below. same a (omega only above) (omega only below)) refl
+
+-- Bytes out of the way of a store are as before.
+pub stored_aside : (count start n : ℕ) (bytes : ℕ → ℕ) (a : ℕ)
+    → (a < start) ⊎ (start + count ≤ a)
+    → stored count start n bytes a ≡ bytes a
+unfolding stored
+stored_aside zero _ _ _ _ _ = refl
+stored_aside (suc count) start n bytes a aside =
+    let other : eqb a start ≡ false = grind_qf only aside in
+    rw other (stored_aside count (start + 1) (n / 256) bytes a (omega only aside))
+
+pub read_stored : (count start n : ℕ) (bytes : ℕ → ℕ)
+    → n < 256 ^ count
+    → read count start (stored count start n bytes) ≡ n
+unfolding read stored
+read_stored zero _ _ _ small = omega only small
+read_stored (suc count) start n bytes small =
+    let here : eqb start start ≡ true = grind_qf in
+    let less : n / 256 < 256 ^ count = omega only (small, pow-succ' 256 count) in
+    let rest = read_stored count (start + 1) (n / 256) bytes less in
+    let after = read_same count (start + 1) (stored (suc count) start n bytes)
+        (stored count (start + 1) (n / 256) bytes)
+        (λ a above _.
+          let other : eqb a start ≡ false = grind_qf only above in
+          rw other refl) in
+    rw here (ap (λ k. n % 256 % 256 + 256 * k) (after ∙ rest) ∙ omega only)
+
+-- ---- Registers and temporaries
+
+pub set_changed : {stack depth : ℕ} {s : Core} (r n : ℕ)
+    → is_working r ≡ true
+    → Changed stack depth s (set_register r n s)
+set_changed {s = s} r n works = record {
+  registers = λ other kept.
+      let differs : eqb other r ≡ false = grind_qf only (works, kept) in
+      rw differs refl;
+  bytes = λ _ _. refl;
+}
+
+mod _ {around : Around} (goal : Goal around) (station : Station around) where
+  abbrev pub slot : (depth : ℕ) → ℕ
+  slot depth = station.stack - depth_under depth
+
+  sits : (depth : ℕ) (s : Core) → AreWords s → s.register 31 ≡ station.stack → 8 * depth + 8 ≤ 256
+      → at_under 31 (depth_under depth) s ≡ slot depth
+  sits depth s words is_stack small = rw is_stack (omega only (rw is_stack at (words 31), small, station.has_room))
+
+  sp_is_whole : (s : Core) → s.register 31 ≡ station.stack → eqb (s.register 31 % 16) 0 ≡ true
+  sp_is_whole s is_stack = rw is_stack (grind_qf only station.is_whole)
+
+  pub spill_fits : {depth from : ℕ} → At around.text (spill depth) from → 8 * depth + 8 ≤ 256
+  unfolding spill
+  spill_fits at = let (passes, _) = was_given _ _ at in grind_qf only passes
+
+  -- What was put aside before stays.
+  pub still_aside : {early depth : ℕ} {s t : Core}
+      → early < depth
+      → 8 * early + 8 ≤ 256
+      → Changed station.stack depth s t
+      → read 8 (slot early) t.bytes ≡ read 8 (slot early) s.bytes
+  still_aside {early} {depth} {s} {t} order small it =
+      read_same 8 (slot early) t.bytes s.bytes λ a above below.
+        it.bytes a (omega only (order, small, above, below, station.has_room))
+
+  pub spills : (depth : ℕ) {from : ℕ} {s : Core}
+      → At around.text (spill depth) from
+      → s.register 31 ≡ station.stack
+      → Runs goal (spill depth) from s
+          λ t. Changed station.stack depth s t × (read 8 (slot depth) t.bytes ≡ s.register 0)
+  unfolding spill
+  spills depth {from} {s} at is_stack rest = assume_words λ words.
+      let (passes, same) = was_given _ _ at in
+      let own = given_code _ _ at in
+      let small : 8 * depth + 8 ≤ 256 = grind_qf only passes in
+      let there = sits depth s words is_stack small in
+      let may : all_from around.may_write 8 (slot depth) ≡ true =
+        all_allowed around.may_write 8 (slot depth) λ a above below.
+          station.writes_temporaries a (omega only (above, station.has_room, small))
+            (omega only (below, station.has_room, small)) in
+      let t = set_bytes 8 (slot depth) (s.register 0) s in
+      let after : From goal (past (emit (store_under 0 31 (depth_under depth))) from) t =
+        same_place (ap (λ code. past code from) same)
+          (rest t (
+            record {
+              registers = λ _ _. refl;
+              bytes = λ a aside.
+                  stored_aside 8 (slot depth) (s.register 0) s.bytes a
+                    (omega only (aside, small, station.has_room));
+            },
+            read_stored 8 (slot depth) (s.register 0) s.bytes (words 0))) in
+      run (store_under 0 31 (depth_under depth)) own (rw (sp_is_whole s is_stack, there, may) refl) refl
+        (rw there after)
+
+  pub reloads : (r depth : ℕ) {from : ℕ} {s : Core}
+      → At around.text (reload r depth) from
+      → s.register 31 ≡ station.stack
+      → 8 * depth + 8 ≤ 256
+      → Runs goal (reload r depth) from s λ t. t ≡ set_register r (read 8 (slot depth) s.bytes) s
+  unfolding reload
+  reloads r depth {s = s} at is_stack small rest = assume_words λ words.
+      let there = sits depth s words is_stack small in
+      let may : all_from around.may_read 8 (slot depth) ≡ true =
+        all_allowed around.may_read 8 (slot depth) λ a above below.
+          station.reads_temporaries a (omega only (above, station.has_room, small))
+            (omega only (below, station.has_room, small)) in
+      run (load_under r 31 (depth_under depth)) at (rw (sp_is_whole s is_stack, there, may) refl) refl
+        (rest _ (rw there refl))

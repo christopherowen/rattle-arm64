@@ -1,0 +1,14 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- New for ARM64, and in part follows Rattle's code and proofs for x86-64.
+
+-- What a system call's registers stand for.
+pub mod Claim
+pub mod Kernel
+pub mod Meaning
+pub mod Operands
+pub mod SystemCalls
+pub mod Traces
+pub mod Transfers
+pub mod Words

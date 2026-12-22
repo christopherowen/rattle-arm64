@@ -1,0 +1,102 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- New for ARM64, and in part follows Rattle's code and proofs for x86-64.
+
+-- Which instruction a word is.
+--
+-- `decode` only guesses and then checks with `encode`, so this file isn't trusted.
+-- `Proofs/Decoding.antt` shows that it finds every instruction that fits.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌
+from Rattle.assembler.specs.Arm64.Instructions use
+    Condition, Instruction, Size, Three, Two, adc, adcs, add, add_imm, adds, and, asr, jump, jump_if, call,
+    call_to, jump_to, bits8, cbnz, cbz, clz, cmp, code_of, cset, bits64, encode, eor, eq, fits, ge, gt, bits16,
+    hi, hs, le, lo, load, load_under, ls, lsl, lsr, lt, mi, movk, movz, msub, mul, ne, opposite_of,
+    orr, pl, rbit, ret, sbc, sbcs, store, store_top, store_under, sub, sub_imm, subs, svc, sxtb,
+    sxth, sxtw, three, three_mid, three_top, two, two_mid, two_top, udiv, umulh, uxtb, uxth, uxtw,
+    vc, vs, bits32
+from native.Bool use eqb, leb
+from std.Bool use Bool, false, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+
+-- The first whose test holds.
+unfoldable pub pick : {A : Type 0} → List (Bool × A) → (otherwise : Option A) → Option A
+pick [] otherwise = otherwise
+pick ((true, it) ∷ _) _ = some it
+pick ((false, _) ∷ rest) otherwise = pick rest otherwise
+
+unfoldable pub mapped : {A B : Type 0} → (A → B) → Option A → Option B
+mapped f (some it) = some (f it)
+mapped _ none = none
+
+unfoldable pub or_else : {A : Type 0} → Option A → Option A → Option A
+or_else (some it) _ = some it
+or_else none rest = rest
+
+unfoldable pub three_with : (top mid : ℕ) → Option Three
+three_with top mid =
+    let is : Three → Bool × Three = λ op. (eqb top (three_top op) && eqb mid (three_mid op), op) in
+    pick [ is add, is adds, is sub, is subs, is adc, is adcs, is sbc, is sbcs, is and, is orr, is eor,
+        is mul, is umulh, is udiv, is lsl, is lsr, is asr ] none
+
+unfoldable pub two_with : (top mid : ℕ) → Option Two
+two_with top mid =
+    let is : Two → Bool × Two = λ op. (eqb top (two_top op) && eqb mid (two_mid op), op) in
+    pick [ is rbit, is clz, is uxtb, is uxth, is uxtw, is sxtb, is sxth, is sxtw ] none
+
+unfoldable pub condition_with : (code : Condition → ℕ) (n : ℕ) → Option Condition
+condition_with code n =
+    let is : Condition → Bool × Condition = λ c. (eqb n (code c), c) in
+    pick [ is eq, is ne, is hs, is lo, is mi, is pl, is vs, is vc, is hi, is ls, is ge, is lt, is gt,
+        is le ] none
+
+unfoldable pub size_with : (top : ℕ) → Option Size
+size_with top =
+    let is : Size → Bool × Size = λ size. (eqb top (store_top size), size) in
+    pick [ is bits8, is bits16, is bits32, is bits64 ] none
+
+-- The ones that are found by their bits 21 to 31.
+unfoldable pub by_top : (top rm mid rn rd : ℕ) → Option Instruction
+by_top top rm mid rn rd =
+    let imm = 0x40 * rm + mid in
+    pick
+      [ (eqb top 0x488, add_imm rd rn imm), (eqb top 0x688, sub_imm rd rn imm),
+        (eqb top 0x7C2, load_under rd rn (512 - imm / 4)),
+        (eqb top 0x7C0, store_under rd rn (512 - imm / 4)), (eqb top 0x6B0, jump_to rn),
+        (eqb top 0x6B1, call_to rn), (eqb top 0x6B2, ret rn), (eqb top 0x6A0, svc),
+        (eqb top 0x758 && eqb rd 31, cmp rn rm), (eqb top 0x4D8 && leb 32 mid, msub rd rn rm (mid - 32)) ]
+      (elim (eqb top 0x4D4) [
+        | true ↦ mapped (λ c. cset c rd) (condition_with opposite_of (mid / 4))
+        | false ↦
+            or_else (mapped (λ size. store size rd rn imm) (size_with top))
+              (or_else (mapped (λ size. load size rd rn imm) (size_with (top - 2)))
+                (or_else (mapped (λ op. two op rd rn) (two_with top mid))
+                  (mapped (λ op. three op rd rn rm) (three_with top mid))))
+      ])
+
+unfoldable pub from_fields : (top rm mid rn rd : ℕ) → Option Instruction
+from_fields top rm mid rn rd =
+    let near = 0x800 * rm + 0x20 * mid + rn in
+    let wide = 0x10000 * (top % 8) + near in
+    let far = 0x200000 * (top % 32) + (0x20 * near + rd) in
+    pick
+      [ (eqb (top / 32) 5, jump far), (eqb (top / 32) 37, call far), (eqb (top / 8) 0xB4, cbz rd wide),
+        (eqb (top / 8) 0xB5, cbnz rd wide), (eqb (top / 4) 0x1A5, movz rd near (top % 4)),
+        (eqb (top / 4) 0x1E5, movk rd near (top % 4)) ]
+      (elim (eqb (top / 8) 0x54) [
+        | true ↦ mapped (λ c. jump_if c wide) (condition_with code_of rd)
+        | false ↦ by_top top rm mid rn rd
+      ])
+
+unfoldable pub guess : (w : ℕ) → Option Instruction
+guess w =
+    from_fields (w / 0x200000) (w / 0x10000 % 32) (w / 0x400 % 64) (w / 0x20 % 32) (w % 32)
+
+unfoldable pub checked : (w : ℕ) → Option Instruction → Option Instruction
+checked w (some i) = elim (fits i && eqb (encode i) w) [ true ↦ some i | false ↦ none ]
+checked _ none = none
+
+unfoldable pub decode : (w : ℕ) → Option Instruction
+decode w = checked w (guess w)

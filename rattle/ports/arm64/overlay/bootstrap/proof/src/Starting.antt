@@ -1,0 +1,9 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- New for ARM64.
+
+-- The start code does what the theorem about whole programs asks of a process before MIR runs.
+
+pub mod Preparing
+pub mod Calling

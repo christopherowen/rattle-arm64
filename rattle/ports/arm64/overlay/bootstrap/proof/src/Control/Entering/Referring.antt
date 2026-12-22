@@ -1,0 +1,63 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- Adapted from Rattle's `bootstrap/proof/src/Control/Entering/Referring.antt`, which is for x86-64.
+
+-- A jump to a routine before there is a frame.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌<◌, ◌^◌
+from Rattle.assembler.specs.Arm64.Instructions use jump_to
+from Rattle.assembler.specs.Arm64.Machine use set_register
+from Rattle.assembler.specs.Lemmas.Running use From, Goal, World
+from Rattle.assembler.specs.Loaded use Linked
+from Rattle.assembler.specs.Machine use Core
+from Rattle.object.types use symbol-Runtime as Runtime
+from RattleMini.Arm64.Code use emit, image_start
+from RattleMini.Arm64.Words use put
+from RattleMini.Code use ◌++◌
+from RattleMini.Item use routine_item
+from RattleMini.Statements.Calls use jump_far, to_overflow
+from RattleMiniProof.Arm64.Accesses use puts
+from RattleMiniProof.Arm64.Running use step_to
+from RattleMiniProof.Arm64.Worlds use run_code, then_mir
+from RattleMiniProof.Host use Host, runner_of
+from RattleMiniProof.Machine.Placed use
+    At, first_of, given_code, moved_to, not_invalid, rest_of, was_given
+from native.Bool use ltb
+from std.Option use Option, none, some
+from std.Path use refl, ◌∙◌, ◌≡◌
+
+in_register : (word : ℕ) → word < 2 ^ 64 → word % 2 ^ 64 ≡ word
+in_register word small = omega only small
+
+pub overflow_runs :
+    {linked : Linked} (host : Host linked) {goal : Goal (runner_of host)}
+    {w : World (runner_of host)} {from : ℕ} {s : Core}
+    → At linked.text (to_overflow host.places) from
+    → ((target : ℕ) (t : Core)
+        → host.places (routine_item Runtime.Overflow) ≡ some target
+        → From goal w (linked.start + target) t)
+    → From goal w from s
+unfolding to_overflow jump_far
+overflow_runs {linked} host {goal} {w} {from} {s} code rest =
+    by_place (host.places (routine_item Runtime.Overflow)) refl
+      (moved_to (omega only) (rest_of code))
+  where
+    by_place : (found : Option ℕ)
+        → host.places (routine_item Runtime.Overflow) ≡ found
+        → At linked.text (jump_far host.places found) from
+        → From goal w from s
+    by_place none _ never = absurd (not_invalid never)
+    by_place (some target) found own =
+        let address = image_start + target in
+        let goes = put 16 address ++ emit (jump_to 16) in
+        let passes = (was_given (ltb target (2 ^ 31)) goes own).0 in
+        let small : address < 2 ^ 64 = grind_qf only passes in
+        let at = given_code (ltb target (2 ^ 31)) goes own in
+        let is_there : address ≡ linked.start + target = omega only host.starts_there in
+        let is_whole =
+          host.code_is_whole (routine_item Runtime.Overflow) _ refl (target, found, is_there) in
+        run_code (
+          puts 16 address small (first_of at) (
+            step_to (jump_to 16) (rest_of at) refl (in_register address small ∙ is_there)
+              (λ _. omega only (is_whole, is_there)) (then_mir (rest target _ found))))

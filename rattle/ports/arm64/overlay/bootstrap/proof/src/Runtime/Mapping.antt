@@ -1,0 +1,446 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- New for ARM64, and in part follows Rattle's code and proofs for x86-64.
+
+-- Mapping pages. After a refusal the routine unmaps the regions that wait for a thread. It takes them
+-- by an atomic swap.
+
+from Prim.Native.Nat use max, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Arm64.Decoding use or_else, pick
+from Rattle.assembler.specs.Arm64.Instructions use
+    add_imm, cmp, cset, eq, lsr, movz, sub_imm, svc, three
+use Rattle.assembler.specs.Arm64.Instructions as A64
+from Rattle.assembler.specs.Arm64.Machine use Core, bit, fetched, set_register
+from Rattle.assembler.specs.Arm64.Processor use arm_chip, register_in, swap_word
+from Rattle.assembler.specs.Follows use Shows
+from Rattle.assembler.specs.Lemmas.Bytes use load-stored, load_cong
+from Rattle.assembler.specs.Running use Abi, processor_of
+from Rattle.assembler.specs.Words use invert, load, stored, wrap
+from Rattle.linux.specs.Kernel use own_service
+from RattleFunction.Proofs.Blocks use by_test
+from RattleIntegers.Integer use negsuc, pos, ℤ
+from RattleLanguage.Bytes use in_range, range
+from RattleMini.Arm64.Code use ahead_if_zero, emit
+from RattleMini.Arm64.Words use put
+from RattleMini.Code use Code, piece, size_of, ◌++◌
+from RattleMini.Runtime use
+    ask, ask_for_pages, back, make_room, map_code, release, unmap_region
+from RattleMiniProof.Arm64.Jumps use jumps_if_zero
+from RattleMiniProof.Arm64.Leaves use Sets, chain, put_runs
+from RattleMiniProof.Arm64.Running use
+    assume_words, run, same_place, stored_small, word_fetched
+from RattleMiniProof.Machine.Placed use At, first_of, past, past-join, rest_of
+from RattleMiniProof.Runtime.Running use
+    Answered, Goes, Here, IsForLinux, Keeps, answers, asks, gets, goes_back, goes_here, running,
+    shown_words, stops, text
+from RattleMiniProof.Runtime.Simple use Returning, still
+from RattleMiniProof.Runtime.Values use sign_of
+from RattleThreads.Build use ArePages, Build, kept_at, slot_at, slot_value
+from RattleThreads.Kernel use maps, unmaps
+from RattleThreads.Machine use long_at
+from RattleThreads.Stubs use
+    Condition, IsAtLock, OnResult, Releases, Requests, RunsWithin
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, cond, false, true
+from std.Option use some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- Where the two slots are, and the size of the regions that they name.
+pub record HasSlots {abi : Abi arm_chip} (build : Build (processor_of arm_chip abi)) (slots region : ℕ)
+    : Type 0 where
+  pub are_there : build.slots ≡ slots
+  pub is_size : build.region_size 0 ≡ region
+  pub are_aligned : (slots % 8 ≡ 0) × slots + 16 < 2 ^ 48
+  pub fits : 0 < region × region < 2 ^ 48
+
+-- ## Words in memory
+
+pub long_is_load : (bytes : ℕ → ℕ) (a : ℕ)
+    → ((address : ℕ) → bytes address < 256)
+    → long_at bytes a ≡ load 8 a bytes
+unfolding load
+long_is_load bytes a small =
+    let at = λ (m n : ℕ) (same : m ≡ n). ap bytes same in
+    omega only (
+        at (a + 1 + 1) (a + 2) omega,
+        at (a + 1 + 1 + 1) (a + 3) omega,
+        at (a + 1 + 1 + 1 + 1) (a + 4) omega,
+        at (a + 1 + 1 + 1 + 1 + 1) (a + 4 + 1) omega,
+        at (a + 1 + 1 + 1 + 1 + 1 + 1) (a + 4 + 2) omega,
+        at (a + 1 + 1 + 1 + 1 + 1 + 1 + 1) (a + 4 + 3) omega,
+        small a, small (a + 1), small (a + 2), small (a + 3), small (a + 4), small (a + 4 + 1),
+        small (a + 4 + 2), small (a + 4 + 3))
+
+-- What the swap finds in a slot, among bytes that were `old` elsewhere.
+swap_finds : (a : ℕ) (found old : ℕ → ℕ)
+    → ((address : ℕ) → found address < 256)
+    → load 8 a (λ address. cond (in_range (range a 8) address) (found address) (old address))
+      ≡ long_at found a
+swap_finds a found old small =
+    load_cong 8 a a found _ (λ i inside.
+        let here : in_range (range a 8) (a + i) ≡ true = grind_qf only inside in rw here refl)
+    ∙ sym (long_is_load found a small)
+
+either_small : (test : Bool) {a b : ℕ} → a < 256 → b < 256 → cond test a b < 256
+either_small true small _ = small
+either_small false _ small = small
+
+swap_leaves : (a from word : ℕ) (bytes : ℕ → ℕ)
+    → ((address : ℕ) → bytes address < 256)
+    → from ≡ a
+    → word ≡ 0
+    → long_at (stored 8 from word bytes) a ≡ 0
+swap_leaves a from word bytes small same is_zero =
+    ap (λ (it : ℕ). long_at (stored 8 it word bytes) a) same
+    ∙ long_is_load _ a (stored_small 8 a word bytes small)
+    ∙ load-stored 8 a word bytes
+    ∙ rw is_zero refl
+
+mod _ {abi : Abi arm_chip} {build : Build (processor_of arm_chip abi)} (for_linux : IsForLinux build)
+    {slots region : ℕ} (has_slots : HasSlots build slots region) {scratch : ℕ → Bool} where
+  abbrev Unmaps : Condition build → (value : ℕ) → Condition build
+  Unmaps Then value =
+      Requests build scratch (unmaps (kept_at build value))
+        λ cpu. (result : ℤ) → OnResult build scratch result Then cpu
+
+  abbrev Then' : Condition build → Condition build
+  Then' Done = RunsWithin build scratch (λ _. false) Done
+
+  -- From the swap on. `x1` has what the slot held.
+  after_swap : {Done : Condition build} {pc : ℕ} (start s : Core) (value : ℕ)
+      → let code = ahead_if_zero 1 (size_of (unmap_region region)) ++ unmap_region region in
+        At (text build) code pc
+        → Keeps build start s
+        → s.register 1 ≡ value
+        → ((u : Core) → Keeps build start u → Goes build scratch Done (past code pc) u)
+        → (value ≡ 0 → Here build (Then' Done) pc s)
+          × (ArePages build (kept_at build value) → Here build (Unmaps (Then' Done) value) pc s)
+  unfolding unmap_region own_service or_else pick
+  after_swap {Done} {pc} start s value at keeps has_value then =
+      (λ is_empty. goes_here build λ bytes same readable writable.
+          jumps_if_zero 1 _ (first_of at)
+            (λ _.
+              same_place
+                (past-join (ahead_if_zero 1 (size_of (unmap_region region)))
+                  (unmap_region region) pc)
+                (then s keeps bytes same readable writable))
+            λ is_full. absurd (is_full (has_value ∙ is_empty)),
+        λ are_pages. goes_here build λ bytes same readable writable.
+          jumps_if_zero 1 _ (first_of at)
+            (λ is_empty. absurd (omega only (is_empty, has_value, are_pages.1)))
+            λ _.
+              let own = rest_of at in
+              let t = set_register 0 (s.register 1 + 0) s in
+              run (add_imm 0 1 0) (first_of own) refl refl (
+                put_runs (running build readable writable _) 1 region (first_of (rest_of own))
+                  λ u has.
+                    let is_start : u.register 0 ≡ value =
+                      has.others 0 refl ∙ rw has_value (omega only (are_pages.2)) in
+                    let is_size : u.register 1 ≡ build.region_size 0 =
+                      has.has ∙ omega only (has_slots.is_size, has_slots.fits) in
+                    let saved : Keeps build start u = λ r is_high.
+                      has.others r (grind_qf only is_high)
+                      ∙ still start s 0 (s.register 1 + 0) refl keeps r is_high in
+                    asks build 215 for_linux (rest_of (rest_of own))
+                      (rw (is_start, is_size, are_pages.0) (
+                          let some_size : ltb 0 (build.region_size 0) ≡ true =
+                            grind_qf only (has_slots.is_size, has_slots.fits) in
+                          rw some_size refl))
+                      (λ address. has.bytes address ∙ same address)
+                      λ registers shows result.
+                        answers build 215 for_linux (rest_of (rest_of own))
+                          (λ v answered.
+                            goes_here build λ later still_same may_read may_write.
+                              same_place
+                                (past-join (ahead_if_zero 1 (size_of (unmap_region region)))
+                                    (unmap_region region) pc
+                                  ∙ past-join (emit (add_imm 0 1 0)) (put 1 region ++ ask 215) _
+                                  ∙ past-join (put 1 region) (ask 215) _)
+                                (then v
+                                  (λ r is_high.
+                                    answered.keeps r (grind_qf only is_high)
+                                    ∙ still start u 8 (215 * 2 ^ (16 * 0)) refl saved r is_high)
+                                  later still_same may_read may_write))
+                          registers shows))
+
+  abbrev AtLock : (index : ℕ) → Condition build → Condition build
+  AtLock index Then = IsAtLock build index λ found left cpu.
+      (left ≡ 0)
+      × (found ≡ 0 → Then cpu)
+      × (ArePages build (kept_at build found) → Unmaps Then found cpu)
+
+  -- It takes what this slot holds, and unmaps the region there.
+  releases : (index slot : ℕ) {Done : Condition build} {pc : ℕ} (start s : Core)
+      → slot ≡ slots + 8 * index
+      → index < 2
+      → At (text build) (release slot region) pc
+      → Keeps build start s
+      → ((u : Core) → Keeps build start u → Goes build scratch Done (past (release slot region) pc) u)
+      → Goes build scratch (AtLock index (Then' Done)) pc s
+  unfolding release
+  releases index slot {Done} {pc} start s is_slot low at keeps then bytes same readable writable =
+      let there : slot ≡ build.slots + 8 * index = omega only (is_slot, has_slots.are_there) in
+      let second = rest_of at in
+      let third = rest_of second in
+      put_runs (running build readable writable _) 2 slot (first_of at)
+        λ t has.
+          run (movz 1 0 0) (first_of second) refl refl (
+            stops build (λ address. has.bytes address ∙ same address)
+              λ registers shows has_image found are_bytes _.
+                let u = set_register 1 (0 * 2 ^ (16 * 0)) t in
+                let is_place : u.register 2 ≡ build.slots + 8 * index =
+                  has.has ∙ omega only (there, is_slot, low, has_slots.are_aligned) in
+                let shown : register_in registers 2 ≡ build.slots + 8 * index =
+                  ap (λ (register : ℕ → ℕ). register 2) shows.register ∙ is_place in
+                ((ap (fetched (text build) 4) shows.is_at
+                      ∙ word_fetched swap_word omega (first_of third),
+                    ap (λ (n : ℕ). range n 8) (sym shown),
+                    ap (λ (n : ℕ). n % 8) shown
+                      ∙ omega only (is_slot, there, has_slots.are_aligned)),
+                  λ after step.
+                    let value = slot_value build index found in
+                    let mixed = λ (address : ℕ).
+                      cond (in_range (slot_at build index) address) (found address)
+                        (u.bytes address) in
+                    let are_small : (address : ℕ) → mixed address < 256 = λ address.
+                      either_small (in_range (slot_at build index) address) (are_bytes address)
+                        (has_image.0 address) in
+                    let v : Core = record u {
+                      register = λ r. cond (eqb r 1) value (u.register r);
+                    } in
+                    let is_value : load 8 (register_in registers 2) mixed ≡ value =
+                      rw shown (swap_finds (build.slots + 8 * index) found u.bytes are_bytes) in
+                    let now : Shows arm_chip after.registers _ v = record {
+                      is_at = step.is_at ∙ ap (λ (n : ℕ). n + 4) shows.is_at;
+                      register =
+                          step.register
+                          ∙ λ i r. cond (eqb r 1) (is_value i) (shows.register i r);
+                      flags = step.flags ∙ shows.flags;
+                    } in
+                    let (if_empty, if_pages) =
+                      after_swap start v value (rest_of third)
+                        (λ r is_high.
+                          let other : eqb r 1 ≡ false = grind_qf only is_high in
+                          let another : eqb r 2 ≡ false = grind_qf only is_high in
+                          rw other (has.others r another ∙ keeps r is_high))
+                        refl
+                        (λ w saved later still_same may_read may_write.
+                          same_place
+                            (past-join (put 2 slot) _ pc
+                              ∙ past-join (emit (movz 1 0 0)) _ _
+                              ∙ past-join (piece 4 swap_word) _ _)
+                            (then w saved later still_same may_read may_write)) in
+                    (ap (λ (bytes : ℕ → ℕ). long_at bytes (build.slots + 8 * index)) step.bytes
+                        ∙ swap_leaves (build.slots + 8 * index) (register_in registers 2)
+                            (register_in registers 1) mixed are_small shown
+                            (ap (λ (register : ℕ → ℕ). register 1) shows.register),
+                      λ is_empty. if_empty is_empty after.registers now,
+                      λ pages. if_pages pages after.registers now)))
+
+  -- `x1` gets the size, but at least 1.
+  at_least_one : (n : ℕ)
+      → n < 2 ^ 64
+      → wrap (n + wrap (bit (eqb (wrap (n + invert (wrap (0 * 2 ^ (16 * 0))) + 1)) 0))) ≡ max 1 n
+  at_least_one n small = by_test (eqb (wrap (n + invert (wrap (0 * 2 ^ (16 * 0))) + 1)) 0)
+      (λ is_zero. rw is_zero (grind_qf only (is_zero, small)))
+      λ is_not. rw is_not (grind_qf only (is_not, small))
+
+  goes_back_with : (Result : ℕ → Type 0) {Done : Condition build} {pc : ℕ} (start s : Core)
+      → At (text build) back pc
+      → start.register 30 % 4 ≡ 0
+      → Keeps build start s
+      → Result (s.register 0)
+      → Returning build Done start Result
+      → Goes build scratch Done pc s
+  goes_back_with _ start s at is_whole keeps has done _ same readable writable =
+      assume_words λ words.
+        goes_back build {start = start} at is_whole keeps same (done s keeps words has)
+
+  -- It empties both slots, and gives null.
+  makes_room : {Null : Condition build} {pc : ℕ} (start s : Core)
+      → At (text build) (make_room slots region ++ back) pc
+      → start.register 30 % 4 ≡ 0
+      → Keeps build start s
+      → Returning build Null start (λ word. word ≡ 0)
+      → Goes build scratch (AtLock 0 (Then' (AtLock 1 (Then' Null)))) pc s
+  unfolding make_room
+  makes_room {pc = pc} start s at is_whole keeps done =
+      let own = first_of at in
+      let second = rest_of own in
+      releases 0 slots start s omega omega (first_of own) keeps
+        λ t saved. releases 1 (slots + 8) start t omega omega (first_of second) saved
+          λ u still_saved bytes same readable writable.
+            let v = set_register 0 (0 * 2 ^ (16 * 0)) u in
+            run (movz 0 0 0) (rest_of second) refl refl (
+              same_place
+                (past-join (release slots region) _ pc
+                  ∙ past-join (release (slots + 8) region) _ _)
+                (goes_back_with (λ word. word ≡ 0) start v (rest_of at) is_whole
+                  (still start u 0 (0 * 2 ^ (16 * 0)) refl still_saved) refl done bytes same readable
+                  writable))
+
+  abbrev after_code : Code
+  after_code =
+      emit (movz 16 63 0)
+      ++ (emit (three lsr 17 0 16)
+          ++ (ahead_if_zero 17 (size_of (make_room slots region))
+              ++ (make_room slots region ++ back)))
+
+  mod _ {pc : ℕ} (start s : Core) (at : At (text build) after_code pc)
+      (is_whole : start.register 30 % 4 ≡ 0) (keeps : Keeps build start s) where
+    abbrev counted : Core
+    counted = set_register 16 (63 * 2 ^ (16 * 0)) s
+
+    abbrev top_bit : ℕ
+    top_bit = counted.register 0 / 2 ^ (counted.register 16 % 64)
+
+    abbrev shifted : Core
+    shifted = set_register 17 top_bit counted
+
+    shifted_keeps : Keeps build start shifted
+    shifted_keeps =
+        still start counted 17 top_bit refl (still start s 16 (63 * 2 ^ (16 * 0)) refl keeps)
+
+    -- `x0` has the answer.
+    was_refused : {Null : Condition build}
+        → 2 ^ 63 ≤ s.register 0
+        → Returning build Null start (λ word. word ≡ 0)
+        → Goes build scratch (AtLock 0 (Then' (AtLock 1 (Then' Null)))) pc s
+    was_refused failed done bytes same readable writable = assume_words λ words.
+        run (movz 16 63 0) (first_of at) refl refl (
+          run (three lsr 17 0 16) (first_of (rest_of at)) refl refl (
+            jumps_if_zero 17 _ (first_of (rest_of (rest_of at)))
+              (λ below. absurd (omega only (below, failed, words 0)))
+              λ _.
+                makes_room start shifted (rest_of (rest_of (rest_of at))) is_whole shifted_keeps done
+                  bytes same readable writable))
+
+    was_granted : {Given : Condition build}
+        → s.register 0 < 2 ^ 63
+        → Returning build Given start (λ word. word ≡ s.register 0)
+        → Goes build scratch Given pc s
+    was_granted granted done bytes same readable writable =
+        run (movz 16 63 0) (first_of at) refl refl (
+          run (three lsr 17 0 16) (first_of (rest_of at)) refl refl (
+            jumps_if_zero 17 _ (first_of (rest_of (rest_of at)))
+              (λ _.
+                goes_back_with (λ word. word ≡ s.register 0) start shifted
+                  (rest_of (rest_of (rest_of (rest_of at)))) is_whole shifted_keeps refl done bytes same readable writable)
+              λ above. absurd (above (omega only granted))))
+
+  abbrev Gives : {Block : Type 0}
+      → (Null : Condition build) (Given : (address : ℕ) → Block → Condition build) → Condition build
+  Gives {Block} Null Given cpu =
+      ((error : ℕ)
+        → OnResult build scratch (negsuc error)
+            (Releases build scratch 0 (Releases build scratch 1 (Then' Null))) cpu)
+      × ((address : ℕ) (block : Block)
+          → 65536 ≤ address
+          → address < 2 ^ 48
+          → OnResult build scratch (pos address) (Then' (Given address block)) cpu)
+
+  answers_map : {Block : Type 0} {Null : Condition build}
+      {Given : (address : ℕ) → Block → Condition build} {pc end : ℕ} (start s : Core)
+      → At (text build) (ask 222) pc
+      → past (ask 222) pc ≡ end
+      → At (text build) after_code end
+      → start.register 30 % 4 ≡ 0
+      → Keeps build start s
+      → Returning build Null start (λ word. word ≡ 0)
+      → ((address : ℕ) (block : Block)
+          → address < 2 ^ 48
+          → Returning build (Given address block) start λ word. word ≡ address)
+      → Here build (Gives Null Given) (past (emit (movz 8 222 0)) pc) s
+  answers_map start s own ends at is_whole keeps null given registers shows =
+      (λ error. answers build 222 for_linux own
+          (λ u answered. goes_here build λ bytes same readable writable. assume_words λ words.
+            same_place (sym ends) (
+              was_refused start u at is_whole (kept u answered.keeps)
+                (sign_of (u.register 0) (words 0) (negsuc error) answered.has_result) null bytes same
+                readable writable))
+          registers shows,
+        λ address block _ below. answers build 222 for_linux own
+          (λ u answered. goes_here build λ bytes same readable writable. assume_words λ words.
+            let (is_it, is_low) =
+              sign_of (u.register 0) (words 0) (pos address) answered.has_result in
+            same_place (sym ends) (
+              was_granted start u at is_whole (kept u answered.keeps) is_low
+                (λ v saved small has. given address block below v saved small (has ∙ is_it)) bytes same readable
+                writable))
+          registers shows)
+    where
+      kept : (u : Core)
+          → ((r : ℕ) → eqb r 0 ≡ false → u.register r ≡ s.register r)
+          → Keeps build start u
+      kept _ same r is_high = same r (grind_qf only is_high) ∙ keeps r is_high
+
+  pub runs_map : {Block : Type 0} {Null : Condition build}
+      {Given : (address : ℕ) → Block → Condition build} {pc : ℕ} (s : Core)
+      → At (text build) (map_code slots region) pc
+      → s.register 30 % 4 ≡ 0
+      → Returning build Null s (λ word. word ≡ 0)
+      → ((address : ℕ) (block : Block)
+          → address < 2 ^ 48
+          → Returning build (Given address block) s λ word. word ≡ address)
+      → Here build
+          (Requests build scratch (maps (max 1 (s.register 0)))
+            (Gives Null Given))
+          pc s
+  unfolding map_code ask_for_pages own_service or_else pick
+  runs_map {pc = pc} s at is_whole null given = gets build λ _ words readable writable.
+      let c1 = first_of at in
+      let c2 = rest_of c1 in
+      let c3 = rest_of c2 in
+      let c4 = rest_of c3 in
+      let c5 = rest_of c4 in
+      let c6 = rest_of c5 in
+      let c7 = rest_of c6 in
+      let c8 = rest_of c7 in
+      let c9 = rest_of c8 in
+      let c10 = rest_of c9 in
+      let own = rest_of c10 in
+      run (movz 17 0 0) (first_of c1) refl refl (
+        run (cmp 0 17) (first_of c2) refl refl (
+          run (cset eq 17) (first_of c3) refl refl (
+            run (three A64.add 1 0 17) (first_of c4) refl refl (
+              run (movz 0 0 0) (first_of c5) refl refl (
+                run (movz 2 3 0) (first_of c6) refl refl (
+                  run (movz 3 0x22 0) (first_of c7) refl refl (
+                    run (movz 4 0 0) (first_of c8) refl refl (
+                      run (sub_imm 4 4 1) (first_of c9) refl refl (
+                        run (movz 5 0 0) (first_of c10) refl refl (
+                          asks build 222 for_linux own
+                            (rw (at_least_one (s.register 0) (words 0)) (
+                                let some_size : ltb 0 (max 1 (s.register 0)) ≡ true = grind_qf in
+                                rw some_size refl))
+                            (λ _. refl)
+                            (answers_map s _ own (sym (ends pc)) (rest_of at) is_whole
+                              (λ r is_high.
+                                let n0 : eqb r 0 ≡ false = grind_qf only is_high in
+                                let n1 : eqb r 1 ≡ false = grind_qf only is_high in
+                                let n2 : eqb r 2 ≡ false = grind_qf only is_high in
+                                let n3 : eqb r 3 ≡ false = grind_qf only is_high in
+                                let n4 : eqb r 4 ≡ false = grind_qf only is_high in
+                                let n5 : eqb r 5 ≡ false = grind_qf only is_high in
+                                let n8 : eqb r 8 ≡ false = grind_qf only is_high in
+                                let n17 : eqb r 17 ≡ false = grind_qf only is_high in
+                                rw (n0, n1, n2, n3, n4, n5, n8, n17) refl)
+                              null given)))))))))))
+    where
+      ends : (from : ℕ) → past ask_for_pages from ≡ past (ask 222) (past (emit (movz 5 0 0)) (
+          past (emit (sub_imm 4 4 1)) (past (emit (movz 4 0 0)) (past (emit (movz 3 0x22 0)) (
+              past (emit (movz 2 3 0)) (past (emit (movz 0 0 0)) (
+                  past (emit (three A64.add 1 0 17)) (past (emit (cset eq 17)) (
+                      past (emit (cmp 0 17)) (past (emit (movz 17 0 0)) from))))))))))
+      ends from =
+          past-join (emit (movz 17 0 0)) _ from
+          ∙ past-join (emit (cmp 0 17)) _ _
+          ∙ past-join (emit (cset eq 17)) _ _
+          ∙ past-join (emit (three A64.add 1 0 17)) _ _
+          ∙ past-join (emit (movz 0 0 0)) _ _
+          ∙ past-join (emit (movz 2 3 0)) _ _
+          ∙ past-join (emit (movz 3 0x22 0)) _ _
+          ∙ past-join (emit (movz 4 0 0)) _ _
+          ∙ past-join (emit (sub_imm 4 4 1)) _ _
+          ∙ past-join (emit (movz 5 0 0)) (ask 222) _

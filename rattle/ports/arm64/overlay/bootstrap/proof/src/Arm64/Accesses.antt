@@ -1,0 +1,110 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- New for ARM64, and in part follows Rattle's code and proofs for x86-64.
+
+-- Single registers and single words of memory, with the state as the machine writes it.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Arm64.Instructions use
+    bits64, load, load_under, store, store_under, sub_imm, three
+use Rattle.assembler.specs.Arm64.Instructions as A64
+from Rattle.assembler.specs.Arm64.Machine use Around, Core, all_from, set_bytes, set_register
+from Rattle.assembler.specs.Words use load as read
+from RattleFunction.Proofs.Blocks use by_test
+from RattleMini.Arm64.Code use emit
+from RattleMini.Arm64.Words use put, under_frame
+from RattleMini.Code use Code, ◌++◌
+from RattleMiniProof.Arm64.Leaves use Sets, read_small, sets, sets_as, sets_is, sets_twice
+use RattleMiniProof.Arm64.Leaves as Leaves
+from RattleMiniProof.Arm64.Running use From, Goal, assume_words, run
+from RattleMiniProof.Arm64.Station use all_allowed
+from RattleMiniProof.Machine.Meaning use AllIn
+from RattleMiniProof.Machine.Placed use At, first_of, past, past-join, rest_of
+from native.Bool use eqb, ltb
+from std.Bool use Bool, false, not, true, ◌||◌
+from std.Path use refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub set_twice : (r m n : ℕ) (s : Core) → n < 2 ^ 64
+    → set_register r n (set_register r m s) ≡ set_register r n s
+set_twice r m n s small =
+    sets_is r n small
+      (sets_twice (sets r m s) (sets_as (sets r n (set_register r m s)) (omega only small)))
+
+-- `ldr` and `str` through `sp` want it to be a multiple of 16.
+abbrev pub IsBase : (rn : ℕ) → Core → Type 0
+IsBase rn s = (not (eqb rn 31) || eqb (s.register 31 % 16) 0) ≡ true
+
+mod _ {around : Around} {goal : Goal around} {from : ℕ} {s : Core} where
+  becomes : {code : Code} (r n : ℕ) → n < 2 ^ 64
+      → From goal (past code from) (set_register r n s)
+      → (t : Core) → Sets r n s t → From goal (past code from) t
+  becomes {code} r n small rest t it =
+      subst (From goal (past code from)) (sym (sets_is r n small it)) rest
+
+  pub puts : (r n : ℕ)
+      → n < 2 ^ 64
+      → At around.text (put r n) from
+      → From goal (past (put r n) from) (set_register r n s)
+      → From goal from s
+  puts r n small code rest =
+      Leaves.put_runs goal r n code λ t it.
+        becomes {code = put r n} r n small rest t (sets_as it (omega only small))
+
+  -- `sub r, x29, offset`, or the same with the offset in a register.
+  pub goes_under : (r offset pointer : ℕ)
+      → eqb 29 r ≡ false
+      → s.register 29 ≡ pointer
+      → offset ≤ pointer
+      → At around.text (under_frame r offset) from
+      → From goal (past (under_frame r offset) from) (set_register r (pointer - offset) s)
+      → From goal from s
+  goes_under r offset pointer differs has inside code rest = assume_words λ words.
+      Leaves.under_at goal r offset pointer differs has inside code λ t it.
+        becomes {code = under_frame r offset} r (pointer - offset)
+          (omega only (has, words 29, inside)) rest t it
+
+  pub loads : (rt rn units address : ℕ)
+      → IsBase rn s
+      → s.register rn + 8 * units ≡ address
+      → address < 2 ^ 64
+      → AllIn around.may_read address 8
+      → At around.text (emit (load bits64 rt rn units)) from
+      → From goal (past (emit (load bits64 rt rn units)) from)
+          (set_register rt (read 8 address s.bytes) s)
+      → From goal from s
+  loads rt rn units address is_base lands low all code rest =
+      let there : (s.register rn + 8 * units) % 2 ^ 64 ≡ address = omega only (lands, low) in
+      let may = all_allowed around.may_read 8 address all in
+      run (load bits64 rt rn units) code (rw (is_base, there, may) refl) refl (rw there rest)
+
+  pub stores : (rt rn units address word : ℕ)
+      → s.register rt ≡ word
+      → IsBase rn s
+      → s.register rn + 8 * units ≡ address
+      → address < 2 ^ 64
+      → AllIn around.may_write address 8
+      → At around.text (emit (store bits64 rt rn units)) from
+      → From goal (past (emit (store bits64 rt rn units)) from)
+          (set_bytes 8 address word s)
+      → From goal from s
+  stores rt rn units address word has is_base lands low all code rest =
+      let there : (s.register rn + 8 * units) % 2 ^ 64 ≡ address = omega only (lands, low) in
+      let may = all_allowed around.may_write 8 address all in
+      run (store bits64 rt rn units) code (rw (is_base, there, may) refl) refl (rw (there, has) rest)
+
+  pub stores_under : (rt rn under address word : ℕ)
+      → s.register rt ≡ word
+      → IsBase rn s
+      → address + under ≡ s.register rn
+      → under ≤ 256
+      → AllIn around.may_write address 8
+      → At around.text (emit (store_under rt rn under)) from
+      → From goal (past (emit (store_under rt rn under)) from)
+          (set_bytes 8 address word s)
+      → From goal from s
+  stores_under rt rn under address word has is_base lands small all code rest = assume_words λ words.
+      let there : (s.register rn + (2 ^ 64 - under)) % 2 ^ 64 ≡ address =
+        omega only (lands, small, words rn) in
+      let may = all_allowed around.may_write 8 address all in
+      run (store_under rt rn under) code (rw (is_base, there, may) refl) refl (rw (there, has) rest)

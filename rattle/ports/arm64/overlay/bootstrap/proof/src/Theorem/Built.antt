@@ -1,0 +1,272 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- New for ARM64, and in part follows Rattle's code and proofs for x86-64.
+
+-- The linked executable, once it is loaded, has the runtime's routines where MIR's operations look for
+-- them.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Prim.Native.String use String
+from Rattle.assembler.specs.Arm64.Processor use arm_chip, code_text
+from Rattle.assembler.specs.Loaded use HasText
+from Rattle.assembler.specs.Running use processor_of
+from Rattle.link.specs.Internal.Elf use load_address
+from Rattle.link.specs.Link use definitions_of, is_code
+from Rattle.link.specs.Loading use ProcessImage
+from Rattle.link.specs.Memory use HasProgram, initial_bytes
+from Rattle.link.specs.Placement use end_of_item, start_of_item
+from Rattle.object.specs.Contents use size_of
+from Rattle.object.specs.Object use Definition, Object, symbol_of
+from Rattle.object.types use
+    IgnoreAction, MapPages, Overflow, Panic, RemapPages, Settings, Spawn, SystemCall, UnmapPages, Wait,
+    Wake, contents-Contents as Kinds, symbol-Symbol as Symbol
+from Rattle.runtime_theory.specs.Lemmas.Memory.Items use
+    Mapped, Owns, address_of, constant_is_in_image, image_of, is_fixed, item_is_inside, items, place_of,
+    text_range
+from Rattle.runtime_theory.specs.Lemmas.Memory.Lists use IsIn, holds_of_one
+from RattleFunction.Processor use Routine
+from RattleLanguage.Bytes use in_range
+from RattleLanguage.Options use bind
+from RattleLanguage.Proofs.Options use bind_found, only_if_found
+from RattleLanguage.Syntax use StaticId
+from RattleLanguage.Target use aarch64
+from RattleLanguage.Value use Callee
+from RattleLemmas.Tests use MatchBool
+from RattleMini.Code use Code, bytes_of, is_valid
+from RattleMini.Control use compiled, function_code
+from RattleMini.Item use
+    Item, Places, descriptor_item, function_item, local_item, routine_item, static_item, table_item
+from RattleMini.Linker.Directory use Hints, compare_symbols, offset_of, places, same_symbol
+from RattleMini.Linker.Slots use first_named, is_from_runtime, named
+from RattleMini.Program use
+    as_contents, code_for, define, is_among, is_complete, may_keep, program_of, runtime,
+    runtime_or_nothing, usual_config
+from RattleMini.Runtime use coded, map_code, region_for, runtime_definitions, start_code
+from RattleMini.Source use Source
+from RattleMini.Symbols use symbol_at, symbol_for
+from RattleMiniProof.Data.Given use Defines, IsGiven
+from RattleMiniProof.Host use IsAt, item_for
+from RattleMiniProof.Link.Claim use IsItem, IsLinked, whole
+from RattleMiniProof.Machine.Placed use At
+from RattleMiniProof.Theorem.Checks use
+    HasRuntime, has_runtime, rest_passes, statics_are_kept, statics_are_listed
+from Rattle.object.specs.Types.Contents use Contents
+from Rattle.object.types use symbol-Runtime as Runtime
+from Rattle.runtime_theory.specs.Lemmas.Memory.Statics use each_weaken
+from Rattle.runtime_theory.specs.Lemmas.Theorem.Core use HasOffsets
+from native.List use get_or, length
+from RattleLanguage.Options use is_some, only_if
+from std.Bool use false, true
+from std.List use List, [], ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Option use Option, none, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- Which symbol a routine has.
+abbrev pub symbol_in : Places → Routine → Option Symbol
+symbol_in places routine = bind (item_for routine) (symbol_for places)
+
+mod _ (mapped : Mapped) (symbol : Routine → Option Symbol) where
+  -- Code that needs no relocation is in memory as it is.
+  pub bytes_are_there : {it : Definition} (bytes : List ℕ)
+      → IsIn (items mapped) it
+      → it.contents ≡ Kinds.Code (record { bytes = bytes; relocations = [] })
+      → HasText (code_text (image_of mapped symbol)) (address_of mapped (symbol_of it)) bytes
+  bytes_are_there {it} bytes is_item has_contents =
+      let offset = mapped.program.offset in
+      let text = mapped.program.has_text in
+      let size : size_of it.contents ≡ length bytes = ap size_of has_contents in
+      let together : (text.start ≤ start_of_item offset it) × (end_of_item offset it ≤ text.end) =
+        rw (ap is_code has_contents) at
+          (holds_of_one
+            (λ (own : Definition).
+              MatchBool (is_code own.contents)
+                ((text.start ≤ start_of_item offset own) × (end_of_item offset own ≤ text.end))
+                ((end_of_item offset own ≤ text.start) ⊎ (text.end ≤ start_of_item offset own)))
+            text.separates is_item) in
+      let bounds = mapped.program.has_bounds in
+      record {
+        in_user_space = omega only (item_is_inside mapped is_item, bounds.in_user_space, size);
+        byte = λ i early.
+            let address = address_of mapped (symbol_of it) + i in
+            let owns : Owns mapped it address =
+              record { is_item = is_item; is_inside = omega only (early, size) } in
+            let in_text : in_range (text_range mapped) address ≡ true =
+              grind_qf only (together, early, size) in
+            let index : address - (place_of mapped it).start ≡ i = omega in
+            rw in_text (
+              constant_is_in_image mapped symbol owns (ap is_fixed has_contents)
+              ∙ ap (λ n. some (get_or (initial_bytes offset it) n 0)) index
+              ∙ rw has_contents refl);
+      }
+
+  pub code_is_there : {it : Definition} (code : Code)
+      → IsIn (items mapped) it
+      → it.contents ≡ as_contents code
+      → is_valid code ≡ true
+      → At (code_text (image_of mapped symbol)) code (address_of mapped (symbol_of it))
+  code_is_there code is_item has_contents valid = record {
+    is_valid = valid;
+    has_text = bytes_are_there (bytes_of code) is_item has_contents;
+  }
+
+not_empty : (it : Option (List Definition)) (symbol : Symbol) {own : Definition}
+    → first_named symbol (elim it as (λ _. List Definition) [ some all ↦ all | none ↦ [] ])
+      ≡ some own
+    → is_some it ≡ true
+not_empty (some _) _ _ = refl
+not_empty none _ never = absurd (cc only never)
+
+mod _ (source : Source) (ids : List StaticId) (hints : Hints)
+    (complete : is_complete source ids (places hints) ≡ true) where
+  abbrev pub runtime_here : Unit {0} → List Definition
+  runtime_here = runtime_or_nothing source ids (places hints) hints.sizes.locals
+
+  abbrev pub defined : Item → (offset : ℕ) → Option Contents
+  defined = define source ids (places hints)
+
+  abbrev pub object : Object
+  object = whole hints runtime_here defined
+
+  mod _ {bytes : List ℕ} (linked : IsLinked hints runtime_here defined bytes) where
+    -- The settings are placed, and only a runtime defines them.
+    pub the_runtime : HasRuntime source ids (places hints) hints.sizes.locals
+    the_runtime =
+        let early =
+          has_runtime source ids (places hints) 0
+            (rest_passes source ids (places hints) complete).0 in
+        let (_, found, _) =
+          linked.defines_runtime (routine_item Settings) early.slots early.has_slots refl in
+        has_runtime source ids (places hints) hints.sizes.locals
+          (not_empty (runtime source ids (places hints) hints.sizes.locals) (Symbol.Runtime Settings)
+            found)
+
+    abbrev pub runtime_made : List Definition
+    runtime_made =
+        runtime_definitions (load_address + the_runtime.action) (load_address + the_runtime.slots)
+          (load_address + the_runtime.main) (region_for usual_config.stack_size hints.sizes.locals)
+
+    pub defines_routine : (name : Runtime) (offset : ℕ) {own : Definition}
+        → places hints (routine_item name) ≡ some offset
+        → first_named (Symbol.Runtime name) runtime_made ≡ some own
+        → IsItem hints runtime_here defined own
+    defines_routine name offset {own} placed is_own =
+        let (it, found, is_item) = linked.defines_runtime (routine_item name) offset placed refl in
+        let same : it ≡ own =
+          some-injective _ _ (
+            sym found ∙ ap (first_named (Symbol.Runtime name)) the_runtime.is_made ∙ is_own) in
+        subst (IsItem hints runtime_here defined) same is_item
+
+    pub settings_are_first : first_named (Symbol.Runtime Settings) runtime_made
+        ≡ some (record {
+          declaration = record { symbol = Symbol.Runtime Settings; name = []; interface = [] };
+          contents = Kinds.Zeroed 16 8;
+        })
+    unfolding runtime_definitions same_symbol compare_symbols
+    settings_are_first = refl
+
+    mod _ (process : ProcessImage) (are_bytes : (address : ℕ) → process.bytes address < 256)
+        (program : HasProgram [ object ] process)
+        (offsets : HasOffsets (λ symbol offset. offset ≡ offset_of hints symbol) program.offset)
+        where
+      abbrev pub mapped : Mapped
+      mapped = record {
+        objects = [ object ];
+        process = process;
+        program = program;
+        can_link = linked.can_link;
+        are_bytes = are_bytes;
+        settings = record {
+          declaration = record { symbol = Symbol.Runtime Settings; name = []; interface = [] };
+          contents = Kinds.Zeroed 16 8;
+        };
+        has_settings =
+            (defines_routine Settings the_runtime.slots the_runtime.has_slots settings_are_first,
+              refl, refl);
+      }
+
+      pub is_there : (item : Item) (offset : ℕ)
+          → places hints item ≡ some offset
+          → (program.offset (symbol_at item offset) ≡ offset) × (offset < 2 ^ 31)
+      is_there item offset found =
+          let (same, is_small, is_ours) = linked.is_there item offset found in
+          (offsets (symbol_at item offset) is_ours ∙ same, is_small)
+
+      pub defines : (item : Item) (offset : ℕ)
+          → places hints item ≡ some offset
+          → is_from_runtime item ≡ false
+          → Defines mapped item offset (defined item offset)
+      defines item offset found is_ours =
+          let (contents, is_defined, is_item) = linked.defines item offset found is_ours in
+          record {
+            it = named (symbol_at item offset) contents;
+            is_item = is_item;
+            has_symbol = refl;
+            has_contents = is_defined;
+          }
+
+      -- A routine of the runtime's is where its item is.
+      pub routine_is_there : (symbol : Routine → Option Symbol) (name : Runtime) (code : Code)
+          (address : ℕ)
+          → IsAt load_address (places hints) (routine_item name) address
+          → is_valid code ≡ true
+          → first_named (Symbol.Runtime name) runtime_made ≡ some (coded name (bytes_of code))
+          → At (code_text (image_of mapped symbol)) code address
+      routine_is_there symbol name code _ (offset, placed, is_at) valid is_own =
+          subst (At (code_text (image_of mapped symbol)) code)
+            (ap (λ n. load_address + n) (is_there (routine_item name) offset placed).0 ∙ sym is_at)
+            (code_is_there mapped symbol code (defines_routine name offset placed is_own) refl valid)
+
+      pub is_given :
+          source.declarations.target ≡ aarch64
+          → IsGiven mapped (program_of source ids) (places hints) (is_among ids)
+      unfolding define
+      is_given is_for_arm64 = record {
+        is_for_arm64 = is_for_arm64;
+        is_there = is_there;
+        descriptor = λ callee offset found. defines (descriptor_item callee) offset found refl;
+        table = λ it offset found. defines (table_item it) offset found refl;
+        tables_differ = λ a b offset first second.
+            let same = linked.places_differ (table_item a) (table_item b) offset first second in
+            cc only same;
+        local = λ id offset found. defines (local_item id) offset found refl;
+        statics =
+            each_weaken _ _
+              (λ item kept.
+                let it = defines (static_item item.id) kept.offset kept.is_placed kept.is_own in
+                record {
+                  it = it.it;
+                  is_item = it.is_item;
+                  has_symbol = it.has_symbol;
+                  has_contents =
+                      rw kept.is_found at
+                        (bind_found (only_if (is_among ids item.id) tt) _ it.has_contents).2;
+                })
+              _ (statics_are_kept source ids (places hints) complete);
+        are_listed = statics_are_listed source ids (places hints) complete;
+      }
+
+      pub has_function : (symbol : Routine → Option Symbol) (callee : Callee) (offset : ℕ)
+          → places hints (function_item callee) ≡ some offset
+          → At
+              (code_text (image_of mapped symbol))
+              (function_code source.declarations (places hints) source.functions callee offset)
+              (load_address + offset)
+      unfolding define code_for function_code
+      has_function symbol callee offset found =
+          let code =
+            function_code source.declarations (places hints) source.functions callee offset in
+          let it = defines (function_item callee) offset found refl in
+          let own = source.functions callee.id in
+          let body = compiled source.declarations (places hints) own callee offset in
+          let (made, has_made, is_made) =
+            bind_found (code_for source ids (places hints) (function_item callee) offset) _
+              it.has_contents in
+          let (_, _, kept) = bind_found (may_keep source.declarations own callee body) _ has_made in
+          let (valid, same) = only_if_found (is_valid code) _ kept in
+          subst (At (code_text (image_of mapped symbol)) code)
+            (ap (λ n. load_address + n)
+              (ap program.offset it.has_symbol ∙ (is_there (function_item callee) offset found).0))
+            (code_is_there mapped symbol code it.is_item
+              (sym (ap as_contents same ∙ some-injective _ _ is_made)) valid)

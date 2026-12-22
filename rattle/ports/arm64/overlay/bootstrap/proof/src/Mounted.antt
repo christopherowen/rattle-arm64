@@ -1,0 +1,12 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- Changed for ARM64 from Rattle's `bootstrap/proof/src/Mounted.antt`.
+
+-- Checks all that is mounted.
+
+use Rattle.assembler.specs.Lemmas as Assembler
+use Rattle.link.specs.Lemmas as Link
+use Rattle.linux.specs.Lemmas as Linux
+use Rattle.runtime_theory.specs.Lemmas as Runtime
+use Rattle.x64_refinement.specs.Lemmas as Refinement

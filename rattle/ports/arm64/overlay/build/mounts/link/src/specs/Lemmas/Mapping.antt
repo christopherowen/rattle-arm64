@@ -1,0 +1,389 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- Changed for ARM64: it decodes the headers as `Loading.antt` says, and not with the x86 model.
+
+-- Linux maps the segments that our headers describe.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.link.specs.Internal.Bytes use HasAt
+from Rattle.link.specs.Internal.Elf use
+    CanWrite, MapsBody, Sections, bounds_of, encode_segment, header_with, headers_with,
+    load_address, rights_in, segments
+from Rattle.link.specs.Internal.Sections use in_pages, locals_end, size_in, start_of
+from Rattle.link.specs.Lemmas.Bytes use HasAt-left, HasAt-move, HasAt-right
+from Rattle.link.specs.Lemmas.Sections use start_of-first
+from Rattle.link.specs.Loading use
+    CanMap, HasByte, HasBytes, IsExecutable, IsLoaded, ProcessImage, Segment, WhenLoaded, byte_of,
+    is_loadable, number_at, rights_from, segment_count, segment_from, segment_of
+from Rattle.link.specs.Types.SectionSizes use Sizes
+from Rattle.link.types use
+    Bss, Data, Pointers, Rodata, Tables, Text, ThreadLocals, elf-format-Segment as Header,
+    section-Section as Section
+from RattleLemmas.Digits use to_le_bytes
+from RattleLemmas.Lists use flat_map, get_or_zero
+from RattleLemmas.Proofs.Digits use from_le_bytes-to_le_bytes
+from RattleLemmas.Widths use w32, w64
+from native.Bool use ltb
+from native.List use get_or, get_or-eq_default, length
+from std.Bool use Bool, false, true
+from std.List use List
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+-- ## Numbers
+
+number_in : {whole part : List ℕ} {at : ℕ}
+    → HasAt whole at part
+    → (k count from : ℕ) → k + count ≤ length part
+    → from ≡ at + k
+    → number_at whole from count ≡ number_at part k count
+number_in _ _ zero _ _ _ = refl
+number_in {whole} {part} {at} has k (suc count) from inside is_at =
+    let first : get_or_zero whole from ≡ get_or_zero part k =
+      ap (get_or_zero whole) is_at ∙ has.byte k (omega only inside) in
+    let rest = number_in has (k + 1) count (from + 1) (omega only inside) (omega only is_at) in
+    λ i. first i + 256 * rest i
+
+word_is : (n : ℕ) → n < 2 ^ 64 → number_at (to_le_bytes w64 n) 0 8 ≡ n
+word_is n fits = from_le_bytes-to_le_bytes w64 n fits
+
+half_is : (n : ℕ) → n < 2 ^ 32 → number_at (to_le_bytes w32 n) 0 4 ≡ n
+half_is n fits = from_le_bytes-to_le_bytes w32 n fits
+
+-- ## Segments
+
+abbrev decoded : Header → Segment
+decoded s = record {
+  kind = s.kind;
+  flags = s.flags;
+  offset = s.address;
+  address = load_address + s.address;
+  file_size = s.file_size;
+  memory_size = s.memory_size;
+  alignment = s.alignment;
+}
+
+record IsSmall (s : Header) : Type 0 where
+  halves : (s.kind < 2 ^ 32) × (s.flags < 2 ^ 32)
+  words : (s.address < 2 ^ 44) × (s.file_size < 2 ^ 64) × (s.memory_size < 2 ^ 64)
+      × (s.alignment < 2 ^ 64)
+
+decodes : {whole : List ℕ} {at : ℕ} (s : Header)
+    → HasAt whole at (encode_segment s)
+    → IsSmall s
+    → segment_from whole at ≡ decoded s
+decodes {whole} {at} s has small =
+    let kind = number_in has 0 4 at omega omega ∙ half_is s.kind small.halves.0 in
+    let flags = number_in has 4 4 (at + 4) omega refl ∙ half_is s.flags small.halves.1 in
+    let offset =
+      number_in has 8 8 (at + 8) omega refl ∙ word_is s.address (omega only small.words.0) in
+    let address =
+      number_in has 16 8 (at + 16) omega refl
+      ∙ word_is (load_address + s.address) (omega only small.words.0) in
+    let file_size =
+      number_in has 32 8 (at + 32) omega refl ∙ word_is s.file_size small.words.1 in
+    let memory_size =
+      number_in has 40 8 (at + 40) omega refl ∙ word_is s.memory_size small.words.2 in
+    let alignment =
+      number_in has 48 8 (at + 48) omega refl ∙ word_is s.alignment small.words.3 in
+    λ i. record {
+      kind = kind i;
+      flags = flags i;
+      offset = offset i;
+      address = address i;
+      file_size = file_size i;
+      memory_size = memory_size i;
+      alignment = alignment i;
+    }
+
+mod _ {bytes body : List ℕ} {sizes : Sizes} {entry : ℕ} (sections : Sections)
+    (can_write : CanWrite sizes entry body)
+    (has_headers : HasAt bytes 0 (headers_with (bounds_of sizes) entry sections))
+    (has_body : HasAt bytes 65536 body) where
+  abbrev ours : List Header
+  ours = segments (bounds_of sizes)
+
+  abbrev nothing : Header
+  nothing = record {
+    kind = 0;
+    flags = 0;
+    address = 0;
+    file_size = 0;
+    memory_size = 0;
+    alignment = 0;
+  }
+
+  abbrev own : (index : ℕ) → Header
+  own index = get_or ours index nothing
+
+  are_small : (index : ℕ) → index < 4 → IsSmall (own index)
+  are_small zero _ = record { halves = (omega, omega); words = omega only sizes.fits }
+  are_small (suc zero) _ = record { halves = (omega, omega); words = omega only sizes.fits }
+  are_small (suc (suc zero)) _ = record { halves = (omega, omega); words = omega only sizes.fits }
+  are_small (suc (suc (suc zero))) _ = record { halves = (omega, omega); words = omega }
+  are_small (suc (suc (suc (suc _)))) never = absurd (omega only never)
+
+  has_table : HasAt bytes 64 (flat_map encode_segment ours)
+  has_table =
+      HasAt-move (HasAt-right (header_with entry sections) (flat_map encode_segment ours) has_headers)
+        refl
+
+  counts_segments : segment_count bytes ≡ 4
+  counts_segments = number_in has_headers 56 2 56 omega refl
+
+  finds_table : number_at bytes 32 8 ≡ 64
+  finds_table = number_in has_headers 32 8 32 omega refl
+
+  has_encoded : (index : ℕ) → index < 4 → HasAt bytes (64 + 56 * index) (encode_segment (own index))
+  has_encoded zero _ = HasAt-move (HasAt-left (encode_segment (own 0)) _ has_table) refl
+  has_encoded (suc zero) _ =
+      HasAt-move
+        (HasAt-left (encode_segment (own 1)) _ (HasAt-right (encode_segment (own 0)) _ has_table))
+        refl
+  has_encoded (suc (suc zero)) _ =
+      HasAt-move
+        (HasAt-left (encode_segment (own 2)) _
+          (HasAt-right (encode_segment (own 1)) _
+            (HasAt-right (encode_segment (own 0)) _ has_table)))
+        refl
+  has_encoded (suc (suc (suc zero))) _ =
+      HasAt-move
+        (HasAt-left (encode_segment (own 3)) _
+          (HasAt-right (encode_segment (own 2)) _
+            (HasAt-right (encode_segment (own 1)) _
+              (HasAt-right (encode_segment (own 0)) _ has_table))))
+        refl
+  has_encoded (suc (suc (suc (suc _)))) never = absurd (omega only never)
+
+  has_segment : (index : ℕ) → index < 4 → segment_of bytes index ≡ decoded (own index)
+  has_segment index inside =
+      ap (λ (at : ℕ). segment_from bytes (at + 56 * index)) finds_table
+      ∙ decodes (own index) (has_encoded index inside) (are_small index inside)
+
+  -- What holds of our segment holds of the one that Linux reads.
+  still : (P : Segment → Type 0) (index : ℕ)
+      → index < 4
+      → P (decoded (own index))
+      → P (segment_of bytes index)
+  still P index inside = subst⁻¹ P (has_segment index inside)
+
+  -- ## The file is an executable
+
+  in_order : (start_of sizes Text ≤ start_of sizes Data) × (start_of sizes Data ≤ start_of sizes Bss)
+      × (start_of sizes Bss < locals_end sizes)
+      × (locals_end sizes < 2 ^ 44)
+  in_order = omega only sizes.fits
+
+  long_enough : start_of sizes Bss ≤ length bytes
+  long_enough = omega only (has_body.fits, can_write.size)
+
+  can_map : (index : ℕ)
+      → index < 4
+      → is_loadable (decoded (own index))
+      → CanMap bytes (decoded (own index))
+  can_map zero _ _ = record {
+    is_in_file = omega only (long_enough, in_order);
+    has_room = omega;
+    is_not_empty = omega;
+    is_aligned = omega;
+    is_in_user_space = omega only in_order;
+    has_flags = inl refl;
+  }
+  can_map (suc zero) _ _ = record {
+    is_in_file = omega only (long_enough, in_order);
+    has_room = omega;
+    is_not_empty = omega;
+    is_aligned = omega;
+    is_in_user_space = omega only in_order;
+    has_flags = inr (inl refl);
+  }
+  can_map (suc (suc zero)) _ _ = record {
+    is_in_file = omega only (long_enough, in_order);
+    has_room = omega only in_order;
+    is_not_empty = omega;
+    is_aligned = omega;
+    is_in_user_space = omega only in_order;
+    has_flags = inr (inr refl);
+  }
+  can_map (suc (suc (suc zero))) _ never = absurd (omega only never)
+  can_map (suc (suc (suc (suc _)))) never _ = absurd (omega only never)
+
+  is_known : (index : ℕ)
+      → index < 4
+      → is_loadable (decoded (own index))
+        ⊎ (((decoded (own index)).kind ≡ 0x6474e551) × ((decoded (own index)).flags ≡ 6))
+  is_known zero _ = inl refl
+  is_known (suc zero) _ = inl refl
+  is_known (suc (suc zero)) _ = inl refl
+  is_known (suc (suc (suc zero))) _ = inr (refl, refl)
+  is_known (suc (suc (suc (suc _)))) never = absurd (omega only never)
+
+  are_apart : (i j : ℕ)
+      → i < j
+      → j < 4
+      → is_loadable (decoded (own j))
+      → (decoded (own i)).address + (decoded (own i)).memory_size ≤ (decoded (own j)).address
+  are_apart zero (suc zero) _ _ _ = omega
+  are_apart zero (suc (suc zero)) _ _ _ = omega
+  are_apart (suc zero) (suc (suc zero)) _ _ _ = omega
+  are_apart _ (suc (suc (suc zero))) _ _ never = absurd (omega only never)
+  are_apart _ (suc (suc (suc (suc _)))) _ never _ = absurd (omega only never)
+  are_apart _ zero never _ _ = absurd (omega only never)
+  are_apart (suc _) (suc zero) never _ _ = absurd (omega only never)
+  are_apart (suc (suc _)) (suc (suc zero)) never _ _ = absurd (omega only never)
+
+  below_four : {index : ℕ} → index < segment_count bytes → index < 4
+  below_four inside = omega only (inside, counts_segments)
+
+  pub headers_are_executable : IsExecutable bytes
+  headers_are_executable = record {
+    has_magic = number_in has_headers 0 7 0 omega refl;
+    is_fixed = number_in has_headers 16 2 16 omega refl;
+    is_for_arm64 = number_in has_headers 18 2 18 omega refl;
+    has_header_size = number_in has_headers 54 2 54 omega refl;
+    has_headers = omega only (finds_table, counts_segments, long_enough);
+    kinds = λ index inside.
+        still (λ it. is_loadable it ⊎ ((it.kind ≡ 0x6474e551) × (it.flags ≡ 6))) index
+          (below_four inside) (is_known index (below_four inside));
+    can_map = λ index inside.
+        still (λ it. is_loadable it → CanMap bytes it) index (below_four inside)
+          (can_map index (below_four inside));
+    are_apart = λ i j before inside.
+        still (λ a. is_loadable a → is_loadable (segment_of bytes j)
+            → a.address + a.memory_size ≤ (segment_of bytes j).address) i
+          (omega only (before, below_four inside))
+          (still (λ b. is_loadable (decoded (own i)) → is_loadable b
+              → (decoded (own i)).address + (decoded (own i)).memory_size ≤ b.address) j
+            (below_four inside)
+            λ _ is_load. are_apart i j before (below_four inside) is_load);
+  }
+
+  -- ## Linux maps the body
+
+  -- The segment has the whole section, and any part of it that isn't in the file lies past the body.
+  record Covers (section : Section) (index : ℕ) : Type 0 where
+    is_listed : index < 4
+    is_load : is_loadable (decoded (own index))
+    has_rights : rights_from (own index).flags ≡ rights_in section
+    contains :
+        ((own index).address ≤ start_of sizes section)
+        × (start_of sizes section + in_pages (size_in sizes section)
+            ≤ (own index).address + (own index).memory_size)
+    is_in_file : (own index).address + (own index).file_size ≤ start_of sizes Bss
+    has_zeros :
+        ((own index).file_size ≡ (own index).memory_size)
+        ⊎ ((own index).address + (own index).file_size ≡ start_of sizes Bss)
+
+  segment_for : (section : Section) → (index : ℕ) × Covers section index
+  segment_for Pointers = (0, record {
+    is_listed = omega; is_load = refl; has_rights = refl; contains = omega; is_in_file = omega;
+    has_zeros = inl refl;
+  })
+  segment_for Rodata = (0, record {
+    is_listed = omega; is_load = refl; has_rights = refl; contains = omega; is_in_file = omega;
+    has_zeros = inl refl;
+  })
+  segment_for Text = (1, record {
+    is_listed = omega; is_load = refl; has_rights = refl; contains = omega; is_in_file = omega;
+    has_zeros = inl refl;
+  })
+  segment_for Data = (2, record {
+    is_listed = omega; is_load = refl; has_rights = refl; contains = omega; is_in_file = omega;
+    has_zeros = inr omega;
+  })
+  segment_for Bss = (2, record {
+    is_listed = omega; is_load = refl; has_rights = refl; contains = omega; is_in_file = omega;
+    has_zeros = inr omega;
+  })
+  segment_for Tables = (2, record {
+    is_listed = omega; is_load = refl; has_rights = refl; contains = omega; is_in_file = omega;
+    has_zeros = inr omega;
+  })
+  segment_for ThreadLocals = (2, record {
+    is_listed = omega; is_load = refl; has_rights = refl; contains = omega; is_in_file = omega;
+    has_zeros = inr omega;
+  })
+
+  -- `i` is from the start of the body.
+  byte_is : {section : Section} {index : ℕ}
+      → Covers section index
+      → (i : ℕ) → (own index).address ≤ 65536 + i
+      → 65536 + i < (own index).address + (own index).memory_size
+      → byte_of bytes (decoded (own index)) (65536 + i - (own index).address) ≡ get_or_zero body i
+  byte_is {index = index} covers i above below =
+      by_place (ltb (65536 + i - (own index).address) (own index).file_size) refl
+    where
+      by_place : (is_in : Bool)
+          → ltb (65536 + i - (own index).address) (own index).file_size ≡ is_in
+          → byte_of bytes (decoded (own index)) (65536 + i - (own index).address)
+            ≡ get_or_zero body i
+      by_place true found =
+          let inside : i < length body =
+            let is_below : 65536 + i - (own index).address < (own index).file_size =
+              grind_qf only found in
+            omega only (above, is_below, covers.is_in_file, can_write.size) in
+          let place : (own index).address + (65536 + i - (own index).address) ≡ 65536 + i =
+            omega only above in
+          rw (found, place) (has_body.byte i inside)
+      by_place false found =
+          let past : length body ≤ i =
+            let is_past : (own index).file_size ≤ 65536 + i - (own index).address =
+              grind_qf only found in
+            omega only (above, below, is_past, covers.has_zeros, can_write.size) in
+          rw found (sym (get_or-eq_default body 0 past))
+
+  mod _ {process : ProcessImage} (loaded : IsLoaded bytes process) where
+    maps_byte : (section : Section) (i : ℕ)
+        → start_of sizes section ≤ 65536 + i
+        → 65536 + i < start_of sizes section + in_pages (size_in sizes section)
+        → HasByte process (load_address + (65536 + i)) (rights_in section) (get_or_zero body i)
+    maps_byte section i above below =
+        let (index, covers) = segment_for section in
+        let start : (own index).address ≤ 65536 + i = omega only (above, covers.contains) in
+        let end : 65536 + i < (own index).address + (own index).memory_size =
+          omega only (below, covers.contains) in
+        let distance = 65536 + i - (own index).address in
+        let found : is_loadable (decoded (own index))
+            → distance < (own index).memory_size
+            → HasByte process
+                (load_address + (own index).address + distance)
+                (rights_from (own index).flags)
+                (byte_of bytes (decoded (own index)) distance) =
+          subst
+            (λ it.
+              is_loadable it
+              → distance < it.memory_size
+              → HasByte process (it.address + distance) (rights_from it.flags)
+                  (byte_of bytes it distance))
+            (has_segment index covers.is_listed)
+            (loaded.has_segments index distance (omega only (covers.is_listed, counts_segments))) in
+        let has = found covers.is_load (omega only (start, end)) in
+        let place : load_address + (own index).address + distance ≡ load_address + (65536 + i) =
+          omega only start in
+        rw (← place, ← byte_is covers i start end, ← covers.has_rights) has
+
+    maps_part : (section : Section) (start : ℕ) (part : List ℕ)
+        → start_of sizes section ≤ start
+        → start + length part ≤ start_of sizes section + in_pages (size_in sizes section)
+        → ((i : ℕ) → i < length part → get_or_zero body (start - 65536 + i) ≡ get_or_zero part i)
+        → HasBytes process (load_address + start) (rights_in section) part
+    maps_part section start part above below same = record {
+      byte = λ i inside.
+          let place : load_address + start + i ≡ load_address + (65536 + (start - 65536 + i)) =
+            omega only (above, start_of-first sizes section) in
+          rw (place, ← same i inside)
+            (maps_byte section (start - 65536 + i)
+              (omega only (above, start_of-first sizes section))
+              (omega only (above, below, inside, start_of-first sizes section)));
+    }
+
+  starts_at : load_address + entry < 2 ^ 64 → number_at bytes 24 8 ≡ load_address + entry
+  starts_at fits =
+      number_in has_headers 24 8 24 omega refl ∙ word_is (load_address + entry) fits
+
+  pub headers_map_body : WhenLoaded bytes (MapsBody sizes entry body)
+  headers_map_body process loaded = record {
+    has_part = maps_part loaded;
+    starts = loaded.starts ∙ starts_at (omega only (can_write.has_entry, in_order));
+  }

@@ -1,0 +1,9 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- Changed for ARM64 from Rattle's `build/mounts/assembler/src/specs/Lemmas.antt`.
+
+-- For proofs about what code does.
+pub mod Bytes
+pub mod Chip
+pub mod Running

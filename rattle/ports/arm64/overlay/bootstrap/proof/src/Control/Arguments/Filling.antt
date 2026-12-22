@@ -1,0 +1,193 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- Changed for ARM64 from Rattle's `bootstrap/proof/src/Control/Arguments/Filling.antt`.
+
+-- Putting each word in its register, or on the stack.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Arm64.Instructions use bits64, store
+from Rattle.assembler.specs.Lemmas.Bytes use load-stored
+from Rattle.assembler.specs.Lemmas.Running use
+    assume_valid, assume_words, same_address
+from Rattle.assembler.specs.Loaded use Linked
+from Rattle.assembler.specs.Machine use Core, set_bytes, set_register
+from Rattle.assembler.specs.Running use From, Goal
+from Rattle.x64_refinement.specs.Convention use word_register
+use RattleFunction.Frames as Stack
+from RattleFunction.Proofs.Blocks use by_test
+from RattleMachine.Thread use Thread
+from RattleMini.Arm64.Code use emit
+from RattleMini.Statements.Calls use Passed, pass, pass_all, put
+from RattleMiniProof.Activation.Changes use is_ordered, is_unreachable, same_load
+from RattleMiniProof.Activation.Trees use world_on
+from RattleMiniProof.Arm64.Accesses use stores
+from RattleMiniProof.Arm64.Worlds use run_code, then_mir
+from RattleMiniProof.Control.Arguments.Laying use SameAbove, same_word
+from RattleMiniProof.Control.Arguments.Starting use length-cons, slot
+from RattleMiniProof.Control.Claims use IsAt
+from RattleMiniProof.Control.Passing use
+    IsInside, is_small_word, put_runs, stored_elsewhere, word_for
+from RattleMiniProof.Host use runner_of
+from RattleMiniProof.Invariant use Activation, Heap, IsLaidOut, Scope, frame_pointer, stack_pointer
+from RattleMiniProof.Machine.Placed use first_of, past, past-join, rest_of, size_of-nothing
+from native.Bool use eqb, ltb
+from native.List use length
+from std.Bool use cond, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+
+-- Which argument a register takes. `x17` comes after them, and the others after that.
+abbrev pub rank : ℕ → ℕ
+rank r = cond (ltb r 6) r (cond (eqb r 17) 6 7)
+
+pub rank_of : (index : ℕ) → index < 6 → rank (word_register index) ≡ index
+rank_of index small =
+    let is : ltb index 6 ≡ true = grind_qf only small in rw is refl
+
+pub sets_other : (r other : ℕ) (word : ℕ) (s : Core)
+    → ¬ (rank other ≡ rank r)
+    → (set_register r word s).register other ≡ s.register other
+sets_other r other word s differs =
+    by_test (eqb other r)
+      (λ same. absurd (differs (ap rank {x = other} {y = r} (grind_qf only same))))
+      λ is_not. rw is_not refl
+
+-- A word is all that is in its register.
+pub sets_own : (r word : ℕ) (s : Core) → word < 2 ^ 64 → (set_register r word s).register r ≡ word
+sets_own r word s small =
+    let own : eqb r r ≡ true = grind_qf in rw own (omega only small)
+
+abbrev pub IsDone : (index : ℕ) → ℕ → Type 0
+IsDone index r = ((rank r < index) × (rank r < 6)) ⊎ (rank r ≡ 7)
+
+mod _ {linked : Linked} (this : Activation linked) where
+  abbrev pub AreInside : List Passed → Type 0
+  AreInside [] = Unit
+  AreInside (it ∷ rest) = IsInside this it × AreInside rest
+
+  abbrev pub AreFilled : (old : ℕ → ℕ) → Core → (index : ℕ) → List Passed → Type 0
+  AreFilled _ _ _ [] = Unit
+  AreFilled old t index (it ∷ rest) =
+      (slot this t index ≡ word_for this old it) × AreFilled old t (suc index) rest
+
+  -- Only the slots from `first` up to `end` have changed.
+  pub record HasFilled (first end : ℕ) (s t : Core) : Type 0 where
+    pub registers : (r : ℕ) → IsDone first r → t.register r ≡ s.register r
+    pub bytes : (address : ℕ)
+        → (address < stack_pointer this + 8 * (first - 6))
+          ⊎ (stack_pointer this + 8 * (end - 6) ≤ address)
+        → t.bytes address ≡ s.bytes address
+
+  keeps_slot : {end : ℕ} {s t : Core} (index : ℕ)
+      → HasFilled (suc index) end s t
+      → slot this t index ≡ slot this s index
+  keeps_slot {s} {t} index it =
+      by_test (ltb index 6)
+        (λ is.
+          let own = rank_of index (grind_qf only is) in
+          rw is (it.registers _ (inl (grind_qf only (own, is)))))
+        λ is_not.
+          let is_late : 6 ≤ index = grind_qf only is_not in
+          rw is_not (
+            same_load 8 _ t.bytes s.bytes λ a _ high. it.bytes a (inl (omega only (high, is_late))))
+
+mod _ {linked : Linked} {this : Activation linked} {goal : Goal (runner_of this.host)}
+    {frames : List Stack.Frame} {thread : Thread} {h : Heap} {scope : Scope this} {bytes : ℕ → ℕ}
+    (frame : IsLaidOut this scope h.memory bytes) where
+  abbrev Reaching : (pc : ℕ) → Core → Type 0
+  Reaching = From goal (world_on this frames thread h)
+
+  abbrev HasFrame : Core → Type 0
+  HasFrame s = (s.register 29 ≡ frame_pointer this) × (s.register 31 ≡ stack_pointer this)
+
+  passes_one : (index from : ℕ) (it : Passed) (s : Core)
+      → IsAt this (pass index it) from
+      → HasFrame s
+      → IsInside this it
+      → this.plan.limit + 8 * (suc index - 6) ≤ this.plan.size
+      → ((t : Core)
+          → slot this t index ≡ word_for this s.bytes it
+          → HasFilled this index (suc index) s t
+          → Reaching (past (pass index it) from) t)
+      → Reaching from s
+  unfolding pass
+  passes_one index from it s code has inside fits rest =
+      by_test (ltb index 6)
+        (λ is.
+          let own = rank_of index (grind_qf only is) in
+          let t = set_register (word_register index) (word_for this s.bytes it) s in
+          let next = rest t (rw is (sets_own (word_register index) _ s (is_small_word this s.bytes it))) (record {
+            registers = λ r done. sets_other _ r _ s (grind_qf only (done, own, is));
+            bytes = λ _ _. refl;
+          }) in
+          put_runs (word_register index) it (grind_qf only is, grind_qf only is) (rw is at code) has.0 frame inside (rw is at next))
+        λ is_not. assume_valid λ valid.
+          let order = is_ordered this in
+          let is_late : 6 ≤ index = grind_qf only is_not in
+          let word = word_for this s.bytes it in
+          let address = stack_pointer this + 8 * (index - 6) in
+          let both = rw is_not at code in
+          let small = is_small_word this s.bytes it in
+          let store_it = emit (store bits64 17 31 (index - 6)) in
+          put_runs 17 it (refl, refl) (first_of both) has.0 frame inside (
+            assume_words λ words.
+              let held = sets_own 17 word s small in
+              let next =
+                rest (set_bytes 8 address word (set_register 17 word s))
+                  (rw is_not (omega only (load-stored 8 address word s.bytes, small)))
+                  (record {
+                    registers = λ r done. sets_other 17 r _ s (omega only done);
+                    bytes = λ a apart.
+                        stored_elsewhere 8 address word s.bytes a (omega only (apart, is_late));
+                  }) in
+              run_code (
+                stores 17 31 (index - 6) address word held (rw has.1 (grind_qf only order.is_whole))
+                  (omega only (has, is_late))
+                  (omega only (fits, is_late, order.has_frame, order.is_low))
+                  (λ a low high.
+                    let is_hidden = is_unreachable frame valid.well_formed a (
+                      inr (inl (
+                        omega only (low, high, fits, is_late, order.has_reserve, order.has_frame,
+                          scope.has_top)))) in
+                    grind_qf only is_hidden)
+                  (rest_of both)
+                  (then_mir (
+                    same_address (past-join (put 17 it) store_it from) (rw is_not at next)))))
+
+  pub passes_all : (passed : List Passed) (index from : ℕ) (s : Core) (old : ℕ → ℕ)
+      → IsAt this (pass_all index passed) from
+      → HasFrame s
+      → AreInside this passed
+      → SameAbove this s.bytes old
+      → this.plan.limit + 8 * (index + length passed - 6) ≤ this.plan.size
+      → ((t : Core)
+          → AreFilled this old t index passed
+          → HasFilled this index (index + length passed) s t
+          → Reaching (past (pass_all index passed) from) t)
+      → Reaching from s
+  unfolding pass_all
+  passes_all [] _ _ s _ _ _ _ _ _ rest =
+      same_address (omega only size_of-nothing)
+        (rest s tt (record { registers = λ _ _. refl; bytes = λ _ _. refl }))
+  passes_all (it ∷ others) index from s old code has (inside, are_inside) same fits rest =
+      let order = is_ordered this in
+      let count = length-cons it others in
+      passes_one index from it s (first_of code) has inside (omega only (fits, count))
+        λ t is_word first.
+          passes_all others (suc index) _ t old (rest_of code)
+            (first.registers 29 (inr refl) ∙ has.0, first.registers 31 (inr refl) ∙ has.1)
+            are_inside
+            (λ a above.
+              first.bytes a (inr (omega only (above, fits, count, order.has_frame))) ∙ same a above)
+            (omega only (fits, count))
+            λ u filled later. same_address (past-join _ _ from) (
+              rest u (keeps_slot this index later ∙ is_word ∙ same_word this it inside same, filled)
+                (record {
+                  registers =
+                      λ r done. later.registers r (omega only done) ∙ first.registers r done;
+                  bytes = λ a apart.
+                      later.bytes a (omega only (apart, count))
+                      ∙ first.bytes a (omega only (apart, count));
+                }))

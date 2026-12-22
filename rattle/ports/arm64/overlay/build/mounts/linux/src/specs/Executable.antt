@@ -1,0 +1,115 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- New for ARM64, and in part follows Rattle's `Executable.antt` for x86-64.
+
+-- What it is for a file to be an executable of a program: on ARM64 Linux, it does only what the
+-- program's MIR allows. This file is trusted, and rests on the A64 instructions that `Machine.antt`
+-- describes, on Linux's calls in `Kernel.antt`, and on how it loads a file in `Loading.antt`.
+
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌-◌
+from Rattle.assembler.specs.Arm64.Processor use Registers, arm_chip, counter_in, register_in
+from Rattle.assembler.specs.Running use Abi, processor_of
+from Rattle.base.specs.Text use Bytes
+from Rattle.link.specs.Loading use HasByte, IsExecutable, IsLoaded, ProcessImage, executable
+from Rattle.linux.specs.Kernel use linux_for
+from RattleBehavior.Budget use RuntimeConfig, bytes_for
+from RattleBehavior.Locals use LocalsNeed
+from RattleDenotation.Operations use call
+from RattleDenotation.Program use Program
+from RattleInstances.Behavior use IsSafe, Source
+from RattleInstances.Declaring use declaring
+from RattleInstances.Program use no_instances
+from RattleLanguage.Bytes use range
+from RattleLanguage.Syntax use Function, FunctionId, Ty, u8
+from RattleLanguage.Target use aarch64
+from RattleLanguage.Types use scalar
+from RattleLinux.SystemCalls use linux_calls
+from RattleThreads.Machine use Host, Process, code_bytes, ready
+from RattleThreads.Runs use FollowsSource
+from RattleThreads.Start use IsNew
+from std.Bool use false, true
+from std.List use []
+from std.Option use none, some
+from std.Path use ◌≡◌
+
+mod _ {abi : Abi arm_chip} where
+  -- The machine that the theorem speaks of has no code and no memory that the process lacks. Where it
+  -- has less, the theorem says that the process doesn't go there.
+  pub record IsHostOf (process : ProcessImage) (stack_limit : ℕ)
+      (host : Host (processor_of arm_chip abi)) : Type 1 where
+    pub is_linux : host.kernel ≡ linux_for abi host.image
+    pub has_calls : host.system_calls ≡ linux_calls
+    pub has_limit : host.stack_limit ≡ stack_limit
+    -- The code is there for good. The machine runs nothing else.
+    pub has_code : (address n : ℕ)
+        → code_bytes host.image address ≡ some n
+        → HasByte process address executable n
+    pub may_read : (address : ℕ)
+        → host.is_loaded address ≡ true
+        → process.may_read address ≡ true
+    pub may_write : (address : ℕ)
+        → host.is_loaded_writable address ≡ true
+        → process.may_write address ≡ true
+    -- A probe within 8 MiB of the stack pointer grows the stack, or Linux refuses it. What it gives ends
+    -- 64 KiB below the stack pointer.
+    pub has_room :
+        host.stack_room ≡ range (process.stack_pointer - 0x80_0000) (0x80_0000 - 0x1_0000)
+
+  -- The process before its first instruction. The other registers and flags may be anything.
+  pub record IsFirst (process : ProcessImage) (first : Process (processor_of arm_chip abi))
+      : Type 0 where
+    pub registers : Registers
+    pub is_ready : first.tasks 0 ≡ ready registers
+    pub is_at : counter_in registers ≡ process.counter
+    pub has_pointer : register_in registers 31 ≡ process.stack_pointer
+    pub has_memory : first.memory.ram ≡ process.bytes
+    pub no_stores : first.memory.buffers 0 ≡ []
+    pub is_new : IsNew first
+    pub has_no_stack : first.has_stack ≡ false
+    pub none_leaving : (address : ℕ) → first.leaving address ≡ false
+
+-- What a thread takes besides its stack counts the thread locals. Both are in whole pages.
+abbrev pub config_at : (locals_size : ℕ) → RuntimeConfig → RuntimeConfig
+config_at locals_size config = record config {
+  thread_overhead = bytes_for config.thread_overhead + bytes_for locals_size;
+  inputs = none;
+}
+
+abbrev pub launched : (locals_size : ℕ) → Source → Source
+launched locals_size source = record source { config = config_at locals_size source.config }
+
+pub record IsExecutableOf (source : Source) (bytes : Bytes) : Type 1 where
+  -- Linux loads it.
+  pub is_executable : IsExecutable bytes
+  pub locals_size : ℕ
+  pub has_locals : LocalsNeed source.program.declarations locals_size
+  -- And then it only does what its source allows.
+  pub follows : (process : ProcessImage) (stack_limit : ℕ)
+      → IsLoaded bytes process
+      → (abi : Abi arm_chip) × (host : Host (processor_of arm_chip abi))
+        × IsHostOf process stack_limit host
+        × ((first : Process (processor_of arm_chip abi))
+            → IsFirst process first
+            → IsSafe (launched locals_size source)
+            → FollowsSource host (launched locals_size source) first)
+
+-- What the compiler proves. `program` is the whole of it, and has no instances of functions that are
+-- declared elsewhere.
+pub record IsCompiledFrom (defaults : RuntimeConfig) (program : Program) (main : FunctionId)
+    (bytes : Bytes) : Type 1 where
+  -- Otherwise `IsSafe` could fail with no fault, and then any file would do.
+  pub is_for_linux : (program.declarations.target ≡ aarch64) × (program.system_calls ≡ linux_calls)
+  pub has_signature : (f : Function)
+      → program.functions main ≡ some f
+      → (f.generics.parameter_count ≡ 0) × (f.parameters ≡ []) × (f.result ≡ Ty.int u8)
+  pub is_executable :
+      IsExecutableOf
+        (declaring
+          (record {
+            program = program;
+            main = call (record { id = main; generic_args = [] }) [] (scalar (Ty.int u8));
+            config = defaults;
+          })
+          no_instances)
+        bytes

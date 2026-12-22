@@ -1,0 +1,8 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- Changed for ARM64 from Rattle's `build/mounts/x64_refinement/src/specs/Internal.antt`.
+
+pub mod Codegen
+pub mod Frame
+pub mod Value

@@ -1,0 +1,174 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- New for ARM64, and in part follows Rattle's code and proofs for x86-64.
+
+-- What the routine for a call that transfers data does on the machine.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Arm64.Instructions use two, uxtw
+from Rattle.assembler.specs.Arm64.Machine use Around, Core, set_register
+from Rattle.assembler.specs.Arm64.Processor use arm_chip
+from Rattle.assembler.specs.Running use Abi, processor_of
+from Rattle.linux.specs.Lemmas.Operands use counts_in, find_transfer, itself, may_ask
+from Rattle.linux.specs.Lemmas.Transfers use
+    IsRow, Numbered, asks_to_transfer, call_numbered, narrowed, small_number
+from RattleFunction.Proofs.Blocks use by_test
+from RattleIntegers.Integer use ℤ
+from RattleLanguage.Syntax use i64
+from RattleLanguage.Value use fits, from_bits
+from RattleLinux.Proofs use Row, kinds_of
+from RattleMini.Arm64.Code use emit
+from RattleMini.Code use Code, nothing, ◌++◌
+from RattleMini.Runtime use call_code, narrow_from
+from RattleMiniProof.Arm64.Leaves use chain, runs_nothing
+from RattleMiniProof.Arm64.Running use Goal, Runs, run
+from RattleMiniProof.Machine.Placed use At, first_of, rest_of
+from RattleMiniProof.Runtime.Running use Here, IsForLinux, Keeps, asks, gets, running, text
+from RattleMiniProof.Runtime.Simple use Returning, answers_and_returns, still
+from RattleThreads.Build use Build
+from RattleThreads.Kernel use finds_transfer
+from RattleThreads.Stubs use Condition, HasBuilt, OnResult, Requests, RunsWithin
+from native.Bool use eqb, leb
+from native.Nat use div-div-eq-div-mul, pow-succ', zero-add
+from std.Bool use Bool, cond, false, true
+from std.List use []
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- The registers from `index` on have only the part of their argument that counts.
+pub record Narrowed (index count bits : ℕ) (s t : Core) : Type 0 where
+  pub each : (i : ℕ)
+      → i < count
+      → t.register (index + i) ≡ narrowed bits (λ j. s.register (index + j)) i
+  pub others : (r : ℕ)
+      → (r < index) ⊎ (index + count ≤ r)
+      → t.register r ≡ s.register r
+  pub bytes : (address : ℕ) → t.bytes address ≡ s.bytes address
+
+abbrev only : (bits i n : ℕ) → ℕ
+only bits i n = cond (eqb (bits / 2 ^ i % 2) 1) (n % 2 ^ 32) n
+
+next_bit : (bits i : ℕ) → bits / 2 / 2 ^ i % 2 ≡ bits / 2 ^ suc i % 2
+next_bit bits i =
+    ap (λ (n : ℕ). n % 2) (div-div-eq-div-mul bits 2 (2 ^ i))
+    ∙ ap (λ (n : ℕ). bits / n % 2) (sym (pow-succ' 2 i))
+
+mod _ {around : Around} (goal : Goal around) where
+  narrows_one : (index bits : ℕ) {from : ℕ} {s : Core}
+      → let code = elim (eqb (bits % 2) 1) as (λ _. Code) [
+        | true ↦ emit (two uxtw index index)
+        | false ↦ nothing
+      ] in
+        At around.text code from
+        → Runs goal code from s (Narrowed index 1 bits s)
+  narrows_one index bits {from} {s} = by_bit (eqb (bits % 2) 1) refl
+    where
+      by_bit : (test : Bool)
+          → eqb (bits % 2) 1 ≡ test
+          → let code = elim test as (λ _. Code) [
+            | true ↦ emit (two uxtw index index)
+            | false ↦ nothing
+          ] in
+            At around.text code from
+            → Runs goal code from s (Narrowed index 1 bits s)
+      by_bit true is_narrow at rest = run (two uxtw index index) at refl refl (
+            rest _
+              (record {
+                each = λ i inside.
+                    let is_first : i ≡ 0 = omega only inside in
+                    let here : eqb (index + 0) index ≡ true = grind_qf in
+                    let low : bits / 2 ^ 0 % 2 ≡ bits % 2 = omega in
+                    let there : s.register index ≡ s.register (index + 0) =
+                      ap s.register omega in
+                    rw (is_first, here, low, is_narrow) (omega only there);
+                others = λ r outside.
+                    let differs : eqb r index ≡ false = grind_qf only outside in rw differs refl;
+                bytes = λ _. refl;
+              }))
+      by_bit false is_wide at rest = runs_nothing goal
+            (record {
+              each = λ i inside.
+                  let is_first : i ≡ 0 = omega only inside in
+                  let low : bits / 2 ^ 0 % 2 ≡ bits % 2 = omega in
+                  rw (is_first, low, is_wide) refl;
+              others = λ _ _. refl;
+              bytes = λ _. refl;
+            })
+            rest
+
+  pub narrows : (index count bits : ℕ) {from : ℕ} {s : Core}
+      → At around.text (narrow_from index count bits) from
+      → Runs goal (narrow_from index count bits) from s (Narrowed index count bits s)
+  unfolding narrow_from
+  narrows index zero bits _ =
+      runs_nothing goal
+        (record { each = λ _ never. absurd omega; others = λ _ _. refl; bytes = λ _. refl })
+  narrows index (suc count) bits {s = s} at =
+      chain goal (narrows_one index bits (first_of at))
+        λ t one after. narrows (index + 1) count (bits / 2) (rest_of at)
+          λ u later. after u (record {
+              each = elim [
+                | zero ↦ λ _. later.others (index + 0) (inl omega) ∙ one.each 0 omega
+                | suc i ↦ λ inside.
+                    let place : index + suc i ≡ index + 1 + i = omega in
+                    ap u.register place
+                    ∙ later.each i (omega only inside)
+                    ∙ ap (only (bits / 2) i) (one.others (index + 1 + i) (inr omega))
+                    ∙ rw (next_bit bits i) refl
+                    ∙ ap (λ (a : ℕ). only bits (suc i) (s.register a)) (sym place)
+              ];
+              others = λ r outside.
+                  later.others r (omega only outside) ∙ one.others r (omega only outside);
+              bytes = λ address. later.bytes address ∙ one.bytes address;
+            })
+
+mod _ {abi : Abi arm_chip} {build : Build (processor_of arm_chip abi)} (for_linux : IsForLinux build)
+    {scratch : ℕ → Bool} where
+  pub runs_call : {row : Row} {it : Numbered} {Answer : ℤ → Condition build} {pc : ℕ} {s : Core}
+      → IsRow row
+      → call_numbered row.name ≡ some it
+      → At (text build) (call_code it.1 it.2) pc
+      → s.register 30 % 4 ≡ 0
+      → may_ask row (counts_in (kinds_of row) s.register) ≡ true
+      → ((result : ℤ)
+          → fits i64 result ≡ true
+          → Returning build (Answer result) s
+              λ word. from_bits i64 word ≡ result)
+      → Here build
+          (Requests build scratch
+            (finds_transfer (find_transfer itself row (counts_in (kinds_of row) s.register)))
+            λ cpu.
+              HasBuilt [] (λ _. 0) cpu.bytes
+              × Unit {0}
+              × ((result : ℤ)
+                  → fits i64 result ≡ true
+                  → OnResult build scratch result
+                      (RunsWithin build scratch (λ _. false) (Answer result))
+                      cpu))
+          pc s
+  unfolding call_code
+  runs_call {row} {it} {s = s} member found at is_whole may done = gets build
+      λ _ words readable writable.
+        narrows (running build readable writable _) 0 6 it.2 (first_of at)
+          λ t has.
+            let small = small_number member found in
+            let is_number : it.1 * 2 ^ (16 * 0) % 2 ^ 64 ≡ it.1 = omega only small in
+            let keeps : Keeps build s t = λ r is_high. has.others r (inr (grind_qf only is_high)) in
+            asks build it.1 for_linux (first_of (rest_of at))
+              (asks_to_transfer build.host.image
+                (set_register 8 (it.1 * 2 ^ (16 * 0)) t).register s.register member found is_number
+                (λ i is_low.
+                  let other : eqb i 8 ≡ false = grind_qf only is_low in
+                  rw other (
+                    ap t.register (sym (zero-add i))
+                    ∙ has.each i is_low
+                    ∙ ap (λ (j : ℕ). only it.2 i (s.register j)) (zero-add i)))
+                may)
+              has.bytes
+              λ registers shows. (λ _ never. absurd (cc only never), tt,
+                λ result is_i64.
+                  answers_and_returns for_linux (λ word. from_bits i64 word ≡ result) s it.1
+                    (rest_of at) is_whole (still s t 8 (it.1 * 2 ^ (16 * 0)) refl keeps)
+                    (λ _ answered. answered.has_result) (done result is_i64) registers shows)

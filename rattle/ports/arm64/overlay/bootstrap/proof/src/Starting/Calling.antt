@@ -1,0 +1,225 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- New for ARM64, and in part follows Rattle's code and proofs for x86-64.
+
+-- The rest of the start code belongs to the run. It calls `main`, and ends the process with its result.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Arm64.Instructions use add_imm, movz, three
+use Rattle.assembler.specs.Arm64.Instructions as A64
+from Rattle.assembler.specs.Arm64.Machine use Around, Core, execute
+from Rattle.assembler.specs.Arm64.Processor use Registers, arm_chip, core_in, counter_in
+from Rattle.assembler.specs.Follows use Shows
+from Rattle.assembler.specs.Running use processor_of
+from Rattle.x64_refinement.specs.Convention use reserved_stack
+use RattleDenotation.Operations as Operations
+from RattleFunction.Processor use Cpu, function
+from RattleIntegers.Integer use pos
+from RattleLanguage.Bytes use end_of
+from RattleLanguage.Syntax use Ty, u8
+from RattleLanguage.Target use aarch64
+from RattleLanguage.Types use scalar
+from RattleLanguage.Value use Callee, Value, int
+from RattleMini.Arm64.Code use ahead_if_zero, emit, image_start
+from RattleMini.Arm64.Words use put
+from RattleMini.Code use size_of, ◌++◌
+from RattleMini.Item use Places
+from RattleMini.Runtime use call_main, exit_code, need_zero, overflow_code, reserve, set_limits
+from RattleMiniProof.Arm64.Jumps use jumps_if_zero
+from RattleMiniProof.Arm64.Leaves use put_runs
+from RattleMiniProof.Arm64.Running use From, Goal, emitted, run, same_place, step_to
+from RattleMiniProof.Host use Describes, mini_abi
+from RattleMiniProof.Machine.Placed use At, first_of, past, past-join, rest_of
+from RattleMiniProof.Runtime.Running use Here, IsForLinux, gets, running, stops, text
+from RattleMiniProof.Runtime.Simple use runs_exit
+from RattleMiniProof.Runtime.Values use read_u8
+from RattleBehavior.Behavior use exited
+from RattleThreads.Build use Build, Region, setting_of
+from RattleThreads.Kernel use ends_process
+from RattleThreads.Stubs use
+    Begins, Condition, Knowledge, Requests, RunsWithin, encoding_in, stack_below
+from native.List use length
+from std.Bool use Bool, false, true
+from std.List use []
+from std.Option use some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- Instructions are only run at whole words.
+assume_whole : {around : Around} {goal : Goal around} {pc : ℕ} {s : Core}
+    → (pc % 4 ≡ 0 → From goal pc s)
+    → From goal pc s
+assume_whole rest = record { reaches = λ words bytes whole. (rest whole).reaches words bytes whole }
+
+mod _ {places : Places} {build : Build (processor_of arm_chip (mini_abi arm_chip image_start places))}
+    (for_linux : IsForLinux build) where
+  -- What `main` finds in the registers.
+  pub record IsReady (start main : ℕ) (from s : Core) : Type 0 where
+    pub limit : s.register 27 ≡ start + reserve
+    pub thread : s.register 28 ≡ 0
+    pub pointer : s.register 31 ≡ from.register 31
+    pub target : s.register 16 ≡ main
+
+  -- The stack's lowest page starts just above the probe.
+  abbrev pub above : (probe : ℕ) → ℕ
+  above probe = (probe / 65536 + 1) * 65536
+
+  sets_limits : {readable writable : ℕ → Bool} {Done : Condition build}
+      {pc : ℕ} {s : Core} (probe main : ℕ)
+      → s.register 19 ≡ probe
+      → probe + 65536 < 2 ^ 48
+      → main < 2 ^ 48
+      → At (text build) set_limits pc
+      → At (text build) (put 16 main) (past set_limits pc)
+      → let goal = running build readable writable Done in
+        ((t : Core)
+          → IsReady (above probe) main s t
+          → t.bytes ≡ s.bytes
+          → From goal (past (put 16 main) (past set_limits pc)) t)
+      → From goal pc s
+  unfolding set_limits
+  sets_limits {pc = pc} {s = s} probe main is_probe is_low main_is_low limits target then =
+      let c2 = rest_of limits in
+      let c3 = rest_of c2 in
+      let c4 = rest_of c3 in
+      let c5 = rest_of c4 in
+      let c6 = rest_of c5 in
+      let u =
+        execute (three A64.lsl 19 19 1) 0
+          (execute (add_imm 19 19 1) 0
+            (execute (three A64.lsr 19 19 1) 0 (execute (movz 1 16 0) 0 s))) in
+      let is_start : u.register 19 ≡ above probe = grind_qf only (is_probe, is_low) in
+      run (movz 1 16 0) (first_of limits) refl refl (
+        run (three A64.lsr 19 19 1) (first_of c2) refl refl (
+          run (add_imm 19 19 1) (first_of c3) refl refl (
+            run (three A64.lsl 19 19 1) (first_of c4) refl refl (
+              put_runs (running build _ _ _) 1 reserve (first_of c5)
+                λ t has.
+                  run (three A64.add 27 19 1) (first_of c6) refl refl (
+                    run (movz 28 0 0) (rest_of c6) refl refl (
+                      same_place (sym (ends pc)) (
+                        put_runs (running build _ _ _) 16 main target
+                          λ v is_set.
+                            then v
+                              (record {
+                                limit =
+                                    is_set.others 27 refl
+                                    ∙ omega only (has.has, has.others 19 refl, is_start, is_low);
+                                thread = is_set.others 28 refl;
+                                pointer = is_set.others 31 refl ∙ has.others 31 refl;
+                                target = is_set.has ∙ omega only main_is_low;
+                              })
+                              λ i address. (is_set.bytes address ∙ has.bytes address) i)))))))
+    where
+      ends : (from : ℕ) → past (emit (movz 28 0 0)) (past (emit (three A64.add 27 19 1)) (
+          past (put 1 reserve) (past (emit (three A64.lsl 19 19 1)) (past (emit (add_imm 19 19 1)) (
+              past (emit (three A64.lsr 19 19 1)) (past (emit (movz 1 16 0)) from))))))
+          ≡ past set_limits from
+      ends from = sym (
+          past-join (emit (movz 1 16 0)) _ from
+          ∙ past-join (emit (three A64.lsr 19 19 1)) _ _
+          ∙ past-join (emit (add_imm 19 19 1)) _ _
+          ∙ past-join (emit (three A64.lsl 19 19 1)) _ _
+          ∙ past-join (put 1 reserve) _ _
+          ∙ past-join (emit (three A64.add 27 19 1)) (emit (movz 28 0 0)) _)
+
+  -- The thread asks to exit with what `main` returned.
+  finishes : (region : Region) (callee : Callee) (known later : Knowledge build)
+      (start last : Cpu Registers) (code pc : ℕ)
+      → build.source.program.declarations.target ≡ aarch64
+      → At (text build) exit_code pc
+      → (core_in start).register 30 ≡ pc
+      → (mini_abi arm_chip image_start places).Returns (setting_of build region)
+          (encoding_in build later) (function callee (scalar (Ty.int u8)) 1) [] start
+          (int u8 (pos code)) last
+      → Requests build (stack_below build region (end_of region.stack)) (ends_process (exited code))
+          (λ _. Unit) last
+  finishes region callee known later start last code pc is_for_arm64 at returns_there returned =
+      let is_code : (core_in last).register 0 % 256 ≡ code =
+        read_u8 (Describes image_start places) later.memory build.source.program.declarations is_for_arm64 code
+          ((core_in last).register 0) returned.has_result in
+      subst
+        (λ (n : ℕ).
+          Requests build (stack_below build region (end_of region.stack)) (ends_process (exited n))
+            (λ _. Unit) last)
+        is_code
+        (runs_exit for_linux at last.registers
+          (record { is_at = returned.is_back.0 ∙ returns_there; register = refl; flags = refl }))
+
+  -- `main` has no parameters, so only a few registers matter to it.
+  pub begins : (region : Region) (callee : Callee) (known : Knowledge build)
+      (registers : Registers) (u : Core) (probe main pc : ℕ)
+      → build.source.program.declarations.target ≡ aarch64
+      → callee.generic_args ≡ []
+      → build.host.image.entry (function callee (scalar (Ty.int u8)) 1) ≡ some main
+      → (main % 4 ≡ 0) × (main < 2 ^ 48)
+      → (region.stack.start ≡ above probe)
+        × (region.first_local + build.thread_pointer_offset ≡ 2 ^ 64)
+      → probe + 65536 < 2 ^ 48
+      → (region.stack.start + reserve ≤ u.register 31) × (end_of region.stack ≡ u.register 31)
+        × (u.register 31 % 16 ≡ 0)
+      → At (text build) (call_main main) pc
+      → Shows arm_chip registers pc u
+      → u.register 0 ≡ 0
+      → u.register 19 ≡ probe
+      → Begins build 0 region known (Operations.call callee [] (scalar (Ty.int u8)))
+          (record { registers = registers; bytes = u.bytes })
+  unfolding call_main need_zero
+  begins region callee known registers u probe main pc is_for_arm64 is_plain is_entry is_main
+      is_region is_low is_stack at shows is_zero is_probe _ _ =
+      let body = rest_of at in
+      let limits = first_of body in
+      let after = rest_of body in
+      let target = first_of after in
+      let call = rest_of after in
+      let exits = rest_of call in
+      gets build {s = u}
+        (λ _ words readable writable.
+          jumps_if_zero 0 _ (first_of (first_of at))
+            (λ _.
+              same_place
+                (past-join (ahead_if_zero 0 (size_of overflow_code)) overflow_code pc)
+                (sets_limits probe main is_probe is_low is_main.1 limits target
+                  λ t ready same.
+                    let (_, size, _) = emitted (A64.call_to 16) (first_of call) in
+                    let back = past (emit (A64.call_to 16)) (past (put 16 main) (past set_limits (past need_zero pc))) in
+                    assume_whole λ is_whole. step_to (A64.call_to 16) (first_of call) refl ready.target (λ _. is_main.0)
+                      (stops build (λ address i. same i address)
+                        λ now shown.
+                          let start : Cpu Registers = record { registers = now; bytes = t.bytes } in
+                          let has = λ (r : ℕ). ap (λ (register : ℕ → ℕ). register r) shown.register in
+                          let returns_there : (core_in start).register 30 ≡ back =
+                            has 30 ∙ omega only (size, exits.has_text.in_user_space) in
+                          let pointer : (core_in start).register 31 ≡ u.register 31 =
+                            has 31 ∙ ready.pointer in
+                          let limit : (core_in start).register 27 ≡ region.stack.start + reserve =
+                            has 27 ∙ ready.limit ∙ ap (λ n. n + reserve) (sym is_region.0) in
+                          (1, (
+                            (is_entry ∙ ap some (sym shown.is_at),
+                              record {
+                                has_arguments = tt;
+                                has_descriptor = λ _ some_arguments.
+                                    absurd (omega only (some_arguments, ap length is_plain));
+                                has_result_place = record {
+                                  is_above = omega only (pointer, is_stack);
+                                  each = λ _ inside. absurd (grind_qf only inside);
+                                };
+                                can_return = rw returns_there
+                                    (omega only exits.has_text.in_user_space,
+                                      omega only (is_whole, size));
+                                is_aligned = ap (λ n. n % 16) pointer ∙ is_stack.2;
+                                has_thread_pointer = has 28 ∙ ready.thread ∙ omega only is_region.1;
+                                has_limit = limit;
+                                is_above_limit = omega only (limit, pointer, is_stack);
+                              }),
+                            λ later result last returned code is_code.
+                              finishes region callee known later start last code back is_for_arm64
+                                exits returns_there
+                                (subst
+                                  (λ (value : Value).
+                                    (mini_abi arm_chip image_start places).Returns
+                                      (setting_of build region) (encoding_in build later)
+                                      (function callee (scalar (Ty.int u8)) 1) [] start value last)
+                                  is_code returned))))))
+            λ is_not. absurd (is_not is_zero))
+        registers shows

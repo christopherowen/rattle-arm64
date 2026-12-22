@@ -1,0 +1,7 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- Changed for ARM64 from Rattle's `bootstrap/proof/src/Machine/Commands.antt`.
+
+pub mod Written
+pub mod Ending

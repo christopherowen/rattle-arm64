@@ -1,0 +1,272 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- New for ARM64, and in part follows Rattle's code and proofs for x86-64.
+
+-- A64 code for the words of `RattleMini.Words`, the small language that Rattle's bootstrap compiler
+-- turns most of a program into. It takes the place of that compiler's `X64.antt`.
+--
+-- A word's value ends in `x0`. The code may change the registers that `is_working` lists, and
+-- temporaries below `sp`: no signal handler runs, so nothing else writes there.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌^◌
+from Rattle.assembler.specs.Instructions use Bits16, Bits32, Bits64, Bits8, Width
+from RattleMini.Arm64.Code use ahead, ahead_if, ahead_if_zero, emit, until_zero
+from Rattle.assembler.specs.Arm64.Instructions use
+    Size, adcs, add_imm, adds, asr, bits16, bits32, bits64, bits8, clz, cmp, cset, eor, eq, lo,
+    load_under, lsl, lsr, lt, movk, movz, msub, mul, orr, rbit, sbcs, store_under, sub_imm, subs,
+    sxtb, sxth, sxtw, three, two, udiv, umulh, uxtb, uxth, uxtw
+use Rattle.assembler.specs.Arm64.Instructions as A64
+from RattleMini.Code use Code, given, invalid, mention, nothing, size_of, ◌++◌
+from RattleMini.Frames use image_depth, temporary_bytes
+from RattleMini.Item use Item, Places
+from RattleMini.Words use
+    Binary, Half, Unary, Word, above, add, address_of, and, below, binary, choose, compare_bytes,
+    count_ones, divide, high, is_below, is_equal, is_less, leading_zeros, load, long_quotient,
+    long_remainder, low, multiply, multiply_high, number, or, remainder, shift_left, shift_right,
+    shift_right_signed, sign_extend_from, subtract, thread_pointer, trailing_zeros, unary, xor,
+    zero_extend
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, false, true, ◌||◌
+from std.Option use none, some
+
+-- ---- Registers
+
+abbrev pub frame_register : ℕ
+frame_register = 29
+
+abbrev pub thread_register : ℕ
+thread_register = 28
+
+-- `x0` to `x7`, and `x15` to `x17`.
+abbrev pub is_working : ℕ → Bool
+is_working r = ltb r 8 || (eqb r 15 || (eqb r 16 || eqb r 17))
+
+-- ---- Temporaries
+
+abbrev pub depth_under : (depth : ℕ) → ℕ
+depth_under depth = 8 * depth + 8
+
+unfoldable pub spill : (depth : ℕ) → Code
+spill depth =
+    given (leb (depth_under depth) temporary_bytes) (emit (store_under 0 A64.sp (depth_under depth)))
+
+unfoldable pub reload : (r depth : ℕ) → Code
+reload r depth = emit (load_under r A64.sp (depth_under depth))
+
+-- ---- Numbers
+
+unfoldable pub put_part : (r place part : ℕ) → Code
+put_part r place part = elim (eqb part 0) [ true ↦ nothing | false ↦ emit (movk r part place) ]
+
+unfoldable pub put : (r n : ℕ) → Code
+put r n =
+    emit (movz r (n % 0x10000) 0)
+    ++ put_part r 1 (n / 0x10000 % 0x10000)
+    ++ put_part r 2 (n / 0x100000000 % 0x10000)
+    ++ put_part r 3 (n / 0x1000000000000 % 0x10000)
+
+unfoldable pub under_frame : (r offset : ℕ) → Code
+under_frame r offset = elim (ltb offset 2048) [
+  | true ↦ emit (sub_imm r frame_register offset)
+  | false ↦ put r offset ++ emit (three A64.sub r frame_register r)
+]
+
+unfoldable pub over_frame : (r offset : ℕ) → Code
+over_frame r offset = elim (ltb offset 2048) [
+  | true ↦ emit (add_imm r frame_register offset)
+  | false ↦ put r offset ++ emit (three A64.add r frame_register r)
+]
+
+-- ---- Operators
+
+abbrev pub size_for : Width → Size
+size_for Bits8 = bits8
+size_for Bits16 = bits16
+size_for Bits32 = bits32
+size_for Bits64 = bits64
+
+-- Moves the lowest bit of `x0` into a sum, until no bit is left.
+abbrev pub count_step : Code
+count_step =
+    emit (three A64.and 17 0 15) ++ emit (three A64.add 16 16 17) ++ emit (three lsr 0 0 15)
+
+unfoldable pub counting : Code
+counting =
+    emit (movz 16 0 0) ++ emit (movz 15 1 0) ++ until_zero 0 count_step ++ emit (add_imm 0 16 0)
+
+-- On `x0`.
+unfoldable pub unary_code : Unary → Code
+unary_code (zero_extend Bits8) = emit (two uxtb 0 0)
+unary_code (zero_extend Bits16) = emit (two uxth 0 0)
+unary_code (zero_extend Bits32) = emit (two uxtw 0 0)
+unary_code (zero_extend Bits64) = nothing
+unary_code (sign_extend_from Bits8) = emit (two sxtb 0 0)
+unary_code (sign_extend_from Bits16) = emit (two sxth 0 0)
+unary_code (sign_extend_from Bits32) = emit (two sxtw 0 0)
+unary_code (sign_extend_from Bits64) = nothing
+unary_code leading_zeros = emit (two clz 0 0)
+unary_code trailing_zeros = emit (two rbit 0 0) ++ emit (two clz 0 0)
+unary_code count_ones = counting
+
+-- `x0` op the register, in `x0`.
+unfoldable pub binary_code : Binary → (r : ℕ) → Code
+binary_code add r = emit (three A64.add 0 0 r)
+binary_code subtract r = emit (three A64.sub 0 0 r)
+binary_code multiply r = emit (three mul 0 0 r)
+binary_code multiply_high r = emit (three umulh 0 0 r)
+binary_code divide r = emit (three udiv 0 0 r)
+binary_code remainder r = emit (three udiv 17 0 r) ++ emit (msub 0 17 r 0)
+binary_code and r = emit (three A64.and 0 0 r)
+binary_code or r = emit (three orr 0 0 r)
+binary_code xor r = emit (three eor 0 0 r)
+binary_code shift_left r = emit (three lsl 0 0 r)
+binary_code shift_right r = emit (three lsr 0 0 r)
+binary_code shift_right_signed r = emit (three asr 0 0 r)
+binary_code is_equal r = emit (cmp 0 r) ++ emit (cset eq 0)
+binary_code is_below r = emit (cmp 0 r) ++ emit (cset lo 0)
+binary_code is_less r = emit (cmp 0 r) ++ emit (cset lt 0)
+
+-- ---- Loops
+
+-- Shifts `x4:x3:x2:x0` left by a bit.
+abbrev pub double : Code
+double =
+    emit (three adds 0 0 0)
+    ++ emit (three adcs 2 2 2)
+    ++ emit (three adcs 3 3 3)
+    ++ emit (three adcs 4 4 4)
+
+-- `x17:x7` is the remainder less the divisor.
+abbrev pub try_divisor : Code
+try_divisor = emit (three subs 7 3 1) ++ emit (three sbcs 17 4 5)
+
+abbrev pub take_divisor : Code
+take_divisor = emit (add_imm 3 7 0) ++ emit (add_imm 4 17 0) ++ emit (add_imm 0 0 1)
+
+unfoldable pub division_step : Code
+division_step =
+    double
+    ++ try_divisor
+    ++ ahead_if lo (size_of take_divisor)
+    ++ take_divisor
+    ++ emit (sub_imm 6 6 1)
+
+-- Divides `x2:x0` by `x5:x1`, a bit at a time. The remainder is in `x4:x3`.
+unfoldable pub long_division : Code
+long_division =
+    emit (movz 3 0 0)
+    ++ emit (movz 4 0 0)
+    ++ emit (movz 6 128 0)
+    ++ until_zero 6 division_step
+
+unfoldable pub in_half : Half → (low_word high_word : ℕ) → Code
+in_half low r _ = emit (add_imm 0 r 0)
+in_half high _ r = emit (add_imm 0 r 0)
+
+-- The dividend's low word is in `x0`, and the others are where `into` spilled them.
+unfoldable pub dividing : (depth : ℕ) → Code
+dividing depth =
+    reload 5 depth ++ reload 1 (depth + 1) ++ reload 2 (depth + 2) ++ long_division
+
+abbrev pub next_byte : Code
+next_byte =
+    emit (movz 0 0 0)
+    ++ emit (add_imm 4 4 1)
+    ++ emit (add_imm 3 3 1)
+    ++ emit (sub_imm 1 1 1)
+
+unfoldable pub comparison_step : Code
+comparison_step =
+    let unless_above = ahead_if A64.hi (size_of next_byte + 4) ++ next_byte in
+    let unless_below = emit (movz 0 1 0) ++ unless_above in
+    emit (A64.load bits8 2 4 0)
+    ++ emit (A64.load bits8 5 3 0)
+    ++ emit (cmp 2 5)
+    ++ put 0 (0xFFFF_FFFF_FFFF_FFFF)
+    ++ ahead_if lo (size_of unless_below + 4)
+    ++ unless_below
+
+-- Compares `x1` bytes at `x0` and `x3`.
+unfoldable pub comparison : Code
+comparison = emit (add_imm 4 0 0) ++ emit (movz 0 0 0) ++ until_zero 1 comparison_step
+
+-- ---- Words
+
+-- It can be computed in any one register.
+unfoldable pub is_leaf : Word → Bool
+is_leaf (number _) = true
+is_leaf (below _) = true
+is_leaf (above _) = true
+is_leaf thread_pointer = true
+is_leaf (load _ address) = is_leaf address
+is_leaf _ = false
+
+unfoldable pub leaf_code : Word → (r : ℕ) → Code
+leaf_code (number n) r = put r (n % 2 ^ 64)
+leaf_code (below offset) r = under_frame r offset
+leaf_code (above offset) r = over_frame r offset
+leaf_code thread_pointer r = emit (add_imm r thread_register 0)
+leaf_code (load w address) r = leaf_code address r ++ emit (A64.load (size_for w) r r 0)
+leaf_code _ _ = invalid
+
+mod _ (places : Places) where
+  unfoldable pub item_address : Item → Code
+  item_address item = mention item ++ elim (places item) [
+    | some offset ↦
+        given (ltb offset (2 ^ 31))
+          (emit (load_under 0 frame_register image_depth)
+            ++ put 16 offset
+            ++ emit (three A64.add 0 0 16))
+    | none ↦ invalid
+  ]
+
+  unfoldable pub into : Word → (depth : ℕ) → Code
+  into (number n) _ = leaf_code (number n) 0
+  into (below offset) _ = leaf_code (below offset) 0
+  into (above offset) _ = leaf_code (above offset) 0
+  into thread_pointer _ = leaf_code thread_pointer 0
+  into (address_of item) _ = item_address item
+  into (load w address) depth = into address depth ++ emit (A64.load (size_for w) 0 0 0)
+  into (unary op a) depth = into a depth ++ unary_code op
+  into (binary op a b) depth = elim (is_leaf b) [
+    | true ↦ into a depth ++ leaf_code b 16 ++ binary_code op 16
+    | false ↦
+        (into b depth ++ spill depth)
+        ++ into a (depth + 1)
+        ++ reload 1 depth
+        ++ binary_code op 1
+  ]
+  into (choose test a b) depth =
+      let first = into a depth in
+      let second = into b depth in
+      into test depth
+      ++ ahead_if_zero 0 (size_of first + 4)
+      ++ first
+      ++ ahead (size_of second)
+      ++ second
+  into (long_quotient half a b c d) depth =
+      (into d depth ++ spill depth)
+      ++ (into c (depth + 1) ++ spill (depth + 1))
+      ++ (into b (depth + 2) ++ spill (depth + 2))
+      ++ into a (depth + 3)
+      ++ dividing depth
+      ++ in_half half 0 2
+  into (long_remainder half a b c d) depth =
+      (into d depth ++ spill depth)
+      ++ (into c (depth + 1) ++ spill (depth + 1))
+      ++ (into b (depth + 2) ++ spill (depth + 2))
+      ++ into a (depth + 3)
+      ++ dividing depth
+      ++ in_half half 3 4
+  into (compare_bytes left right count) depth =
+      (into right depth ++ spill depth)
+      ++ (into count (depth + 1) ++ spill (depth + 1))
+      ++ into left (depth + 2)
+      ++ reload 1 (depth + 1)
+      ++ reload 3 depth
+      ++ comparison
+
+  -- Jumps this far past its end if the word is zero.
+  unfoldable pub jump_if_zero : Word → (depth distance : ℕ) → Code
+  jump_if_zero test depth distance = into test depth ++ ahead_if_zero 0 distance

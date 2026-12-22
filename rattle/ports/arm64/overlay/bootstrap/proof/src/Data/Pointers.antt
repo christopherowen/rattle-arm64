@@ -1,0 +1,235 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- Changed for ARM64 from the end of Rattle's `bootstrap/proof/src/Data/Chunks.antt`: the linker fills in
+-- the pointers, in the file's own bytes.
+
+-- The bytes that chunks stand for, once their pointers are filled in.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.link.specs.Internal.Elf use load_address
+from Rattle.link.specs.Memory use with_pointers, with_word
+from Rattle.object.types use contents-Pointer as Pointer, symbol-Symbol as Symbol
+from Rattle.x64_refinement.specs.Convention use word_bytes
+from Rattle.x64_refinement.specs.Lemmas.Values use word_bytes-suc, word_bytes-zero
+from RattleLanguage.Options use repeat
+from RattleLanguage.Proofs.Options use bind_found
+from RattleLemmas.Digits use to_digits, to_le_bytes
+from RattleLemmas.Proofs.Digits use length-to_digits
+from RattleLemmas.Widths use w64
+from RattleMini.Chunks use Chunk, bytes_in, literal, pointer, pointers_in, size_of, total, zeros
+from RattleMini.Item use Item, Places
+from RattleMini.Symbols use symbol_at
+from RattleMiniProof.Data.Chunks use
+    byte_at, byte_in, get_or-repeat, in_first, in_rest, length-repeat
+from native.List use
+    drop, get_or, get_or-append, get_or-append_right, length, length-append, length-drop,
+    length-take_of_le, take
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## A word among bytes
+
+digits_are : (count n i : ℕ) → i < count → get_or (to_digits 256 count n) i 0 ≡ word_bytes n i
+digits_are zero _ _ never = absurd (omega only never)
+digits_are (suc _) n zero _ = sym (word_bytes-zero n)
+digits_are (suc count) n (suc i) inside =
+    digits_are count (n / 256) i (omega only inside) ∙ sym (word_bytes-suc n i)
+
+get_or-take : (n i : ℕ) (bytes : List ℕ) → i < n → get_or (take n bytes) i 0 ≡ get_or bytes i 0
+get_or-take zero _ _ never = absurd (omega only never)
+get_or-take (suc _) _ [] _ = refl
+get_or-take (suc _) zero (_ ∷ _) _ = refl
+get_or-take (suc n) (suc i) (_ ∷ rest) inside = get_or-take n i rest (omega only inside)
+
+get_or-drop : (n i : ℕ) (bytes : List ℕ) → get_or (drop n bytes) i 0 ≡ get_or bytes (n + i) 0
+get_or-drop zero i bytes = let same : i ≡ 0 + i = omega in ap (λ j. get_or bytes j 0) same
+get_or-drop (suc _) _ [] = refl
+get_or-drop (suc n) i (first ∷ rest) =
+    let same : suc (n + i) ≡ suc n + i = omega in
+    get_or-drop n i rest ∙ ap (λ j. get_or (first ∷ rest) j 0) same
+
+record HasWritten (at word : ℕ) (bytes : List ℕ) : Type 0 where
+  same_length : length (with_word at word bytes) ≡ length bytes
+  has : (i : ℕ) → i < 8 → get_or (with_word at word bytes) (at + i) 0 ≡ word_bytes word i
+  keeps : (i : ℕ)
+      → (i < at) ⊎ (at + 8 ≤ i)
+      → get_or (with_word at word bytes) i 0 ≡ get_or bytes i 0
+
+writes_word : (at word : ℕ) (bytes : List ℕ) → at + 8 ≤ length bytes → HasWritten at word bytes
+writes_word at word bytes fits =
+    let front = take at bytes in
+    let own = to_le_bytes w64 word in
+    let back = drop (at + 8) bytes in
+    let has_front : length front ≡ at = length-take_of_le at bytes (omega only fits) in
+    let has_own : length own ≡ 8 = length-to_digits 256 8 word in
+    let has_back : length back ≡ length bytes - (at + 8) = length-drop (at + 8) bytes in
+    record {
+      same_length =
+          omega only (length-append (front ++ own) back, length-append front own, has_front,
+            has_own, has_back, fits);
+      has = λ i early.
+          let index : at + i - length front ≡ i = omega only has_front in
+          get_or-append (front ++ own) back 0 (at + i)
+              (omega only (early, length-append front own, has_front, has_own))
+          ∙ get_or-append_right front own 0 (at + i) (omega only has_front)
+          ∙ ap (λ j. get_or own j 0) index
+          ∙ digits_are 8 word i early;
+      keeps = λ i outside. elim outside [
+        | inl before ↦
+            get_or-append (front ++ own) back 0 i
+                (omega only (before, length-append front own, has_front))
+            ∙ get_or-append front own 0 i (omega only (before, has_front))
+            ∙ get_or-take at i bytes before
+        | inr after ↦
+            let index : at + 8 + (i - length (front ++ own)) ≡ i =
+              omega only (after, length-append front own, has_front, has_own) in
+            get_or-append_right (front ++ own) back 0 i
+                (omega only (after, length-append front own, has_front, has_own))
+            ∙ get_or-drop (at + 8) (i - length (front ++ own)) bytes
+            ∙ ap (λ j. get_or bytes j 0) index
+      ];
+    }
+
+-- ## All the pointers
+
+mod _ (places : Places) (offset : Symbol → ℕ) (address : Item → ℕ)
+    (is_there : (item : Item) (n : ℕ)
+      → places item ≡ some n
+      → load_address + offset (symbol_at item n) ≡ address item) where
+  record Fills (at : ℕ) (chunks : List Chunk) (pointers : List Pointer) (bytes : List ℕ)
+      : Type 0 where
+    same_length : length (with_pointers offset pointers bytes) ≡ length bytes
+    keeps :
+        (i : ℕ) → i < at → get_or (with_pointers offset pointers bytes) i 0 ≡ get_or bytes i 0
+    has : (i : ℕ)
+        → i < total chunks
+        → get_or (with_pointers offset pointers bytes) (at + i) 0 ≡ byte_at address chunks i
+
+  -- `bytes` has these from `at` on.
+  record Lists (at : ℕ) (own bytes : List ℕ) : Type 0 where
+    fits : at + length own ≤ length bytes
+    each : (i : ℕ) → i < length own → get_or bytes (at + i) 0 ≡ get_or own i 0
+
+  lists_rest : (at : ℕ) (front rest bytes : List ℕ)
+      → Lists at (front ++ rest) bytes
+      → Lists (at + length front) rest bytes
+  lists_rest at front rest bytes lists = record {
+    fits = omega only (lists.fits, length-append front rest);
+    each = λ i inside.
+        let same : at + length front + i ≡ at + (length front + i) = omega in
+        let index : length front + i - length front ≡ i = omega in
+        ap (λ j. get_or bytes j 0) same
+        ∙ lists.each (length front + i) (omega only (inside, length-append front rest))
+        ∙ get_or-append_right front rest 0 (length front + i) omega
+        ∙ ap (λ j. get_or rest j 0) index;
+  }
+
+  then_fills : (at : ℕ) (first : Chunk) (rest : List Chunk) (filled : List ℕ)
+      → ((i : ℕ) → i < size_of first → get_or filled (at + i) 0 ≡ byte_in address first i)
+      → ((i : ℕ)
+          → i < total rest
+          → get_or filled (at + size_of first + i) 0 ≡ byte_at address rest i)
+      → (i : ℕ) → i < total (first ∷ rest)
+      → get_or filled (at + i) 0 ≡ byte_at address (first ∷ rest) i
+  then_fills at first rest filled own later i inside =
+      let cases : (i < size_of first) ⊎ (size_of first ≤ i) = omega in
+      elim cases [
+        | inl early ↦ own i early ∙ sym (in_first address first rest i early)
+        | inr late ↦
+            let j = i - size_of first in
+            let same : at + i ≡ at + size_of first + j = omega only late in
+            let index : size_of first + j ≡ i = omega only late in
+            ap (λ k. get_or filled k 0) same
+            ∙ later j (omega only (late, inside))
+            ∙ sym (in_rest address first rest j)
+            ∙ ap (byte_at address (first ∷ rest)) index
+      ]
+
+  -- A chunk with no pointer, whose bytes stay as they were.
+  fills_plain : (at : ℕ) (first : Chunk) (own : List ℕ) (rest : List Chunk)
+      (pointers : List Pointer) (bytes : List ℕ)
+      → size_of first ≡ length own
+      → ((i : ℕ) → i < size_of first → get_or own i 0 ≡ byte_in address first i)
+      → Lists at (own ++ bytes_in rest) bytes
+      → Fills (at + size_of first) rest pointers bytes
+      → Fills at (first ∷ rest) pointers bytes
+  fills_plain at first own rest pointers bytes has_size is_own lists later = record {
+    same_length = later.same_length;
+    keeps = λ i below. later.keeps i (omega only below);
+    has =
+        then_fills at first rest (with_pointers offset pointers bytes)
+          (λ i early.
+            later.keeps (at + i) (omega only early)
+            ∙ lists.each i (omega only (early, has_size, length-append own (bytes_in rest)))
+            ∙ get_or-append own (bytes_in rest) 0 i (omega only (early, has_size))
+            ∙ is_own i early)
+          later.has;
+  }
+
+  fills : (at : ℕ) (chunks : List Chunk) (pointers : List Pointer) (bytes : List ℕ)
+      → pointers_in places at chunks ≡ some pointers
+      → Lists at (bytes_in chunks) bytes
+      → Fills at chunks pointers bytes
+  fills at [] pointers bytes found _ =
+      subst (λ all. Fills at [] all bytes) (some-injective _ _ found)
+        (record {
+          same_length = refl;
+          keeps = λ _ _. refl;
+          has = λ _ never. absurd (omega only never);
+        })
+  fills at (literal own ∷ rest) pointers bytes found lists =
+      fills_plain at (literal own) own rest pointers bytes refl (λ _ _. refl) lists
+        (fills (at + length own) rest pointers bytes found
+          (lists_rest at own (bytes_in rest) bytes lists))
+  fills at (zeros size ∷ rest) pointers bytes found lists =
+      let own = repeat size 0 in
+      fills_plain at (zeros size) own rest pointers bytes (sym (length-repeat size 0))
+        (λ i _. get_or-repeat size i) lists
+        (fills (at + size) rest pointers bytes found
+          (rw (length-repeat size 0) at (lists_rest at own (bytes_in rest) bytes lists)))
+  fills at (pointer item addend ∷ rest) _ bytes found lists =
+      let (symbol, has_symbol, more) = bind_found _ _ found in
+      let (n, has_place, is_symbol) = bind_found (places item) _ has_symbol in
+      let (others, are_others, same) = bind_found (pointers_in places (at + 8) rest) _ more in
+      let word = load_address + offset symbol + addend in
+      let is_word : word ≡ address item + addend =
+        omega only (is_there item n has_place, ap offset (some-injective _ _ is_symbol)) in
+      let later =
+        fills (at + 8) rest others bytes are_others
+          (rw (length-repeat 8 0) at (lists_rest at (repeat 8 0) (bytes_in rest) bytes lists)) in
+      let under = with_pointers offset others bytes in
+      let own =
+        writes_word at word under (
+          omega only
+            (later.same_length, lists.fits, length-append (repeat 8 0) (bytes_in rest),
+              length-repeat 8 0)) in
+      subst (λ all. Fills at (pointer item addend ∷ rest) all bytes) (some-injective _ _ same)
+        (record {
+          same_length = own.same_length ∙ later.same_length;
+          keeps = λ i below. own.keeps i (inl below) ∙ later.keeps i (omega only below);
+          has =
+              then_fills at (pointer item addend) rest (with_word at word under)
+                (λ i early. own.has i early ∙ ap (λ it. word_bytes it i) is_word)
+                λ i inside. own.keeps (at + 8 + i) (inr omega) ∙ later.has i inside;
+        })
+
+  pub is_filled : (chunks : List Chunk) (pointers : List Pointer)
+      → pointers_in places 0 chunks ≡ some pointers
+      → (length (with_pointers offset pointers (bytes_in chunks)) ≡ length (bytes_in chunks))
+        × ((i : ℕ)
+            → i < total chunks
+            → get_or (with_pointers offset pointers (bytes_in chunks)) i 0
+              ≡ byte_at address chunks i)
+  is_filled chunks pointers found =
+      let bytes = bytes_in chunks in
+      let start = λ (j : ℕ). let it : 0 + j ≡ j = omega in it in
+      let it =
+        fills 0 chunks pointers bytes found
+          (record { fits = omega; each = λ i _. ap (λ j. get_or bytes j 0) (start i) }) in
+      (it.same_length,
+        λ i inside.
+          ap (λ j. get_or (with_pointers offset pointers bytes) j 0) (sym (start i))
+          ∙ it.has i inside)
