@@ -48,7 +48,7 @@ mod _ {around : Around} (goal : Goal around) where
 -- ---- Instructions in memory
 
 mod _ {text : ℕ → Option ℕ} {from : ℕ} where
-  word_fetched : (w : ℕ) → w < 0x100000000 → At text (piece 4 w) from → fetched text 4 from ≡ some w
+  pub word_fetched : (w : ℕ) → w < 0x100000000 → At text (piece 4 w) from → fetched text 4 from ≡ some w
   unfolding fetched bytes_before little_endian
   word_fetched w small at =
       let same : from + 0 ≡ from = omega in
@@ -77,7 +77,7 @@ mod _ {text : ℕ → Option ℕ} {from : ℕ} where
 
 -- ---- Steps
 
-set_words : (s : Core) (r word : ℕ) → AreWords s → AreWords (set_register r word s)
+pub set_words : (s : Core) (r word : ℕ) → AreWords s → AreWords (set_register r word s)
 set_words s r word words other = by_test (eqb other r)
   where
     by_test : (test : Bool) → cond test (wrap word) (s.register other) < 2 ^ 64

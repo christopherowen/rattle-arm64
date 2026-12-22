@@ -1,0 +1,153 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- New for ARM64, and in part follows Rattle's code and proofs for x86-64.
+
+-- What the simplest routines do on the machine.
+
+from Prim.Native.Nat use zero, ℕ, ◌%◌, ◌+◌, ◌<◌, ◌^◌
+from Rattle.assembler.specs.Arm64.Decoding use or_else, pick
+from Rattle.assembler.specs.Arm64.Instructions use movz, svc
+from Rattle.assembler.specs.Arm64.Machine use Core, set_register
+from Rattle.assembler.specs.Arm64.Processor use arm_chip
+from Rattle.assembler.specs.Running use Abi, processor_of
+from Rattle.linux.specs.Kernel use own_service, service_of, svc_word
+from RattleBehavior.Behavior use exited, overflowed, panicked
+from RattleIntegers.Integer use ℤ
+from RattleLanguage.Bytes use range
+from RattleMini.Arm64.Code use emit
+from RattleMini.Code use ◌++◌
+from RattleMini.Runtime use
+    ask, back, exit_code, overflow_code, panic_code, remap_code, unmap_code
+from RattleMiniProof.Arm64.Jumps use jumps_if_zero
+from RattleMiniProof.Arm64.Running use AreWords, run, set_words, word_fetched
+from RattleMiniProof.Machine.Placed use At, first_of, past, rest_of
+from RattleMiniProof.Runtime.Running use
+    Answered, Here, IsForLinux, Keeps, Serves, answers, asks, gets, goes_back, serves, shown_words, text
+from RattleThreads.Build use Build
+from RattleThreads.Kernel use ends_process, unmaps
+from RattleThreads.Stubs use Condition, OnResult, Requests, RunsWithin
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, false, true
+from std.Option use some
+from std.Path use refl, ◌∙◌, ◌≡◌
+
+-- A routine may change this register.
+pub still : (start s : Core) (r n : ℕ)
+    → leb 18 r ≡ false
+    → ((q : ℕ) → leb 18 q ≡ true → s.register q ≡ start.register q)
+    → (q : ℕ) → leb 18 q ≡ true → (set_register r n s).register q ≡ start.register q
+still _ _ r _ is_low keeps q is_high =
+    let differs : eqb q r ≡ false = grind_qf only (is_low, is_high) in rw differs (keeps q is_high)
+
+mod _ {abi : Abi arm_chip} (build : Build (processor_of arm_chip abi)) where
+  -- The routine that began as `start` is back in its caller, with such a word in `x0`.
+  abbrev pub Returning : Condition build → (start : Core) (Result : ℕ → Type 0) → Type 0
+  Returning Done start Result =
+      (u : Core)
+      → Keeps build start u
+      → AreWords u
+      → Result (u.register 0)
+      → Here build Done (start.register 30) u
+
+mod _ {abi : Abi arm_chip} {build : Build (processor_of arm_chip abi)} (for_linux : IsForLinux build)
+    {scratch : ℕ → Bool} where
+  pub returns_here : (Result : ℕ → Type 0) (start : Core) {also : ℕ → Bool} {Done : Condition build}
+      {pc : ℕ} {s : Core}
+      → At (text build) back pc
+      → start.register 30 % 4 ≡ 0
+      → Keeps build start s
+      → Result (s.register 0)
+      → Returning build Done start Result
+      → Here build (RunsWithin build scratch also Done) pc s
+  returns_here _ start at is_whole keeps has done = gets build λ _ words readable writable.
+      goes_back build {start = start} at is_whole keeps (λ _. refl) (done _ keeps words has)
+
+  -- It returns whatever Linux answers.
+  pub answers_and_returns : (Result : ℕ → Type 0) (start : Core) {also : ℕ → Bool}
+      {Done : Condition build} {pc : ℕ} {s : Core} {result : ℤ} (number : ℕ)
+      → At (text build) (ask number ++ back) pc
+      → start.register 30 % 4 ≡ 0
+      → Keeps build start s
+      → ((u : Core) → Answered build result s u → Result (u.register 0))
+      → Returning build Done start Result
+      → Here build
+          (OnResult build scratch result (RunsWithin build scratch also Done))
+          (past (emit (movz 8 number 0)) pc) s
+  answers_and_returns Result start number at is_whole keeps has done =
+      answers build number for_linux (first_of at) λ u answered.
+        returns_here Result start (rest_of at) is_whole
+          (λ r is_high. answered.keeps r (grind_qf only is_high) ∙ keeps r is_high) (has u answered)
+          done
+
+  -- ## Unmapping
+
+  pub runs_empty_unmap : {also : ℕ → Bool} {Done : Condition build} {pc : ℕ} {s : Core}
+      → At (text build) unmap_code pc
+      → s.register 30 % 4 ≡ 0
+      → s.register 1 ≡ 0
+      → Returning build Done s (λ _. Unit)
+      → Here build (RunsWithin build scratch also Done) pc s
+  unfolding unmap_code
+  runs_empty_unmap {s} at is_whole is_empty done = gets build λ _ words readable writable.
+      jumps_if_zero 1 _ (first_of at)
+        (λ _.
+          goes_back build {start = s} (rest_of (rest_of at)) is_whole (λ _ _. refl) (λ _. refl)
+            (done s (λ _ _. refl) words tt))
+        λ some_size. absurd (some_size is_empty)
+
+  pub runs_unmap : {also : ℕ → Bool} {Done : Condition build} {pc : ℕ} {s : Core}
+      → At (text build) unmap_code pc
+      → s.register 30 % 4 ≡ 0
+      → ¬ (s.register 1 ≡ 0)
+      → s.register 0 % 65536 ≡ 0
+      → Returning build Done s (λ _. Unit)
+      → Here build
+          (Requests build scratch (unmaps (range (s.register 0) (s.register 1)))
+            λ cpu.
+              (result : ℤ) → OnResult build scratch result (RunsWithin build scratch also Done) cpu)
+          pc s
+  unfolding unmap_code own_service or_else pick
+  runs_unmap {s} at is_whole has_size is_aligned done = gets build λ _ words readable writable.
+      jumps_if_zero 1 _ (first_of at) (λ is_empty. absurd (has_size is_empty))
+        λ _.
+          let passes : ltb 0 (s.register 1) ≡ true = grind_qf only has_size in
+          asks build 215 for_linux (first_of (rest_of at)) (rw (is_aligned, passes) refl) (λ _. refl)
+            λ registers shows result.
+              answers_and_returns (λ _. Unit) s 215 (rest_of at) is_whole (still s s 8 215 refl λ _ _. refl) (λ _ _. tt)
+                done registers shows
+
+  -- ## The others
+
+  pub runs_remap : {also : ℕ → Bool} {Done : Condition build} {pc : ℕ} {s : Core}
+      → At (text build) remap_code pc
+      → s.register 30 % 4 ≡ 0
+      → Returning build Done s (λ word. word ≡ 0)
+      → Here build (RunsWithin build scratch also Done) pc s
+  unfolding remap_code
+  runs_remap {s} at is_whole done = gets build λ _ words readable writable.
+      run (movz 0 0 0) (first_of at) refl refl (
+        let keeps = still s s 0 0 refl λ _ _. refl in
+        goes_back build {start = s} (rest_of at) is_whole keeps (λ _. refl)
+          (done _ keeps (set_words s 0 0 words) refl))
+
+  pub runs_exit : {pc : ℕ} {s : Core}
+      → At (text build) exit_code pc
+      → Here build
+          (Requests build scratch (ends_process (exited (s.register 0 % 256))) λ _. Unit)
+          pc s
+  unfolding exit_code own_service or_else pick
+  runs_exit {s} at = gets build λ _ _ readable writable.
+      asks build 94 for_linux at refl (λ _. refl) λ _ _. tt
+
+  pub overflows : {pc : ℕ} {s : Core}
+      → At (text build) overflow_code pc
+      → Here build (Serves build (ends_process overflowed)) pc s
+  unfolding overflow_code
+  overflows at = serves build for_linux (word_fetched _ omega at) refl
+
+  pub panics : {pc : ℕ} {s : Core}
+      → At (text build) panic_code pc
+      → Here build (Serves build (ends_process panicked)) pc s
+  unfolding panic_code
+  panics at = serves build for_linux (word_fetched _ omega at) refl

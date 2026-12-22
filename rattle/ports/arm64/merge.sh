@@ -26,6 +26,7 @@ while read -r path; do rm -r "${out:?}.new/$path"; done < "$here/removed"
   xargs sed -i 's/\b4096\b/65536/g; s/\b4095\b/65535/g; s/\b8192\b/131072/g')
 # The stack's shadow has to end below 2^64, for the longer stack addresses too.
 sed -i 's/2 ^ 15/2 ^ 14/g' "$out.new"/compiler/backend/refinement/function/src/{Agreement,Proofs/Moves}.antt
+python3 -I "$here/shared.py" "$rattle" "$out.new"
 cp -R "$here/overlay/." "$out.new/"
 # No library names one that isn't here.
 python3 -I - "$out.new" <<'PY'

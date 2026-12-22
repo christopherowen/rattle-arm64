@@ -1,0 +1,36 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- The parts of Rattle's `build/mounts/linux/src/specs/Executable.antt` and
+-- `Lemmas/Follows/Transfers/Words.antt` that mention no processor.
+
+-- A system call's words, and members of a list.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌^◌
+from RattleCallTable.Std.List use ◌∈◌
+from RattleLanguage.Options use all
+from RattleLinux.Translation use Kind
+from RattleThreads.Kernel use bytes_in
+from native.Bool use ltb
+from native.List use length
+from std.Bool use Bool, true, ◌&&◌
+from std.List use List, ◌∷◌
+from std.Path use ap, refl, ◌≡◌
+
+-- No `u32` has anything in its register's upper half, which Linux ignores but a filter sees.
+abbrev pub are_clear : List Kind → (words : List ℕ) → Bool
+are_clear (Kind.narrow ∷ kinds) (word ∷ words) = ltb word (2 ^ 32) && are_clear kinds words
+are_clear (_ ∷ kinds) (_ ∷ words) = are_clear kinds words
+are_clear _ _ = true
+
+pub length_of_bytes_in :
+    (bytes : ℕ → ℕ) (start size : ℕ) → length (bytes_in bytes start size) ≡ size
+length_of_bytes_in _ _ zero = refl
+length_of_bytes_in bytes start (suc size) = ap suc (length_of_bytes_in bytes (suc start) size)
+
+pub of_member : {A : Type 0} (test : A → Bool) {it : A} (items : List A)
+    → it ∈ items
+    → all test items ≡ true
+    → test it ≡ true
+of_member _ _ ◌∈◌.head each = grind_qf only each
+of_member test (_ ∷ rest) (◌∈◌.tail member) each = of_member test rest member (grind_qf only each)

@@ -1,0 +1,137 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- New for ARM64, and in part follows Rattle's code and proofs for x86-64.
+
+-- No step of the processor starts with a word that the kernel sees.
+
+from Prim.Native.Nat use ℕ, ◌%◌
+from Rattle.assembler.specs.Arm64.Decoding use
+    by_top, checked, condition_with, decode, from_fields, guess, mapped, or_else, pick, size_with,
+    three_with, two_with
+from Rattle.assembler.specs.Arm64.Instructions use Instruction, svc
+from Rattle.assembler.specs.Arm64.Machine use
+    Around, Core, execute, fetch, fetched, may_run, next, step
+from Rattle.assembler.specs.Arm64.Processor use
+    MayRun, Registers, around, code_text, core_in, counter_in, register_in, swap_word
+from Rattle.linux.specs.Kernel use brk_word, service_of, svc_word, udf_word
+from RattleFunction.Processor use Cpu, Image, Rights, atomic, plain, reads, updates, writes
+from RattleLists.Cases use by_test
+from RattleThreads.Kernel use Service
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, true
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+decodes_svc : decode svc_word ≡ some svc
+unfolding decode checked guess from_fields by_top pick mapped or_else condition_with size_with two_with
+    three_with
+decodes_svc = refl
+
+decodes_udf : decode udf_word ≡ none
+unfolding decode checked guess from_fields by_top pick mapped or_else condition_with size_with two_with
+    three_with
+decodes_udf = refl
+
+decodes_brk : decode brk_word ≡ none
+unfolding decode checked guess from_fields by_top pick mapped or_else condition_with size_with two_with
+    three_with
+decodes_brk = refl
+
+mod _ (own : Around) (pc : ℕ) (s : Core) where
+  abbrev after : Option Instruction → Option (ℕ × Core)
+  after none = none
+  after (some i) = cond (may_run own i s) (some (next i pc s, execute i pc s)) none
+
+  abbrev after_word : (whole : Bool) (word : Option ℕ) → Option (ℕ × Core)
+  after_word false _ = none
+  after_word true none = none
+  after_word true (some word) = after (decode word)
+
+  as_after : step own pc s ≡ after_word (eqb (pc % 4) 0) (fetched own.text 4 pc)
+  unfolding step fetch
+  as_after = by_whole (eqb (pc % 4) 0) (fetched own.text 4 pc)
+    where
+      by_run : (test : Bool) (it : ℕ × Core)
+          → elim test as (λ _. Option (ℕ × Core)) [ true ↦ some it | false ↦ none ]
+            ≡ cond test (some it) none
+      by_run true _ = refl
+      by_run false _ = refl
+
+      by_decoded : (it : Option Instruction)
+          → elim it as (λ _. Option (ℕ × Core)) [
+              | none ↦ none
+              | some i ↦ elim (may_run own i s) [
+                | true ↦ some (next i pc s, execute i pc s)
+                | false ↦ none
+              ]
+            ]
+            ≡ after it
+      by_decoded none = refl
+      by_decoded (some i) = by_run (may_run own i s) _
+
+      by_whole : (whole : Bool) (word : Option ℕ)
+          → elim (elim whole as (λ _. Option Instruction) [
+              | false ↦ none
+              | true ↦ elim word [ none ↦ none | some it ↦ decode it ]
+            ])
+              as (λ _. Option (ℕ × Core)) [
+              | none ↦ none
+              | some i ↦ elim (may_run own i s) [
+                | true ↦ some (next i pc s, execute i pc s)
+                | false ↦ none
+              ]
+            ]
+            ≡ after_word whole word
+      by_whole false _ = refl
+      by_whole true none = refl
+      by_whole true (some word) = by_decoded (decode word)
+
+  pub stops : (word : ℕ) (result : ℕ × Core)
+      → fetched own.text 4 pc ≡ some word
+      → after (decode word) ≡ none
+      → ¬ (step own pc s ≡ some result)
+  stops word result is_word is_none gives =
+      by_whole (eqb (pc % 4) 0) (sym as_after ∙ gives)
+    where
+      by_whole : (whole : Bool) → ¬ (after_word whole (fetched own.text 4 pc) ≡ some result)
+      by_whole false never = absurd (cc only never)
+      by_whole true never = absurd (cc only (never, is_word, is_none))
+
+mod _ (image : Image) (cpu : Cpu Registers) where
+  abbrev here : Option ℕ
+  here = fetched (code_text image) 4 (counter_in cpu.registers)
+
+  -- A request to the kernel isn't an ordinary instruction.
+  pub is_not_run : (rights : Rights)
+      → MayRun image rights cpu
+      → service_of image here (register_in cpu.registers) ≡ none
+  is_not_run (plain readable writable) (to, t, gives, _) = by_word here refl
+    where
+      own : Around
+      own = around image readable writable
+
+      by_word : (word : Option ℕ)
+          → here ≡ word
+          → service_of image word (register_in cpu.registers) ≡ none
+      by_word none _ = refl
+      by_word (some word) is_word =
+          let never : (known : ℕ)
+            → eqb word known ≡ true
+            → after own (counter_in cpu.registers) (core_in cpu) (decode known) ≡ none
+            → ⊥ = λ known same is_none.
+            let is_known : word ≡ known = grind_qf only same in
+            stops own (counter_in cpu.registers) (core_in cpu) known (to, t)
+              (is_word ∙ ap (λ (n : ℕ). some n) is_known) is_none gives in
+          by_test (eqb word svc_word)
+            (λ same. absurd (never svc_word same (rw decodes_svc refl)))
+            λ not_svc. by_test (eqb word udf_word)
+              (λ same. absurd (never udf_word same (rw decodes_udf refl)))
+              λ not_udf. by_test (eqb word brk_word)
+                (λ same. absurd (never brk_word same (rw decodes_brk refl)))
+                λ not_brk. rw (not_svc, not_udf, not_brk) refl
+  is_not_run (atomic (updates _)) (is_word, _, _) =
+      ap (λ (word : Option ℕ). service_of image word (register_in cpu.registers)) is_word
+  is_not_run (atomic (reads _)) never = absurd never
+  is_not_run (atomic (writes _)) never = absurd never

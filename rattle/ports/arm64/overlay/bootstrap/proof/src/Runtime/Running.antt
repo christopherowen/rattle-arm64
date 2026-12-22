@@ -1,0 +1,230 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- New for ARM64, and in part follows Rattle's code and proofs for x86-64.
+
+-- A routine's code on the small machine, as the theorem about whole programs sees it. No routine
+-- writes memory by an ordinary instruction.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌<◌, ◌^◌
+from Rattle.assembler.specs.Arm64.Instructions use movz, ret, svc
+from Rattle.assembler.specs.Arm64.Machine use Core, fetched, set_register
+from Rattle.assembler.specs.Arm64.Processor use
+    Registers, arm_chip, around, code_text, core_in
+from Rattle.assembler.specs.Follows use HasText, Shows
+from Rattle.assembler.specs.Lemmas.Chip use arm_follows
+from Rattle.assembler.specs.Running use Abi, processor_of
+from Rattle.linux.specs.Kernel use Resumed, linux_for, service_of, svc_word
+from RattleFunction.Processor use Image, plain
+from RattleIntegers.Integer use ℤ
+from RattleLanguage.Bytes use in_range
+from RattleLanguage.Syntax use i64
+from RattleLanguage.Value use from_bits
+from RattleMini.Arm64.Code use emit
+from RattleMini.Code use size_of, ◌++◌
+from RattleMini.Runtime use ask, back
+from RattleMiniProof.Arm64.Running use AreWords, From, Goal, emitted, run, step_to
+from RattleMiniProof.Machine.Placed use At, first_of, past, past-join, rest_of
+from RattleThreads.Build use Build
+from RattleThreads.Kernel use Kernel, Service
+from RattleThreads.Stubs use
+    Condition, HasImage, OnResult, RunsTo, RunsWithin, has_run, knows_image, runs_one
+from native.Bool use eqb, leb
+from std.Bool use Bool, cond, false, true
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+-- The image's own code is in the image.
+pub is_code : (image : Image) → HasText image (code_text image)
+is_code image address n = by_place (in_range image.code address) refl
+  where
+    by_place : (inside : Bool)
+        → in_range image.code address ≡ inside
+        → cond inside (image.bytes address) none ≡ some n
+        → (image.bytes address ≡ some n) × (in_range image.code address ≡ true)
+    by_place true is_inside found = (found, is_inside)
+    by_place false _ never = absurd (cc only never)
+
+mod _ {abi : Abi arm_chip} (build : Build (processor_of arm_chip abi)) where
+  abbrev pub text : (address : ℕ) → Option ℕ
+  text = code_text build.host.image
+
+  pub record IsForLinux : Type 1 where
+    pub is_linux : build.host.kernel ≡ linux_for abi build.host.image
+
+  pub running : (readable writable : ℕ → Bool)
+      → Condition build
+      → Goal (around build.host.image readable writable)
+  running readable writable Done = record {
+    Holds = λ pc s.
+        (registers : Registers)
+        → Shows arm_chip registers pc s
+        → RunsTo build (plain readable writable) Done
+            (record { registers = registers; bytes = s.bytes });
+    back = λ {pc} {after} {s} {t} goes is_whole rest registers shows.
+        let (may, went) =
+          arm_follows.steps build.host.image text readable writable registers pc after s t
+            (is_code build.host.image) shows goes is_whole in
+        runs_one may λ next steps.
+          let (shown, same) = went next steps in
+          subst
+            (λ bytes.
+              RunsTo build (plain readable writable) Done
+                (record { registers = next.registers; bytes = bytes }))
+            (sym same) (rest next.registers shown);
+  }
+
+  -- The condition holds, and only scratch bytes have changed.
+  abbrev pub Within : (scratch : ℕ → Bool) (bytes : ℕ → ℕ) → Condition build → Condition build
+  Within scratch bytes Then last =
+      ((address : ℕ) → scratch address ≡ false → last.bytes address ≡ bytes address) × Then last
+
+  -- The code gets there from this state, with any rights.
+  abbrev pub Gets : (scratch : ℕ → Bool) → Condition build → (pc : ℕ) → Core → Type 0
+  Gets scratch Then pc s =
+      (readable writable : ℕ → Bool)
+      → From (running readable writable (Within scratch s.bytes Then)) pc s
+
+  -- The same of the thread wherever it has this core.
+  abbrev pub Here : Condition build → (pc : ℕ) → Core → Type 0
+  Here Done pc s =
+      (registers : Registers)
+      → Shows arm_chip registers pc s
+      → Done (record { registers = registers; bytes = s.bytes })
+
+  abbrev pub SameBytes : (old new : ℕ → ℕ) → Type 0
+  SameBytes old new = (address : ℕ) → new address ≡ old address
+
+  pub stops : {scratch readable writable : ℕ → Bool} {bytes : ℕ → ℕ} {Then : Condition build}
+      {pc : ℕ} {s : Core}
+      → SameBytes bytes s.bytes
+      → Here Then pc s
+      → From (running readable writable (Within scratch bytes Then)) pc s
+  unfolding running
+  stops same done = record {
+    reaches = λ _ _ _ registers shows. has_run (λ address _. same address, done registers shows);
+  }
+
+  -- What is known of any thread that runs.
+  pub shown_words : {registers : Registers} {pc : ℕ} {s : Core}
+      → Shows arm_chip registers pc s
+      → AreWords s
+  shown_words {registers} shows r =
+      subst (λ (n : ℕ). n < 2 ^ 64) (ap (λ (register : ℕ → ℕ). register r) shows.register)
+        (arm_follows.are_words registers r)
+
+  pub gets : {scratch also : ℕ → Bool} {Then : Condition build} {pc : ℕ} {s : Core}
+      → (HasImage build s.bytes → AreWords s → Gets scratch Then pc s)
+      → Here (RunsWithin build scratch also Then) pc s
+  unfolding running
+  gets runs registers shows readable writable _ _ = knows_image λ has_image.
+      let words = shown_words shows in
+      (runs has_image words readable writable).reaches words has_image.0
+        (subst (λ (n : ℕ). n % 4 ≡ 0) shows.is_at (arm_follows.is_whole registers)) registers shows
+
+  -- ## Asking
+
+  -- The thread after a call. Only the scratch bytes are known to be as before.
+  pub record Answered (result : ℤ) (s u : Core) : Type 0 where
+    pub has_result : from_bits i64 (u.register 0) ≡ result
+    pub keeps : (r : ℕ) → eqb r 0 ≡ false → u.register r ≡ s.register r
+
+  abbrev pub Serves : Service → Condition build
+  Serves service cpu = build.host.kernel.service_at cpu.registers ≡ some service
+
+  -- The word here says what the kernel does.
+  pub serves : {word pc : ℕ} {s : Core} {service : Service}
+      → IsForLinux
+      → fetched text 4 pc ≡ some word
+      → service_of build.host.image (some word) s.register ≡ some service
+      → Here (Serves service) pc s
+  serves {word} {service = service} for_linux is_word found registers shows =
+      subst⁻¹
+        (λ (kernel : Kernel (processor_of arm_chip abi)).
+          kernel.service_at registers ≡ some service)
+        for_linux.is_linux
+        (rw (shows.is_at, shows.register, is_word) found)
+
+  -- The state in which `ask number` asks.
+  abbrev pub asking : (number : ℕ) → Core → Core
+  asking number = set_register 8 (number * 2 ^ (16 * 0))
+
+  pub asks : {scratch readable writable : ℕ → Bool} {bytes : ℕ → ℕ} {Done : Condition build}
+      {pc : ℕ} {s : Core} {service : Service} (number : ℕ)
+      → IsForLinux
+      → At text (ask number) pc
+      → service_of build.host.image (some svc_word) (asking number s).register ≡ some service
+      → SameBytes bytes s.bytes
+      → Here Done (past (emit (movz 8 number 0)) pc) (asking number s)
+      → From
+          (running readable writable (
+            Within scratch bytes λ cpu. Serves service cpu × Done cpu))
+          pc s
+  unfolding ask
+  asks {pc} {s} number for_linux at found same done =
+      let (_, _, is_word) = emitted svc (rest_of at) in
+      run (movz 8 number 0) (first_of at) refl refl (
+        stops same λ registers shows.
+          (serves for_linux is_word found registers shows, done registers shows))
+
+  pub answers : {scratch : ℕ → Bool} {result : ℤ} {Done : Condition build} {pc : ℕ} {s : Core}
+      (number : ℕ)
+      → IsForLinux
+      → At text (ask number) pc
+      → ((u : Core) → Answered result s u → Here Done (past (ask number) pc) u)
+      → Here (OnResult build scratch result Done) (past (emit (movz 8 number 0)) pc) s
+  unfolding ask
+  answers {result = result} {pc = pc} {s = s} number for_linux at then registers shows after resumes _ =
+      let (_, size, _) = emitted svc (rest_of at) in
+      let resumed : Resumed registers result after.registers =
+        subst
+          (λ (kernel : Kernel (processor_of arm_chip abi)).
+            kernel.Resumes registers result after.registers)
+          for_linux.is_linux resumes in
+      then (core_in after)
+        (record {
+          has_result = resumed.has_result;
+          keeps = λ r other.
+              resumed.keeps r other ∙ ap (λ (register : ℕ → ℕ). register r) shows.register;
+        })
+        after.registers
+        (record {
+          is_at =
+              resumed.is_next ∙ rw shows.is_at (
+                  omega only (size, past-join (emit (movz 8 number 0)) (emit svc) pc));
+          register = refl;
+          flags = refl;
+        })
+
+  -- ## Returning
+
+  -- A routine writes only the first 18 registers.
+  abbrev pub Keeps : (start s : Core) → Type 0
+  Keeps start s = (r : ℕ) → leb 18 r ≡ true → s.register r ≡ start.register r
+
+  pub goes_back : {scratch readable writable : ℕ → Bool} {bytes : ℕ → ℕ} {Done : Condition build}
+      {pc : ℕ} {start s : Core}
+      → At text back pc
+      → start.register 30 % 4 ≡ 0
+      → Keeps start s
+      → SameBytes bytes s.bytes
+      → Here Done (start.register 30) s
+      → From (running readable writable (Within scratch bytes Done)) pc s
+  unfolding back
+  goes_back at is_whole keeps same done =
+      step_to (ret 30) at refl (keeps 30 refl) (λ _. is_whole) (stops same done)
+
+  -- ## Code in the middle of a routine
+
+  -- The same as `Gets`, for a thread that has come this far from other bytes, which look the same.
+  abbrev pub Goes : (scratch : ℕ → Bool) → Condition build → (pc : ℕ) → Core → Type 0
+  Goes scratch Then pc s =
+      (bytes : ℕ → ℕ)
+      → SameBytes bytes s.bytes
+      → (readable writable : ℕ → Bool)
+      → From (running readable writable (Within scratch bytes Then)) pc s
+
+  pub goes_here : {scratch also : ℕ → Bool} {Then : Condition build} {pc : ℕ} {s : Core}
+      → Goes scratch Then pc s
+      → Here (RunsWithin build scratch also Then) pc s
+  goes_here goes = gets λ _ _. goes _ λ _. refl

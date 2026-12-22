@@ -1,0 +1,493 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- New for ARM64, and in part follows Rattle's code and proofs for x86-64.
+
+-- Each routine does what its MIR operation needs.
+
+from Prim.Native.Nat use max, suc, zero, ℕ, ◌%◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Prim.Native.String use String
+from Rattle.assembler.specs.Arm64.Machine use Core
+from Rattle.assembler.specs.Arm64.Processor use Registers, arm_chip, core_in, counter_in, register_in
+from Rattle.assembler.specs.Follows use Shows
+from Rattle.assembler.specs.Running use processor_of
+from Rattle.linux.specs.Lemmas.Kernel use is_not_run
+from Rattle.linux.specs.Lemmas.Operands use
+    IsListed, counts_in, find_transfer, for_rows, is_a_row, is_indirect, is_the_exit, is_the_report,
+    itself, which_row
+from Rattle.linux.specs.Lemmas.SystemCalls use
+    AreHeld, IsExit, IsHeldAs, are_passed, at_front, is_a_transfer, is_exit, same_front,
+    still_exits, which_exit
+from Rattle.linux.specs.Lemmas.Transfers use IsRow, Numbered, call_numbered, no_indirect_call
+use Rattle.x64_refinement.specs.Convention
+from Rattle.x64_refinement.specs.Convention use
+    HasReturned, Holds, Passing, Signature, in_word, is_callee_saved, signature_by, type_of,
+    word_bytes, word_passing
+from RattleDenotation.Intrinsics use null
+from RattleDenotation.Operations use Builtin
+from RattleDenotation.Platform use Footprint, SystemCall
+from RattleFunction.Agreement use IsPublic, is_private
+from RattleFunction.Operations use IsRoutine, IsShared
+from RattleFunction.Processor use Cpu, Routine
+use RattleFunction.Processor as Routines
+from RattleIntegers.Integer use negsuc, pos, ℤ
+from RattleLanguage.Bytes use range
+from RattleLanguage.Syntax use Ty, i64, u32, u64, u8
+from RattleLanguage.Target use aarch64
+from RattleLanguage.Types use scalar
+from RattleLanguage.Value use
+    Pointer, Provenance, Value, fits, from_bits, int, ptr, to_block, unit
+from RattleLinux.Proofs use
+    Indirect, Row, by_attribute, by_header, by_list, call_of, indirect_row, kinds_of, rows
+from RattleLinux.SystemCalls use exit_group, linux_calls, same_name
+from RattleLinux.Vectored use at_cursor, at_offset, with_flags
+from RattleMemory.Memory use Memory, pointer_into
+from RattleMini.Arm64.Code use image_start
+from RattleMini.Code use Code
+from RattleMini.Item use Places
+from RattleMini.Runtime use
+    call_code, call_named, exit_code, map_code, numbered_calls, overflow_code, panic_code,
+    remap_code, unmap_code
+from RattleMiniProof.Arm64.Running use AreWords
+from RattleMiniProof.Host use mini_abi
+from RattleMiniProof.Machine.Placed use At
+from RattleMiniProof.Runtime.Calls use runs_call
+from RattleMiniProof.Runtime.Mapping use HasSlots, runs_map
+from RattleMiniProof.Runtime.Running use Here, IsForLinux, Keeps, shown_words, text
+from RattleMiniProof.Runtime.Simple use
+    Returning, overflows, panics, runs_empty_unmap, runs_exit, runs_remap, runs_unmap
+from RattleMiniProof.Runtime.Values use
+    read_pointer, read_u32, read_u64, read_u8, takes_a_register, words_taken, write_i64,
+    write_pointer, write_unit
+from RattleThreads.Build use Build, IsRegion, Region, setting_of
+from RattleThreads.Kernel use Kernel, Service, finds_transfer, maps, unmaps
+use RattleThreads.Stubs
+from RattleThreads.Stubs use
+    Does, DoesCall, DoesExit, DoesMap, DoesRemap, DoesUnmap, IsCalled, IsPublicIn, Knowledge,
+    encoding_in, provenance_of, stack_below
+from native.Bool use eqb, leb, ltb
+from native.List use get_elem?, take
+from std.Bool use Bool, cond, false, not, true, ◌&&◌
+from std.List use List, [], map, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, subst⁻¹, sym, transport, ◌∙◌, ◌≡◌
+
+pub record HasRoutine (places : Places)
+    (build : Build (processor_of arm_chip (mini_abi arm_chip image_start places))) (routine : Routine)
+    (code : Code) : Type 0 where
+  pub is_there : (address : ℕ)
+      → build.host.image.entry routine ≡ some address
+      → At (text build) code address
+
+-- An executable with the runtime's routines. A program that starts threads, or waits, isn't linked.
+pub record IsBuilt (places : Places)
+    (build : Build (processor_of arm_chip (mini_abi arm_chip image_start places))) : Type 1 where
+  pub for_linux : IsForLinux build
+  pub is_for_arm64 : build.source.program.declarations.target ≡ aarch64
+  pub has_calls : build.source.program.system_calls ≡ linux_calls
+  pub slots : ℕ
+  pub region : ℕ
+  pub has_slots : HasSlots build slots region
+  pub overflow : HasRoutine places build Routine.overflow overflow_code
+  pub panic : HasRoutine places build Routine.panic panic_code
+  pub maps : HasRoutine places build Routine.map_pages (map_code slots region)
+  pub unmaps : HasRoutine places build Routine.unmap_pages unmap_code
+  pub remaps : HasRoutine places build Routine.remap_pages remap_code
+  pub calls : (name : String) (address : ℕ)
+      → build.host.image.entry (Routine.system_call name) ≡ some address
+      → (code : Code) × (call_named name ≡ some code) × At (text build) code address
+  pub has_no_threads :
+      (build.host.image.entry Routine.spawn ≡ none)
+      × (build.host.image.entry Routine.wait ≡ none)
+      × (build.host.image.entry Routine.wake ≡ none)
+
+is_shared : (Describes : Provenance → Type 0) (memory : Memory) (p : Pointer)
+    → IsPublic Describes memory p.provenance
+    → IsShared memory p
+is_shared _ _ (record { provenance = to_block _; .. }) is_public _ same = cc
+is_shared _ _ _ _ _ same = cc only same
+
+abbrev passings_of : List Value → List Passing
+passings_of values = (signature_by word_passing values (scalar Ty.unit)).parameters
+
+mod _ {places : Places} {build : Build (processor_of arm_chip (mini_abi arm_chip image_start places))}
+    (built : IsBuilt places build) (region : Region) (known : Knowledge build) (start : Cpu Registers)
+    (is_region : IsRegion build region) where
+  abbrev first : Core
+  first = core_in start
+
+  abbrev IsCalledAs : Routine → List Value → Type 0
+  IsCalledAs routine arguments =
+      IsCalled build (setting_of build region) known routine arguments start
+
+  abbrev Described : Knowledge build → Provenance → Type 0
+  Described it =
+      ((mini_abi arm_chip image_start places).cache build.source.program build.host.image).Describes
+        it.tables
+
+  abbrev IsResult : Value → (word : ℕ) → Type 0
+  IsResult value word =
+      (after : Knowledge build)
+      → IsPublicIn build after (provenance_of value)
+      → Holds build.source.program.declarations (encoding_in build after) value (word_bytes word)
+
+  shows_itself : Shows arm_chip start.registers (counter_in start.registers) first
+  shows_itself = record { is_at = refl; register = refl; flags = refl }
+
+  -- The routine's result, as the convention has it.
+  abbrev HasGiven : (parameters : List Passing) → Value → Stubs.Condition build
+  HasGiven parameters value last =
+      (after : Knowledge build)
+      → IsPublicIn build after (provenance_of value)
+      → HasReturned (setting_of build region) (record { parameters = parameters; result = in_word })
+          first (encoding_in build after) value (counter_in last.registers) (core_in last)
+
+  gives : {Result : ℕ → Type 0} (parameters : List Passing) (value : Value)
+      → ((word : ℕ) → word < 2 ^ 64 → Result word → IsResult value word)
+      → Returning build (HasGiven parameters value) first Result
+  gives parameters value is_result u keeps words has registers shows after knows = record {
+    has_result =
+        subst⁻¹
+          (λ (register : ℕ → ℕ).
+            Holds build.source.program.declarations (encoding_in build after) value
+              (word_bytes (register 0)))
+          shows.register (is_result (u.register 0) (words 0) has after knows);
+    is_back = (shows.is_at,
+        ap (λ (register : ℕ → ℕ). register 31) shows.register ∙ keeps 31 refl);
+    keeps_registers = λ r saved.
+        ap (λ (register : ℕ → ℕ). register r) shows.register ∙ keeps r (grind_qf only saved);
+  }
+
+  gives_unit : (parameters : List Passing)
+      → Returning build (HasGiven parameters unit) first (λ _. Unit)
+  gives_unit parameters = gives {Result = λ _. Unit} parameters unit λ _ _ _ after _.
+      write_unit (Described after) after.memory _ built.is_for_arm64 _
+
+  gives_pointer : (parameters : List Passing) (p : Pointer)
+      → Returning build (HasGiven parameters (ptr p)) first
+          (λ word. word ≡ p.address)
+  gives_pointer parameters p = gives parameters (ptr p) λ word is_word same after knows.
+      write_pointer (Described after) after.memory _ built.is_for_arm64 p word is_word knows same
+
+  gives_word : (parameters : List Passing) (result : ℤ)
+      → fits i64 result ≡ true
+      → Returning build (HasGiven parameters (int i64 result)) first
+          (λ word. from_bits i64 word ≡ result)
+  gives_word parameters result is_i64 = gives parameters (int i64 result)
+      λ word is_word same after _.
+        write_i64 (Described after) after.memory _ built.is_for_arm64 result word is_word is_i64 same
+
+  -- ## Arguments
+
+  abbrev IsPassed : (r : ℕ) → Value → Type 0
+  IsPassed r value =
+      Holds build.source.program.declarations (encoding_in build known) value
+        (word_bytes (first.register r))
+
+  has_u32 : {n : ℕ} (r : ℕ) → IsPassed r (int u32 (pos n)) → first.register r % 2 ^ 32 ≡ n
+  has_u32 {n} r = read_u32 (Described known) known.memory _ built.is_for_arm64 n (first.register r)
+
+  has_u64 : {n : ℕ} (r : ℕ) → IsPassed r (int u64 (pos n)) → first.register r ≡ n
+  has_u64 {n} r has = omega only (shown_words build shows_itself r,
+      read_u64 (Described known) known.memory _ built.is_for_arm64 n (first.register r) has)
+
+  has_pointer : {p : Pointer} (r : ℕ)
+      → IsPassed r (ptr p)
+      → (first.register r ≡ p.address) × IsPublicIn build known p.provenance
+  has_pointer {p} r =
+      read_pointer (Described known) known.memory _ built.is_for_arm64 p (first.register r)
+        (shown_words build shows_itself r)
+
+  -- ## Memory
+
+  abbrev area : Routine → List Value → (address : ℕ) → Bool
+  area routine arguments = Stubs.scratch_of build region known routine arguments start
+
+  -- The routine asks for this service, and then returns a value that may depend on the answer.
+  abbrev Asks : Routine → (arguments : List Value) → Service → Stubs.Condition build → Type 0
+  Asks routine arguments service Then =
+      Stubs.Requests build (area routine arguments) service Then start
+
+  does_unmap : (p : Pointer) (size : ℕ)
+      → let arguments = [ ptr p, int u64 (pos size) ] in
+        IsCalledAs Routine.unmap_pages arguments
+        → DoesUnmap build region known Routine.unmap_pages arguments start p size
+  does_unmap _ zero (is_at, passed) =
+      runs_empty_unmap built.for_linux (built.unmaps.is_there _ is_at) passed.can_return.1
+        (has_u64 1 passed.has_arguments.1.0)
+        (λ u keeps words _ registers shows after bytes. record {
+          has_result = write_unit (Described after) after.memory _ built.is_for_arm64 _;
+          is_back = (shows.is_at,
+              ap (λ (register : ℕ → ℕ). register 31) shows.register ∙ keeps 31 refl);
+          keeps_registers = λ r saved.
+              ap (λ (register : ℕ → ℕ). register r) shows.register
+              ∙ keeps r (grind_qf only saved);
+        })
+        start.registers shows_itself
+  does_unmap p (suc fewer) (is_at, passed) = λ is_aligned.
+      let arguments = [ ptr p, int u64 (pos (suc fewer)) ] in
+      let scratch = area Routine.unmap_pages arguments in
+      let has_size = has_u64 1 passed.has_arguments.1.0 in
+      let has_start = (has_pointer 0 passed.has_arguments.0).0 in
+      let runs :
+        Asks Routine.unmap_pages arguments (unmaps (range (first.register 0) (first.register 1)))
+          λ cpu.
+            (result : ℤ)
+            → Stubs.OnResult build scratch result
+                (Stubs.RunsWithin build scratch (λ _. false) (HasGiven [ in_word, in_word ] unit))
+                cpu =
+        runs_unmap built.for_linux (built.unmaps.is_there _ is_at) passed.can_return.1
+          (omega only has_size) (omega only (has_start, is_aligned))
+          (gives_unit [ in_word, in_word ]) start.registers shows_itself in
+      inl (rw (has_size, has_start) at runs)
+
+  does_map : (size : ℕ)
+      → let arguments = [ int u64 (pos size) ] in
+        IsCalledAs Routine.map_pages arguments
+        → DoesMap build region known Routine.map_pages arguments start size
+  does_map size (is_at, passed) =
+      let arguments = [ int u64 (pos size) ] in
+      let runs : Asks Routine.map_pages arguments (maps (max 1 (first.register 0))) (
+        Stubs.ReturnsPages build region known Routine.map_pages arguments start (
+          Stubs.MakesRoom build region known Routine.map_pages arguments start (ptr null))) =
+        runs_map built.for_linux built.has_slots first (built.maps.is_there _ is_at)
+          passed.can_return.1 (gives_pointer [ in_word ] null)
+          (λ address block _. gives_pointer [ in_word ] (pointer_into block address))
+          start.registers shows_itself in
+      inl (rw (has_u64 0 passed.has_arguments.0) at runs)
+
+  does_remap : (p : Pointer) (size new_size : ℕ)
+      → let arguments = [ ptr p, int u64 (pos size), int u64 (pos new_size) ] in
+        IsCalledAs Routine.remap_pages arguments
+        → DoesRemap build region known Routine.remap_pages arguments start p size new_size
+  does_remap _ _ _ (is_at, passed) = inl (
+      runs_remap built.for_linux (built.remaps.is_there _ is_at) passed.can_return.1
+        (λ u keeps words is_null registers shows after bytes. record {
+          has_result =
+              write_pointer (Described after) after.memory _ built.is_for_arm64 null
+                (register_in registers 0) omega tt
+                (ap (λ (register : ℕ → ℕ). register 0) shows.register ∙ is_null);
+          is_back = (shows.is_at,
+              ap (λ (register : ℕ → ℕ). register 31) shows.register ∙ keeps 31 refl);
+          keeps_registers = λ r saved.
+              ap (λ (register : ℕ → ℕ). register r) shows.register
+              ∙ keeps r (grind_qf only saved);
+        })
+        start.registers shows_itself)
+
+  -- ## System calls
+
+  mod _ (signature : Signature) (is_own : ℕ → Bool) where
+    is_held : (value : Value) (count : ℕ)
+        → ltb count 6 ≡ true
+        → Convention.HasArgument
+            (setting_of build region)
+            signature first
+            (encoding_in build known)
+            is_own
+            (word_passing (type_of value))
+            value
+            (words_taken count)
+        → IsHeldAs known.memory (first.register count) value
+    is_held (int u32 (pos _)) count has_room has = has_u32 count (rw has_room at has)
+    is_held (int u64 (pos _)) count has_room has = has_u64 count (rw has_room at has)
+    is_held (ptr p) count has_room has =
+        let (has_start, is_public) = has_pointer {p = p} count (rw has_room at has) in
+        (has_start, is_shared (Described known) known.memory p is_public)
+    is_held _ _ _ _ = tt
+
+    are_held : (values : List Value) (count : ℕ)
+        → Convention.HasArguments
+            (setting_of build region)
+            signature first
+            (encoding_in build known)
+            is_own
+            (passings_of values)
+            values
+            (words_taken count)
+        → (k index : ℕ) (value : Value) → (count + k ≡ index) × index < 6
+        → get_elem? values k ≡ some value
+        → IsHeldAs known.memory (first.register index) value
+    are_held [] _ _ _ _ _ _ never = cc only never
+    are_held (own ∷ _) count passed zero index value place found =
+        let same : count ≡ index = omega only place in
+        transport
+          (λ i. IsHeldAs known.memory (first.register (same i)) (some-injective own value found i))
+          (is_held own count (grind_qf only place) passed.0)
+    are_held (own ∷ rest) count passed (suc k) index value place found =
+        are_held rest (count + 1)
+          (subst
+            (Convention.HasArguments (setting_of build region) signature first
+              (encoding_in build known) is_own (passings_of rest) rest)
+            (takes_a_register count (type_of own) (grind_qf only place)) passed.1)
+          k index value (omega only place) found
+
+  holds_operands : (name : String) (operands values : List Value)
+      → take 6 values ≡ take 6 operands
+      → IsCalledAs (Routine.system_call name) values
+      → AreHeld operands known.memory first.register
+  holds_operands _ operands values same (_, passed) k value is_low is_there =
+      are_held (signature_by word_passing values (scalar Ty.unit))
+        (is_private (setting_of build region) known.memory) values 0 passed.has_arguments k k value
+        (omega only is_low)
+        (grind_qf only
+          (is_low, is_there, at_front 6 operands k, rw same at (at_front 6 values k)))
+
+  does_exit : {operands : List Value} {footprint : Footprint}
+      → IsExit operands footprint
+      → IsCalledAs (Routine.system_call "exit_group") operands
+      → DoesExit build region known
+          (Routine.system_call "exit_group")
+          operands start exit_group footprint
+  does_exit (is_exit code) (is_at, passed) =
+      let (own, is_own, at) = built.calls "exit_group" _ is_at in
+      let runs = runs_exit built.for_linux {scratch = area (Routine.system_call "exit_group") [ int u8 (pos code) ]}
+        (subst (λ (it : Code). At (text build) it (counter_in start.registers))
+          (sym (some-injective exit_code own is_own)) at)
+        start.registers shows_itself in
+      let has_code : first.register 0 % 256 ≡ code % 256 = omega only (
+        read_u8 (Described known) known.memory _ built.is_for_arm64 code (first.register 0)
+          passed.has_arguments.0) in
+      (refl, code, refl, rw has_code at runs)
+
+  same_six : (operands values : List Value)
+      → (operands ≡ values) ⊎ (take 6 operands ≡ values)
+      → take 6 values ≡ take 6 operands
+  same_six _ _ (inl same) = ap (take 6) (sym same)
+  same_six operands _ (inr same) = ap (take 6) (sym same) ∙ same_front 6 operands
+
+  does_row : {row : Row} {it : Numbered} (operands values : List Value)
+      → IsRow row
+      → call_numbered row.name ≡ some it
+      → At (text build) (call_code it.1 it.2) (counter_in start.registers)
+      → AreHeld operands known.memory first.register
+      → IsCalledAs (Routine.system_call row.name) values
+      → DoesCall build region known
+          (Routine.system_call row.name)
+          values start row.name operands
+          (call_of row)
+  does_row {row} operands values member found at holds (is_at, passed) =
+      let routine = Routine.system_call row.name in
+      let word = counts_in (kinds_of row) first.register in
+      (λ _ never. cc only never,
+        λ header _ _. (λ _ never. cc only never,
+          λ listed footprint _ is_defined.
+            let are_simple =
+              for_rows member (λ (own : Row). are_passed 6 (kinds_of own) 0 (kinds_of own))
+                (λ _. true) refl in
+            let it = is_a_transfer operands 6 row header listed footprint are_simple omega is_defined in
+            let named =
+              it.is_named known.memory word (it.stays_held known.memory first.register holds) in
+            inr (refl, named.1.0, named.1.1, none, λ _ never. cc only never, [], λ _. 0,
+              λ _ never. absurd (cc only never), find_transfer itself row word,
+              λ bytes _ _ _. named.2 bytes,
+              runs_call built.for_linux member found at passed.can_return.1 named.0
+                (λ result is_i64. gives_word (passings_of values) result is_i64)
+                start.registers shows_itself)))
+
+  is_no_exit : (it : Indirect) → same_name (indirect_row it).name "exit_group" ≡ false
+  is_no_exit (by_list (false, at_cursor)) = refl
+  is_no_exit (by_list (true, at_cursor)) = refl
+  is_no_exit (by_list (false, at_offset)) = refl
+  is_no_exit (by_list (true, at_offset)) = refl
+  is_no_exit (by_list (false, with_flags)) = refl
+  is_no_exit (by_list (true, with_flags)) = refl
+  is_no_exit (by_header false) = refl
+  is_no_exit (by_header true) = refl
+  is_no_exit (by_attribute false) = refl
+  is_no_exit (by_attribute true) = refl
+
+  -- A call has a routine only if the backend has code for its name.
+  numbered_code : (name : String) (code : Code)
+      → same_name name "exit_group" ≡ false
+      → call_named name ≡ some code
+      → (it : Numbered) × (call_numbered name ≡ some it) × (code ≡ call_code it.1 it.2)
+  numbered_code name code is_other found = by_entry (call_numbered name) refl (rw is_other at found)
+    where
+      by_entry : (it : Option Numbered)
+          → call_numbered name ≡ it
+          → elim it [ none ↦ none | some it ↦ some (call_code it.1 it.2) ] ≡ some code
+          → (it : Numbered) × (call_numbered name ≡ some it) × (code ≡ call_code it.1 it.2)
+      by_entry none _ never = absurd (cc only never)
+      by_entry (some it) is_it same = (it, is_it, sym (some-injective (call_code it.1 it.2) code same))
+
+  does_call : {name : String} {row : SystemCall} (operands values : List Value)
+      → IsListed rows name row
+      → (operands ≡ values) ⊎ (take 6 operands ≡ values)
+      → IsCalledAs (Routine.system_call name) values
+      → DoesCall build region known (Routine.system_call name) values start name operands row
+  does_call operands values (is_a_row {row} member) passes called =
+      let (code, is_code, at) = built.calls row.name _ called.0 in
+      let is_other : same_name row.name "exit_group" ≡ false =
+        for_rows member (λ (own : Row). same_name own.name "exit_group") (λ _. false) refl in
+      let (it, found, same) = numbered_code row.name code is_other is_code in
+      does_row operands values member found
+        (subst (λ (it : Code). At (text build) it (counter_in start.registers)) same at)
+        (holds_operands row.name operands values (same_six operands values passes) called) called
+  does_call operands values (is_indirect it) passes called =
+      let name = (indirect_row it).name in
+      let (code, is_code, _) = built.calls name _ called.0 in
+      let (_, found, _) = numbered_code name code (is_no_exit it) is_code in
+      absurd (none-ne-some _ (sym (no_indirect_call it) ∙ found))
+  does_call operands values is_the_report _ called =
+      let (code, is_code, _) = built.calls "report" _ called.0 in
+      let (_, found, _) = numbered_code "report" code refl is_code in
+      absurd (none-ne-some _ found)
+  does_call operands values is_the_exit passes called = (λ _ never. cc only never,
+      λ _ _ _. (λ _ never. cc only never,
+        λ _ footprint _ found.
+          let it = which_exit operands footprint found in
+          inl (refl,
+            does_exit {operands = values}
+              (elim passes [
+                | inl same ↦ subst (λ own. IsExit own footprint) same it
+                | inr same ↦ subst (λ own. IsExit own footprint) same (still_exits it)
+              ])
+              called)))
+
+  no_entry : {A : Type 0} {routine : Routine}
+      → build.host.image.entry routine ≡ none
+      → build.host.image.entry routine ≡ some (counter_in start.registers)
+      → A
+  no_entry is_none is_some = absurd (none-ne-some _ (sym is_none ∙ is_some))
+
+  does : {o : Builtin} {routine : Routine} {arguments : List Value}
+      → IsRoutine o routine arguments
+      → IsCalled build (setting_of build region) known routine arguments start
+      → Does build region known routine arguments start o
+  does IsRoutine.maps = does_map _
+  does IsRoutine.unmaps = does_unmap _ _
+  does IsRoutine.remaps = does_remap _ _ _
+  does IsRoutine.spawns = λ called. no_entry built.has_no_threads.0 called.0
+  does IsRoutine.waits = λ called. no_entry built.has_no_threads.1 called.0
+  does IsRoutine.wakes = λ called. no_entry built.has_no_threads.2 called.0
+  does (IsRoutine.calls_system {name} {operands}) = λ called.
+      inl λ row has_row.
+        does_call operands operands (which_row name row (rw built.has_calls at has_row))
+          (inl refl) called
+  does (IsRoutine.calls_system_with_six {name} {operands}) = λ called.
+      inl λ row has_row.
+        does_call operands (take 6 operands) (which_row name row (rw built.has_calls at has_row))
+          (inr refl) called
+
+pub runtime_has_stubs : {places : Places}
+    {build : Build (processor_of arm_chip (mini_abi arm_chip image_start places))}
+    → IsBuilt places build
+    → Stubs.Stubs build
+runtime_has_stubs {places} {build} built = record {
+  are_not_run = λ rights cpu may.
+      subst⁻¹
+        (λ (kernel : Kernel (processor_of arm_chip (mini_abi arm_chip image_start places))).
+          kernel.service_at cpu.registers ≡ none)
+        built.for_linux.is_linux (is_not_run build.host.image cpu rights may);
+  do_overflow = λ registers is_at.
+      overflows built.for_linux {scratch = λ _. false} {s = core_in (record { registers = registers; bytes = λ _. 0 })}
+        (built.overflow.is_there _ is_at) registers
+        (record { is_at = refl; register = refl; flags = refl });
+  do_panic = λ registers is_at.
+      panics built.for_linux {scratch = λ _. false} {s = core_in (record { registers = registers; bytes = λ _. 0 })}
+        (built.panic.is_there _ is_at) registers
+        (record { is_at = refl; register = refl; flags = refl });
+  do_routines = λ region known _ _ _ start is_region. does built region known start is_region;
+}

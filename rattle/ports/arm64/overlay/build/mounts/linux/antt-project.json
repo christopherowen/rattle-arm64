@@ -1,0 +1,22 @@
+{
+  "name": "Mounted_linux",
+  "mounts": {
+    "Rattle.assembler": "../assembler",
+    "Rattle.linux": ".",
+    "RattleBehavior": "../../../compiler/backend/refinement/behavior",
+    "RattleCallTable": "../../../logic/linux/table",
+    "RattleDenotation": "../../../logic/semantics/denotation",
+    "RattleFunction": "../../../compiler/backend/refinement/function",
+    "RattleIntegers": "../../../logic/semantics/integers",
+    "RattleLanguage": "../../../logic/semantics/language",
+    "RattleLemmas": "../../../compiler/lemmas",
+    "RattleLinux": "../../../logic/linux/calls",
+    "RattleLists": "../../../compiler/base/lists",
+    "RattleMemory": "../../../logic/semantics/memory",
+    "RattleThreads": "../../../compiler/backend/refinement/threads",
+    "native": "../../../antt/lib/native",
+    "std": "../../../antt/lib",
+    "text": "../../../antt/lib/native-text"
+  },
+  "native-extensions": ["nat", "char", "string"]
+}

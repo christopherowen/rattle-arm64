@@ -1,0 +1,115 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- New for ARM64, and in part follows Rattle's code and proofs for x86-64.
+
+-- The routines that call Linux. They are the compiler's own.
+--
+-- Each may use `x0` to `x17`. It returns to `x30`, with its result in `x0`, and uses no stack.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌/◌
+from Prim.Native.String use String
+from Rattle.assembler.specs.Arm64.Instructions use
+    add_imm, cmp, cset, eq, lsr, movz, ret, sub_imm, svc, three, two, uxtw
+use Rattle.assembler.specs.Arm64.Instructions as A64
+from Rattle.assembler.specs.Arm64.Processor use swap_word
+from RattleMini.Arm64.Code use ahead_if_zero, emit
+from RattleMini.Arm64.Words use put
+from RattleMini.Code use Code, nothing, piece, size_of, ◌++◌
+from RattleLanguage.Options use find
+from RattleLinux.SystemCalls use same_name
+from native.Bool use eqb
+from std.Bool use cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+
+-- The convention's `reserved_stack`.
+abbrev pub reserve : ℕ
+reserve = 4112
+
+-- `brk #0`, which ends the process with SIGTRAP.
+unfoldable pub overflow_code : Code
+overflow_code = piece 4 0xD420_0000
+
+-- `udf #0`, which ends it with SIGILL.
+unfoldable pub panic_code : Code
+panic_code = piece 4 0
+
+unfoldable pub back : Code
+back = emit (ret 30)
+
+-- Linux takes the call's number in `x8`.
+unfoldable pub ask : (number : ℕ) → Code
+ask number = emit (movz 8 number 0) ++ emit svc
+
+unfoldable pub exit_code : Code
+exit_code = ask 94
+
+-- Bit `i` says that argument `i` is a `u32`, so the upper half of its register is cleared.
+unfoldable pub narrow_from : (index count bits : ℕ) → Code
+narrow_from _ zero _ = nothing
+narrow_from index (suc count) bits =
+    elim (eqb (bits % 2) 1) [ true ↦ emit (two uxtw index index) | false ↦ nothing ]
+    ++ narrow_from (index + 1) count (bits / 2)
+
+-- A call's name, its number on ARM64, and the bits of the arguments that are a `u32`.
+abbrev pub numbered_calls : List (String × ℕ × ℕ)
+numbered_calls = [ ("close", 57, 1), ("lseek", 62, 5), ("read", 63, 1), ("write", 64, 1),
+    ("pread64", 67, 1), ("pwrite64", 68, 1), ("ppoll", 73, 2), ("fsync", 82, 1),
+    ("fdatasync", 83, 1), ("clock_gettime", 113, 1), ("getrandom", 278, 4) ]
+
+unfoldable pub call_code : (number bits : ℕ) → Code
+call_code number bits = narrow_from 0 6 bits ++ (ask number ++ back)
+
+-- A program that names any other call gets no routine for it.
+abbrev pub call_named : String → Option Code
+call_named name =
+    cond (same_name name "exit_group") (some exit_code)
+      (elim (find (λ (it : String × ℕ × ℕ). same_name it.0 name) numbered_calls) [
+        | none ↦ none
+        | some it ↦ some (call_code it.1 it.2)
+      ])
+
+-- It never moves pages, so the caller copies them.
+unfoldable pub remap_code : Code
+remap_code = emit (movz 0 0 0) ++ back
+
+-- Linux rejects an empty range, so the routine doesn't ask.
+unfoldable pub unmap_code : Code
+unmap_code = ahead_if_zero 1 (size_of (ask 215)) ++ (ask 215 ++ back)
+
+-- Takes what a slot holds, and unmaps the region there, if there is one.
+unfoldable pub unmap_region : (region : ℕ) → Code
+unmap_region region = emit (add_imm 0 1 0) ++ (put 1 region ++ ask 215)
+
+unfoldable pub release : (slot region : ℕ) → Code
+release slot region =
+    put 2 slot
+    ++ (emit (movz 1 0 0)
+        ++ (piece 4 swap_word
+            ++ (ahead_if_zero 1 (size_of (unmap_region region)) ++ unmap_region region)))
+
+unfoldable pub make_room : (slots region : ℕ) → Code
+make_room slots region =
+    release slots region ++ (release (slots + 8) region ++ emit (movz 0 0 0))
+
+-- `mmap(0, max(1, size), 3, 0x22, -1, 0)`
+unfoldable pub ask_for_pages : Code
+ask_for_pages =
+    emit (movz 17 0 0)
+    ++ (emit (cmp 0 17)
+        ++ (emit (cset eq 17)
+            ++ (emit (three A64.add 1 0 17)
+                ++ (emit (movz 0 0 0)
+                    ++ (emit (movz 2 3 0)
+                        ++ (emit (movz 3 0x22 0)
+                            ++ (emit (movz 4 0 0)
+                                ++ (emit (sub_imm 4 4 1) ++ (emit (movz 5 0 0) ++ ask 222)))))))))
+
+-- After a refusal it unmaps the regions that wait for a thread, and gives null.
+unfoldable pub map_code : (slots region : ℕ) → Code
+map_code slots region =
+    ask_for_pages
+    ++ (emit (movz 16 63 0)
+        ++ (emit (three lsr 17 0 16)
+            ++ (ahead_if_zero 17 (size_of (make_room slots region)) ++ (make_room slots region ++ back))))
