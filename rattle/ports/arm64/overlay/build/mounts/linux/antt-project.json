@@ -2,21 +2,39 @@
   "name": "Mounted_linux",
   "mounts": {
     "Rattle.assembler": "../assembler",
+    "Rattle.base": "../base",
+    "Rattle.limits": "../limits",
+    "Rattle.link": "../link",
     "Rattle.linux": ".",
+    "Rattle.object": "../object",
+    "Rattle.std": "../std",
+    "Rattle.std_lemmas": "../std_lemmas",
     "RattleBehavior": "../../../compiler/backend/refinement/behavior",
     "RattleCallTable": "../../../logic/linux/table",
     "RattleDenotation": "../../../logic/semantics/denotation",
     "RattleFunction": "../../../compiler/backend/refinement/function",
+    "RattleGenerated": "../../../logic/generated",
+    "RattleGuarantees": "../../../logic/guarantees",
+    "RattleInstances": "../../../compiler/backend/refinement/instances",
     "RattleIntegers": "../../../logic/semantics/integers",
     "RattleLanguage": "../../../logic/semantics/language",
     "RattleLemmas": "../../../compiler/lemmas",
     "RattleLinux": "../../../logic/linux/calls",
+    "RattleLinuxDescriptors": "../../../logic/linux/descriptors",
+    "RattleLinuxInputs": "../../../logic/linux/inputs",
     "RattleLists": "../../../compiler/base/lists",
+    "RattleMachine": "../../../logic/semantics/machine",
     "RattleMemory": "../../../logic/semantics/memory",
+    "RattleOwnership": "../../../logic/ownership",
     "RattleThreads": "../../../compiler/backend/refinement/threads",
+    "RattleTrees": "../../../logic/semantics/trees",
     "native": "../../../antt/lib/native",
     "std": "../../../antt/lib",
     "text": "../../../antt/lib/native-text"
   },
-  "native-extensions": ["nat", "char", "string"]
+  "native-extensions": [
+    "nat",
+    "char",
+    "string"
+  ]
 }

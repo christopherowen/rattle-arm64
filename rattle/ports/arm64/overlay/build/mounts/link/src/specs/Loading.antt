@@ -141,10 +141,11 @@ pub record IsLoaded (bytes : Bytes) (process : ProcessImage) : Type 0 where
           (byte_of bytes (segment_of bytes index) i)
   pub are_bytes : (address : ℕ) → process.bytes address < 256
   pub starts : process.counter ≡ entry_of bytes
+  -- The stack is at the top of user space, and may start in its very last page.
   pub has_stack :
       (process.stack_pointer % 16 ≡ 0)
-      × 65536 ≤ process.stack_pointer
-      × process.stack_pointer + 65536 ≤ 2 ^ 48
+      × 2 ^ 47 ≤ process.stack_pointer
+      × process.stack_pointer ≤ 2 ^ 48
 
 -- `P` holds of every process that `execve` may make of the file.
 abbrev pub WhenLoaded : (bytes : Bytes) (P : ProcessImage → Type 0) → Type 0

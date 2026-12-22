@@ -69,7 +69,7 @@ mod _ {abi : Abi arm_chip} {build : Build (processor_of arm_chip abi)} (for_linu
       → At (text build) (ask number ++ back) pc
       → start.register 30 % 4 ≡ 0
       → Keeps build start s
-      → ((u : Core) → Answered build result s u → Result (u.register 0))
+      → ((u : Core) → Answered result s u → Result (u.register 0))
       → Returning build Done start Result
       → Here build
           (OnResult build scratch result (RunsWithin build scratch also Done))

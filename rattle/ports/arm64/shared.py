@@ -10,6 +10,7 @@ import re
 import sys
 
 LINUX = "build/mounts/linux/src/specs/Lemmas"
+DATA = "bootstrap/proof/src/Data"
 THEORY = "compiler/backend/runtime/theory/lemmas"
 IMPORTS = {
     "from Rattle.linux.specs.Executable use are_clear": "from Rattle.linux.specs.Lemmas.Words use are_clear",
@@ -66,6 +67,54 @@ def main():
     write(f"{THEORY}/SystemCalls.antt", f"{LINUX}/SystemCalls.antt",
           "its imports, and it leaves out the runtime's object file.", calls)
 
+    CLAIMS = "compiler/backend/refinement/linux/specs/Lemmas"
+    write(f"{CLAIMS}/Traces.antt", f"{LINUX}/Traces.antt", "nothing but this note.")
+
+    # Programs get no arguments or environment yet, so a claim has no inputs.
+    def index(text):
+        text = without(text, "Rattle.link.specs.Loading")
+        text = without(text, "RattleLinuxInputs.Inputs")
+        for old, new in (
+            ("use MeetsClaim\n", "use MeetsClaim, bare_loader\n"), ("x86_64", "aarch64"),
+            ("linux_loader crates main claim\n", "bare_loader crates main (λ _. claim)\n"),
+            ("(Inputs → Claim {0, 0})", "Claim {0, 0}"), ("(claim : Inputs → Claim {0, 0})", "(claim : Claim {0, 0})"),
+            ("(file_of (file_from pieces))", "(file_from pieces)"),
+            ("Claim {0, 0} → Type 0\n", "Claim {0, 0} → Type 1\n"),
+        ):
+            assert old in text, old
+            text = text.replace(old, new)
+        return text
+
+    write("bootstrap/proof/src/Index.antt", "bootstrap/proof/src/Index.antt",
+          "its target, and the program gets no arguments or environment.", index)
+
+    # What a run of MIR means for a claim. The process's own part is `Claim.antt`.
+    def meaning(text):
+        text = cut(text, "-- ## One state", "mod _ {κ μ} (claim : Claim {κ, μ}) where")
+        text = text[:text.index("\n  runs_well :\n")].rstrip() + "\n"
+        for module, names in (
+            ("Rattle.linux.specs.Claim", {"MeetsClaim", "RunsWell"}), ("Rattle.linux.specs.Executable", None),
+            ("Rattle.linux.specs.Lemmas.Inputs", None), ("Rattle.linux.specs.Lemmas.Placement", None),
+            ("Rattle.linux.specs.Observe", None), ("Rattle.linux.specs.Settings", None),
+            ("RattleGuarantees.Crates", None), ("RattleGuarantees.Verified", None),
+            ("RattleLanguage.Limits", None), ("RattleLanguage.Target", None),
+            ("RattleLinuxDescriptors.Proofs.Seen", {"IsSeenOf", "with_refusals"}),
+            ("RattleLinuxInputs.Inputs", None), ("X86.Isa", None), ("X86User.Abi.Elf", None),
+            ("X86User.Linux.Execve.Loaded", None), ("X86User.Linux.Host", None),
+            ("X86User.Linux.Interface", None), ("X86User.Linux.Kernel", None),
+            ("X86User.Linux.Mm.Allocator", None), ("X86User.Machine.Properties", None),
+            ("X86User.Machine.UserConfig", None),
+        ):
+            text = without(text, module, names)
+        for name in ("shows_only", "from_mir", "keeps_claim", "must_halt"):
+            text = text.replace(f"\n  {name} :", f"\n  pub {name} :")
+        for name in ("IsShown", "Facts"):
+            text = text.replace(f"\n  abbrev {name} :", f"\n  abbrev pub {name} :")
+        return text.replace("\nabbrev Grants :", "\nabbrev pub Grants :")
+
+    write(f"{CLAIMS}/Claim.antt", f"{LINUX}/Meaning.antt",
+          "it leaves out the process, and what a table of descriptors shows.", meaning)
+
     def values(text):
         text = cut(text, "pub wakes_enough :", "abbrev pub words_taken :")
         for module, names in (
@@ -81,8 +130,42 @@ def main():
     write(f"{THEORY}/Words.antt", "bootstrap/proof/src/Runtime/Values.antt",
           "its target and imports, and it leaves out what names registers.", values)
 
+    # Nothing in this one names a processor.
+    locals_file = "build/mounts/runtime_theory/src/specs/Lemmas/Memory/Locals.antt"
+    (out / locals_file).parent.mkdir(parents=True, exist_ok=True)
+    (out / locals_file).write_text((rattle / f"{THEORY}/Memory/Locals.antt").read_text())
+
     write(f"{THEORY}/Memory/Lists.antt", "build/mounts/runtime_theory/src/specs/Lemmas/Memory/Lists.antt",
           "only its imports.", lambda text: without(text, "Rattle.runtime_theory.specs.Lemmas.Runs"))
+
+    # `Data/Pointers.antt` has the rest.
+    def chunks(text):
+        text = text[:text.index("\n-- ## Once the pointers are filled in")] + text[
+            text.index("\nabbrev pub AllPlaced :"):text.index("\nmod _ (places : Places) (base start")]
+        for module, names in (
+            ("Rattle.assembler.specs.Lemmas.Bytes", None), ("Rattle.assembler.specs.Machine", None),
+            ("Rattle.object.types", {"symbol-Symbol as Symbol"}),
+            ("Rattle.runtime_theory.specs.Lemmas.Memory.Pointers", None),
+            ("Rattle.runtime_theory.specs.Lemmas.Start", None),
+            ("Rattle.x64_refinement.specs.Lemmas.Values", None), ("RattleMini.Symbols", None),
+            ("native.List", {"get_or-append", "get_or-append_right"}),
+        ):
+            text = without(text, module, names)
+        return text.replace("\nget_or-repeat :", "\npub get_or-repeat :")
+
+    write(f"{DATA}/Chunks.antt", f"{DATA}/Chunks.antt",
+          "its imports, and it leaves out the pointers, which the linker fills in.", chunks)
+
+    def tables(text):
+        text = without(text, "Rattle.runtime_theory.specs.Lemmas.Start")
+        text = text.replace(" (space : Space)\n    (symbol_for", "\n    (symbol_for")
+        text = text.replace(" space symbol_for", " symbol_for").replace("mapped.program.base", "load_address")
+        text = text.replace("x86_64", "aarch64").replace("is_for_x86", "is_for_arm64")
+        first = "from Rattle.object.types use"
+        return text.replace(first, "from Rattle.link.specs.Internal.Elf use load_address\n" + first, 1)
+
+    write(f"{DATA}/Tables.antt", f"{DATA}/Tables.antt",
+          "the executable has fixed addresses, and only one space.", tables)
 
 
 main()

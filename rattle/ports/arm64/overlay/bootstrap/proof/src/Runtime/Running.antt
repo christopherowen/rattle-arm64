@@ -45,6 +45,15 @@ is_code image address n = by_place (in_range image.code address) refl
     by_place true is_inside found = (found, is_inside)
     by_place false _ never = absurd (cc only never)
 
+-- The thread after a call. Only the scratch bytes are known to be as before.
+pub record Answered (result : ℤ) (s u : Core) : Type 0 where
+  pub has_result : from_bits i64 (u.register 0) ≡ result
+  pub keeps : (r : ℕ) → eqb r 0 ≡ false → u.register r ≡ s.register r
+
+-- The state in which `ask number` asks.
+abbrev pub asking : (number : ℕ) → Core → Core
+asking number = set_register 8 (number * 2 ^ (16 * 0))
+
 mod _ {abi : Abi arm_chip} (build : Build (processor_of arm_chip abi)) where
   abbrev pub text : (address : ℕ) → Option ℕ
   text = code_text build.host.image
@@ -124,11 +133,6 @@ mod _ {abi : Abi arm_chip} (build : Build (processor_of arm_chip abi)) where
 
   -- ## Asking
 
-  -- The thread after a call. Only the scratch bytes are known to be as before.
-  pub record Answered (result : ℤ) (s u : Core) : Type 0 where
-    pub has_result : from_bits i64 (u.register 0) ≡ result
-    pub keeps : (r : ℕ) → eqb r 0 ≡ false → u.register r ≡ s.register r
-
   abbrev pub Serves : Service → Condition build
   Serves service cpu = build.host.kernel.service_at cpu.registers ≡ some service
 
@@ -144,10 +148,6 @@ mod _ {abi : Abi arm_chip} (build : Build (processor_of arm_chip abi)) where
           kernel.service_at registers ≡ some service)
         for_linux.is_linux
         (rw (shows.is_at, shows.register, is_word) found)
-
-  -- The state in which `ask number` asks.
-  abbrev pub asking : (number : ℕ) → Core → Core
-  asking number = set_register 8 (number * 2 ^ (16 * 0))
 
   pub asks : {scratch readable writable : ℕ → Bool} {bytes : ℕ → ℕ} {Done : Condition build}
       {pc : ℕ} {s : Core} {service : Service} (number : ℕ)

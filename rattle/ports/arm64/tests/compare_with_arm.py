@@ -9,8 +9,11 @@ once as AnTT computes `encode`, `execute` and `next`, and once as machine code. 
 usage: compare_with_arm.py ANTT TREE [CASES] [SEED]
 
 TREE is what merge.sh wrote. This adds a module to its backend library, and takes it away again.
+
+With SAVE=FOLDER in the environment it also leaves the machine code there as `cases`, and what the model says
+that it prints as `expected`. Then `./cases | tr ' ' '\\n' | cmp - expected` compares any arm64 Linux with the model.
 """
-import os, platform, random, re, subprocess, sys, tempfile
+import os, platform, random, re, shutil, subprocess, sys, tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 THREE = dict(add='add', adds='adds', sub='sub', subs='subs', adc='adc', adcs='adcs', sbc='sbc', sbcs='sbcs',
@@ -161,6 +164,9 @@ int main(void) {{
         open(f'{t}/cases.S', 'w').write('\n'.join(asm) + '\n'); open(f'{t}/main.c', 'w').write(main_c)
         subprocess.run(['gcc' if native else 'aarch64-linux-gnu-gcc', '-static', '-O1', '-o', f'{t}/cases', f'{t}/main.c', f'{t}/cases.S'], check=True)
         run = subprocess.run(([] if native else ['qemu-aarch64']) + [f'{t}/cases'], capture_output=True, text=True)
+        if save := os.environ.get('SAVE'):
+            os.makedirs(save, exist_ok=True); shutil.copy(f'{t}/cases', save)
+            open(f'{save}/expected', 'w').write(''.join(f'{x}\n' for x in model))
     if run.returncode: sys.exit(f'the cases ended with {run.returncode}: {run.stderr[:500]}')
     real = [int(x) for x in run.stdout.split()]
     assert len(real) == len(model), (len(real), len(model))

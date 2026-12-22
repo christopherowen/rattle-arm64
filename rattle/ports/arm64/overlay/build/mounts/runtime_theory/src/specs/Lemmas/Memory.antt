@@ -1,6 +1,11 @@
 -- Copyright 2026 Anthropic PBC
 -- SPDX-License-Identifier: Apache-2.0
 --
--- New for ARM64: the parts of Rattle's library of the same name that name no processor.
+-- New for ARM64: Rattle's library of the same name also has what only x86-64 needs.
 
 pub mod Lists
+pub mod Locals
+pub mod Items
+pub mod Statics
+pub mod Loads
+pub mod Process

@@ -1,0 +1,106 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- Changed for ARM64 from a part of Rattle's `bootstrap/proof/src/Theorem/Backed.antt`.
+
+-- The executable's thread locals are the source's own, so a thread takes no more than its source says.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.link.specs.Link use definitions_of, is_cache, is_code, is_thread_local, locals_footprint, suits
+from Rattle.object.specs.Object use Definition, Object, symbol_of
+from Rattle.object.specs.Types.Contents use Contents
+from Rattle.object.types use contents-Contents as Kinds, symbol-Symbol as Symbol
+from Rattle.runtime_theory.specs.Lemmas.Memory.Lists use IsIn, index_is_in, one_passes
+from Rattle.runtime_theory.specs.Lemmas.Memory.Locals use FitsRoom, needed_size
+from RattleBehavior.Locals use LocalsNeed
+from RattleLanguage.Options use any
+from RattleLanguage.Syntax use StaticId
+from RattleLemmas.Quantifiers use All
+from RattleMini.Data use local_contents
+from RattleMini.Item use Item, local_item
+from RattleMini.Linker.Directory use Hints, places
+from RattleMini.Program use define, is_complete, runtime_or_nothing
+from RattleMini.Runtime use runtime_definitions
+from RattleMini.Source use Source
+from RattleMini.Symbols use symbol_at
+use RattleMiniProof.Data.Statics
+from RattleMiniProof.Link.Claim use IsLinked
+use RattleMiniProof.Theorem.Built
+from native.List use get_or
+from std.Bool use Bool, false, not, true, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+not_local : (contents : Contents)
+    → not (is_thread_local contents) || (is_code contents || is_cache contents) ≡ true
+    → is_thread_local contents ≡ false
+not_local (Kinds.ThreadLocal _ _) never = absurd (cc only never)
+not_local _ _ = refl
+
+abbrev names_local : Symbol → Bool
+names_local (Symbol.ThreadLocal _) = true
+names_local _ = false
+
+runtime_has_none : (action slots main region : ℕ)
+    → any (λ (it : Definition). names_local (symbol_of it))
+        (runtime_definitions action slots main region)
+      ≡ false
+unfolding runtime_definitions
+runtime_has_none _ _ _ _ = refl
+
+mod _ (source : Source) (ids : List StaticId) (hints : Hints)
+    (complete : is_complete source ids (places hints) ≡ true) {bytes : List ℕ}
+    (linked : IsLinked hints
+      (runtime_or_nothing source ids (places hints) hints.sizes.locals)
+      (define source ids (places hints))
+      bytes) where
+  abbrev object : Object
+  object = Built.object source ids hints complete
+
+  defines_local : (item : Item) (offset id : ℕ)
+      → symbol_at item offset ≡ Symbol.ThreadLocal id
+      → (contents : Contents) → define source ids (places hints) item offset ≡ some contents
+      → local_contents source.declarations id ≡ some contents
+  unfolding define
+  defines_local (local_item own) _ id same contents found =
+      let is_it : own ≡ id = cc only same in rw is_it at found
+  defines_local _ _ _ never _ _ = absurd (cc only never)
+
+  fits_room : (it : Definition)
+      → IsIn (definitions_of [ object ]) it
+      → (symbol : Symbol) → symbol_of it ≡ symbol
+      → suits symbol it.contents ≡ true
+      → FitsRoom source.declarations it
+  fits_room it inside (Symbol.ThreadLocal id) is _ = elim (linked.are_known it inside) [
+    | inl ours ↦
+        let made = Built.the_runtime source ids hints complete linked in
+        let in_runtime = subst (λ all. IsIn all it) made.is_made ours in
+        let named =
+          one_passes (λ (it : Definition). names_local (symbol_of it)) _ in_runtime
+            (ap names_local is) in
+        absurd (cc only (runtime_has_none _ _ _ _, named))
+    | inr own ↦
+        Statics.local_fits source.declarations id it is
+          (defines_local own.item own.offset id (sym own.has_symbol ∙ is) it.contents
+            own.has_contents)
+  ]
+  fits_room it _ _ is passes = rw is (not_local it.contents (grind_qf only passes))
+
+  pub locals_fit : All (FitsRoom source.declarations) (definitions_of [ object ])
+  locals_fit i d inside =
+      let it = get_or (definitions_of [ object ]) i d in
+      fits_room it (index_is_in _ i d inside) _ refl
+        (linked.can_link.can_lay_out.are_placeable i d inside).0.0
+
+  abbrev pub footprint : ℕ
+  footprint = locals_footprint (definitions_of [ object ])
+
+  -- What the source's thread locals take, which is what the executable's do.
+  pub has_size : (size : ℕ) × LocalsNeed source.declarations size
+      × (size ≤ footprint + 1)
+      × ((footprint ≡ 0) ⊎ (footprint < size))
+  has_size =
+      needed_size source.declarations (definitions_of [ object ])
+        linked.can_link.can_lay_out.are_distinct locals_fit

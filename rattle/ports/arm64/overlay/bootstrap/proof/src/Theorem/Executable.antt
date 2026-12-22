@@ -1,0 +1,54 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- New for ARM64, and in part follows Rattle's code and proofs for x86-64.
+
+-- What the linker makes is an executable of the program.
+
+from Prim.Native.Nat use ℕ
+from Rattle.linux.specs.Executable use IsExecutableOf
+use RattleBehavior.Behavior
+from RattleDenotation.Operations use call
+from RattleInstances.Declaring use declaring
+from RattleInstances.Program use no_instances
+from RattleLanguage.Syntax use StaticId, Ty, u8
+from RattleLanguage.Target use aarch64
+from RattleLanguage.Types use scalar
+from RattleMini.Linker.Directory use Hints, places
+from RattleMini.Program use
+    define, is_complete, main_callee, program_of, runtime_or_nothing, usual_config
+from RattleMini.Source use Source
+from RattleMiniProof.Link.Claim use IsLinked
+use RattleMiniProof.Theorem.Locals
+use RattleMiniProof.Theorem.Started
+from std.Bool use true
+from std.List use List, []
+from std.Path use ◌≡◌
+
+mod _ (source : Source) (ids : List StaticId) where
+  abbrev pub given : Behavior.Source
+  given = record {
+    program = program_of source ids;
+    main = call (main_callee source) [] (scalar (Ty.int u8));
+    config = usual_config;
+  }
+
+  pub linked_is_executable : (hints : Hints) {bytes : List ℕ}
+      → is_complete source ids (places hints) ≡ true
+      → source.declarations.target ≡ aarch64
+      → IsLinked hints
+          (runtime_or_nothing source ids (places hints) hints.sizes.locals)
+          (define source ids (places hints))
+          bytes
+      → IsExecutableOf (declaring given no_instances) bytes
+  linked_is_executable hints complete is_for_arm64 linked =
+      let (size, has_size, _, _) = Locals.has_size source ids hints complete linked in
+      record {
+        is_executable = linked.is_executable;
+        locals_size = size;
+        has_locals = has_size;
+        follows = λ process stack_limit loaded.
+            (_, Started.host source ids hints complete is_for_arm64 linked process loaded stack_limit,
+              Started.is_host source ids hints complete is_for_arm64 linked process loaded stack_limit,
+              Started.follows source ids hints complete is_for_arm64 linked process loaded stack_limit);
+      }

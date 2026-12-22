@@ -1,0 +1,503 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- Changed for ARM64 from Rattle's `bootstrap/proof/src/Theorem/Backed.antt`.
+
+-- The parts of the backend give what the runtime's theorem asks of one.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Prim.Native.String use String
+from Rattle.assembler.specs.Arm64.Processor use arm_chip, code_text
+from Rattle.assembler.specs.Follows use HasCode
+from Rattle.assembler.specs.Lemmas.Chip use arm_follows
+from Rattle.assembler.specs.Running use Abi, processor_of, the_processor
+from Rattle.link.specs.Internal.Elf use load_address
+from Rattle.link.specs.Internal.Sections use in_pages
+from Rattle.link.specs.Loading use ProcessImage
+from Rattle.link.specs.Memory use HasProgram
+from Rattle.link.specs.Placement use start_of_item
+from Rattle.linux.specs.Kernel use linux_for
+from Rattle.linux.specs.Lemmas.Operands use IsListed, is_indirect, which_row
+from Rattle.object.specs.Object use Definition, symbol_of
+from Rattle.object.types use
+    LocalsEnd, LocalsStart, MapPages, Overflow, Panic, RemapPages, Settings, Spawn, SystemCall,
+    UnmapPages, Wait, Wake, contents-Contents as Kinds, symbol-Marker as Marker,
+    symbol-Runtime as Runtime, symbol-Symbol as Symbol
+from Rattle.runtime_theory.specs.Lemmas.Memory.Items use
+    Mapped, address_of, has_item, image_of, items, linked_of
+from Rattle.runtime_theory.specs.Lemmas.Memory.Lists use IsIn
+from Rattle.runtime_theory.specs.Lemmas.Memory.Loads use
+    build_of, is_laid_out, locals_size, region_fits
+from Rattle.runtime_theory.specs.Lemmas.Theorem.Core use HasOffsets
+use RattleBehavior.Behavior
+from RattleBehavior.Budget use bytes_for
+from RattleBehavior.Locals use layout_of_local
+from RattleDenotation.Operations use call
+use RattleDenotation.Platform
+from RattleDenotation.Platform use Event, Exchange, calls_in
+from RattleFunction.Function use CallSite, Implements, routine_of
+from RattleFunction.Proofs.Blocks use by_test
+from RattleFunction.Processor use Image, Routine, function
+from RattleLanguage.Bytes use Range, end_of
+from RattleLanguage.Layout use Layout
+from RattleLanguage.Options use all, bind, find
+from RattleLanguage.Proofs.Options use bind_found
+from RattleLanguage.Syntax use FunctionId, StaticId, Ty, u8
+from RattleLanguage.Target use aarch64
+from RattleLanguage.Types use scalar
+from RattleLanguage.Value use Callee
+from RattleLinux.Proofs use by_list, rows
+from RattleLinux.SystemCalls use linux_calls, same_name
+from RattleMini.Arm64.Code use ahead_if_zero, emit, image_start
+from RattleMini.Code use Code, before, bytes_of, given, is_valid, nothing, parts_of, ◌++◌
+from RattleMini.Control use function_code
+from RattleMini.Item use
+    Item, Places, function_item, routine_item, static_item
+from RattleMini.Linker.Directory use Hints, compare_symbols, offset_of, places, same_symbol
+from RattleMini.Linker.Slots use first_named
+from RattleMini.Program use
+    define, is_among, is_complete, main_callee, program_of, runtime_or_nothing, usual_config
+from RattleMini.Runtime use
+    ask, back, call_code, call_named, coded, coded_calls, exit_code, map_code, narrow_from, numbered_calls, overflow_code,
+    panic_code, region_for, remap_code, runtime_definitions, unmap_code
+from RattleMini.Source use Source
+from RattleMini.Symbols use symbol_at, symbol_for
+from RattleMiniProof.Data.Given use IsGiven
+use RattleMiniProof.Data.Statics
+from RattleMiniProof.Data.Tables use has_tables
+from RattleMiniProof.Functions use simulates
+from RattleMiniProof.Host use Host, IsAt, is_code, item_for, mini_abi, runner_of
+from RattleMiniProof.Link.Claim use IsLinked
+from RattleMiniProof.Link.Directory use same_symbol-eq, same_symbol_of_eq
+from RattleMiniProof.Machine.Placed use At
+use RattleMiniProof.Theorem.Built
+from RattleMiniProof.Link.Program use at_marker
+from RattleMiniProof.Runtime.Mapping use HasSlots
+from RattleMiniProof.Runtime.Routines use
+    HasRoutine, IsBuilt, id_of, is_apart, runtime_has_stubs
+from RattleMiniProof.Theorem.Built use symbol_in
+from RattleMiniProof.Theorem.Checks use HasRuntime
+from RattleThreads.Build use Build, Region, setting_of
+use RattleThreads.Theorem as Threads
+from native.Bool use eqb
+from std.Bool use Bool, beq, false, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr
+from std.Option use Option, none, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+first_has_symbol : (symbol : Symbol) (all : List Definition) {it : Definition}
+    → first_named symbol all ≡ some it
+    → symbol_of it ≡ symbol
+first_has_symbol _ [] never = absurd (cc only never)
+first_has_symbol symbol (first ∷ rest) {it} found =
+    by_test (first_has_symbol symbol rest) _ refl found
+  where
+    by_test : (first_named symbol rest ≡ some it → symbol_of it ≡ symbol)
+        → (same : Bool)
+        → same_symbol (symbol_of first) symbol ≡ same
+        → elim same [ true ↦ some first | false ↦ first_named symbol rest ] ≡ some it
+        → symbol_of it ≡ symbol
+    by_test _ true same is_it =
+        ap symbol_of (sym (some-injective _ _ is_it)) ∙ same_symbol-eq (symbol_of first) symbol same
+    by_test later false _ is_later = later is_later
+
+-- ## The runtime's code
+
+unmap_is_valid : is_valid unmap_code ≡ true
+unfolding unmap_code is_valid ◌++◌ parts_of ahead_if_zero given ask emit before back
+unmap_is_valid = refl
+
+remap_is_valid : is_valid remap_code ≡ true
+unfolding remap_code is_valid ◌++◌ parts_of emit given before back
+remap_is_valid = refl
+
+exit_is_valid : is_valid exit_code ≡ true
+unfolding exit_code is_valid ◌++◌ parts_of emit given before ask
+exit_is_valid = refl
+
+calls_are_valid : all (λ (it : String × ℕ × ℕ). is_valid (call_code it.1 it.2)) numbered_calls ≡ true
+unfolding call_code is_valid ◌++◌ parts_of ask emit given before back narrow_from nothing
+calls_are_valid = refl
+
+abbrev Numbered : Type 0
+Numbered = String × ℕ × ℕ
+
+abbrev call_symbol : (id : ℕ) → Symbol
+call_symbol id = Symbol.Runtime (SystemCall id)
+
+same_call : (a b : ℕ) → same_symbol (call_symbol a) (call_symbol b) ≡ eqb a b
+same_call a b =
+    by_test (eqb a b)
+      (λ is.
+        let same : a ≡ b = grind_qf only is in
+        same_symbol_of_eq (call_symbol a) (call_symbol b) (ap call_symbol same) ∙ sym is)
+      λ is_not.
+        by_test (same_symbol (call_symbol a) (call_symbol b))
+          (λ is.
+            let same : a ≡ b = cc only (same_symbol-eq (call_symbol a) (call_symbol b) is) in
+            absurd (grind_qf only (is_not, same)))
+          λ differ. differ ∙ sym is_not
+
+-- The routine that the linker finds by a call's hash is the one for its name.
+record IsCallOf (name : String) (it : Definition) (numbered : List Numbered) : Type 0 where
+  own : Numbered
+  is_found : find (λ (it : Numbered). same_name it.0 name) numbered ≡ some own
+  is_it : it ≡ coded (SystemCall (id_of name)) (bytes_of (call_code own.1 own.2))
+  is_valid : is_valid (call_code own.1 own.2) ≡ true
+
+finds_call : (name : String) (numbered : List Numbered) (it : Definition)
+    → all (λ (it : Numbered). beq (eqb (id_of it.0) (id_of name)) (same_name it.0 name)) numbered
+      ≡ true
+    → all (λ (it : Numbered). is_valid (call_code it.1 it.2)) numbered ≡ true
+    → first_named (call_symbol (id_of name)) (coded_calls numbered) ≡ some it
+    → IsCallOf name it numbered
+finds_call _ [] _ _ _ never = absurd (cc only never)
+finds_call name (first ∷ rest) it apart valid found =
+    by_test (eqb (id_of first.0) (id_of name))
+      (λ is.
+        let is_named : same_name first.0 name ≡ true = grind_qf only (is, apart) in
+        let same : id_of first.0 ≡ id_of name = grind_qf only is in
+        record {
+          own = first;
+          is_found = rw is_named refl;
+          is_it =
+              sym (some-injective _ _ (rw (same_call (id_of first.0) (id_of name), is) at found))
+              ∙ ap (λ id. coded (SystemCall id) (bytes_of (call_code first.1 first.2))) same;
+          is_valid = grind_qf only valid;
+        })
+      λ is_not.
+        let is_other : same_name first.0 name ≡ false = grind_qf only (is_not, apart) in
+        let later =
+          finds_call name rest it (grind_qf only apart) (grind_qf only valid)
+            (rw (same_call (id_of first.0) (id_of name), is_not) at found) in
+        record {
+          own = later.own;
+          is_found = rw is_other later.is_found;
+          is_it = later.is_it;
+          is_valid = later.is_valid;
+        }
+
+rows_ignore_trace : (name : String) (row : Platform.SystemCall) (a b : List Event) (it : Exchange)
+    → linux_calls name ≡ some row
+    → row.allows a it ≡ row.allows b it
+rows_ignore_trace name row a b it found = each (which_row name row found)
+  where
+    each : {own : String} {call : Platform.SystemCall}
+        → IsListed rows own call
+        → call.allows a it ≡ call.allows b it
+    each (is_indirect (by_list _)) = refl
+    each _ = refl
+
+mod _ (source : Source) (ids : List StaticId) (hints : Hints)
+    (complete : is_complete source ids (places hints) ≡ true)
+    (is_for_arm64 : source.declarations.target ≡ aarch64) {bytes : List ℕ}
+    (linked : IsLinked hints
+      (runtime_or_nothing source ids (places hints) hints.sizes.locals)
+      (define source ids (places hints))
+      bytes)
+    (process : ProcessImage) (are_bytes : (address : ℕ) → process.bytes address < 256)
+    (program : HasProgram [ Built.object source ids hints complete ] process)
+    (offsets : HasOffsets (λ symbol offset. offset ≡ offset_of hints symbol) program.offset) where
+  abbrev pub mapped : Mapped
+  mapped = Built.mapped source ids hints complete linked process are_bytes program offsets
+
+  abbrev pub the_runtime : HasRuntime source ids (places hints) hints.sizes.locals
+  the_runtime = Built.the_runtime source ids hints complete linked
+
+  abbrev pub is_given : IsGiven mapped (program_of source ids) (places hints) (is_among ids)
+  is_given = Built.is_given source ids hints complete linked process are_bytes program offsets is_for_arm64
+
+  abbrev pub is_there : (item : Item) (offset : ℕ)
+      → places hints item ≡ some offset
+      → (program.offset (symbol_at item offset) ≡ offset) × (offset < 2 ^ 31)
+  is_there = Built.is_there source ids hints complete linked process are_bytes program offsets
+
+  abbrev runtime_here : Unit {0} → List Definition
+  runtime_here = Built.runtime_here source ids hints complete
+
+  abbrev symbol : Routine → Option Symbol
+  symbol = symbol_in (places hints)
+
+  abbrev pub image : Image
+  image = image_of mapped symbol
+
+  places_fit : (item : Item) (offset : ℕ)
+      → places hints item ≡ some offset
+      → offset < 2 ^ 31 × load_address + offset + 8 < 2 ^ 48
+  places_fit item offset found = omega only (is_there item offset found)
+
+  names_item : (routine : Routine) (item : Item) (offset : ℕ)
+      → item_for routine ≡ some item
+      → places hints item ≡ some offset
+      → symbol routine ≡ some (symbol_at item offset)
+  names_item routine item offset same found =
+      ap (λ it. bind it (symbol_for (places hints))) same
+      ∙ ap (λ it. bind it λ at. some (symbol_at item at)) found
+
+  pub has_entry : (routine : Routine) (item : Item) (address : ℕ)
+      → item_for routine ≡ some item
+      → IsAt load_address (places hints) item address
+      → image.entry routine ≡ some address
+  has_entry routine item _ same (offset, found, is_at) =
+      rw (names_item routine item offset same found, (is_there item offset found).0, is_at)
+
+  -- Where the image has a routine, its item is.
+  finds : (routine : Routine) (item : Item) (address : ℕ)
+      → item_for routine ≡ some item
+      → image.entry routine ≡ some address
+      → IsAt load_address (places hints) item address
+  finds routine item address same found =
+      let (it, is_symbol, is_address) = bind_found (symbol routine) _ found in
+      let placed = rw same at is_symbol in
+      let (offset, is_offset, is_it) = bind_found (places hints item) _ placed in
+      (offset, is_offset,
+        sym (some-injective _ _ is_address)
+        ∙ ap (λ at. load_address + at)
+          (ap program.offset (sym (some-injective _ _ is_it)) ∙ (is_there item offset is_offset).0))
+
+  -- ## Code is at whole words
+
+  is_shared : (item : Item) (offset : ℕ)
+      → is_code item ≡ true
+      → (id : ℕ) → symbol_at item offset ≡ Symbol.ThreadLocal id → ⊥
+  is_shared (function_item _) _ _ _ never = cc only never
+  is_shared (routine_item _) _ _ _ never = cc only never
+  is_shared (Item.descriptor_item _) _ never _ _ = absurd (cc only never)
+  is_shared (Item.table_item _) _ never _ _ = absurd (cc only never)
+  is_shared (static_item _) _ never _ _ = absurd (cc only never)
+  is_shared (Item.local_item _) _ never _ _ = absurd (cc only never)
+
+  is_whole : (item : Item) (offset : ℕ) {it : Definition}
+      → places hints item ≡ some offset
+      → is_code item ≡ true
+      → symbol_of it ≡ symbol_at item offset
+      → IsIn (items mapped) it
+      → offset % 16 ≡ 0
+  is_whole item offset {it} found code has_symbol is_item =
+      let is_start : start_of_item program.offset it ≡ offset =
+        ap program.offset has_symbol ∙ (is_there item offset found).0 in
+      elim (has_item mapped is_item).starts_a_slot [
+        | inl (id, is_local) ↦ absurd (is_shared item offset code id (sym has_symbol ∙ is_local))
+        | inr slot ↦ rw is_start at slot
+      ]
+
+  pub code_is_whole : (item : Item) (address : ℕ)
+      → is_code item ≡ true
+      → IsAt load_address (places hints) item address
+      → address % 4 ≡ 0
+  code_is_whole (function_item callee) address code (offset, found, is_at) =
+      let it =
+        Built.defines source ids hints complete linked process are_bytes program offsets
+          (function_item callee) offset found refl in
+      omega only (is_at, is_whole _ offset found code it.has_symbol it.is_item)
+  code_is_whole (routine_item name) address code (offset, found, is_at) =
+      let (it, is_first, is_item) = linked.defines_runtime (routine_item name) offset found refl in
+      omega only (is_at,
+        is_whole _ offset found code (first_has_symbol _ (runtime_here tt) is_first) is_item)
+  code_is_whole (Item.descriptor_item _) _ never _ = absurd (cc only never)
+  code_is_whole (Item.table_item _) _ never _ = absurd (cc only never)
+  code_is_whole (static_item _) _ never _ = absurd (cc only never)
+  code_is_whole (Item.local_item _) _ never _ = absurd (cc only never)
+
+  -- ## The host that one thread sees
+
+  mod _ (given : Behavior.Source) (same_program : given.program ≡ program_of source ids)
+      (stack_limit : ℕ) (pages : Range) where
+    abbrev pub abi : Abi arm_chip
+    abi = mini_abi arm_chip image_start (places hints)
+
+    abbrev pub build : Build (processor_of arm_chip abi)
+    build = build_of mapped symbol (linux_for abi image) stack_limit given pages
+
+    host_in : Region → Host (linked_of mapped symbol)
+    host_in region = record {
+      chip = arm_chip;
+      follows = arm_follows;
+      places = places hints;
+      setting = setting_of build region;
+      has_code = λ _ _ found. grind_qf only found;
+      is_for_arm64 = ap (λ it. it.declarations.target) same_program ∙ is_for_arm64;
+      starts_there = refl;
+      places_fit = places_fit;
+      code_is_whole = code_is_whole;
+      has_no_instances = λ _. refl;
+      entry = has_entry;
+      static_address = Statics.static_address mapped is_given symbol;
+      local_offset = rw same_program (Statics.local_offset mapped is_given symbol);
+      has_tables = rw same_program (has_tables mapped is_given symbol);
+    }
+
+    was_entered : (site : CallSite) (address : ℕ)
+        → image.entry (routine_of site) ≡ some address
+        → (site.way ≡ 1) × IsAt load_address (places hints) (function_item site.callee) address
+    was_entered site address = by_way site.way
+      where
+        by_way : (way : ℕ)
+            → image.entry (function site.callee site.result_type way) ≡ some address
+            → (way ≡ 1) × IsAt load_address (places hints) (function_item site.callee) address
+        by_way (suc zero) found =
+            (refl, finds (function site.callee site.result_type 1) _ address refl found)
+        by_way zero never = absurd (cc only never)
+        by_way (suc (suc _)) never = absurd (cc only never)
+
+    pub implements : (region : Region) (f : FunctionId)
+        → Implements (processor_of arm_chip abi) (setting_of build region) f
+    unfolding host_in
+    implements region _ site start _ is_entry =
+        let (by_words, is_there) = was_entered site _ is_entry.is_call.is_at in
+        let (offset, found, _) = is_there in
+        simulates (host_in region) site start offset by_words found
+          (rw same_program (
+              Built.has_function source ids hints complete linked process are_bytes program offsets
+                symbol site.callee offset found))
+          is_entry
+
+    -- ## The runtime
+
+    is_routine : (routine : Routine) (name : Runtime) (code : Code)
+        → item_for routine ≡ some (routine_item name)
+        → is_valid code ≡ true
+        → first_named (Symbol.Runtime name) (Built.runtime_made source ids hints complete linked)
+          ≡ some (coded name (bytes_of code))
+        → HasRoutine (places hints) build routine code
+    is_routine routine name code is_item valid is_own = record {
+      is_there = λ address found.
+          Built.routine_is_there source ids hints complete linked process are_bytes program offsets
+            symbol name code address (finds routine _ address is_item found) valid is_own;
+    }
+
+    overflows : HasRoutine (places hints) build Routine.overflow overflow_code
+    unfolding runtime_definitions same_symbol compare_symbols overflow_code is_valid
+    overflows = is_routine Routine.overflow Overflow overflow_code refl refl refl
+
+    panics : HasRoutine (places hints) build Routine.panic panic_code
+    unfolding runtime_definitions same_symbol compare_symbols panic_code is_valid
+    panics = is_routine Routine.panic Panic panic_code refl refl refl
+
+    maps : HasRoutine (places hints) build Routine.map_pages
+        (map_code (load_address + the_runtime.slots)
+          (region_for usual_config.stack_size hints.sizes.locals))
+    unfolding runtime_definitions same_symbol compare_symbols
+    maps = is_routine Routine.map_pages MapPages _ refl the_runtime.are_valid.1 refl
+
+    unmaps : HasRoutine (places hints) build Routine.unmap_pages unmap_code
+    unfolding runtime_definitions same_symbol compare_symbols
+    unmaps = is_routine Routine.unmap_pages UnmapPages unmap_code refl unmap_is_valid refl
+
+    remaps : HasRoutine (places hints) build Routine.remap_pages remap_code
+    unfolding runtime_definitions same_symbol compare_symbols
+    remaps = is_routine Routine.remap_pages RemapPages remap_code refl remap_is_valid refl
+
+    has_call : (name : String) (address : ℕ)
+        → is_apart name ≡ true
+        → image.entry (Routine.system_call name) ≡ some address
+        → (code : Code) × (call_named name ≡ some code)
+          × At (code_text image) code address
+    unfolding runtime_definitions same_symbol compare_symbols
+    has_call name address apart found =
+        let routine = Routine.system_call name in
+        let item = SystemCall (id_of name) in
+        let (offset, placed, is_at) = finds routine (routine_item item) address refl found in
+        let (it, is_first, _) = linked.defines_runtime (routine_item item) offset placed refl in
+        let is_made = ap (first_named (call_symbol (id_of name))) (sym the_runtime.is_made) ∙ is_first in
+        let there = Built.routine_is_there source ids hints complete linked process are_bytes program
+            offsets symbol item in
+        by_test (same_symbol (call_symbol (id_of "exit_group")) (call_symbol (id_of name)))
+          (λ is.
+            let is_exit : same_name name "exit_group" ≡ true =
+              grind_qf only (is, same_call (id_of "exit_group") (id_of name), apart) in
+            let same : id_of "exit_group" ≡ id_of name =
+              grind_qf only (is, same_call (id_of "exit_group") (id_of name)) in
+            (exit_code, rw is_exit refl,
+              there exit_code address (offset, placed, is_at) exit_is_valid (
+                rw is (ap (λ id. some (coded (SystemCall id) (bytes_of exit_code))) same))))
+          λ is_not.
+            let is_other : same_name name "exit_group" ≡ false =
+              grind_qf only (is_not, same_call (id_of "exit_group") (id_of name), apart) in
+            let call =
+              finds_call name numbered_calls it (grind_qf only apart) calls_are_valid
+                (rw is_not at is_made) in
+            (call_code call.own.1 call.own.2, rw (is_other, call.is_found) refl,
+              there _ address (offset, placed, is_at) call.is_valid
+                (is_made ∙ ap some call.is_it))
+
+    has_no : (routine : Routine) (name : Runtime)
+        → item_for routine ≡ some (routine_item name)
+        → first_named (Symbol.Runtime name) (Built.runtime_made source ids hints complete linked)
+          ≡ none
+        → image.entry routine ≡ none
+    has_no routine name is_item is_none =
+        by_result (image.entry routine) refl
+      where
+        by_result : (found : Option ℕ) → image.entry routine ≡ found → image.entry routine ≡ none
+        by_result none same = same
+        by_result (some address) same =
+            let (offset, placed, _) = finds routine (routine_item name) address is_item same in
+            let (it, is_first, _) = linked.defines_runtime (routine_item name) offset placed refl in
+            absurd (cc only (
+              sym is_none
+              ∙ ap (first_named (Symbol.Runtime name)) (sym the_runtime.is_made)
+              ∙ is_first))
+
+    never_starts :
+        (image.entry Routine.spawn ≡ none)
+        × (image.entry Routine.wait ≡ none)
+        × (image.entry Routine.wake ≡ none)
+    unfolding runtime_definitions same_symbol compare_symbols
+    never_starts =
+        (has_no Routine.spawn Spawn refl refl, has_no Routine.wait Wait refl refl,
+          has_no Routine.wake Wake refl refl)
+
+    pub same_locals : locals_size mapped ≡ in_pages hints.sizes.locals
+    same_locals =
+        omega only (offsets (Symbol.Marker LocalsStart) refl, offsets (Symbol.Marker LocalsEnd) refl,
+          at_marker hints LocalsStart, at_marker hints LocalsEnd)
+
+    mod _ (usual_stack : given.config.stack_size ≡ usual_config.stack_size)
+        (few_locals : hints.sizes.locals < 2 ^ 46) where
+      has_slots : HasSlots build (load_address + the_runtime.slots)
+          (region_for usual_config.stack_size hints.sizes.locals)
+      has_slots =
+          let there = is_there (routine_item Settings) the_runtime.slots the_runtime.has_slots in
+          record {
+            are_there = ap (λ at. load_address + at) there.0;
+            is_size = rw (usual_stack, same_locals) refl;
+            are_aligned = omega only (there, (has_item mapped mapped.has_settings.0).is_aligned);
+            fits = omega only few_locals;
+          }
+
+      pub is_built : IsBuilt (places hints) build
+      is_built = record {
+        for_linux = record { is_linux = refl };
+        is_for_arm64 = ap (λ it. it.declarations.target) same_program ∙ is_for_arm64;
+        has_calls = ap (λ it. it.system_calls) same_program;
+        slots = _;
+        region = _;
+        has_slots = has_slots;
+        overflow = overflows;
+        panic = panics;
+        maps = maps;
+        unmaps = unmaps;
+        remaps = remaps;
+        calls = has_call;
+        has_no_threads = never_starts;
+      }
+
+      -- ## What the theorem of all threads asks
+
+      mod _ (has_overhead : in_pages hints.sizes.locals + 65536 ≤ given.config.thread_overhead)
+          (is_above : 65536 ≤ pages.start) (is_low : end_of pages + 65536 ≤ 2 ^ 48) where
+        pub is_linked : Threads.IsLinked build
+        is_linked = record {
+          implements = λ region _. implements region;
+          stubs = runtime_has_stubs is_built;
+          is_laid_out = is_laid_out mapped symbol (linux_for abi image) stack_limit given pages is_low is_above;
+          region_fits =
+              region_fits mapped symbol (linux_for abi image) stack_limit given pages
+                (omega only (usual_stack, same_locals, few_locals))
+                (omega only (same_locals, has_overhead));
+          is_x86 = ap (λ it. it.declarations.target) same_program ∙ is_for_arm64;
+          same_calls = λ name. ap (λ it. it.system_calls name) (sym same_program);
+          ignores_refusals = λ name row trace. rows_ignore_trace name row trace (calls_in trace);
+        }

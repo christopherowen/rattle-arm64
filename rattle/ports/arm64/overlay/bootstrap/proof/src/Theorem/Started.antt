@@ -1,0 +1,485 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- New for ARM64, and in part follows Rattle's code and proofs for x86-64.
+
+-- From the first instruction that Linux runs, the start code reaches `main` with memory as MIR has it.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Arm64.Machine use Core, fetched
+from Rattle.assembler.specs.Arm64.Processor use
+    Registers, arm_chip, code_text, core_in, counter_in, register_in
+from Rattle.assembler.specs.Follows use Shows
+from Rattle.assembler.specs.Loaded use HasText
+from Rattle.assembler.specs.Running use Abi, processor_of
+from Rattle.link.specs.Internal.Elf use load_address
+from Rattle.link.specs.Internal.Sections use in_pages
+from Rattle.link.specs.Link use definitions_of
+use Rattle.link.specs.Loading
+from Rattle.link.specs.Loading use ProcessImage
+from Rattle.link.specs.Memory use HasProgram
+from Rattle.linux.specs.Executable use IsFirst, IsHostOf
+from Rattle.linux.specs.Kernel use holds_ignore, holds_long, linux_for
+from Rattle.linux.specs.Lemmas.Kernel use is_not_run
+from RattleLanguage.Options use is_some
+from Rattle.object.specs.Object use Definition
+from Rattle.object.types use
+    FirstLocal, IgnoreAction, Settings, Start, contents-Contents as Kinds, symbol-Marker as Marker,
+    symbol-Runtime as Runtime, symbol-Symbol as Symbol
+from Rattle.runtime_theory.specs.Lemmas.Memory.Items use
+    Mapped, Owns, address_of, image_of, is_in_item, is_present, items, may_be_written
+from Rattle.runtime_theory.specs.Lemmas.Memory.Lists use IsIn, first_is_in, later_is_in
+from Rattle.runtime_theory.specs.Lemmas.Memory.Loads use
+    IsFirstMemory, IsPrepared, IsStack, build_of, has_first_memory, is_loaded, main_region,
+    writable_is_present
+from Rattle.runtime_theory.specs.Lemmas.Memory.Process use
+    code_is_code, present_is_readable, written_is_writable
+from Rattle.runtime_theory.specs.Lemmas.Memory.Statics use each_weaken
+from Rattle.runtime_theory.specs.Lemmas.Theorem.Core use HasOffsets
+use RattleBehavior.Behavior
+from RattleBehavior.Budget use bytes_for
+from RattleBehavior.Locals use LocalsNeed
+from RattleDenotation.Operations use call
+from RattleFunction.Proofs.Blocks use by_test
+from RattleFunction.Processor use Cpu, Image, Routine, function
+from RattleInstances.Behavior use IsSafe
+from RattleInstances.Declaring use declaring
+from RattleInstances.Program use no_instances
+from RattleFunction.Cache use no_updates
+from RattleLanguage.Bytes use Range, end_of, in_range, is_inside, range
+from RattleLanguage.Syntax use StaticId, Ty, u8
+from RattleLanguage.Target use aarch64
+from RattleLanguage.Types use scalar
+from RattleLanguage.Value use Provenance
+from RattleLinux.SystemCalls use linux_calls
+from RattleMachine.Statics use Placement, initial_memory
+from RattleMemory.Memory use Memory
+from RattleMemory.Result use done
+from RattleMini.Arm64.Code use image_start
+from RattleMini.Code use ◌++◌
+from RattleMini.Item use Item, function_item, routine_item
+from RattleMini.Linker.Directory use Hints, offset_of, places
+from RattleMini.Program use
+    define, is_among, is_complete, main_callee, program_of, runtime_or_nothing, usual_config
+from RattleMini.Runtime use
+    call_main, claim_stack, coded, ignore_action, ignore_pipes, runtime_definitions, start_code
+from RattleMini.Source use Source
+from RattleMiniProof.Data.Given use IsGiven
+use RattleMiniProof.Data.Statics
+from RattleMiniProof.Host use IsAt, mini_abi, no_cache
+from RattleMiniProof.Link.Claim use IsLinked
+from RattleMiniProof.Machine.Placed use At, first_of, past, rest_of
+from RattleMiniProof.Starting.Calling use begins
+from RattleMiniProof.Starting.Preparing use
+    IsLinuxHost, IsStackPointer, claims, preparing, probe_from, sets_up_pipes, top_from
+use RattleMiniProof.Theorem.Backed
+use RattleMiniProof.Theorem.Built
+use RattleMiniProof.Theorem.Locals
+from RattleMiniProof.Theorem.Built use symbol_in
+from RattleMiniProof.Theorem.Checks use HasRuntime, statics_are_distinct
+from RattleThreads.Build use Build, Region
+from RattleThreads.Machine use Host, Process, code_bytes, stack_above, with_bytes
+from RattleThreads.Proofs.Theorem use threads_are_correct
+from RattleThreads.Runs use FollowsSource
+from RattleThreads.Start use
+    AreFree, IsPreparedIn, IsStart, Layouts, Prepares
+from RattleThreads.Stubs use Begins
+use RattleThreads.Theorem as Threads
+from native.List use get_or, length, replicate
+from std.Bool use false, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## What the signal's action is
+
+fetches : (text : ℕ → Option ℕ) (at low : ℕ)
+    → text at ≡ some low
+    → text (at + 1) ≡ some 0
+    → text (at + 1 + 1) ≡ some 0
+    → text (at + 1 + 1 + 1) ≡ some 0
+    → text (at + 1 + 1 + 1 + 1) ≡ some 0
+    → text (at + 1 + 1 + 1 + 1 + 1) ≡ some 0
+    → text (at + 1 + 1 + 1 + 1 + 1 + 1) ≡ some 0
+    → text (at + 1 + 1 + 1 + 1 + 1 + 1 + 1) ≡ some 0
+    → fetched text 8 at ≡ some low
+unfolding fetched
+fetches text at low zeroth first second third fourth fifth sixth seventh =
+    rw (zeroth, first, second, third, fourth, fifth, sixth, seventh) (ap some omega)
+
+-- `SIG_IGN` is 1, and everything after it is 0.
+ignores : (text : ℕ → Option ℕ) (address : ℕ)
+    → HasText text address ignore_action
+    → (fetched text 8 address ≡ some 1) × (fetched text 8 (address + 8) ≡ some 0)
+      × (fetched text 8 (address + 16) ≡ some 0) × (fetched text 8 (address + 24) ≡ some 0)
+unfolding ignore_action replicate
+ignores text address has =
+    let byte : (i : ℕ) → i < 32 → (at : ℕ) → at ≡ address + i
+        → text at ≡ some (get_or ignore_action i 0) =
+      λ i early at same. ap text same ∙ has.byte i (omega only early) in
+    (fetches text (address) 1 (byte 0 omega _ omega) (byte 1 omega _ omega) (byte 2 omega _ omega) (byte 3 omega _ omega) (byte 4 omega _ omega) (byte 5 omega _ omega) (byte 6 omega _ omega) (byte 7 omega _ omega), fetches text (address + 8) 0 (byte 8 omega _ omega) (byte 9 omega _ omega) (byte 10 omega _ omega) (byte 11 omega _ omega) (byte 12 omega _ omega) (byte 13 omega _ omega) (byte 14 omega _ omega) (byte 15 omega _ omega), fetches text (address + 16) 0 (byte 16 omega _ omega) (byte 17 omega _ omega) (byte 18 omega _ omega) (byte 19 omega _ omega) (byte 20 omega _ omega) (byte 21 omega _ omega) (byte 22 omega _ omega) (byte 23 omega _ omega), fetches text (address + 24) 0 (byte 24 omega _ omega) (byte 25 omega _ omega) (byte 26 omega _ omega) (byte 27 omega _ omega) (byte 28 omega _ omega) (byte 29 omega _ omega) (byte 30 omega _ omega) (byte 31 omega _ omega))
+
+is_there : {A : Type 0} (it : Option A) (found : is_some it ≡ true)
+    → it ≡ some (elim it as (λ it. is_some it ≡ true → A) [
+      | some one ↦ λ _. one
+      | none ↦ λ never. absurd (cc only never)
+    ] found)
+is_there (some _) _ = refl
+is_there none never = absurd (cc only never)
+
+mod _ (source : Source) (ids : List StaticId) (hints : Hints)
+    (complete : is_complete source ids (places hints) ≡ true)
+    (is_for_arm64 : source.declarations.target ≡ aarch64) {bytes : List ℕ}
+    (linked : IsLinked hints
+      (runtime_or_nothing source ids (places hints) hints.sizes.locals)
+      (define source ids (places hints))
+      bytes)
+    (process : ProcessImage) (loaded : Loading.IsLoaded bytes process) (stack_limit : ℕ) where
+  -- ## The file in memory
+
+  abbrev program : HasProgram [ Built.object source ids hints complete ] process
+  program = (linked.loads process loaded).0
+
+  abbrev offsets : HasOffsets (λ symbol offset. offset ≡ offset_of hints symbol) program.offset
+  offsets = (linked.loads process loaded).1
+
+  abbrev pub mapped : Mapped
+  mapped =
+      Backed.mapped source ids hints complete is_for_arm64 linked process loaded.are_bytes program
+        offsets
+
+  abbrev the_runtime : HasRuntime source ids (places hints) hints.sizes.locals
+  the_runtime = Built.the_runtime source ids hints complete linked
+
+  abbrev symbol : Routine → Option Symbol
+  symbol = symbol_in (places hints)
+
+  abbrev pub image : Image
+  image = image_of mapped symbol
+
+  abbrev pub abi : Abi arm_chip
+  abi = mini_abi arm_chip image_start (places hints)
+
+  -- ## The machine that Linux gives
+
+  abbrev sp : ℕ
+  sp = process.stack_pointer
+
+  abbrev is_pointer : IsStackPointer sp
+  is_pointer = record {
+    is_aligned = loaded.has_stack.0;
+    is_high = loaded.has_stack.1;
+    is_low = loaded.has_stack.2;
+  }
+
+  abbrev pub host : Host (processor_of arm_chip abi)
+  host = record {
+    kernel = linux_for abi image;
+    image = image;
+    system_calls = linux_calls;
+    is_loaded = is_present mapped;
+    is_loaded_writable = may_be_written mapped;
+    stack_limit = stack_limit;
+    stack_room = range (sp - 0x80_0000) (0x80_0000 - 0x1_0000);
+  }
+
+  pub is_host : IsHostOf process stack_limit host
+  is_host = record {
+    is_linux = refl;
+    has_calls = refl;
+    has_limit = refl;
+    has_code = λ address n found. (code_is_code mapped symbol address n found).has_byte;
+    may_read = present_is_readable mapped;
+    may_write = written_is_writable mapped;
+    has_room = refl;
+  }
+
+  abbrev pub pages : Range
+  pages = stack_above host (probe_from sp)
+
+  abbrev top : ℕ
+  top = top_from sp - 16
+
+  are_pages : (pages.start ≡ (probe_from sp / 65536 + 1) * 65536) × (end_of pages ≡ top_from sp)
+      × (probe_from sp + 65536 < 2 ^ 48)
+  are_pages = omega only is_pointer
+
+  -- ## The program, as it is launched
+
+  abbrev pub given : Behavior.Source
+  given = record {
+    program = program_of source ids;
+    main = call (main_callee source) [] (scalar (Ty.int u8));
+    config = record usual_config {
+      thread_overhead =
+          bytes_for usual_config.thread_overhead
+          + bytes_for (Locals.has_size source ids hints complete linked).0;
+      inputs = none;
+    };
+  }
+
+  abbrev pub build : Build (processor_of arm_chip abi)
+  build = build_of mapped symbol (linux_for abi image) stack_limit given pages
+
+  same_room : in_pages (Locals.footprint source ids hints complete linked)
+      ≡ in_pages hints.sizes.locals
+  same_room =
+      omega only (program.locals_are_tight,
+        Backed.same_locals source ids hints complete is_for_arm64 linked process loaded.are_bytes
+          program offsets given refl stack_limit pages)
+
+  few_locals : hints.sizes.locals < 2 ^ 46
+  few_locals =
+      omega only (program.is_small, program.has_bounds.has_locals, same_room, program.locals_are_tight)
+
+  has_overhead : in_pages hints.sizes.locals + 65536 ≤ given.config.thread_overhead
+  has_overhead =
+      let (_, _, few, need) = Locals.has_size source ids hints complete linked in
+      grind_qf only (same_room, few, need, few_locals)
+
+  pub is_linked : Threads.IsLinked build
+  is_linked =
+      Backed.is_linked source ids hints complete is_for_arm64 linked process loaded.are_bytes program
+        offsets given refl stack_limit pages refl few_locals has_overhead
+        (omega only (are_pages, is_pointer)) (omega only (are_pages, is_pointer))
+
+  -- ## The start code
+
+  abbrev action : ℕ
+  action = load_address + the_runtime.action
+
+  abbrev main : ℕ
+  main = load_address + the_runtime.main
+
+  runtime_item : (it : Definition)
+      → IsIn (Built.runtime_made source ids hints complete linked) it
+      → IsIn (items mapped) it
+  runtime_item it inside =
+      linked.has_runtime it (subst (λ all. IsIn all it) (sym the_runtime.is_made) inside)
+
+  starts_there : At (code_text image) (start_code action main) process.counter
+  unfolding runtime_definitions
+  starts_there =
+      subst (At (code_text image) (start_code action main)) (sym program.starts)
+        (Built.code_is_there mapped symbol (start_code action main)
+          (runtime_item _ (later_is_in _ (later_is_in _ (first_is_in _ _)))) refl
+          the_runtime.are_valid.0)
+
+  action_is_there : (address_of mapped (Symbol.Runtime IgnoreAction) ≡ action)
+      × IsIn (items mapped) (coded IgnoreAction ignore_action)
+  unfolding runtime_definitions
+  action_is_there =
+      (ap (λ at. load_address + at)
+          (Backed.is_there source ids hints complete is_for_arm64 linked process loaded.are_bytes
+            program offsets (routine_item IgnoreAction) the_runtime.action the_runtime.has_action).0,
+        runtime_item _ (later_is_in _ (first_is_in _ _)))
+
+  is_ignored : holds_ignore image action ≡ true
+  is_ignored =
+      let (same, is_item) = action_is_there in
+      let has =
+        ignores (code_text image) action
+          (subst (λ at. HasText (code_text image) at ignore_action) same
+            (Built.bytes_are_there mapped symbol ignore_action is_item refl)) in
+      rw (has.0, has.1, has.2, has.3) refl
+
+  action_is_loaded :
+      (address : ℕ) → in_range (range action 32) address ≡ true → is_present mapped address ≡ true
+  unfolding ignore_action replicate
+  action_is_loaded address inside =
+      let (same, is_item) = action_is_there in
+      let owns : Owns mapped (coded IgnoreAction ignore_action) address =
+        record { is_item = is_item; is_inside = grind_qf only (inside, same) } in
+      rw (is_in_item mapped (λ _. true) owns refl) refl
+
+  -- ## The first memory
+
+  abbrev is_given : IsGiven mapped given.program (places hints) (is_among ids)
+  is_given =
+      Backed.is_given source ids hints complete is_for_arm64 linked process loaded.are_bytes program
+        offsets
+
+  abbrev placement : Placement given.program.declarations.target
+  placement = Statics.placement mapped is_given
+
+  abbrev Described : Provenance → Type 0
+  Described = Statics.Described mapped is_given
+
+  first_memory : (memory : Memory) × (initial_memory given.program placement ≡ done memory)
+      × IsFirstMemory mapped given.program placement Described memory
+  first_memory =
+      has_first_memory mapped given.program placement Described (λ _. refl) is_for_arm64
+        (each_weaken _ _ (Statics.is_emitted mapped is_given) _ is_given.statics)
+        (statics_are_distinct source ids (places hints) complete)
+
+  abbrev statics : Memory
+  statics = first_memory.0
+
+  -- ## How it is laid out
+
+  abbrev region : Region
+  region = main_region mapped symbol (linux_for abi image) stack_limit given pages top
+
+  abbrev pub layouts : Layouts host (declaring given no_instances)
+  layouts = record {
+    Place = Unit;
+    pages = λ _. pages;
+    cache = λ _. no_cache image_start (places hints);
+    build = λ _. build;
+    main_region = λ _. region;
+    has_source = λ _. refl;
+    has_host = λ _. refl;
+    has_same_code = λ _. record {
+      bytes = refl;
+      may_run = λ _ _ may. may;
+      step = λ _ _ _ goes. goes;
+    };
+  }
+
+  is_stack : IsStack mapped symbol (linux_for abi image) stack_limit given pages top
+  is_stack = record {
+    is_above_null = omega only (are_pages, is_pointer);
+    is_low = omega only (are_pages, is_pointer);
+    has_room = omega only (are_pages, is_pointer);
+    has_more = omega only (are_pages, is_pointer);
+  }
+
+  -- ## The walk to `main`
+
+  abbrev after_claim : ℕ
+  after_claim = past claim_stack process.counter
+
+  abbrev at_main : ℕ
+  at_main = past (ignore_pipes action) after_claim
+
+  code : At (code_text image) (claim_stack ++ (ignore_pipes action ++ call_main main)) process.counter
+  unfolding start_code
+  code = starts_there
+
+  is_main : IsAt load_address (places hints) (function_item (main_callee source)) main
+  is_main = (the_runtime.main, the_runtime.has_main, refl)
+
+  main_is_whole : main % 4 ≡ 0
+  main_is_whole =
+      Backed.code_is_whole source ids hints complete is_for_arm64 linked process loaded.are_bytes program
+        offsets (function_item (main_callee source)) main refl is_main
+
+  is_low : (item : Item) (offset : ℕ) → places hints item ≡ some offset → offset < 2 ^ 31
+  is_low item offset found =
+      (Backed.is_there source ids hints complete is_for_arm64 linked process loaded.are_bytes program
+        offsets item offset found).1
+
+  main_is_low : the_runtime.main < 2 ^ 31
+  main_is_low = is_low _ _ the_runtime.has_main
+
+  has_pointer_offset : region.first_local + build.thread_pointer_offset ≡ 2 ^ 64
+  has_pointer_offset =
+      let bounds = program.has_bounds in
+      omega only (bounds.in_user_space, bounds.last (Symbol.Marker FirstLocal) refl)
+
+  -- The stack's pages may hold anything, and everything else is as Linux loaded it.
+  is_prepared : (given_bytes ram : ℕ → ℕ)
+      → AreFree host pages given_bytes
+      → ram ≡ with_bytes pages given_bytes process.bytes
+      → IsPrepared mapped pages ram
+  is_prepared given_bytes ram are_free same = rw same (record {
+    are_bytes = λ address.
+        by_test (in_range pages address)
+          (λ inside. rw inside (are_free address inside).1)
+          λ outside. rw outside (loaded.are_bytes address);
+    are_free = λ address inside. (are_free address inside).0;
+    keeps = λ address outside. rw outside refl;
+  })
+
+  reaches_main : (registers : Registers) (u : Core) (ram : ℕ → ℕ)
+      → IsPrepared mapped pages ram
+      → Shows arm_chip registers at_main u
+      → u.register 0 ≡ 0
+      → u.register 19 ≡ probe_from sp
+      → u.register 31 ≡ top
+      → u.bytes ≡ ram
+      → IsPreparedIn host layouts pages (record { registers = registers; bytes = ram })
+  reaches_main registers u ram prepared shows is_zero is_probe is_top same =
+      (tt, refl, placement, statics, first_memory.1, (tt, no_updates,
+        is_loaded mapped symbol (linux_for abi image) stack_limit given pages given.program placement tt
+          is_stack prepared first_memory.2,
+        subst
+          (λ own.
+            Begins build 0 region (record { memory = statics; tables = tt }) given.main
+              (record { registers = registers; bytes = own }))
+          same
+          (begins {places = places hints} {build = build} (record { is_linux = refl }) region (main_callee source)
+            (record { memory = statics; tables = tt }) registers u (probe_from sp) main at_main
+            is_for_arm64 refl
+            (Backed.has_entry source ids hints complete is_for_arm64 linked process loaded.are_bytes
+              program offsets (function (main_callee source) (scalar (Ty.int u8)) 1) _ main refl
+              is_main)
+            (main_is_whole, omega only main_is_low)
+            (are_pages.0, has_pointer_offset)
+            are_pages.2
+            (omega only (are_pages, is_pointer, is_top))
+            (rest_of (rest_of code)) shows is_zero is_probe)))
+
+  action_is_low : the_runtime.action < 2 ^ 31
+  action_is_low = is_low _ _ the_runtime.has_action
+
+  has_probe_room : is_inside (range (probe_from sp) 8) host.stack_room ≡ true
+  has_probe_room = grind_qf only is_pointer
+
+  prepares : (registers : Registers) (ram : ℕ → ℕ)
+      → counter_in registers ≡ process.counter
+      → register_in registers 31 ≡ sp
+      → ram ≡ process.bytes
+      → Prepares host (IsPreparedIn host layouts) none
+          (record { registers = registers; bytes = ram })
+  unfolding preparing
+  prepares registers ram is_at has_pointer same =
+      let for_linux : IsLinuxHost host = record { is_linux = refl } in
+      let own : Cpu Registers = record { registers = registers; bytes = ram } in
+      let are_bytes : (address : ℕ) → ram address < 256 =
+        λ address. rw same (loaded.are_bytes address) in
+      let goes =
+        claims host for_linux {s = core_in own} sp is_pointer has_pointer has_probe_room (first_of code)
+          λ t given_bytes are_free has_probe is_new.
+            sets_up_pipes host for_linux {pages = pages} action (omega only action_is_low) is_ignored
+              action_is_loaded (first_of (rest_of code))
+              λ now u shows is_zero same_probe same_pointer same_bytes.
+                reaches_main now u t.bytes
+                  (is_prepared given_bytes t.bytes are_free
+                    (is_new ∙ ap (with_bytes pages given_bytes) same))
+                  shows is_zero (same_probe ∙ has_probe.probe)
+                  (same_pointer ∙ has_probe.pointer) same_bytes in
+      goes.reaches (λ _. omega) are_bytes (omega only is_at) registers
+        (record { is_at = is_at; register = refl; flags = refl })
+
+  -- ## The process
+
+  pub follows : (first : Process (processor_of arm_chip abi))
+      → IsFirst process first
+      → IsSafe (declaring given no_instances)
+      → FollowsSource host (declaring given no_instances) first
+  follows first it =
+      threads_are_correct (processor_of arm_chip abi) host (declaring given no_instances) layouts first
+        (λ _. is_linked)
+        (record {
+          registers = it.registers;
+          is_new = it.is_new;
+          is_ready = it.is_ready;
+          no_stores = it.no_stores;
+          has_no_stack = it.has_no_stack;
+          none_leaving = it.none_leaving;
+          has_bytes = λ address. rw it.has_memory (loaded.are_bytes address);
+          has_code = λ address n found.
+              ap (λ (ram : ℕ → ℕ). ram address) it.has_memory
+              ∙ (code_is_code mapped symbol address n found).has_byte.is_byte;
+          code_is_fixed = λ address found.
+              let code = code_is_code mapped symbol address _ (is_there (code_bytes image address) found) in
+              (code.is_there, code.never_changes);
+          writable_is_loaded = writable_is_present mapped;
+          requests_are_not_run = λ rights cpu. is_not_run image cpu rights;
+          placement = placement;
+          statics = statics;
+          is_initial = first_memory.1;
+          prepares =
+              prepares it.registers first.memory.ram it.is_at it.has_pointer it.has_memory;
+        })

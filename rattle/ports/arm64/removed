@@ -7,6 +7,7 @@ bootstrap/proof/src/Control/Atomics
 bootstrap/proof/src/Control/Atomics.antt
 bootstrap/proof/src/Control/Floats
 bootstrap/proof/src/Control/Floats.antt
+bootstrap/proof/src/Data/Descriptors.antt
 bootstrap/proof/src/Machine/Commands/Addresses.antt
 bootstrap/proof/src/Machine/Commands/Bulk.antt
 bootstrap/proof/src/Machine/Commands/Moves.antt
@@ -29,6 +30,11 @@ build/mounts/assembler/src/specs/Lemmas/Labels.antt
 build/mounts/assembler/src/specs/Lemmas/Lengths.antt
 build/mounts/assembler/src/specs/Lemmas/Stubs.antt
 build/mounts/assembler/src/specs/Lemmas/Symbols.antt
+build/mounts/link/src/specs/Internal/Contents.antt
+build/mounts/link/src/specs/Lemmas/Contents.antt
+build/mounts/link/src/specs/Lemmas/Loadable.antt
+build/mounts/link/src/specs/Lemmas/Parsing.antt
+build/mounts/link/src/specs/Lemmas/Program.antt
 build/mounts/x64_refinement/src/specs/Instructions.antt
 build/mounts/x64_refinement/src/specs/Internal/Call.antt
 build/mounts/x64_refinement/src/specs/Internal/Forms.antt

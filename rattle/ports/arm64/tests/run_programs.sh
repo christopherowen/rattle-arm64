@@ -14,8 +14,8 @@ here=$(cd "$(dirname "$0")" && pwd) tree=$(realpath "$1") work=$(realpath "$2");
 build() {
   local folder=$work/$1
   mkdir -p "$folder/src"
-  sed "s|\"\.\./\.\./|\"$tree/|; s|\"name\": \"RattleMini\",|\"name\": \"Build\",|; s|\"mounts\": {|\"mounts\": { \"RattleMini\": \"$tree/bootstrap/backend\",|" \
-    "$tree/bootstrap/backend/antt-project.json" > "$folder/antt-project.json"
+  sed "s|\"\.\./\.\./|\"$tree/|; s|\"name\": \"RattleMiniProof\",|\"name\": \"Build\",|; s|\"mounts\": {|\"mounts\": { \"RattleMiniProof\": \"$tree/bootstrap/proof\",|" \
+    "$tree/bootstrap/proof/antt-project.json" > "$folder/antt-project.json"
   cp "$here/programs/Small.antt" "$folder/src"
   printf 'pub mod Small\npub mod Whole\n' > "$folder/src/Lib.antt"
   printf 'from Build.Small use %s\nfrom RattleMini.Source use Source\nabbrev pub value : Source\nvalue = %s\n' "$1" "$1" > "$folder/src/Whole.antt"

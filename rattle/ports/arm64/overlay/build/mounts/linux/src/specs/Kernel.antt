@@ -56,12 +56,12 @@ transfer_in number word =
 -- ## Calls that start and stop the process, and those for memory
 
 abbrev pub holds_long : Image → (address n : ℕ) → Bool
-holds_long image address n = elim (fetched image.bytes 8 address) [
+holds_long image address n = elim (fetched (code_text image) 8 address) [
   | some it ↦ eqb it n
   | none ↦ false
 ]
 
--- A `struct sigaction` whose handler is `SIG_IGN`, with no flags. It is in the image, which never
+-- A `struct sigaction` whose handler is `SIG_IGN`, with no flags. It is among the code, which never
 -- changes.
 abbrev pub holds_ignore : Image → (address : ℕ) → Bool
 holds_ignore image address =

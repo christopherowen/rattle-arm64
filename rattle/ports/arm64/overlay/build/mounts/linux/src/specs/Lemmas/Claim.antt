@@ -1,0 +1,346 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- New for ARM64, and in part follows Rattle's `Lemmas/Claim.antt` for x86-64.
+
+-- The executable of a correct program keeps `main`'s contract.
+
+from Prim.Native.Nat use suc, ℕ
+from Prim.Native.String use String
+from Rattle.assembler.specs.Arm64.Processor use arm_chip
+from Rattle.assembler.specs.Running use Abi, processor_of
+from Rattle.base.specs.Text use Bytes
+from Rattle.linux.specs.Claim use
+    KeepsClaim, MayShow, MeetsClaim, RunsWell, ShowsOnly, bare_loader, snapshot, source_of
+from Rattle.linux.specs.Executable use IsCompiledFrom, IsFirst, config_at
+from Rattle.linux.specs.Lemmas.Meaning use from_mir, is_safe, keeps_claim, must_halt, shows_only
+use RattleBehavior.Behavior as Given
+from RattleBehavior.Behavior use
+    Behavior, HangingCalls, Snapshot, Status, StartsIn, as_loaded, running
+from RattleBehavior.Budget use RuntimeConfig
+from RattleBehavior.Proofs.Behavior use IsUnfinished, keeps_termination
+from RattleDenotation.Operations use Builtin
+from RattleDenotation.Program use Program
+from RattleFunction.Processor use Processor
+from RattleGuarantees.Crates use CrateCode, link
+from RattleGuarantees.Guarantee use Claim, IsCorrect, main_call
+from RattleGuarantees.Limit use RequestsOnly
+from RattleGuarantees.Verified use IsCorrectForAllInputs, IsVerified, with_statics
+from RattleInstances.Declaring use plain_source
+from RattleInstances.Proofs.ToMir use allows, was_safe
+from RattleLanguage.Limits use CompilationConfig
+from RattleLanguage.Syntax use FunctionId, Static
+from RattleLanguage.Target use aarch64
+from RattleLinux.SystemCalls use linux_calls
+from RattleMachine.Machine use Starts, State
+from RattleMemory.Memory use ThreadId
+from RattleThreads.Kernel use Service
+from RattleThreads.Machine use
+    Host, KernelStep, Label, Phase, Process, ProcessStep, Task, UserStep, by_kernel, by_user, flushes,
+    flushes_early, ends, reserves_pages, grants_pages, refuses_pages, removes_pages, keeps_pages, moves_pages, refuses_move, takes_advice, has_advised, starts_discard, has_discarded, grants_thread, refuses_thread, set_up, has_set_up, tells_size, has_told, grants_stack, refuses_stack, sleeps, retries, settles, skips_sleep, stops_sleeping, has_yielded, wakes_some, gathers, uses_stack, sends, replies, copies, has_copied, abandons, clobbers, withdraws, clobbers_early, begins, acts, retires, enters, resumes, leaves
+from RattleThreads.Proofs.Endless.Extend use goes_on
+from RattleThreads.Runs use FairRun, FollowsSource, HasStatus, LooksLike, ProcessSteps, stays, then_steps
+from std.Bool use true
+from std.HLevel use ⊥_prop
+from std.List use List, [], append-nil, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ∥∥₁_elim, ∥∥₁_map, ∥∥₁_prop, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## How a process ends
+
+mod _ {processor : Processor} (host : Host processor) where
+  -- The step that ends it adds nothing to its trace.
+  mod _ {now : Process processor} {id : ThreadId} where
+    abbrev StillOrSame : Process processor → Type 0
+    StillOrSame next = (next.ended ≡ none) ⊎ (next.trace ≡ now.trace)
+
+    after_kernel :
+        {registers : processor.Registers} {service : Service} {before after : Phase}
+        {next : Process processor}
+        → KernelStep host now id registers service before after next
+        → now.ended ≡ none
+        → StillOrSame next
+    after_kernel ends _ = inr refl
+    after_kernel reserves_pages alive = inl alive
+    after_kernel (grants_pages _ _ _ _ _) alive = inl alive
+    after_kernel (refuses_pages _) alive = inl alive
+    after_kernel (removes_pages _ _) alive = inl alive
+    after_kernel (keeps_pages _ _) alive = inl alive
+    after_kernel (moves_pages _ _ _ _ _) alive = inl alive
+    after_kernel (refuses_move _) alive = inl alive
+    after_kernel takes_advice alive = inl alive
+    after_kernel (has_advised _) alive = inl alive
+    after_kernel (starts_discard _) alive = inl alive
+    after_kernel (has_discarded _) alive = inl alive
+    after_kernel (grants_thread _ _ _ _) alive = inl alive
+    after_kernel (refuses_thread _) alive = inl alive
+    after_kernel set_up alive = inl alive
+    after_kernel (has_set_up _) alive = inl alive
+    after_kernel (tells_size _ _) alive = inl alive
+    after_kernel (has_told _) alive = inl alive
+    after_kernel (grants_stack _ _) alive = inl alive
+    after_kernel refuses_stack alive = inl alive
+    after_kernel (sleeps _ _) alive = inl alive
+    after_kernel retries alive = inl alive
+    after_kernel settles alive = inl alive
+    after_kernel (skips_sleep _) alive = inl alive
+    after_kernel (stops_sleeping _) alive = inl alive
+    after_kernel (has_yielded _) alive = inl alive
+    after_kernel (wakes_some _ _ _ _ _) alive = inl alive
+    after_kernel gathers alive = inl alive
+    after_kernel (uses_stack _ _ _) alive = inl alive
+    after_kernel sends alive = inl alive
+    after_kernel (replies _ _ _ _ _ _ _ _ _) alive = inl alive
+    after_kernel (copies _ _ _) alive = inl alive
+    after_kernel (has_copied _) alive = inl alive
+    after_kernel abandons alive = inl alive
+    after_kernel (clobbers _ _ _) alive = inl alive
+    after_kernel withdraws alive = inl alive
+    after_kernel (clobbers_early _ _ _) alive = inl alive
+
+    after_user : {task : Task processor} {label : Label} {next : Process processor}
+        → UserStep host now id task label next
+        → now.ended ≡ none
+        → StillOrSame next
+    after_user (begins _) alive = inl alive
+    after_user (acts _ _ _) alive = inl alive
+    after_user (retires _ _ _ _) alive = inl alive
+    after_user (enters _) alive = inl alive
+    after_user (resumes _) alive = inl alive
+    after_user leaves alive = inl alive
+
+    ends_quietly : {label : Label} {next : Process processor}
+        → ProcessStep host now id label next
+        → now.ended ≡ none
+        → StillOrSame next
+    ends_quietly (by_kernel _ step) alive = after_kernel step alive
+    ends_quietly (by_user _ step) alive = after_user step alive
+    ends_quietly (flushes _ _ _) alive = inl alive
+    ends_quietly (flushes_early _ _ _ _ _ _) alive = inl alive
+
+  record EndedFrom (first now : Process processor) : Type 0 where
+    pub labels : List Label
+    pub before : Process processor
+    pub steps : ProcessSteps host first labels before
+    pub was_running : before.ended ≡ none
+    pub same : now.trace ≡ before.trace
+
+  ran_or_ended : {first now : Process processor} {labels : List Label}
+      → ProcessSteps host first labels now
+      → first.ended ≡ none
+      → (now.ended ≡ none) ⊎ EndedFrom first now
+  ran_or_ended stays alive = inl alive
+  ran_or_ended (then_steps id alive step stays) _ = elim (ends_quietly step alive) [
+    | inl still ↦ inl still
+    | inr same ↦ inr (record {
+      labels = [];
+      before = _;
+      steps = stays;
+      was_running = alive;
+      same = same;
+    })
+  ]
+  ran_or_ended (then_steps id alive step (then_steps id' alive' step' rest)) _ =
+      elim (ran_or_ended (then_steps id' alive' step' rest) alive') [
+        | inl still ↦ inl still
+        | inr it ↦ inr (record {
+          labels = _;
+          before = it.before;
+          steps = then_steps id alive step it.steps;
+          was_running = it.was_running;
+          same = it.same;
+        })
+      ]
+
+-- What is shown of a process looks like it, but if its status isn't one that a process ends with. Linux
+-- gives none of those, and the proof needn't know it.
+mod _ {processor : Processor} (now : Process processor) where
+  abbrev status_from : Option Status → Status
+  status_from ended = elim ended [ none ↦ running | some status ↦ status ]
+
+  abbrev IsOdd : Type 0
+  IsOdd = ((snapshot now).status ≡ Status.running) ⊎ ((snapshot now).status ≡ Status.deadlocked)
+
+  looks_so : (ended : Option Status)
+      → now.ended ≡ ended
+      → HasStatus now (status_from ended)
+      → LooksLike now (snapshot now)
+  looks_so ended same has = record {
+    status = subst (λ it. HasStatus now (status_from it)) (sym same) has;
+    trace = refl;
+    asked = λ _. omega;
+    refused_maps = λ _. omega;
+    refused_threads = omega;
+  }
+
+  shown_as : (ended : Option Status)
+      → now.ended ≡ ended
+      → LooksLike now (snapshot now) ⊎ IsOdd
+  shown_as none same = inl (looks_so none same same)
+  shown_as (some Status.running) same = inr (inl (ap status_from same))
+  shown_as (some Status.deadlocked) same = inr (inr (ap status_from same))
+  shown_as (some Status.panicked) same = inl (looks_so _ same same)
+  shown_as (some Status.overflowed) same = inl (looks_so _ same same)
+  shown_as (some (Status.exited code)) same = inl (looks_so _ same same)
+  shown_as (some Status.crashed) same = inl (looks_so _ same same)
+
+-- ## What it keeps
+
+mod _ {κ μ} (config : RuntimeConfig) (program : Program) (main : FunctionId) {claim : Claim {κ, μ}}
+    (on_linux : program.system_calls ≡ linux_calls)
+    (correct : (first : State)
+      → StartsIn (source_of config program main) first
+      → IsCorrect (as_loaded config program) main claim)
+    {processor : Processor} {host : Host processor} {first : Process processor}
+    (is_running : first.ended ≡ none)
+    (follows : FollowsSource host (plain_source (source_of config program main)) first) where
+  abbrev source : Given.Source
+  source = source_of config program main
+
+  source_is_safe : Given.IsSafe source
+  source_is_safe = is_safe config program main correct
+
+  may_show : (labels : List Label) (now : Process processor)
+      → ProcessSteps host first labels now
+      → LooksLike now (snapshot now)
+      → MayShow source (snapshot now)
+  may_show labels now steps looks =
+      let (run, time, starts, explains) = follows.is_explained labels now steps (snapshot now) looks in
+      let (behavior, why, same) =
+        goes_on {source = plain_source source} (was_safe source source_is_safe) (λ _ _. true) run time
+          (snapshot now) starts explains in
+      ∥∥₁_map (allows source ∣ why ∣₁) λ it. (it.run, it.clock 0, it.starts,
+          subst (Given.Explains source it.run (it.clock 0)) same (it.explains 0))
+
+  still_only : (limit : Option (Builtin → Type 0)) {before now : Snapshot}
+      → now.trace ≡ before.trace
+      → ¬ (now.status ≡ Status.panicked)
+      → ShowsOnly limit before
+      → ShowsOnly limit now
+  still_only none _ _ _ = tt
+  still_only (some _) same no_panic it = λ may passes.
+      (subst (λ trace. ∥ RequestsOnly linux_calls (λ operation. may operation ≡ true) trace ∥₁)
+          (sym same) (it may passes).0,
+        λ is_it. absurd (no_panic is_it))
+
+  abbrev Keeps : Snapshot → Type (κ ⊔ μ)
+  Keeps = KeepsClaim claim
+
+  keeps_so : (seen : Snapshot) → MayShow source seen → Keeps seen
+  keeps_so seen shown =
+      keeps_claim config program main correct seen
+        (∥∥₁_elim shown ∥∥₁_prop (from_mir config program main correct seen))
+        (shows_only config program main claim.limit on_linux
+          (λ first starts. (correct first starts).keeps_limit) seen shown)
+
+  -- It has the trace of a state that it was in before.
+  keeps_after : (before now : Snapshot)
+      → now.trace ≡ before.trace
+      → (now.status ≡ Status.running) ⊎ (now.status ≡ Status.deadlocked)
+      → Keeps before
+      → Keeps now
+  keeps_after before now same odd it =
+      let is_not : (status : Status)
+          → ¬ (status ≡ Status.running)
+          → ¬ (status ≡ Status.deadlocked)
+          → ¬ (now.status ≡ status) =
+        λ status not_running not_deadlocked is_it. elim odd [
+          | inl runs ↦ not_running (sym is_it ∙ runs)
+          | inr stuck ↦ not_deadlocked (sym is_it ∙ stuck)
+        ] in
+      let no_panic = is_not Status.panicked (λ never. cc only never) (λ never. cc only never) in
+      record {
+        has_not_crashed = is_not Status.crashed (λ never. cc only never) (λ never. cc only never);
+        may_panic = λ is_it. absurd (no_panic is_it);
+        always = subst (λ trace. ∥ claim.always trace ∥₁) (sym same) it.always;
+        ensures = λ code is_it.
+            absurd (is_not (Status.exited code) (λ never. cc only never) (λ never. cc only never) is_it);
+        limit = still_only claim.limit same no_panic it.limit;
+      }
+
+  keeps : (labels : List Label) (now : Process processor)
+      → ProcessSteps host first labels now
+      → Keeps (snapshot now)
+  keeps labels now steps = elim (shown_as now now.ended refl) [
+    | inl looks ↦ keeps_so _ (may_show labels now steps looks)
+    | inr odd ↦ elim (ran_or_ended host steps is_running) [
+      | inl still ↦ keeps_so _ (may_show labels now steps (looks_so now none still still))
+      | inr it ↦
+          keeps_after (snapshot it.before) (snapshot now) it.same odd
+            (keeps_so _
+              (may_show it.labels it.before it.steps
+                (looks_so it.before none it.was_running it.was_running)))
+    ]
+  ]
+
+  runs_well : RunsWell claim host first
+  runs_well = record {
+    is_sound = follows.is_sound;
+    keeps = keeps;
+    ends = λ assumed is_total may_hang grants run same since settled endless.
+        let behavior : Behavior = λ time. snapshot (run.state time) in
+        let looks = λ (time : ℕ).
+            looks_so (run.state time) none (endless time) (endless time) in
+        let allowed = follows.is_allowed may_hang run behavior same looks in
+        ∥∥₁_elim (allows source allowed) ⊥_prop λ why.
+          must_halt config program main correct assumed is_total may_hang grants why since settled (
+            keeps_termination why
+              λ time.
+                subst (λ ended. IsUnfinished (status_from (run.state time) ended))
+                  (sym (endless time)) tt);
+  }
+
+-- ## The executable
+
+abbrev loads_nothing : Program → Program
+loads_nothing program = with_statics [] program
+
+loads_as_is : (program : Program) → loads_nothing program ≡ program
+loads_as_is program =
+    ap (λ (statics : List Static). record program { statics = statics }) (append-nil program.statics)
+
+pub correct_meets_claim {κ μ} :
+    {config : RuntimeConfig} {program : Program} {main : FunctionId} {claim : Claim {κ, μ}}
+    → IsCorrectForAllInputs bare_loader program main (λ _. claim)
+    → (bytes : Bytes) → IsCompiledFrom config program main bytes
+    → MeetsClaim config program main claim bytes
+correct_meets_claim {config} {program} {main} {claim} is_correct bytes compiled = record {
+  is_executable = compiled.is_executable.is_executable;
+  locals_size = compiled.is_executable.locals_size;
+  locals_need_it = compiled.is_executable.has_locals;
+  runs = λ process stack_limit loaded.
+      let given = config_at compiled.is_executable.locals_size config in
+      let correct : (first : State)
+          → StartsIn (source_of given program main) first
+          → IsCorrect (as_loaded given program) main claim =
+        λ first begins.
+          subst (λ it. IsCorrect it main claim) (loads_as_is program)
+            (is_correct.given tt
+              (record {
+                is_given = refl;
+                starts =
+                    (first,
+                      subst (λ it. Starts it (main_call main) first) (sym (loads_as_is program))
+                        begins);
+              })) in
+      let (abi, host, is_host, follows) =
+        compiled.is_executable.follows process stack_limit loaded in
+      (abi, host, is_host, λ first is_first.
+          let own =
+            follows first is_first
+              (was_safe (source_of given program main) (is_safe given program main correct)) in
+          let running = is_first.is_new.is_running in
+          (runs_well given program main compiled.is_for_linux.1 correct running own,
+            λ labels now steps alive.
+              may_show given program main compiled.is_for_linux.1 correct running own labels now steps
+                (looks_so now none alive alive)));
+}
+
+pub executable_meets_claim {κ μ} :
+    {config : RuntimeConfig} {limits : CompilationConfig} {crates : List CrateCode}
+    {main : FunctionId} {claim : Claim {κ, μ}}
+    → IsVerified aarch64 limits linux_calls bare_loader crates main (λ _. claim)
+    → (bytes : Bytes) → IsCompiledFrom config (link aarch64 limits linux_calls crates) main bytes
+    → MeetsClaim config (link aarch64 limits linux_calls crates) main claim bytes
+executable_meets_claim verified = correct_meets_claim verified.correct

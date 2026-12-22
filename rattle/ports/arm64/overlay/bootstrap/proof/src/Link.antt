@@ -33,7 +33,8 @@ from RattleMini.Item use Item, routine_item
 from RattleMini.Linker use is_placed
 from RattleMini.Linker.Directory use
     Entry, Hints, end_of_image, is_defined, is_listed, offset_of, places
-from RattleMini.Linker.Slots use has_targets, is_from_runtime, item_named, named
+from RattleMini.Linker.Slots use
+    first_named, has_targets, is_from_runtime, item_named, named
 from RattleMini.Symbols use symbol_at
 from RattleMiniProof.Link.Claim use
     ArePieces, IsItem, IsLinked, IsOwn, definition_for, file_from, whole
@@ -232,6 +233,19 @@ mod _ (hints : Hints) (runtime : Unit {0} → List Definition)
             subst⁻¹ (IsItem hints runtime define) same (is_in _ (made at) (is_item at listed)))
       ]
 
+  defines_runtime : (item : Item) (offset : ℕ)
+      → places hints item ≡ some offset
+      → is_from_runtime item ≡ true
+      → (own : Definition) × (first_named (symbol_at item offset) (runtime tt) ≡ some own)
+        × IsItem hints runtime define own
+  defines_runtime item offset placed is_given =
+      let at : Entry = record { item = item; offset = offset } in
+      let listed = placed_is_listed hints item offset placed in
+      elim (origin hints runtime define at (made at) (laid_at at listed).is_fine.is_defined) [
+        | inl taken ↦ (made at, taken.1, is_in _ (made at) (is_item at listed))
+        | inr made_here ↦ absurd (cc only (made_here.0, is_given))
+      ]
+
   placed_item : (own : Definition)
       → is_placed hints own ≡ true
       → (item : Item) × (item_named (symbol_of own) ≡ some item)
@@ -296,6 +310,7 @@ mod _ (hints : Hints) (runtime : Unit {0} → List Definition)
         (facts.0, omega only (facts.1, it.is_small), facts.2);
     places_differ = places_differ;
     defines = defines;
+    defines_runtime = defines_runtime;
     has_runtime = has_runtime;
     are_known = are_known;
   }

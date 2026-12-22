@@ -1,0 +1,426 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- New for ARM64, and in part follows Rattle's code and proofs for x86-64.
+
+-- What the start code does before MIR runs: it claims a stack, and asks not to end when a pipe breaks.
+-- Whatever Linux answers, it goes on or gives up.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Arm64.Instructions use add_imm, movz, sub_imm, svc, three
+use Rattle.assembler.specs.Arm64.Instructions as A64
+from Rattle.assembler.specs.Arm64.Machine use Core, execute, fetched
+from Rattle.assembler.specs.Arm64.Processor use
+    Registers, arm_chip, around, code_text, core_in, counter_in, register_in
+from Rattle.assembler.specs.Follows use Shows
+from Rattle.assembler.specs.Lemmas.Chip use arm_follows
+from Rattle.assembler.specs.Arm64.Decoding use or_else, pick
+from Rattle.assembler.specs.Running use Abi, processor_of
+from Rattle.linux.specs.Kernel use
+    Resumed, brk_word, holds_ignore, linux_for, own_service, service_of, svc_word
+from RattleBehavior.Behavior use overflowed
+from RattleFunction.Processor use Cpu, Image
+from RattleIntegers.Integer use negsuc, pos, ℤ
+from RattleLanguage.Bytes use Range, end_of, in_range, is_inside, range
+from RattleLanguage.Syntax use i64
+from RattleLanguage.Value use from_bits
+from RattleMini.Arm64.Code use ahead_if_zero, emit
+from RattleMini.Arm64.Words use put
+from RattleMini.Code use size_of, ◌++◌
+from RattleMini.Runtime use
+    ask, claim_below, claim_stack, ignore_pipes, main_stack, need_zero, overflow_code, step_down
+from RattleMiniProof.Arm64.Jumps use jumps_if_zero
+from RattleMiniProof.Arm64.Leaves use put_runs
+from RattleMiniProof.Arm64.Running use
+    From, Goal, assume_bytes, emitted, run, same_place, word_fetched
+from RattleMiniProof.Machine.Placed use At, first_of, past, past-join, rest_of
+from RattleMiniProof.Runtime.Running use Answered, asking, is_code
+from RattleMiniProof.Runtime.Values use sign_of
+from RattleThreads.Kernel use Kernel, Service, claims_stack, ends_process, sets_up
+from RattleThreads.Machine use Host, stack_above, with_bytes
+from RattleThreads.Start use
+    AreFree, Prepares, asks_for_stack, gives_up, has_prepared, no_pages, prepares_more
+from native.Bool use ltb
+from std.Bool use Bool, cond, false, true, ◌||◌
+from std.Logic use inl
+from std.Option use Option, get_or, none, some
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+-- How far below the first stack pointer the stack ends, and where the probe is.
+abbrev pub top_from : (sp : ℕ) → ℕ
+top_from sp = sp - 65536
+
+abbrev pub probe_from : (sp : ℕ) → ℕ
+probe_from sp = top_from sp - main_stack
+
+-- `x0` has the error's number, less 1, so that 22 more is 0 just for `EINVAL`.
+is_refusal : (word : ℕ)
+    → word < 2 ^ 64
+    → from_bits i64 word ≡ negsuc 13
+    → word ≡ 2 ^ 64 - 14
+is_refusal word is_word same = grind_qf
+
+either_small : (test : Bool) {a b : ℕ}
+    → (test ≡ true → a < 256)
+    → b < 256
+    → cond test a b < 256
+either_small true small _ = small refl
+either_small false _ small = small
+
+pub record IsStackPointer (sp : ℕ) : Type 0 where
+  pub is_aligned : sp % 16 ≡ 0
+  pub is_high : 2 ^ 47 ≤ sp
+  pub is_low : sp ≤ 2 ^ 48
+
+mod _ {abi : Abi arm_chip} (host : Host (processor_of arm_chip abi)) where
+  pub record IsLinuxHost : Type 1 where
+    pub is_linux : host.kernel ≡ linux_for abi host.image
+
+  abbrev pub host_text : (address : ℕ) → Option ℕ
+  host_text = code_text host.image
+
+  abbrev pub Condition : Type 1
+  Condition = Range → Cpu Registers → Type 0
+
+  abbrev may_read : Option Range → (address : ℕ) → Bool
+  may_read given address = host.is_loaded address || in_range (get_or given no_pages) address
+
+  abbrev may_write : Option Range → (address : ℕ) → Bool
+  may_write given address =
+      host.is_loaded_writable address || in_range (get_or given no_pages) address
+
+  unfoldable pub preparing : Condition
+      → (given : Option Range)
+      → Goal (around host.image (may_read given) (may_write given))
+  preparing Then given = record {
+    Holds = λ pc s.
+        (registers : Registers)
+        → Shows arm_chip registers pc s
+        → Prepares host Then given (record { registers = registers; bytes = s.bytes });
+    back = λ {pc} {after} {s} {t} goes is_whole rest registers shows.
+        let (may, went) =
+          arm_follows.steps host.image host_text (may_read given) (may_write given) registers pc
+            after s t (is_code host.image) shows goes is_whole in
+        prepares_more may λ next steps.
+          let (shown, same) = went next steps in
+          subst
+            (λ bytes.
+              Prepares host Then given (record { registers = next.registers; bytes = bytes }))
+            (sym same) (rest next.registers shown);
+  }
+
+  -- The thread has this core, and may prepare from there.
+  abbrev pub Ready : Condition → (given : Option Range) → (pc : ℕ) → Core → Type 0
+  Ready Then given = From (preparing Then given)
+
+  at_last : {Then : Condition} {given : Option Range} {pc : ℕ} {s : Core}
+      → ((registers : Registers)
+          → Shows arm_chip registers pc s
+          → Prepares host Then given (record { registers = registers; bytes = s.bytes }))
+      → Ready Then given pc s
+  unfolding preparing
+  at_last done = record { reaches = λ _ _ _ registers shows. done registers shows }
+
+  mod _ (for_linux : IsLinuxHost) where
+    serves : {word pc : ℕ} {s : Core} {service : Service}
+        → fetched host_text 4 pc ≡ some word
+        → service_of host.image (some word) s.register ≡ some service
+        → (registers : Registers)
+        → Shows arm_chip registers pc s
+        → host.kernel.service_at registers ≡ some service
+    serves {word} {service = service} is_word found registers shows =
+        subst⁻¹
+          (λ (kernel : Kernel (processor_of arm_chip abi)).
+            kernel.service_at registers ≡ some service)
+          for_linux.is_linux
+          (rw (shows.is_at, shows.register, is_word) found)
+
+    -- Unless `x0` is 0, the process ends as if its stack had run out.
+    pub needs_zero : {Then : Condition} {given : Option Range} {pc : ℕ} {s : Core}
+        → At host_text need_zero pc
+        → (s.register 0 ≡ 0 → Ready Then given (past need_zero pc) s)
+        → Ready Then given pc s
+    unfolding need_zero overflow_code
+    needs_zero {pc = pc} at then =
+        jumps_if_zero 0 _ (first_of at)
+          (λ is_zero.
+            same_place (past-join (ahead_if_zero 0 (size_of overflow_code)) overflow_code pc)
+              (then is_zero))
+          λ _. at_last λ registers shows.
+            gives_up (serves (word_fetched brk_word omega (rest_of at)) refl registers shows)
+
+    asks : {Then : Condition} {given : Option Range} {pc : ℕ} {s : Core} {service : Service}
+        (number : ℕ)
+        → At host_text (ask number) pc
+        → service_of host.image (some svc_word) (asking number s).register ≡ some service
+        → ((registers : Registers)
+            → Shows arm_chip registers (past (emit (movz 8 number 0)) pc) (asking number s)
+            → host.kernel.service_at registers ≡ some service
+            → Prepares host Then given (record { registers = registers; bytes = s.bytes }))
+        → Ready Then given pc s
+    unfolding ask
+    asks {pc = pc} {s = s} number at found then =
+        let (_, _, is_word) = emitted svc (rest_of at) in
+        run (movz 8 number 0) (first_of at) refl refl (
+          at_last λ registers shows.
+            then registers shows (serves is_word found registers shows))
+
+    -- Where the thread is once Linux has answered. Its memory may be new.
+    answered : {before after : Registers} {result : ℤ} {pc : ℕ} {s : Core} (number : ℕ)
+        (bytes : ℕ → ℕ)
+        → At host_text (ask number) pc
+        → Shows arm_chip before (past (emit (movz 8 number 0)) pc) (asking number s)
+        → host.kernel.Resumes before result after
+        → let u = core_in (record { registers = after; bytes = bytes }) in
+          Shows arm_chip after (past (ask number) pc) u × Answered result (asking number s) u
+    unfolding ask
+    answered {before} {after} {result} {pc} number _ at shows resumes =
+        let (_, size, _) = emitted svc (rest_of at) in
+        let resumed : Resumed before result after =
+          subst
+            (λ (kernel : Kernel (processor_of arm_chip abi)). kernel.Resumes before result after)
+            for_linux.is_linux resumes in
+        (record {
+          is_at =
+              resumed.is_next ∙ rw shows.is_at (
+                  omega only (size, past-join (emit (movz 8 number 0)) (emit svc) pc));
+          register = refl;
+          flags = refl;
+        },
+          record {
+            has_result = resumed.has_result;
+            keeps = λ r other.
+                resumed.keeps r other ∙ ap (λ (register : ℕ → ℕ). register r) shows.register;
+          })
+
+    -- A thread that has this core runs on.
+    goes_on : {Then : Condition} {given : Option Range} {registers : Registers} {pc : ℕ}
+        (bytes : ℕ → ℕ)
+        → ((address : ℕ) → bytes address < 256)
+        → Shows arm_chip registers pc (core_in (record { registers = registers; bytes = bytes }))
+        → Ready Then given pc (core_in (record { registers = registers; bytes = bytes }))
+        → Prepares host Then given (record { registers = registers; bytes = bytes })
+    unfolding preparing
+    goes_on {registers = registers} _ are_bytes shows ready =
+        ready.reaches (λ _. omega) are_bytes
+          (subst (λ (n : ℕ). n % 4 ≡ 0) shows.is_at (arm_follows.is_whole registers)) registers shows
+
+    -- What is in the registers that matter once the stack's top is down, and once it is claimed.
+    pub record HasTop (sp : ℕ) (s : Core) : Type 0 where
+      pub top : s.register 19 ≡ top_from sp
+      pub pointer : s.register 31 ≡ top_from sp - 16
+
+    pub record HasProbe (sp : ℕ) (s : Core) : Type 0 where
+      pub probe : s.register 19 ≡ probe_from sp
+      pub pointer : s.register 31 ≡ top_from sp - 16
+
+    steps_down : {Then : Condition} {given : Option Range} {pc : ℕ} {s : Core} (sp : ℕ)
+        → IsStackPointer sp
+        → s.register 31 ≡ sp
+        → At host_text step_down pc
+        → ((t : Core)
+            → HasTop sp t
+            → t.bytes ≡ s.bytes
+            → Ready Then given (past step_down pc) t)
+        → Ready Then given pc s
+    unfolding step_down
+    steps_down {pc = pc} sp is_pointer is_sp at then =
+        let c1 = first_of at in
+        let c2 = rest_of at in
+        let c3 = rest_of c2 in
+        run (add_imm 19 A64.sp 0) c1 refl refl (
+          put_runs (preparing _ _) 1 0x1_0000 (first_of c2)
+            λ t has.
+              run (three A64.sub 19 19 1) (first_of c3) refl refl (
+                run (sub_imm A64.sp 19 16) (rest_of c3) refl refl (
+                  same_place
+                    (past-join (emit (add_imm 19 A64.sp 0)) _ pc
+                      ∙ past-join (put 1 0x1_0000) _ _
+                      ∙ past-join (emit (three A64.sub 19 19 1)) (emit (sub_imm A64.sp 19 16)) _)
+                    (then _
+                      (record {
+                        top =
+                            omega only (has.has, has.others 19 refl, is_sp, is_pointer.is_high,
+                              is_pointer.is_low);
+                        pointer =
+                            omega only (has.has, has.others 19 refl, is_sp, is_pointer.is_high,
+                              is_pointer.is_low);
+                      })
+                      (λ i address. has.bytes address i)))))
+
+    -- Linux may refuse the stack, and then the process ends.
+    claims_below : {Then : Condition} {pc : ℕ} {s : Core} (sp : ℕ)
+        → IsStackPointer sp
+        → HasTop sp s
+        → is_inside (range (probe_from sp) 8) host.stack_room ≡ true
+        → At host_text claim_below pc
+        → ((t : Core) (bytes : ℕ → ℕ)
+            → AreFree host (stack_above host (probe_from sp)) bytes
+            → HasProbe sp t
+            → t.bytes ≡ with_bytes (stack_above host (probe_from sp)) bytes s.bytes
+            → Ready Then (some (stack_above host (probe_from sp))) (past claim_below pc) t)
+        → Ready Then none pc s
+    unfolding claim_below own_service or_else pick
+    claims_below {Then} {pc} {s} sp is_pointer has_top has_room at then =
+        let c2 = rest_of at in
+        let c3 = rest_of c2 in
+        let c4 = rest_of c3 in
+        let c5 = rest_of c4 in
+        let c6 = rest_of c5 in
+        let c7 = rest_of c6 in
+        let c8 = rest_of c7 in
+        assume_bytes λ are_bytes.
+          put_runs (preparing _ _) 1 main_stack (first_of at)
+            λ t has.
+              let same_bytes : t.bytes ≡ s.bytes = λ i address. has.bytes address i in
+              let are_own : (address : ℕ) → t.bytes address < 256 = λ address.
+                subst (λ (n : ℕ). n < 256) (sym (has.bytes address)) (are_bytes address) in
+              let u =
+                execute (movz 3 8 0) 0
+                  (execute (movz 2 0 0) 0
+                    (execute (add_imm 1 19 0) 0
+                      (execute (movz 0 3 0) 0 (execute (three A64.sub 19 19 1) 0 t)))) in
+              let is_probe : (u.register 1 ≡ probe_from sp) × (u.register 19 ≡ probe_from sp) =
+                omega only (has.has, has.others 19 refl, has_top.top, is_pointer.is_high,
+                  is_pointer.is_low) in
+              let is_whole : probe_from sp % 8 ≡ 0 =
+                omega only (is_pointer.is_aligned, is_pointer.is_high) in
+              let is_some : ltb 0 (probe_from sp) ≡ true = grind_qf only is_pointer.is_high in
+              run (three A64.sub 19 19 1) (first_of c2) refl refl (
+                run (movz 0 3 0) (first_of c3) refl refl (
+                  run (add_imm 1 19 0) (first_of c4) refl refl (
+                    run (movz 2 0 0) (first_of c5) refl refl (
+                      run (movz 3 8 0) (first_of c6) refl refl (
+                        asks 135 (first_of c7) (rw is_probe.0 (rw (is_some, is_whole) refl))
+                          λ registers shows is_service.
+                            asks_for_stack (probe_from sp) is_service has_room
+                              (λ after resumes.
+                                let (shown, answer) = answered 135 t.bytes (first_of c7) shows resumes in
+                                goes_on t.bytes are_own shown (
+                                  run (add_imm 0 0 22) (first_of c8) refl refl (
+                                    needs_zero (rest_of c8) λ is_zero.
+                                      absurd (
+                                        omega only
+                                          (is_refusal (register_in after 0) omega answer.has_result, is_zero)))))
+                              λ bytes after are_free resumes.
+                                let all = with_bytes (stack_above host (probe_from sp)) bytes t.bytes in
+                                let (shown, answer) = answered 135 all (first_of c7) shows resumes in
+                                let v =
+                                  execute (add_imm 0 0 22) 0
+                                    (core_in (record { registers = after; bytes = all })) in
+                                goes_on all (are_small _ are_free are_own) shown (
+                                  run (add_imm 0 0 22) (first_of c8) refl refl (
+                                    needs_zero (rest_of c8) λ _.
+                                      same_place (sym (ends pc)) (
+                                        then v bytes are_free
+                                          (record {
+                                            probe = answer.keeps 19 refl ∙ is_probe.1;
+                                            pointer =
+                                                answer.keeps 31 refl ∙ has.others 31 refl
+                                                ∙ has_top.pointer;
+                                          })
+                                          (ap (with_bytes (stack_above host (probe_from sp)) bytes)
+                                            same_bytes)))))))))
+      where
+        are_small : {bytes old : ℕ → ℕ} (pages : Range)
+            → AreFree host pages bytes
+            → ((address : ℕ) → old address < 256)
+            → (address : ℕ) → with_bytes pages bytes old address < 256
+        are_small pages are_free are_bytes address =
+            either_small (in_range pages address) (λ is. (are_free address is).1) (are_bytes address)
+
+        ends : (from : ℕ) → past need_zero (past (emit (add_imm 0 0 22)) (past (ask 135) (
+            past (emit (movz 3 8 0)) (past (emit (movz 2 0 0)) (past (emit (add_imm 1 19 0)) (
+                past (emit (movz 0 3 0)) (past (emit (three A64.sub 19 19 1)) (
+                    past (put 1 main_stack) from))))))))
+            ≡ past claim_below from
+        ends from = sym (
+            past-join (put 1 main_stack) _ from
+            ∙ past-join (emit (three A64.sub 19 19 1)) _ _
+            ∙ past-join (emit (movz 0 3 0)) _ _
+            ∙ past-join (emit (add_imm 1 19 0)) _ _
+            ∙ past-join (emit (movz 2 0 0)) _ _
+            ∙ past-join (emit (movz 3 8 0)) _ _
+            ∙ past-join (ask 135) _ _
+            ∙ past-join (emit (add_imm 0 0 22)) need_zero _)
+
+    pub claims : {Then : Condition} {pc : ℕ} {s : Core} (sp : ℕ)
+        → IsStackPointer sp
+        → s.register 31 ≡ sp
+        → is_inside (range (probe_from sp) 8) host.stack_room ≡ true
+        → At host_text claim_stack pc
+        → ((t : Core) (bytes : ℕ → ℕ)
+            → AreFree host (stack_above host (probe_from sp)) bytes
+            → HasProbe sp t
+            → t.bytes ≡ with_bytes (stack_above host (probe_from sp)) bytes s.bytes
+            → Ready Then (some (stack_above host (probe_from sp))) (past claim_stack pc) t)
+        → Ready Then none pc s
+    unfolding claim_stack
+    claims {pc = pc} sp is_pointer is_sp has_room at then =
+        steps_down sp is_pointer is_sp (first_of at)
+          λ t has_top same.
+            claims_below sp is_pointer has_top has_room (rest_of at)
+              λ u bytes are_free has_probe is_new.
+                same_place (past-join step_down claim_below pc)
+                  (then u bytes are_free has_probe
+                    (is_new ∙ ap (with_bytes (stack_above host (probe_from sp)) bytes) same))
+
+    -- Linux may refuse this too, which it never does, and then the process ends likewise. MIR starts
+    -- from the answer on, so the rest of the start code belongs to the run.
+    pub sets_up_pipes : {Then : Condition} {pages : Range} {pc : ℕ} {s : Core} (action : ℕ)
+        → (0 < action) × (action < 2 ^ 48)
+        → holds_ignore host.image action ≡ true
+        → ((address : ℕ) → in_range (range action 32) address ≡ true → host.is_loaded address ≡ true)
+        → At host_text (ignore_pipes action) pc
+        → ((registers : Registers) (u : Core)
+            → Shows arm_chip registers (past (ignore_pipes action) pc) u
+            → u.register 0 ≡ 0
+            → u.register 19 ≡ s.register 19
+            → u.register 31 ≡ s.register 31
+            → u.bytes ≡ s.bytes
+            → Then pages (record { registers = registers; bytes = s.bytes }))
+        → Ready Then (some pages) pc s
+    unfolding ignore_pipes own_service or_else pick
+    sets_up_pipes {Then} {pages} {pc} {s} action is_low is_ignored is_there at then =
+        let c2 = rest_of at in
+        let c3 = rest_of c2 in
+        let c4 = rest_of c3 in
+        let own = rest_of c4 in
+        run (movz 0 13 0) (first_of at) refl refl (
+          put_runs (preparing _ _) 1 action (first_of c2)
+            λ t has.
+              let is_action : t.register 1 ≡ action = has.has ∙ omega only is_low in
+              let is_number : t.register 0 ≡ 13 = has.others 0 refl in
+              let is_some : ltb 0 action ≡ true = grind_qf only is_low in
+              let same_bytes : t.bytes ≡ s.bytes = λ i address. has.bytes address i in
+              run (movz 2 0 0) (first_of c3) refl refl (
+                run (movz 3 8 0) (first_of c4) refl refl (
+                  asks 134 own (rw (is_number, is_action, is_some, is_ignored) refl)
+                    λ registers shows is_service.
+                      has_prepared (range action 32) is_there is_service
+                        λ after resumes.
+                          let (shown, answer) = answered 134 s.bytes own shows resumes in
+                          inl
+                            (refl, subst
+                              (λ (bytes : ℕ → ℕ).
+                                Then pages (record { registers = after; bytes = bytes }))
+                              (sym same_bytes)
+                              (then after _
+                                (subst
+                                  (λ (at : ℕ).
+                                    Shows arm_chip after at
+                                      (core_in (record { registers = after; bytes = s.bytes })))
+                                  (ends pc) shown)
+                                (sign_of (register_in after 0) omega (pos 0) answer.has_result).0
+                                (answer.keeps 19 refl ∙ has.others 19 refl)
+                                (answer.keeps 31 refl ∙ has.others 31 refl)
+                                refl)))))
+      where
+        ends : (from : ℕ) → past (ask 134) (past (emit (movz 3 8 0)) (past (emit (movz 2 0 0)) (
+            past (put 1 action) (past (emit (movz 0 13 0)) from))))
+            ≡ past (ignore_pipes action) from
+        ends from = sym (
+            past-join (emit (movz 0 13 0)) _ from
+            ∙ past-join (put 1 action) _ _
+            ∙ past-join (emit (movz 2 0 0)) _ _
+            ∙ past-join (emit (movz 3 8 0)) (ask 134) _)

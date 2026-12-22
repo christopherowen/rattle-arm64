@@ -19,6 +19,7 @@ from Rattle.linux.specs.Lemmas.SystemCalls use
     AreHeld, IsExit, IsHeldAs, are_passed, at_front, is_a_transfer, is_exit, same_front,
     still_exits, which_exit
 from Rattle.linux.specs.Lemmas.Transfers use IsRow, Numbered, call_numbered, no_indirect_call
+from Rattle.base.specs.Item use item_id
 use Rattle.x64_refinement.specs.Convention
 from Rattle.x64_refinement.specs.Convention use
     HasReturned, Holds, Passing, Signature, in_word, is_callee_saved, signature_by, type_of,
@@ -65,9 +66,11 @@ use RattleThreads.Stubs
 from RattleThreads.Stubs use
     Does, DoesCall, DoesExit, DoesMap, DoesRemap, DoesUnmap, IsCalled, IsPublicIn, Knowledge,
     encoding_in, provenance_of, stack_below
+from RattleLanguage.Options use all
+from RattleLemmas.Text use codes
 from native.Bool use eqb, leb, ltb
 from native.List use get_elem?, take
-from std.Bool use Bool, cond, false, not, true, ◌&&◌
+from std.Bool use Bool, beq, cond, false, not, true, ◌&&◌
 from std.List use List, [], map, ◌∷◌
 from std.Logic use inl, inr, ◌⊎◌
 from std.Option use Option, none, none-ne-some, some, some-injective
@@ -79,6 +82,17 @@ pub record HasRoutine (places : Places)
   pub is_there : (address : ℕ)
       → build.host.image.entry routine ≡ some address
       → At (text build) code address
+
+abbrev pub id_of : String → ℕ
+id_of name = item_id [ codes name ]
+
+-- The symbol of a call's routine has only a hash of its name. No other routine's name has the same one.
+abbrev pub is_apart : String → Bool
+is_apart name =
+    beq (eqb (id_of "exit_group") (id_of name)) (same_name name "exit_group")
+    && all
+        (λ (it : String × ℕ × ℕ). beq (eqb (id_of it.0) (id_of name)) (same_name it.0 name))
+        numbered_calls
 
 -- An executable with the runtime's routines. A program that starts threads, or waits, isn't linked.
 pub record IsBuilt (places : Places)
@@ -95,6 +109,7 @@ pub record IsBuilt (places : Places)
   pub unmaps : HasRoutine places build Routine.unmap_pages unmap_code
   pub remaps : HasRoutine places build Routine.remap_pages remap_code
   pub calls : (name : String) (address : ℕ)
+      → is_apart name ≡ true
       → build.host.image.entry (Routine.system_call name) ≡ some address
       → (code : Code) × (call_named name ≡ some code) × At (text build) code address
   pub has_no_threads :
@@ -340,8 +355,9 @@ mod _ {places : Places} {build : Build (processor_of arm_chip (mini_abi arm_chip
       → DoesExit build region known
           (Routine.system_call "exit_group")
           operands start exit_group footprint
+  unfolding Rattle.base.specs.Item.child_id
   does_exit (is_exit code) (is_at, passed) =
-      let (own, is_own, at) = built.calls "exit_group" _ is_at in
+      let (own, is_own, at) = built.calls "exit_group" _ refl is_at in
       let runs = runs_exit built.for_linux {scratch = area (Routine.system_call "exit_group") [ int u8 (pos code) ]}
         (subst (λ (it : Code). At (text build) it (counter_in start.registers))
           (sym (some-injective exit_code own is_own)) at)
@@ -398,6 +414,19 @@ mod _ {places : Places} {build : Build (processor_of arm_chip (mini_abi arm_chip
   is_no_exit (by_attribute false) = refl
   is_no_exit (by_attribute true) = refl
 
+  indirect_is_apart : (it : Indirect) → is_apart (indirect_row it).name ≡ true
+  unfolding Rattle.base.specs.Item.child_id
+  indirect_is_apart (by_list (false, at_cursor)) = refl
+  indirect_is_apart (by_list (true, at_cursor)) = refl
+  indirect_is_apart (by_list (false, at_offset)) = refl
+  indirect_is_apart (by_list (true, at_offset)) = refl
+  indirect_is_apart (by_list (false, with_flags)) = refl
+  indirect_is_apart (by_list (true, with_flags)) = refl
+  indirect_is_apart (by_header false) = refl
+  indirect_is_apart (by_header true) = refl
+  indirect_is_apart (by_attribute false) = refl
+  indirect_is_apart (by_attribute true) = refl
+
   -- A call has a routine only if the backend has code for its name.
   numbered_code : (name : String) (code : Code)
       → same_name name "exit_group" ≡ false
@@ -417,8 +446,11 @@ mod _ {places : Places} {build : Build (processor_of arm_chip (mini_abi arm_chip
       → (operands ≡ values) ⊎ (take 6 operands ≡ values)
       → IsCalledAs (Routine.system_call name) values
       → DoesCall build region known (Routine.system_call name) values start name operands row
+  unfolding Rattle.base.specs.Item.child_id
   does_call operands values (is_a_row {row} member) passes called =
-      let (code, is_code, at) = built.calls row.name _ called.0 in
+      let is_known : is_apart row.name ≡ true =
+        for_rows member (λ (own : Row). is_apart own.name) (λ _. true) refl in
+      let (code, is_code, at) = built.calls row.name _ is_known called.0 in
       let is_other : same_name row.name "exit_group" ≡ false =
         for_rows member (λ (own : Row). same_name own.name "exit_group") (λ _. false) refl in
       let (it, found, same) = numbered_code row.name code is_other is_code in
@@ -427,11 +459,11 @@ mod _ {places : Places} {build : Build (processor_of arm_chip (mini_abi arm_chip
         (holds_operands row.name operands values (same_six operands values passes) called) called
   does_call operands values (is_indirect it) passes called =
       let name = (indirect_row it).name in
-      let (code, is_code, _) = built.calls name _ called.0 in
+      let (code, is_code, _) = built.calls name _ (indirect_is_apart it) called.0 in
       let (_, found, _) = numbered_code name code (is_no_exit it) is_code in
       absurd (none-ne-some _ (sym (no_indirect_call it) ∙ found))
   does_call operands values is_the_report _ called =
-      let (code, is_code, _) = built.calls "report" _ called.0 in
+      let (code, is_code, _) = built.calls "report" _ refl called.0 in
       let (_, found, _) = numbered_code "report" code refl is_code in
       absurd (none-ne-some _ found)
   does_call operands values is_the_exit passes called = (λ _ never. cc only never,

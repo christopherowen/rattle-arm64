@@ -19,11 +19,11 @@ from RattleLemmas.Lists use flat_map
 from RattleMini.Item use Item
 from RattleMini.Linker use Job, bytes_for, jobs, piece_count
 from RattleMini.Linker.Directory use Entry, Hints, offset_of, places
-from RattleMini.Linker.Slots use definition_at, is_from_runtime, named
+from RattleMini.Linker.Slots use definition_at, first_named, is_from_runtime, named
 from RattleMini.Symbols use symbol_at
 from RattleMiniProof.Link.Entries use all_entries
 from native.List use get_elem?, get_or, length
-from std.Bool use false
+from std.Bool use false, true
 from std.List use List, [], map, ◌∷◌
 from std.Logic use ◌⊎◌
 from std.Option use Option, none, some
@@ -87,5 +87,9 @@ mod _ (hints : Hints) (runtime : Unit {0} → List Definition)
         → is_from_runtime item ≡ false
         → (contents : Contents) × (define item offset ≡ some contents)
           × IsItem (named (symbol_at item offset) contents)
+    pub defines_runtime : (item : Item) (offset : ℕ)
+        → places hints item ≡ some offset
+        → is_from_runtime item ≡ true
+        → (it : Definition) × (first_named (symbol_at item offset) (runtime tt) ≡ some it) × IsItem it
     pub has_runtime : (it : Definition) → IsIn (runtime tt) it → IsItem it
     pub are_known : (it : Definition) → IsItem it → IsIn (runtime tt) it ⊎ IsOwn it

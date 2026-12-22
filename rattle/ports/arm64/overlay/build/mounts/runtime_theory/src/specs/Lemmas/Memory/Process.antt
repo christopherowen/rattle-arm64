@@ -1,0 +1,124 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- New for ARM64, and in part follows Rattle's code and proofs for x86-64.
+
+-- What Linux lets the process do with the executable's bytes.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.link.specs.Link use is_code
+from Rattle.link.specs.Loading use HasByte, HasBytes, ProcessImage, Rights, executable, writable
+from Rattle.link.specs.Memory use rights_of
+from Rattle.link.specs.Placement use end_of_item, start_of_item
+from Rattle.object.specs.Object use Definition
+from Rattle.object.specs.Types.Contents use Contents
+from Rattle.object.types use LocalsEnd, LocalsStart, contents-Contents as Kinds, symbol-Symbol as Symbol,
+    symbol-Symbol as Symbols
+from Rattle.runtime_theory.specs.Lemmas.Memory.Items use
+    Mapped, Owns, address_of, image_of, in_an_item, is_fixed, is_in_item, is_outside_locals, is_per_thread, is_present,
+    item_has, items, locals_range, may_be_written, may_change, not_in_other_item, text_range, which_item
+from Rattle.runtime_theory.specs.Lemmas.Memory.Lists use holds_of_one, length-replicate
+from RattleFunction.Processor use Routine
+from RattleFunction.Proofs.Blocks use by_test
+from RattleLanguage.Bytes use in_range
+from RattleLemmas.Tests use MatchBool
+from RattleThreads.Machine use code_bytes
+from native.List use length, replicate
+from std.Bool use false, true, ◌&&◌
+from std.Logic use ◌⊎◌
+from std.Option use Option, some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+code_is_executable : (contents : Contents)
+    → is_code contents ≡ true
+    → (rights_of contents ≡ executable) × (may_change contents ≡ false) × (is_per_thread contents ≡ false)
+code_is_executable (Kinds.Code _) _ = (refl, refl, refl)
+code_is_executable (Kinds.Constant _) never = absurd (cc only never)
+code_is_executable (Kinds.Variable _) never = absurd (cc only never)
+code_is_executable (Kinds.Zeroed _ _) never = absurd (cc only never)
+code_is_executable (Kinds.ThreadLocal _ _) never = absurd (cc only never)
+code_is_executable (Kinds.Cache _ _) never = absurd (cc only never)
+
+change_is_writable : (contents : Contents)
+    → may_change contents ≡ true
+    → rights_of contents ≡ writable
+change_is_writable (Kinds.Code _) never = absurd (cc only never)
+change_is_writable (Kinds.Constant _) never = absurd (cc only never)
+change_is_writable (Kinds.Variable _) _ = refl
+change_is_writable (Kinds.Zeroed _ _) _ = refl
+change_is_writable (Kinds.ThreadLocal _ _) _ = refl
+change_is_writable (Kinds.Cache _ _) _ = refl
+
+mod _ (mapped : Mapped) where
+  local_has : (address : ℕ)
+      → in_range (locals_range mapped) address ≡ true
+      → (byte : ℕ) × HasByte mapped.process address writable byte
+  local_has address inside =
+      let start = address_of mapped (Symbols.Marker LocalsStart) in
+      let i = address - start in
+      let has = mapped.program.locals_are_zeros in
+      let is_at : start + i ≡ address = grind_qf only inside in
+      (_, rw is_at at (has.byte i (rw length-replicate (grind_qf only inside))))
+
+  pub present_is_readable : (address : ℕ)
+      → is_present mapped address ≡ true
+      → mapped.process.may_read address ≡ true
+  present_is_readable address present =
+      by_test (in_range (locals_range mapped) address)
+        (λ inside. (local_has address inside).1.is_readable)
+        λ outside.
+          let (_, owns, _) =
+            which_item mapped (λ _. true) address (grind_qf only (present, outside)) in
+          (item_has mapped owns).is_readable
+
+  pub written_is_writable : (address : ℕ)
+      → may_be_written mapped address ≡ true
+      → mapped.process.may_write address ≡ true
+  written_is_writable address may =
+      by_test (in_range (locals_range mapped) address)
+        (λ inside. (local_has address inside).1.has_rights.0)
+        λ outside.
+          let (it, owns, changes) =
+            which_item mapped may_change address (grind_qf only (may, outside)) in
+          (item_has mapped owns).has_rights.0
+          ∙ ap (λ (it : Rights). it.may_write) (change_is_writable it.contents changes)
+
+  pub record IsCode (address n : ℕ) : Type 0 where
+    pub has_byte : HasByte mapped.process address executable n
+    pub is_there : is_present mapped address ≡ true
+    pub never_changes : may_be_written mapped address ≡ false
+
+  pub code_is_code : (symbol_for : Routine → Option Symbol) (address n : ℕ)
+      → code_bytes (image_of mapped symbol_for) address ≡ some n
+      → IsCode address n
+  code_is_code symbol_for address n found =
+      let facts : (in_range (text_range mapped) address ≡ true)
+          × (in_an_item mapped is_fixed address ≡ true)
+          × (mapped.process.bytes address ≡ n) =
+        grind_qf only found in
+      let (it, owns, _) = which_item mapped is_fixed address facts.1 in
+      let offset = mapped.program.offset in
+      let text = mapped.program.has_text in
+      let apart =
+        holds_of_one
+          (λ (own : Definition).
+            MatchBool (is_code own.contents)
+              ((text.start ≤ start_of_item offset own) × (end_of_item offset own ≤ text.end))
+              ((end_of_item offset own ≤ text.start) ⊎ (text.end ≤ start_of_item offset own)))
+          text.separates owns.is_item in
+      let is_it : is_code it.contents ≡ true =
+        by_test (is_code it.contents) (λ is. is)
+          λ is_not. absurd (grind_qf only (rw is_not at apart, facts.0, owns.is_inside)) in
+      let (rights, stays, is_shared) = code_is_executable it.contents is_it in
+      let own = item_has mapped owns in
+      record {
+        has_byte = record {
+          is_byte = facts.2;
+          is_readable = own.is_readable;
+          has_rights = rw rights at own.has_rights;
+        };
+        is_there = rw (is_in_item mapped (λ _. true) owns refl);
+        never_changes = rw (
+            not_in_other_item mapped may_change owns stays, is_outside_locals mapped owns is_shared)
+          refl;
+      }
