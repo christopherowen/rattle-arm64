@@ -7,29 +7,34 @@
 -- by an atomic swap.
 
 from Prim.Native.Nat use max, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Arm64.Atomics use Atomic, performed
 from Rattle.assembler.specs.Arm64.Decoding use or_else, pick
 from Rattle.assembler.specs.Arm64.Instructions use
     add_imm, cmp, cset, eq, lsr, movz, sub_imm, svc, three
 use Rattle.assembler.specs.Arm64.Instructions as A64
 from Rattle.assembler.specs.Arm64.Machine use Core, bit, fetched, set_register
-from Rattle.assembler.specs.Arm64.Processor use arm_chip, register_in, swap_word
+from Rattle.assembler.specs.Arm64.Processor use Is, arm_chip, register_in
 from Rattle.assembler.specs.Follows use Shows
+from Rattle.assembler.specs.Lemmas.Atomics use same_atomic
 from Rattle.assembler.specs.Lemmas.Bytes use load-stored, load_cong
 from Rattle.assembler.specs.Running use Abi, processor_of
 from Rattle.assembler.specs.Words use invert, load, stored, wrap
 from Rattle.linux.specs.Kernel use own_service
+from RattleFunction.Processor use updates
 from RattleFunction.Proofs.Blocks use by_test
 from RattleIntegers.Integer use negsuc, pos, ℤ
 from RattleLanguage.Bytes use in_range, range
-from RattleMini.Arm64.Code use ahead_if_zero, emit
+from RattleLists.Cases use same_some
+from RattleMini.Arm64.Code use ahead_if_zero, emit, emit_atomic
 from RattleMini.Arm64.Words use put
-from RattleMini.Code use Code, piece, size_of, ◌++◌
+use RattleMini.Code
+from RattleMini.Code use Code, size_of, ◌++◌
 from RattleMini.Runtime use
-    ask, ask_for_pages, back, make_room, map_code, release, unmap_region
+    ask, ask_for_pages, back, make_room, map_code, release, take_slot, unmap_region
 from RattleMiniProof.Arm64.Jumps use jumps_if_zero
 from RattleMiniProof.Arm64.Leaves use Sets, chain, put_runs
 from RattleMiniProof.Arm64.Running use
-    assume_words, run, same_place, stored_small, word_fetched
+    assume_words, atomic_emitted, run, same_place, stored_small
 from RattleMiniProof.Machine.Placed use At, first_of, past, past-join, rest_of
 from RattleMiniProof.Runtime.Running use
     Answered, Goes, Here, IsForLinux, Keeps, answers, asks, gets, goes_back, goes_here, running,
@@ -44,7 +49,7 @@ from RattleThreads.Stubs use
 from native.Bool use eqb, leb, ltb
 from std.Bool use Bool, cond, false, true
 from std.Option use some
-from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
 -- Where the two slots are, and the size of the regions that they name.
 pub record HasSlots {abi : Abi arm_chip} (build : Build (processor_of arm_chip abi)) (slots region : ℕ)
@@ -178,7 +183,7 @@ mod _ {abi : Abi arm_chip} {build : Build (processor_of arm_chip abi)} (for_linu
       → Keeps build start s
       → ((u : Core) → Keeps build start u → Goes build scratch Done (past (release slot region) pc) u)
       → Goes build scratch (AtLock index (Then' Done)) pc s
-  unfolding release
+  unfolding release emit_atomic RattleMini.Code.given
   releases index slot {Done} {pc} start s is_slot low at keeps then bytes same readable writable =
       let there : slot ≡ build.slots + 8 * index = omega only (is_slot, has_slots.are_there) in
       let second = rest_of at in
@@ -193,12 +198,19 @@ mod _ {abi : Abi arm_chip} {build : Build (processor_of arm_chip abi)} (for_linu
                   has.has ∙ omega only (there, is_slot, low, has_slots.are_aligned) in
                 let shown : register_in registers 2 ≡ build.slots + 8 * index =
                   ap (λ (register : ℕ → ℕ). register 2) shows.register ∙ is_place in
-                ((ap (fetched (text build) 4) shows.is_at
-                      ∙ word_fetched swap_word omega (first_of third),
-                    ap (λ (n : ℕ). range n 8) (sym shown),
+                let is_here =
+                  ap (fetched (text build) 4) shows.is_at
+                  ∙ (atomic_emitted take_slot (first_of third)).2 in
+                ((take_slot, record { fits = refl; is_word = is_here },
+                    ap (λ (n : ℕ). updates (range n 8)) (sym shown),
                     ap (λ (n : ℕ). n % 8) shown
                       ∙ omega only (is_slot, there, has_slots.are_aligned)),
-                  λ after step.
+                  λ after went.
+                    let (i, is_next, its) = went in
+                    let is_it : i ≡ take_slot =
+                      same_atomic i take_slot is_next.fits refl (
+                        same_some (sym is_next.is_word ∙ is_here)) in
+                    let step = subst (λ (it : Atomic). Is after _ (performed it _)) is_it its in
                     let value = slot_value build index found in
                     let mixed = λ (address : ℕ).
                       cond (in_range (slot_at build index) address) (found address)
@@ -229,7 +241,7 @@ mod _ {abi : Abi arm_chip} {build : Build (processor_of arm_chip abi)} (for_linu
                           same_place
                             (past-join (put 2 slot) _ pc
                               ∙ past-join (emit (movz 1 0 0)) _ _
-                              ∙ past-join (piece 4 swap_word) _ _)
+                              ∙ past-join (emit_atomic take_slot) _ _)
                             (then w saved later still_same may_read may_write)) in
                     (ap (λ (bytes : ℕ → ℕ). long_at bytes (build.slots + 8 * index)) step.bytes
                         ∙ swap_leaves (build.slots + 8 * index) (register_in registers 2)

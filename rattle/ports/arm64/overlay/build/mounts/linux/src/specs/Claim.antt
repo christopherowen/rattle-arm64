@@ -22,9 +22,10 @@ from RattleFunction.Processor use Processor
 from RattleGuarantees.Calls use calls_of, count
 from RattleGuarantees.Guarantee use Assumptions, Claim, main_call
 from RattleGuarantees.Limit use RequestsOnly
-from RattleGuarantees.Verified use Loader
+from RattleGuarantees.Verified use with_statics
 from RattleLanguage.Syntax use FunctionId, user_abort
 from RattleLinux.SystemCalls use linux_calls
+from RattleLinuxInputs.Inputs use Inputs, input_statics
 from RattleMachine.Fairness use Run
 from RattleMemory.Memory use ThreadId
 from RattleThreads.Machine use Host, Label, Process
@@ -34,9 +35,12 @@ from std.List use List, []
 from std.Option use Option, none, some
 from std.Path use ◌≡◌
 
--- The program gets no arguments and no environment.
-abbrev pub bare_loader : Loader (Unit {0})
-bare_loader = record { may_give = λ _. true; statics = λ _. []; exports = [] }
+-- The program sees no arguments and no environment, whatever the process gets.
+abbrev pub nothing : Inputs
+nothing = record { arguments = []; environment = [] }
+
+abbrev pub with_nothing : Program → Program
+with_nothing = with_statics (input_statics nothing)
 
 abbrev pub snapshot : {processor : Processor} → Process processor → Snapshot
 snapshot now = record {

@@ -7,6 +7,7 @@
 -- bytes, so it is the same for every processor.
 
 from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌/◌
+from Rattle.assembler.specs.Arm64.Atomics use Atomic, encode_atomic, fits_atomic
 from Rattle.assembler.specs.Arm64.Instructions use Condition, Instruction, cbz, encode, fits, jump, jump_if
 from RattleMini.Code use Code, given, nothing, piece, size_of, ◌++◌
 from native.Bool use eqb, ltb
@@ -18,6 +19,10 @@ image_start = 0x400000
 
 unfoldable pub emit : Instruction → Code
 emit i = given (fits i && ltb (encode i) 0x100000000) (piece 4 (encode i))
+
+unfoldable pub emit_atomic : Atomic → Code
+emit_atomic i =
+    given (fits_atomic i && ltb (encode_atomic i) 0x100000000) (piece 4 (encode_atomic i))
 
 -- ---- Jumps, which count in bytes from their own end
 

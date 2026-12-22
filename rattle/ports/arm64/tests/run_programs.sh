@@ -8,7 +8,7 @@
 # A new folder in WORK gets each program's files. The executable is its `program`.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd) tree=$(realpath "$1") work=$(realpath "$2"); shift 2
-[ $# -gt 0 ] || set -- all_parts overflows panics copies
+[ $# -gt 0 ] || set -- all_parts overflows panics copies atomics
 [ "$(uname -m)" = aarch64 ] && run=() || run=(qemu-aarch64)
 
 build() {
@@ -41,6 +41,7 @@ for name; do
     all_parts) check all_parts 42 hello < /dev/null ;;
     overflows) check overflows 133 '' < /dev/null ;;
     panics) check panics 132 '' < /dev/null ;;
+    atomics) check atomics 3 '' < /dev/null ;;
     copies) printf 'sparkle!' | check copies 0 'sparkle!' ;;
   esac || failed=1
 done 2>&1

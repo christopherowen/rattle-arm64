@@ -6,11 +6,12 @@
 -- One instruction at a time, and code that is in memory.
 
 from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌
+from Rattle.assembler.specs.Arm64.Atomics use Atomic, encode_atomic, fits_atomic
 from Rattle.assembler.specs.Words use stored, wrap
 from Rattle.object.specs.Code use little_endian
-from RattleMini.Arm64.Code use emit
+from RattleMini.Arm64.Code use emit, emit_atomic
 from Rattle.assembler.specs.Arm64.Instructions use
-    Instruction, add_imm, call, call_to, cbnz, cbz, cmp, cset, encode, fits, jump, jump_if, jump_to,
+    Instruction, add_imm, call, call_to, cbnz, cbz, cmp, cset, dmb, encode, fits, jump, jump_if, jump_to,
     load, load_under, movk, movz, msub, ret, store, store_under, sub_imm, svc, three, two
 from Rattle.assembler.specs.Arm64.Machine use
     Around, Core, byte_count, execute, fetch, fetched, may_run, next, set_register, step
@@ -75,6 +76,18 @@ mod _ {text : ℕ → Option ℕ} {from : ℕ} where
       let (fit, small) : (fits i ≡ true) × (encode i < 0x100000000) = grind_qf only passes in
       (fit, ap size_of same, word_fetched (encode i) small own)
 
+  pub atomic_emitted : (i : Atomic)
+      → At text (emit_atomic i) from
+      → (fits_atomic i ≡ true) × (size_of (emit_atomic i) ≡ 4)
+        × (fetched text 4 from ≡ some (encode_atomic i))
+  unfolding emit_atomic
+  atomic_emitted i at =
+      let (passes, same) = was_given _ _ at in
+      let own = given_code _ _ at in
+      let (fit, small) : (fits_atomic i ≡ true) × (encode_atomic i < 0x100000000) =
+        grind_qf only passes in
+      (fit, ap size_of same, word_fetched (encode_atomic i) small own)
+
 -- ---- Steps
 
 pub set_words : (s : Core) (r word : ℕ) → AreWords s → AreWords (set_register r word s)
@@ -107,6 +120,7 @@ execute_words (cbz _ _) _ words = words
 execute_words (cbnz _ _) _ words = words
 execute_words (jump_to _) _ words = words
 execute_words (ret _) _ words = words
+execute_words dmb _ words = words
 execute_words svc _ words = words
 
 pub stored_small : (count address word : ℕ) (bytes : ℕ → ℕ)
@@ -144,6 +158,7 @@ execute_bytes (cbz _ _) _ bytes = bytes
 execute_bytes (cbnz _ _) _ bytes = bytes
 execute_bytes (jump_to _) _ bytes = bytes
 execute_bytes (ret _) _ bytes = bytes
+execute_bytes dmb _ bytes = bytes
 execute_bytes svc _ bytes = bytes
 
 pub steps_to : {around : Around} {from : ℕ} {s : Core} (i : Instruction) {to : ℕ}

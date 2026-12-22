@@ -3,13 +3,14 @@
 --
 -- Changed for ARM64 from Rattle's `bootstrap/backend/src/Control.antt`.
 --
--- Rattle's `bootstrap/backend/src/Control.antt`, for ARM64. It has no floats and no atomics yet: a
--- function that uses one isn't compiled, so it overflows as it starts.
+-- Rattle's `bootstrap/backend/src/Control.antt`, for ARM64. It has no floats yet: a function
+-- that uses one isn't compiled, so it overflows as it starts.
 
 -- A function's body, with its generic arguments known.
 
 from Prim.Native.Nat use max, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
 from Prim.Native.String use String
+from Rattle.assembler.specs.Arm64.Atomics use swpal
 from Rattle.assembler.specs.Instructions use Bits64
 from Rattle.base.specs.Item use item_id
 from Rattle.object.types use symbol-Runtime as Runtime
@@ -20,8 +21,9 @@ from RattleDenotation.Tables use late_method
 from RattleLanguage.Options use all, bind, is_some, only_if, traverse, ◌>>=◌
 from RattleLanguage.Syntax use
     AbortKind, Arms, Body, Function, FunctionId, FunctionRef, IntTy, Intrinsic, Operand, Rvalue,
-    Statement, Ty, abort, arm, assign, block, call, constant, copy, exit, int, intrinsic, label,
-    local_types, loop, map_pages, otherwise, remap_pages, return, skip, spawn, switch, system_call,
+    Statement, Ty, abort, arm, assign, atomic_load, atomic_store, block, call, compare_exchange,
+    constant, copy, exit, fence, fetch, int, intrinsic, label,
+    local_types, loop, map_pages, otherwise, remap_pages, return, skip, spawn, swap, switch, system_call,
     unmap_pages, unreachable, user_abort, wait, wake, with_storage, with_witness, ◌⨾◌
 from RattleLanguage.Types use Concrete, Declarations, scalar
 from RattleLanguage.Value use Callee, is_signed, unsigned_of, width
@@ -37,6 +39,8 @@ from RattleMini.Numbers use Number, literal
 from RattleMini.Objects use alignment, size
 use RattleMini.Operands
 use RattleMini.Simple
+from RattleMini.Statements.Atomics use
+    exchange_code, fence_code, fetch_code, load_code, update_code
 from RattleMini.Statements.Calls use
     Passed, a_number, as_word, function_call, go_to, keep_result, or_invalid, prologue, return_code,
     routine_call, stub
@@ -194,6 +198,13 @@ mod _ (places : Places) (context : Context) (plan : Plan) (result : Concrete) wh
   intrinsic_code wake [ a, b ] home _ = in_words Runtime.Wake [ a, b ] [] home
   intrinsic_code (system_call name) operands home _ =
       in_words (routine_named name) (take 6 operands) [] home
+  intrinsic_code (atomic_load _ ty) [ a ] home _ = load_code context plan ty home a
+  intrinsic_code (atomic_store _ ty) [ a, b ] home _ = update_code context plan ty home swpal a b
+  intrinsic_code (swap _ ty) [ a, b ] home _ = update_code context plan ty home swpal a b
+  intrinsic_code (compare_exchange _ ty) [ a, b, c ] home _ =
+      exchange_code context plan ty home a b c
+  intrinsic_code (fetch op _ ty) [ a, b ] home _ = fetch_code context plan ty home op a b
+  intrinsic_code fence [] home _ = some (fence_code ++ keep_result home)
   intrinsic_code _ _ _ _ = none
 
   abbrev pub special : Rvalue → Home → (top : ℕ) → Option Code

@@ -234,7 +234,7 @@ mod _ (source : Source) (ids : List StaticId) (hints : Hints)
         statics =
             each_weaken _ _
               (λ item kept.
-                let it = defines (static_item item.id) kept.offset kept.is_placed kept.is_own in
+                let it = defines (static_item item.id) kept.offset kept.is_placed refl in
                 record {
                   it = it.it;
                   is_item = it.is_item;

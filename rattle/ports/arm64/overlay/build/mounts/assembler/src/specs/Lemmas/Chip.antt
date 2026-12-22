@@ -6,12 +6,16 @@
 -- The processor of `Arm64/Processor.antt` follows the small machine.
 
 from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌
+from Rattle.assembler.specs.Arm64.Atomics use
+    Atomic, access_by, encode_atomic, performed
 from Rattle.assembler.specs.Arm64.Decoding use decode
 from Rattle.assembler.specs.Arm64.Instructions use Instruction
 from Rattle.assembler.specs.Arm64.Machine use
-    Around, Core, execute, fetch, fetched, may_run, next, step
-from Rattle.assembler.specs.Arm64.Processor use Is, Registers, arm_chip, around, code_text, core_in
+    Around, Core, byte_count, execute, fetch, fetched, may_run, next, step
+from Rattle.assembler.specs.Arm64.Processor use
+    Is, IsNext, Registers, arm_chip, around, code_text, core_in
 from Rattle.assembler.specs.Follows use Follows, HasText, Shows
+from Rattle.assembler.specs.Lemmas.Atomics use same_atomic
 from Rattle.assembler.specs.Loaded use Text
 from RattleFunction.Processor use Cpu, Image
 from RattleLists.Cases use same_some
@@ -159,4 +163,26 @@ arm_follows = record {
             flags = its.flags ∙ ap (λ (it : ℕ × Core). it.1.flags) is_same;
           },
             its.bytes ∙ ap (λ (it : ℕ × Core). it.1.bytes) is_same));
+  exchanges = λ image text i access registers pc s has shows fits found is_access is_aligned.
+      let word : fetched (code_text image) 4 (4 * registers.place) ≡ some (encode_atomic i) =
+        ap (fetched (code_text image) 4) shows.is_at
+        ∙ same_fetched {image = image} has 4 pc (encode_atomic i) found in
+      ((i, record { fits = fits; is_word = word },
+          is_access ∙ ap (λ (register : ℕ → ℕ). access_by i register) (sym shows.register),
+          ap (λ (register : ℕ → ℕ). register i.rn % byte_count i.size) shows.register ∙ is_aligned),
+        λ _ went.
+          let (j, is_next, its) = went in
+          let same : j ≡ i =
+            same_atomic j i is_next.fits fits (same_some (sym is_next.is_word ∙ word)) in
+          let gives : performed j (core_in (record { registers = registers; bytes = s.bytes }))
+            ≡ performed i s =
+            ap (λ (it : Atomic).
+                  performed it (core_in (record { registers = registers; bytes = s.bytes }))) same
+            ∙ ap (performed i) (shown_core shows) in
+          (record {
+            is_at = its.is_at ∙ ap (λ (n : ℕ). n + 4) shows.is_at;
+            register = its.register ∙ ap (λ (it : Core). it.register) gives;
+            flags = its.flags ∙ ap (λ (it : Core). it.flags) gives;
+          },
+            its.bytes ∙ ap (λ (it : Core). it.bytes) gives));
 }

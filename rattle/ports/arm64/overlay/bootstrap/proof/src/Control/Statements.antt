@@ -49,6 +49,7 @@ from RattleMiniProof.Activation.Trees use
     along, assuming, at_address, at_fault, at_root, regrouped, unless_fault
 from RattleMiniProof.Arm64.Jumps use ahead_size, jumps
 from RattleMiniProof.Arm64.Worlds use run_code, then_mir
+from RattleMiniProof.Control.Atomics use IsAtomic, atomic_runs
 from RattleMiniProof.Control.Calls use before_call
 from RattleMiniProof.Control.Claims use IsAt, IsRunBy, body_tree, statement_tree
 from RattleMiniProof.Control.Continuing use
@@ -95,14 +96,20 @@ mod _ {linked : Linked} (this : Activation linked) where
       → intrinsic_code this.host.places this.context this.plan this.site.result_type name operands
           home top
         ≡ some code
-      → IsRoutine name
-  which_intrinsic Intrinsic.map_pages _ _ _ _ _ = tt
-  which_intrinsic Intrinsic.unmap_pages _ _ _ _ _ = tt
-  which_intrinsic Intrinsic.remap_pages _ _ _ _ _ = tt
-  which_intrinsic Intrinsic.spawn _ _ _ _ _ = tt
-  which_intrinsic Intrinsic.wait _ _ _ _ _ = tt
-  which_intrinsic Intrinsic.wake _ _ _ _ _ = tt
-  which_intrinsic (Intrinsic.system_call _) _ _ _ _ _ = tt
+      → IsRoutine name ⊎ IsAtomic name
+  which_intrinsic Intrinsic.map_pages _ _ _ _ _ = inl tt
+  which_intrinsic Intrinsic.unmap_pages _ _ _ _ _ = inl tt
+  which_intrinsic Intrinsic.remap_pages _ _ _ _ _ = inl tt
+  which_intrinsic Intrinsic.spawn _ _ _ _ _ = inl tt
+  which_intrinsic Intrinsic.wait _ _ _ _ _ = inl tt
+  which_intrinsic Intrinsic.wake _ _ _ _ _ = inl tt
+  which_intrinsic (Intrinsic.system_call _) _ _ _ _ _ = inl tt
+  which_intrinsic (Intrinsic.atomic_load _ _) _ _ _ _ _ = inr tt
+  which_intrinsic (Intrinsic.atomic_store _ _) _ _ _ _ _ = inr tt
+  which_intrinsic (Intrinsic.swap _ _) _ _ _ _ _ = inr tt
+  which_intrinsic (Intrinsic.compare_exchange _ _) _ _ _ _ _ = inr tt
+  which_intrinsic (Intrinsic.fetch _ _ _) _ _ _ _ _ = inr tt
+  which_intrinsic Intrinsic.fence _ _ _ _ _ = inr tt
   which_intrinsic _ _ _ _ _ never = absurd (cc only never)
 
   special_runs : (scope : Scope this) (target : Local) (home : Home) (rvalue : Rvalue) (code : Code)
@@ -111,8 +118,10 @@ mod _ {linked : Linked} (this : Activation linked) where
         ≡ some code
       → IsRunBy this scope (assign target rvalue) code
   special_runs scope target home (intrinsic name operands) code is_home found =
-      routine_runs this scope target home name operands code
-        (which_intrinsic name operands home scope.top code found) is_home found
+      elim (which_intrinsic name operands home scope.top code found) [
+        | inl it ↦ routine_runs this scope target home name operands code it is_home found
+        | inr it ↦ atomic_runs this scope target home name operands code it is_home found
+      ]
   special_runs _ _ _ _ _ _ never = absurd (cc only never)
 
   simply_runs : (scope : Scope this) (statement : Statement) (other : Unit {0} → Option Code)

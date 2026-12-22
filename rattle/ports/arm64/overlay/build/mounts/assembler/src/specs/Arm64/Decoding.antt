@@ -11,7 +11,7 @@
 from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌
 from Rattle.assembler.specs.Arm64.Instructions use
     Condition, Instruction, Size, Three, Two, adc, adcs, add, add_imm, adds, and, asr, jump, jump_if, call,
-    call_to, jump_to, bits8, cbnz, cbz, clz, cmp, code_of, cset, bits64, encode, eor, eq, fits, ge, gt, bits16,
+    call_to, jump_to, bits8, cbnz, cbz, clz, cmp, code_of, cset, bits64, dmb, encode, eor, eq, fits, ge, gt, bits16,
     hi, hs, le, lo, load, load_under, ls, lsl, lsr, lt, mi, movk, movz, msub, mul, ne, opposite_of,
     orr, pl, rbit, ret, sbc, sbcs, store, store_top, store_under, sub, sub_imm, subs, svc, sxtb,
     sxth, sxtw, three, three_mid, three_top, two, two_mid, two_top, udiv, umulh, uxtb, uxth, uxtw,
@@ -65,7 +65,7 @@ by_top top rm mid rn rd =
       [ (eqb top 0x488, add_imm rd rn imm), (eqb top 0x688, sub_imm rd rn imm),
         (eqb top 0x7C2, load_under rd rn (512 - imm / 4)),
         (eqb top 0x7C0, store_under rd rn (512 - imm / 4)), (eqb top 0x6B0, jump_to rn),
-        (eqb top 0x6B1, call_to rn), (eqb top 0x6B2, ret rn), (eqb top 0x6A0, svc),
+        (eqb top 0x6B1, call_to rn), (eqb top 0x6B2, ret rn), (eqb top 0x6A0, svc), (eqb top 0x6A8, dmb),
         (eqb top 0x758 && eqb rd 31, cmp rn rm), (eqb top 0x4D8 && leb 32 mid, msub rd rn rm (mid - 32)) ]
       (elim (eqb top 0x4D4) [
         | true ↦ mapped (λ c. cset c rd) (condition_with opposite_of (mid / 4))

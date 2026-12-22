@@ -5,7 +5,9 @@
 
 -- No step of the processor starts with a word that the kernel sees.
 
-from Prim.Native.Nat use ℕ, ◌%◌
+from Prim.Native.Nat use ℕ, ◌%◌, ◌/◌
+from Rattle.assembler.specs.Arm64.Atomics use
+    Sharing, casal, encode_atomic, ldaddal, ldar, sharing_top, swpal
 from Rattle.assembler.specs.Arm64.Decoding use
     by_top, checked, condition_with, decode, from_fields, guess, mapped, or_else, pick, size_with,
     three_with, two_with
@@ -13,9 +15,10 @@ from Rattle.assembler.specs.Arm64.Instructions use Instruction, svc
 from Rattle.assembler.specs.Arm64.Machine use
     Around, Core, execute, fetch, fetched, may_run, next, step
 from Rattle.assembler.specs.Arm64.Processor use
-    MayRun, Registers, around, code_text, core_in, counter_in, register_in, swap_word
+    MayRun, Registers, around, code_text, core_in, counter_in, register_in
+from Rattle.assembler.specs.Lemmas.Atomics use has_top
 from Rattle.linux.specs.Kernel use brk_word, service_of, svc_word, udf_word
-from RattleFunction.Processor use Cpu, Image, Rights, atomic, plain, reads, updates, writes
+from RattleFunction.Processor use Cpu, Image, Rights, atomic, plain
 from RattleLists.Cases use by_test
 from RattleThreads.Kernel use Service
 from native.Bool use eqb
@@ -99,6 +102,17 @@ mod _ (own : Around) (pc : ℕ) (s : Core) where
       by_whole false never = absurd (cc only never)
       by_whole true never = absurd (cc only (never, is_word, is_none))
 
+tops : (it : Sharing)
+    → ¬ (sharing_top it ≡ 0) × ¬ (sharing_top it ≡ 0xA0) × ¬ (sharing_top it ≡ 0xA1)
+tops ldar = (λ same. absurd (omega only same), λ same. absurd (omega only same),
+    λ same. absurd (omega only same))
+tops swpal = (λ same. absurd (omega only same), λ same. absurd (omega only same),
+    λ same. absurd (omega only same))
+tops ldaddal = (λ same. absurd (omega only same), λ same. absurd (omega only same),
+    λ same. absurd (omega only same))
+tops casal = (λ same. absurd (omega only same), λ same. absurd (omega only same),
+    λ same. absurd (omega only same))
+
 mod _ (image : Image) (cpu : Cpu Registers) where
   abbrev here : Option ℕ
   here = fetched (code_text image) 4 (counter_in cpu.registers)
@@ -131,7 +145,21 @@ mod _ (image : Image) (cpu : Cpu Registers) where
               λ not_udf. by_test (eqb word brk_word)
                 (λ same. absurd (never brk_word same (rw decodes_brk refl)))
                 λ not_brk. rw (not_svc, not_udf, not_brk) refl
-  is_not_run (atomic (updates _)) (is_word, _, _) =
-      ap (λ (word : Option ℕ). service_of image word (register_in cpu.registers)) is_word
-  is_not_run (atomic (reads _)) never = absurd never
-  is_not_run (atomic (writes _)) never = absurd never
+  is_not_run (atomic _) (i, is_next, _, _) =
+      let word = encode_atomic i in
+      let is_top : word / 0x200000 % 512 ≡ sharing_top i.does = has_top i is_next.fits in
+      let (not_udf, not_svc, not_brk) = tops i.does in
+      let differs : (known top : ℕ)
+          → known / 0x200000 % 512 ≡ top
+          → ¬ (sharing_top i.does ≡ top)
+          → eqb word known ≡ false = λ known top is_known is_not.
+        by_test (eqb word known)
+          (λ same.
+            let is_known' : word ≡ known = grind_qf only same in
+            absurd (is_not (sym is_top ∙ ap (λ (n : ℕ). n / 0x200000 % 512) is_known' ∙ is_known)))
+          λ other. other in
+      ap (λ (it : Option ℕ). service_of image it (register_in cpu.registers)) is_next.is_word
+      ∙ rw
+          (differs svc_word 0xA0 refl not_svc, differs udf_word 0 refl not_udf,
+            differs brk_word 0xA1 refl not_brk)
+          refl

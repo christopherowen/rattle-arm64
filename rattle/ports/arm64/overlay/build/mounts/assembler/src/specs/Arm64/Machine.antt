@@ -8,6 +8,7 @@
 -- Trusted, with the encodings: it says what the Arm manual does of these instructions, for a program
 -- that starts no thread and installs no signal handler. `step` is none where nothing is claimed: a
 -- word that isn't one of our instructions, an access that isn't allowed, a misaligned `sp`, or `svc`.
+-- `dmb` does nothing that one thread can tell.
 
 from Prim.Native.Nat use
     bit_and, bit_or, bit_xor, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌

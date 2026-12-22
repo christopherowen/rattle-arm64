@@ -134,7 +134,7 @@ mod _ (source : Source) (ids : List StaticId) where
 
     abbrev pub has_static : StaticId → Bool
     has_static id = elim (source.statics id) [
-      | some it ↦ eqb it.id id && (not (eqb id 2001) && is_some (known (static_item id)))
+      | some it ↦ eqb it.id id && is_some (known (static_item id))
       | none ↦ false
     ]
 

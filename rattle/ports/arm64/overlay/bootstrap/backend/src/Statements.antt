@@ -3,6 +3,7 @@
 --
 -- Changed for ARM64 from Rattle's `bootstrap/backend/src/Statements.antt`.
 
+pub mod Atomics
 pub mod Calls
 pub mod Scalars
 pub mod Vectors
