@@ -1,0 +1,151 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- Changed for ARM64: Rattle's file is in terms of the x86 model's `execve`, and this one has its own.
+
+-- How ARM64 Linux loads a static executable that names its own addresses. This file is trusted. It says
+-- nothing of a file that isn't one, and nothing of memory outside the file's segments.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.base.specs.Text use Bytes
+from RattleLemmas.Lists use get_or_zero
+from native.Bool use eqb, ltb
+from native.List use length
+from std.Bool use Bool, cond, false, true
+from std.Logic use ◌⊎◌
+from std.Path use ◌≡◌
+
+-- `count` bytes from here on, the lowest first.
+abbrev pub number_at : Bytes → (at count : ℕ) → ℕ
+number_at _ _ zero = 0
+number_at bytes at (suc count) = get_or_zero bytes at + 256 * number_at bytes (at + 1) count
+
+-- A program header of ELF for 64 bits.
+pub record Segment : Type 0 where
+  pub kind : ℕ
+  pub flags : ℕ
+  pub offset : ℕ
+  pub address : ℕ
+  pub file_size : ℕ
+  pub memory_size : ℕ
+  pub alignment : ℕ
+
+abbrev pub segment_from : Bytes → (at : ℕ) → Segment
+segment_from bytes at = record {
+  kind = number_at bytes at 4;
+  flags = number_at bytes (at + 4) 4;
+  offset = number_at bytes (at + 8) 8;
+  address = number_at bytes (at + 16) 8;
+  file_size = number_at bytes (at + 32) 8;
+  memory_size = number_at bytes (at + 40) 8;
+  alignment = number_at bytes (at + 48) 8;
+}
+
+abbrev pub entry_of : Bytes → ℕ
+entry_of bytes = number_at bytes 24 8
+
+abbrev pub segment_count : Bytes → ℕ
+segment_count bytes = number_at bytes 56 2
+
+abbrev pub segment_of : Bytes → (index : ℕ) → Segment
+segment_of bytes index = segment_from bytes (number_at bytes 32 8 + 56 * index)
+
+abbrev pub is_loadable : Segment → Type 0
+is_loadable it = it.kind ≡ 1
+
+-- What Linux wants of a segment that it maps, with pages of 64 KiB.
+pub record CanMap (bytes : Bytes) (it : Segment) : Type 0 where
+  pub is_in_file : it.offset + it.file_size ≤ length bytes
+  pub has_room : it.file_size ≤ it.memory_size
+  pub is_not_empty : 0 < it.memory_size
+  pub is_aligned : (it.address % 65536 ≡ 0) × (it.offset % 65536 ≡ 0)
+  pub is_in_user_space : 65536 ≤ it.address × it.address + it.memory_size + 65536 ≤ 2 ^ 48
+  -- Readable, and never both writable and executable: 4, 5 or 6.
+  pub has_flags : (it.flags ≡ 4) ⊎ (it.flags ≡ 5) ⊎ (it.flags ≡ 6)
+
+-- A static executable at fixed addresses, for ARM64.
+pub record IsExecutable (bytes : Bytes) : Type 0 where
+  pub has_magic : number_at bytes 0 7 ≡ 0x01_0102_464c_457f
+  pub is_fixed : number_at bytes 16 2 ≡ 2
+  pub is_for_arm64 : number_at bytes 18 2 ≡ 183
+  pub has_header_size : number_at bytes 54 2 ≡ 56
+  pub has_headers : number_at bytes 32 8 + 56 * segment_count bytes ≤ length bytes
+  -- There are only segments to load, and the note that the stack isn't executable.
+  pub kinds : (index : ℕ)
+      → index < segment_count bytes
+      → is_loadable (segment_of bytes index)
+        ⊎ ((segment_of bytes index).kind ≡ 0x6474e551) × ((segment_of bytes index).flags ≡ 6)
+  pub can_map : (index : ℕ)
+      → index < segment_count bytes
+      → is_loadable (segment_of bytes index)
+      → CanMap bytes (segment_of bytes index)
+  -- No two share a page.
+  pub are_apart : (i j : ℕ)
+      → i < j
+      → j < segment_count bytes
+      → is_loadable (segment_of bytes i)
+      → is_loadable (segment_of bytes j)
+      → (segment_of bytes i).address + (segment_of bytes i).memory_size
+        ≤ (segment_of bytes j).address
+
+-- What may be done with a byte, besides reading it.
+pub record Rights : Type 0 where
+  pub may_write : Bool
+  pub may_execute : Bool
+
+abbrev pub read_only : Rights
+read_only = record { may_write = false; may_execute = false }
+
+abbrev pub writable : Rights
+writable = record { may_write = true; may_execute = false }
+
+abbrev pub executable : Rights
+executable = record { may_write = false; may_execute = true }
+
+abbrev pub rights_from : (flags : ℕ) → Rights
+rights_from flags = record { may_write = eqb flags 6; may_execute = eqb flags 5 }
+
+-- A process as `execve` leaves it, before its first instruction.
+pub record ProcessImage : Type 0 where
+  pub bytes : (address : ℕ) → ℕ
+  pub may_read : (address : ℕ) → Bool
+  pub may_write : (address : ℕ) → Bool
+  pub may_execute : (address : ℕ) → Bool
+  pub counter : ℕ
+  pub stack_pointer : ℕ
+
+pub record HasByte (process : ProcessImage) (address : ℕ) (rights : Rights) (byte : ℕ)
+    : Type 0 where
+  pub is_byte : process.bytes address ≡ byte
+  pub is_readable : process.may_read address ≡ true
+  pub has_rights :
+      (process.may_write address ≡ rights.may_write)
+      × (process.may_execute address ≡ rights.may_execute)
+
+pub record HasBytes (process : ProcessImage) (address : ℕ) (rights : Rights) (bytes : Bytes)
+    : Type 0 where
+  pub byte : (i : ℕ) → i < length bytes → HasByte process (address + i) rights (get_or_zero bytes i)
+
+-- The file's bytes come first, and then zeros.
+abbrev pub byte_of : Bytes → Segment → (i : ℕ) → ℕ
+byte_of bytes it i = cond (ltb i it.file_size) (get_or_zero bytes (it.offset + i)) 0
+
+pub record IsLoaded (bytes : Bytes) (process : ProcessImage) : Type 0 where
+  pub has_segments : (index i : ℕ)
+      → index < segment_count bytes
+      → is_loadable (segment_of bytes index)
+      → i < (segment_of bytes index).memory_size
+      → HasByte process
+          ((segment_of bytes index).address + i)
+          (rights_from (segment_of bytes index).flags)
+          (byte_of bytes (segment_of bytes index) i)
+  pub are_bytes : (address : ℕ) → process.bytes address < 256
+  pub starts : process.counter ≡ entry_of bytes
+  pub has_stack :
+      (process.stack_pointer % 16 ≡ 0)
+      × 65536 ≤ process.stack_pointer
+      × process.stack_pointer + 65536 ≤ 2 ^ 48
+
+-- `P` holds of every process that `execve` may make of the file.
+abbrev pub WhenLoaded : (bytes : Bytes) (P : ProcessImage → Type 0) → Type 0
+WhenLoaded bytes P = (process : ProcessImage) → IsLoaded bytes process → P process

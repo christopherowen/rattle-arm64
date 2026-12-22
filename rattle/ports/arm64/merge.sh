@@ -24,6 +24,10 @@ while read -r path; do rm -r "${out:?}.new/$path"; done < "$here/removed"
 # Pages have 64 KiB.
 (cd "$out.new/compiler/backend/refinement" && grep -rlE --include='*.antt' '\b(4095|4096|8192)\b' {behavior,threads}/src |
   xargs sed -i 's/\b4096\b/65536/g; s/\b4095\b/65535/g; s/\b8192\b/131072/g')
+# So do the executable's sections, and the linker's proof has the same numbers.
+(cd "$out.new" && grep -RlE --include='*.antt' '\b4096\b|2 \^ 47' \
+  build/mounts/link/src bootstrap/backend/src/Linker{,.antt} bootstrap/proof/src/Link{,.antt} |
+  xargs sed -i 's/\b4096\b/65536/g; s/2 ^ 47/2 ^ 48/g')
 # The stack's shadow has to end below 2^64, for the longer stack addresses too.
 sed -i 's/2 ^ 15/2 ^ 14/g' "$out.new"/compiler/backend/refinement/function/src/{Agreement,Proofs/Moves}.antt
 python3 -I "$here/shared.py" "$rattle" "$out.new"

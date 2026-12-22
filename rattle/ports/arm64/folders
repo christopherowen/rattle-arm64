@@ -12,6 +12,8 @@ build/mounts/link
 build/mounts/listing
 build/mounts/object
 build/mounts/runtime
+build/mounts/std
+build/mounts/std_lemmas
 build/mounts/x64_refinement
 compiler/backend/abi/layout/usable
 compiler/backend/abi/tables/model

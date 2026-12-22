@@ -81,5 +81,8 @@ def main():
     write(f"{THEORY}/Words.antt", "bootstrap/proof/src/Runtime/Values.antt",
           "its target and imports, and it leaves out what names registers.", values)
 
+    write(f"{THEORY}/Memory/Lists.antt", "build/mounts/runtime_theory/src/specs/Lemmas/Memory/Lists.antt",
+          "only its imports.", lambda text: without(text, "Rattle.runtime_theory.specs.Lemmas.Runs"))
+
 
 main()

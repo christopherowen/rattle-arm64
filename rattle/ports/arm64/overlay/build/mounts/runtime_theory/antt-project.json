@@ -1,0 +1,14 @@
+{
+  "name": "Mounted_runtime_theory",
+  "mounts": {
+    "Rattle.runtime_theory": ".",
+    "Rattle.assembler": "../assembler",
+    "Rattle.link": "../link",
+    "Rattle.object": "../object",
+    "RattleLanguage": "../../../logic/semantics/language",
+    "RattleLemmas": "../../../compiler/lemmas",
+    "native": "../../../antt/lib/native",
+    "std": "../../../antt/lib"
+  },
+  "native-extensions": ["nat", "char", "string"]
+}
