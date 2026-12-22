@@ -19,8 +19,11 @@ while read -r path; do rm -r "${out:?}.new/$path"; done < "$here/removed"
 
 # Addresses have 48 bits.
 (cd "$out.new" && grep -rlE --include='*.antt' 'x86_64|2 \^ 47|is_for_x86' \
-  bootstrap build/mounts/{assembler,x64_refinement} compiler/backend/refinement/{behavior,function}/src |
+  bootstrap build/mounts/{assembler,x64_refinement} compiler/backend/refinement/{behavior,function,threads}/src |
   xargs sed -i 's/\bx86_64\b/aarch64/g; s/2 ^ 47/2 ^ 48/g; s/is_for_x86/is_for_arm64/g')
+# Pages have 64 KiB.
+(cd "$out.new/compiler/backend/refinement" && grep -rlE --include='*.antt' '\b(4095|4096|8192)\b' {behavior,threads}/src |
+  xargs sed -i 's/\b4096\b/65536/g; s/\b4095\b/65535/g; s/\b8192\b/131072/g')
 # The stack's shadow has to end below 2^64, for the longer stack addresses too.
 sed -i 's/2 ^ 15/2 ^ 14/g' "$out.new"/compiler/backend/refinement/function/src/{Agreement,Proofs/Moves}.antt
 cp -R "$here/overlay/." "$out.new/"

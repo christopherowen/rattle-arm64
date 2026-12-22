@@ -2,20 +2,22 @@
 
 **Unfinished.** This is a port of Rattle's small, verified backend (`bootstrap/backend` and
 `bootstrap/proof`) to ARM64 Linux. It is proved that the code of each function does what the function's
-MIR says. It can't build a program yet: the linker, the runtime's routines and the start code are still
-to come, and so is the theorem about a whole executable.
+MIR says, and that Rattle's theorem about whole programs holds with ARM64's pages. It can't build a
+program yet: the linker, the runtime's routines and the start code are still to come, and so is the
+theorem about a whole executable.
 
 Nothing outside this folder has changed, so Rattle builds and works on x86-64 as before. `merge.sh`
 writes a second copy of the theories, with the target changed and `overlay/` laid over it.
 
 ## What is proved
 
-Each file below is admitted by AnTT with no holes: 79 files with 1,013 declarations. AnTT took
+Each file below is admitted by AnTT with no holes: 81 files with 1,032 declarations. AnTT took
 unchanged imports from its cache.
 
 | Part | Where |
 |---|---|
 | A model of the ARM64 instructions that the backend uses: encoding, decoding and one step | `overlay/build/mounts/assembler/src/specs/Arm64` |
+| One processor that does as the model says | `overlay/build/mounts/assembler/src/specs/Arm64/Processor.antt`, `overlay/build/mounts/assembler/src/specs/Lemmas/Chip.antt` |
 | The calling convention | `overlay/build/mounts/x64_refinement/src/specs/Convention.antt` |
 | The code generator | `overlay/bootstrap/backend/src` |
 | Words, operators, division, comparisons, copies and fills, and every kind of command | `overlay/bootstrap/proof/src/Arm64` |
@@ -25,6 +27,10 @@ unchanged imports from its cache.
 With these, Rattle's own `bootstrap/proof/src/Functions.antt` checks unchanged in the merged copy. Its
 `simulates` says that a function's code, wherever it is placed, simulates the function. It assumes what
 `Host` states of the executable, and that the runtime's routines do their work.
+
+Rattle's theorem about whole programs, `compiler/backend/refinement/threads`, needs no new file.
+`merge.sh` gives it ARM64's page size and addresses, and all of its 128 files check, with 2,549
+declarations. It says what a linker, the routines and the start code still owe.
 
 ## What is not
 

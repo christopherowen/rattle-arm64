@@ -5,4 +5,5 @@
 
 -- For proofs about what code does.
 pub mod Bytes
+pub mod Chip
 pub mod Running

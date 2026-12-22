@@ -17,6 +17,7 @@ compiler/backend/abi/tables/model
 compiler/backend/refinement/behavior
 compiler/backend/refinement/function
 compiler/backend/refinement/instances
+compiler/backend/refinement/threads
 compiler/base/lists
 compiler/lemmas
 logic/assertions

@@ -1,0 +1,101 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- New for ARM64, and in part follows Rattle's code and proofs for x86-64.
+
+-- One ARM64 processor thread, as the theorems about whole programs ask for it.
+--
+-- Trusted, with `Machine.antt`: an ordinary instruction does what `step` says. One more instruction,
+-- `swpal x1, x1, [x2]`, exchanges a word in memory with `x1` at once. Only the runtime has it, so it
+-- isn't one of `Instructions.antt`.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌^◌
+from Rattle.assembler.specs.Arm64.Machine use Around, Core, Flags, fetched, step
+from Rattle.assembler.specs.Follows use Chip
+from Rattle.assembler.specs.Words use load, stored
+from RattleFunction.Processor use Access, Cpu, Image, Rights, atomic, plain, updates
+from RattleLanguage.Bytes use in_range, range
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, true
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+pub record Registers : Type 0 where
+  pub general : (r : ℕ) → ℕ  -- 31 is `sp`
+  pub flags : Flags
+  pub place : ℕ  -- of the next instruction, in words
+
+abbrev pub register_in : Registers → (r : ℕ) → ℕ
+register_in it r = it.general r % 2 ^ 64
+
+abbrev pub counter_in : Registers → ℕ
+counter_in it = 4 * it.place
+
+abbrev pub core_in : Cpu Registers → Core
+core_in cpu = record {
+  register = register_in cpu.registers;
+  flags = cpu.registers.flags;
+  bytes = cpu.bytes;
+}
+
+-- Instructions are only fetched from the executable part of the image.
+abbrev pub code_text : Image → (address : ℕ) → Option ℕ
+code_text image address = cond (in_range image.code address) (image.bytes address) none
+
+abbrev pub around : Image → (readable writable : (address : ℕ) → Bool) → Around
+around image readable writable = record {
+  text = code_text image;
+  may_read = readable;
+  may_write = writable;
+}
+
+pub record Is (after : Cpu Registers) (pc : ℕ) (s : Core) : Type 0 where
+  pub is_at : counter_in after.registers ≡ pc
+  pub register : register_in after.registers ≡ s.register
+  pub flags : after.registers.flags ≡ s.flags
+  pub bytes : after.bytes ≡ s.bytes
+
+abbrev pub IsWord : Image → (word : ℕ) → Registers → Type 0
+IsWord image word it = fetched (code_text image) 4 (counter_in it) ≡ some word
+
+-- `swpal x1, x1, [x2]`
+abbrev pub swap_word : ℕ
+swap_word = 0xF8E1_8041
+
+abbrev pub swapped : Core → Core
+swapped s = record {
+  register = λ r. cond (eqb r 1) (load 8 (s.register 2) s.bytes) (s.register r);
+  flags = s.flags;
+  bytes = stored 8 (s.register 2) (s.register 1) s.bytes;
+}
+
+abbrev pub MayRun : Image → Rights → Cpu Registers → Type 0
+MayRun image (plain readable writable) cpu =
+    (after : ℕ) × (t : Core)
+    × (step (around image readable writable) (counter_in cpu.registers) (core_in cpu)
+        ≡ some (after, t))
+    × (after % 4 ≡ 0)
+MayRun image (atomic (updates part)) cpu =
+    IsWord image swap_word cpu.registers
+    × (part ≡ range (register_in cpu.registers 2) 8)
+    × (register_in cpu.registers 2 % 8 ≡ 0)
+MayRun _ _ _ = ⊥
+
+abbrev pub Step : Image → Rights → (before after : Cpu Registers) → Type 0
+Step image (plain readable writable) before after =
+    (next : ℕ) × (t : Core)
+    × (step (around image readable writable) (counter_in before.registers) (core_in before)
+        ≡ some (next, t))
+    × Is after next t
+Step _ (atomic _) before after =
+    Is after (counter_in before.registers + 4) (swapped (core_in before))
+
+abbrev pub arm_chip : Chip
+arm_chip = record {
+  Registers = Registers;
+  program_counter = counter_in;
+  MayRun = MayRun;
+  Step = Step;
+  register = register_in;
+  flags = λ it. it.flags;
+}
