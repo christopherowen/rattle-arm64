@@ -1,0 +1,93 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- New for ARM64, and in part follows Rattle's code and proofs for x86-64.
+
+-- The atomic instructions that our code uses, each on the bytes at `[rn]`.
+--
+-- Trusted, with `Instructions.antt` and `Machine.antt`: these encodings, and what each does. All but
+-- `ldar` need the extension FEAT_LSE, which ARMv8.1 and later have. Each has acquire and release
+-- semantics, where it reads and where it writes. That isn't as strong as a locked instruction of
+-- x86-64, but only other threads could tell, and this backend starts none.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌^◌
+from Rattle.assembler.specs.Arm64.Instructions use Size, bits16, bits32, bits64, bits8, is_general
+from Rattle.assembler.specs.Arm64.Machine use Core, byte_count
+from Rattle.assembler.specs.Words use load, stored
+from RattleFunction.Processor use Access, reads, updates
+from RattleLanguage.Bytes use range
+from native.Bool use eqb
+from std.Bool use Bool, cond, ◌&&◌
+
+pub data Sharing : Type 0 where
+  ldar : Sharing  -- `rt` gets what is there, and `rs` is 31
+  swpal : Sharing  -- `rt` gets what was there, and `rs` goes there
+  ldaddal : Sharing  -- `rt` gets what was there, and `rs` is added to it
+  casal : Sharing  -- `rs` gets what was there, and `rt` goes there if `rs` equalled it
+
+pub record Atomic : Type 0 where
+  pub does : Sharing
+  pub size : Size
+  pub rs : ℕ
+  pub rt : ℕ
+  pub rn : ℕ
+
+abbrev pub size_code : Size → ℕ
+size_code bits8 = 0
+size_code bits16 = 1
+size_code bits32 = 2
+size_code bits64 = 3
+
+-- Bits 21 to 29, and bits 10 to 15.
+abbrev pub sharing_top : Sharing → ℕ
+sharing_top ldar = 0x46
+sharing_top casal = 0x47
+sharing_top _ = 0x1C7
+
+abbrev pub sharing_mid : Sharing → ℕ
+sharing_mid swpal = 32
+sharing_mid ldaddal = 0
+sharing_mid _ = 63
+
+abbrev pub encode_atomic : Atomic → ℕ
+encode_atomic i =
+    0x40000000 * size_code i.size + 0x200000 * sharing_top i.does + 0x10000 * i.rs
+    + 0x400 * sharing_mid i.does + 0x20 * i.rn + i.rt
+
+-- The operands that fit their fields, and that mean what this file says.
+abbrev pub fits_atomic : Atomic → Bool
+fits_atomic i =
+    elim i.does [ ldar ↦ eqb i.rs 31 | _ ↦ is_general i.rs ] && (is_general i.rt && is_general i.rn)
+
+-- What it reads or changes, which has to be a multiple of its size.
+abbrev pub access_by : Atomic → (register : ℕ → ℕ) → Access
+access_by i register =
+    let part = range (register i.rn) (byte_count i.size) in
+    elim i.does [ ldar ↦ reads part | _ ↦ updates part ]
+
+-- What is there afterwards, if `old` was.
+abbrev pub left_by : Atomic → (register : ℕ → ℕ) → (old : ℕ) → ℕ
+left_by i register old = elim i.does [
+  | ldar ↦ old
+  | swpal ↦ register i.rs
+  | ldaddal ↦ old + register i.rs
+  | casal ↦ cond (eqb old (register i.rs % 256 ^ byte_count i.size)) (register i.rt) old
+]
+
+abbrev pub gets_old : Atomic → ℕ
+gets_old i = elim i.does [ casal ↦ i.rs | _ ↦ i.rt ]
+
+-- The program counter moves to the next instruction.
+abbrev pub performed : Atomic → Core → Core
+performed i s =
+    let count = byte_count i.size in
+    let address = s.register i.rn in
+    let old = load count address s.bytes in
+    record {
+      register = λ r. cond (eqb r (gets_old i)) old (s.register r);
+      flags = s.flags;
+      bytes = elim i.does [
+        | ldar ↦ s.bytes
+        | _ ↦ stored count address (left_by i s.register old) s.bytes
+      ];
+    }

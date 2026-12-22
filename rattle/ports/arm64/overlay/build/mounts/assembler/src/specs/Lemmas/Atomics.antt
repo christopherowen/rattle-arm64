@@ -1,0 +1,107 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- New for ARM64, and in part follows Rattle's code and proofs for x86-64.
+
+-- No two atomic instructions have the same encoding.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌/◌, ◌<◌
+from Rattle.assembler.specs.Arm64.Atomics use
+    Atomic, Sharing, casal, encode_atomic, fits_atomic, ldaddal, ldar, sharing_mid, sharing_top,
+    size_code, swpal
+from Rattle.assembler.specs.Arm64.Instructions use Size, bits16, bits32, bits64, bits8
+from native.Bool use eqb
+from std.Bool use false, true
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+unfoldable sharing_with : (top mid : ℕ) → Sharing
+sharing_with top mid = elim (eqb top 0x46) [
+  | true ↦ ldar
+  | false ↦ elim (eqb top 0x47) [
+    | true ↦ casal
+    | false ↦ elim (eqb mid 0) [ true ↦ ldaddal | false ↦ swpal ]
+  ]
+]
+
+unfoldable size_with : (n : ℕ) → Size
+size_with n = elim (eqb n 0) [
+  | true ↦ bits8
+  | false ↦ elim (eqb n 1) [
+    | true ↦ bits16
+    | false ↦ elim (eqb n 2) [ true ↦ bits32 | false ↦ bits64 ]
+  ]
+]
+
+finds_sharing : (it : Sharing) → sharing_with (sharing_top it) (sharing_mid it) ≡ it
+unfolding sharing_with
+finds_sharing ldar = refl
+finds_sharing swpal = refl
+finds_sharing ldaddal = refl
+finds_sharing casal = refl
+
+finds_size : (size : Size) → size_with (size_code size) ≡ size
+unfolding size_with
+finds_size bits8 = refl
+finds_size bits16 = refl
+finds_size bits32 = refl
+finds_size bits64 = refl
+
+sharing_fits : (it : Sharing) → (sharing_top it < 512) × (sharing_mid it < 64)
+sharing_fits ldar = (omega, omega)
+sharing_fits swpal = (omega, omega)
+sharing_fits ldaddal = (omega, omega)
+sharing_fits casal = (omega, omega)
+
+registers_fit : (i : Atomic) → fits_atomic i ≡ true → (i.rs < 32) × (i.rt < 31) × (i.rn < 31)
+registers_fit i = by_sharing i.does i.rs i.rt i.rn
+  where
+    by_sharing : (does : Sharing) (rs rt rn : ℕ)
+        → fits_atomic (record { does = does; size = bits8; rs = rs; rt = rt; rn = rn }) ≡ true
+        → (rs < 32) × (rt < 31) × (rn < 31)
+    by_sharing ldar _ _ _ fits = grind_qf only fits
+    by_sharing swpal _ _ _ fits = grind_qf only fits
+    by_sharing ldaddal _ _ _ fits = grind_qf only fits
+    by_sharing casal _ _ _ fits = grind_qf only fits
+
+unfoldable decoded : (w : ℕ) → Atomic
+decoded w = record {
+  does = sharing_with (w / 0x200000 % 512) (w / 0x400 % 64);
+  size = size_with (w / 0x40000000);
+  rs = w / 0x10000 % 32;
+  rt = w % 32;
+  rn = w / 0x20 % 32;
+}
+
+mod _ (i : Atomic) (fits : fits_atomic i ≡ true) where
+  pub has_top : encode_atomic i / 0x200000 % 512 ≡ sharing_top i.does
+  has_top = omega only (registers_fit i fits, sharing_fits i.does)
+
+  pub is_small : encode_atomic i < 0x100000000
+  is_small = omega only (registers_fit i fits, sharing_fits i.does, code_fits i.size)
+    where
+      code_fits : (size : Size) → size_code size < 4
+      code_fits bits8 = omega
+      code_fits bits16 = omega
+      code_fits bits32 = omega
+      code_fits bits64 = omega
+
+  decodes : decoded (encode_atomic i) ≡ i
+  unfolding decoded
+  decodes =
+      let bounds : ((i.rs < 32) × (i.rt < 31) × (i.rn < 31))
+          × ((sharing_top i.does < 512) × (sharing_mid i.does < 64)) =
+        (registers_fit i fits, sharing_fits i.does) in
+      let w = encode_atomic i in
+      let is_size : w / 0x40000000 ≡ size_code i.size = omega only bounds in
+      let is_mid : w / 0x400 % 64 ≡ sharing_mid i.does = omega only bounds in
+      let is_rs : w / 0x10000 % 32 ≡ i.rs = omega only bounds in
+      let is_rn : w / 0x20 % 32 ≡ i.rn = omega only bounds in
+      let is_rt : w % 32 ≡ i.rt = omega only bounds in
+      rw (has_top, is_size, is_mid, is_rs, is_rn, is_rt, finds_sharing i.does, finds_size i.size) refl
+
+pub same_atomic : (i j : Atomic)
+    → fits_atomic i ≡ true
+    → fits_atomic j ≡ true
+    → encode_atomic i ≡ encode_atomic j
+    → i ≡ j
+same_atomic i j one two' same = sym (decodes i one) ∙ ap decoded same ∙ decodes j two'

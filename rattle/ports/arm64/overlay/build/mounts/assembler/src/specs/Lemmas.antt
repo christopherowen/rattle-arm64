@@ -4,6 +4,7 @@
 -- Changed for ARM64 from Rattle's `build/mounts/assembler/src/specs/Lemmas.antt`.
 
 -- For proofs about what code does.
+pub mod Atomics
 pub mod Bytes
 pub mod Chip
 pub mod Running

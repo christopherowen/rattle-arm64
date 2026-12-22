@@ -34,7 +34,6 @@ from std.Option use Option, none, some
 -- The static is the one that points to the program's arguments.
 abbrev pub is_from_runtime : Item → Bool
 is_from_runtime (routine_item _) = true
-is_from_runtime (static_item id) = eqb id 2001
 is_from_runtime _ = false
 
 abbrev pub item_named : Symbol → Option Item

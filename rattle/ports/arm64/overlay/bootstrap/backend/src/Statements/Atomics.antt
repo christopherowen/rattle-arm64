@@ -1,0 +1,75 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- Changed for ARM64 from Rattle's `bootstrap/backend/src/Statements/Atomics.antt`.
+
+-- Atomics. The address is in `x1`, and the old value comes back in `x0`.
+
+from Prim.Native.Nat use ℕ, ◌/◌
+from Rattle.assembler.specs.Arm64.Atomics use Atomic, Sharing, casal, ldaddal, ldar, swpal
+from Rattle.assembler.specs.Arm64.Instructions use dmb, movz, sub, sub_imm, three
+use Rattle.assembler.specs.Arm64.Instructions as A64
+from Rattle.assembler.specs.Instructions use Bits8, Width
+from RattleDenotation.Context use Context, concrete
+from RattleLanguage.Options use bind, ◌>>=◌
+from RattleLanguage.Syntax use BinaryOp, Operand, Ty, add as plus, sub as minus, wrapping
+from RattleLanguage.Value use width
+from RattleMini.Arm64.Code use emit, emit_atomic
+from RattleMini.Arm64.Words use size_for
+from RattleMini.Code use Code, ◌++◌
+from RattleMini.Frames use Home, Plan
+from RattleMini.Objects use as_integer, width_for
+from RattleMini.Statements.Calls use as_word, keep_result, put
+from std.Option use Option, none, some
+
+abbrev pub at_address : Sharing → (rs rt : ℕ) → Width → Atomic
+at_address does rs rt w = record { does = does; size = size_for w; rs = rs; rt = rt; rn = 1 }
+
+-- The barrier, and then an atomic update of a byte that nothing uses. The proof matches the update
+-- with MIR's fence, and needs nothing of the barrier.
+unfoldable pub fence_code : Code
+fence_code =
+    emit dmb
+    ++ emit (movz 0 0 0)
+    ++ emit (sub_imm 1 A64.sp 8)
+    ++ emit_atomic (at_address ldaddal 0 0 Bits8)
+
+mod _ (context : Context) (plan : Plan) (ty : Ty) (result : Home) where
+  unfoldable pub atomic_width : Option Width
+  atomic_width = bind (concrete context ty >>= as_integer) λ own. width_for (width own / 8)
+
+  unfoldable pub at_pointer : (pointer : Operand) → (Width → Option Code) → Option Code
+  at_pointer pointer next = do
+    address ← as_word context plan pointer
+    code ← atomic_width >>= next
+    some (put 1 address ++ code)
+
+  unfoldable pub load_code : (pointer : Operand) → Option Code
+  load_code pointer =
+      at_pointer pointer λ w. some (emit_atomic (at_address ldar 31 0 w) ++ keep_result result)
+
+  -- A store is a swap whose result has no bytes.
+  unfoldable pub update_code : Sharing → (pointer new : Operand) → Option Code
+  update_code op pointer new = at_pointer pointer λ w.
+      bind (as_word context plan new)
+        λ it. some (put 0 it ++ emit_atomic (at_address op 0 0 w) ++ keep_result result)
+
+  unfoldable pub subtract_code : (pointer amount : Operand) → Option Code
+  subtract_code pointer amount = at_pointer pointer λ w. bind (as_word context plan amount) λ it.
+      some (
+        put 2 it
+        ++ emit (movz 0 0 0)
+        ++ emit (three sub 0 0 2)
+        ++ emit_atomic (at_address ldaddal 0 0 w)
+        ++ keep_result result)
+
+  unfoldable pub exchange_code : (pointer expected new : Operand) → Option Code
+  exchange_code pointer expected new = at_pointer pointer λ w. do
+    old ← as_word context plan expected
+    it ← as_word context plan new
+    some (put 0 old ++ put 2 it ++ emit_atomic (at_address casal 0 2 w) ++ keep_result result)
+
+  abbrev pub fetch_code : BinaryOp → (pointer operand : Operand) → Option Code
+  fetch_code (plus wrapping) pointer operand = update_code ldaddal pointer operand
+  fetch_code (minus wrapping) pointer operand = subtract_code pointer operand
+  fetch_code _ _ _ = none

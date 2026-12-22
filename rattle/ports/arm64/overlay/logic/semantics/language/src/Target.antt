@@ -63,7 +63,7 @@ x86_64 = record {
   has_thread_locals = true;
 }
 
--- ARM64 Linux, for a program with one thread. A kernel may have pages of 4, 16 or 64 KiB, and a size
+-- ARM64 Linux. A kernel may have pages of 4, 16 or 64 KiB, and a size
 -- that is a multiple of the largest is one of each.
 abbrev pub aarch64 : Target
 aarch64 = record {
@@ -77,7 +77,7 @@ aarch64 = record {
   page_size = 65536;
   has_system_calls = true;
   has_mapping = true;
-  has_threads = false;
+  has_threads = true;
   has_thread_locals = true;
 }
 

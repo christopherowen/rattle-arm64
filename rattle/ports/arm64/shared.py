@@ -39,6 +39,20 @@ def header(text, source, note):
     return text.replace(top, f"{top}--\n-- Changed for ARM64 from Rattle's `{source}`: {note}\n", 1)
 
 
+INPUTS = """
+-- The program with the statics that give it no arguments and no environment.
+abbrev pub with_input_statics : Index Static → Index Static
+with_input_statics own = go (input_statics nothing)
+  where
+    go : List Static → Index Static
+    go [] = own
+    go (it ∷ rest) = insert it.id it (go rest)
+
+abbrev pub with_inputs : Indices → Indices
+with_inputs it = record it { statics = with_input_statics it.statics }
+"""
+
+
 def main():
     rattle, out = map(pathlib.Path, sys.argv[1:])
 
@@ -73,20 +87,26 @@ def main():
     # Programs get no arguments or environment yet, so a claim has no inputs.
     def index(text):
         text = without(text, "Rattle.link.specs.Loading")
-        text = without(text, "RattleLinuxInputs.Inputs")
         for old, new in (
-            ("use MeetsClaim\n", "use MeetsClaim, bare_loader\n"), ("x86_64", "aarch64"),
-            ("linux_loader crates main claim\n", "bare_loader crates main (λ _. claim)\n"),
-            ("(Inputs → Claim {0, 0})", "Claim {0, 0}"), ("(claim : Inputs → Claim {0, 0})", "(claim : Claim {0, 0})"),
+            ("use MeetsClaim\n", "use MeetsClaim, nothing, with_nothing\n"), ("x86_64", "aarch64"),
+            ("use FunctionId, StaticId\n", "use FunctionId, Static, StaticId\n"),
+            ("use Inputs, linux_loader\n", "use Inputs, input_statics, linux_loader\n"),
+            ("ids ≡ (all_code crates).statics\n", "ids ≡ (all_code crates).statics ++ input_statics nothing\n"),
+            ("≡ link aarch64 limits linux_calls crates\n", "≡ with_nothing (link aarch64 limits linux_calls crates)\n"),
+            ("record (link aarch64 limits linux_calls crates) {", "record (with_nothing (link aarch64 limits linux_calls crates)) {"),
+            ("MeetsClaim usual_config (link aarch64 limits linux_calls crates) main claim\n",
+             "MeetsClaim usual_config (with_nothing (link aarch64 limits linux_calls crates)) main\n          (claim nothing)\n"),
             ("(file_of (file_from pieces))", "(file_from pieces)"),
-            ("Claim {0, 0} → Type 0\n", "Claim {0, 0} → Type 1\n"),
+            ("(Inputs → Claim {0, 0}) → Type 0\n", "(Inputs → Claim {0, 0}) → Type 1\n"),
+            ("use List, [], ◌∷◌\n", "use List, [], ◌++◌, ◌∷◌\n"),
+            ("\nmod _ (limits : CompilationConfig) (crates", INPUTS + "\nmod _ (limits : CompilationConfig) (crates"),
         ):
             assert old in text, old
             text = text.replace(old, new)
         return text
 
     write("bootstrap/proof/src/Index.antt", "bootstrap/proof/src/Index.antt",
-          "its target, and the program gets no arguments or environment.", index)
+          "its target, and the program sees no arguments or environment.", index)
 
     # What a run of MIR means for a claim. The process's own part is `Claim.antt`.
     def meaning(text):
@@ -126,6 +146,9 @@ def main():
         ):
             text = without(text, module, names)
         return text.replace("x86_64", "aarch64").replace("is_for_x86", "is_for_arm64")
+
+    write("bootstrap/proof/src/Control/Atomics/Spelling.antt", "bootstrap/proof/src/Control/Atomics/Spelling.antt",
+          "only its target.", lambda text: text.replace("x86_64", "aarch64").replace("is_for_x86", "is_for_arm64"))
 
     write(f"{THEORY}/Words.antt", "bootstrap/proof/src/Runtime/Values.antt",
           "its target and imports, and it leaves out what names registers.", values)

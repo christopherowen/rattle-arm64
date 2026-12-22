@@ -76,7 +76,6 @@ mod _ (source : Source) (all_ids : List StaticId) (known : Places) where
   pub record IsKept (id : StaticId) (item : Static) : Type 0 where
     pub is_found : source.statics id ≡ some item
     pub has_id : item.id ≡ id
-    pub is_own : eqb id 2001 ≡ false
     pub offset : ℕ
     pub is_placed : known (static_item id) ≡ some offset
 
@@ -87,7 +86,7 @@ mod _ (source : Source) (all_ids : List StaticId) (known : Places) where
       by_found : (found : Option Static)
           → source.statics id ≡ found
           → (elim found as (λ _. Bool) [
-            | some it ↦ eqb it.id id && (not (eqb id 2001) && is_some (known (static_item id)))
+            | some it ↦ eqb it.id id && is_some (known (static_item id))
             | none ↦ false
           ])
             ≡ true
@@ -98,7 +97,6 @@ mod _ (source : Source) (all_ids : List StaticId) (known : Places) where
             record {
               is_found = is_found;
               has_id = grind_qf only passes;
-              is_own = grind_qf only passes;
               offset = offset;
               is_placed = is_placed;
             })

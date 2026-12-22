@@ -5,17 +5,16 @@
 
 -- One ARM64 processor thread, as the theorems about whole programs ask for it.
 --
--- Trusted, with `Machine.antt`: an ordinary instruction does what `step` says. One more instruction,
--- `swpal x1, x1, [x2]`, exchanges a word in memory with `x1` at once. Only the runtime has it, so it
--- isn't one of `Instructions.antt`.
+-- Trusted, with `Machine.antt` and `Atomics.antt`: an ordinary instruction does what `step` says, and
+-- an atomic one what `performed` says, at once.
 
 from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌^◌
-from Rattle.assembler.specs.Arm64.Machine use Around, Core, Flags, fetched, step
+from Rattle.assembler.specs.Arm64.Atomics use
+    Atomic, access_by, encode_atomic, fits_atomic, performed
+from Rattle.assembler.specs.Arm64.Machine use Around, Core, Flags, byte_count, fetched, step
 from Rattle.assembler.specs.Follows use Chip
-from Rattle.assembler.specs.Words use load, stored
-from RattleFunction.Processor use Access, Cpu, Image, Rights, atomic, plain, updates
-from RattleLanguage.Bytes use in_range, range
-from native.Bool use eqb
+from RattleFunction.Processor use Cpu, Image, Rights, atomic, plain
+from RattleLanguage.Bytes use in_range
 from std.Bool use Bool, cond, false, true
 from std.Option use Option, none, some
 from std.Path use ◌≡◌
@@ -58,16 +57,10 @@ pub record Is (after : Cpu Registers) (pc : ℕ) (s : Core) : Type 0 where
 abbrev pub IsWord : Image → (word : ℕ) → Registers → Type 0
 IsWord image word it = fetched (code_text image) 4 (counter_in it) ≡ some word
 
--- `swpal x1, x1, [x2]`
-abbrev pub swap_word : ℕ
-swap_word = 0xF8E1_8041
-
-abbrev pub swapped : Core → Core
-swapped s = record {
-  register = λ r. cond (eqb r 1) (load 8 (s.register 2) s.bytes) (s.register r);
-  flags = s.flags;
-  bytes = stored 8 (s.register 2) (s.register 1) s.bytes;
-}
+-- The next instruction is this atomic one.
+pub record IsNext (image : Image) (i : Atomic) (it : Registers) : Type 0 where
+  pub fits : fits_atomic i ≡ true
+  pub is_word : IsWord image (encode_atomic i) it
 
 abbrev pub MayRun : Image → Rights → Cpu Registers → Type 0
 MayRun image (plain readable writable) cpu =
@@ -75,11 +68,10 @@ MayRun image (plain readable writable) cpu =
     × (step (around image readable writable) (counter_in cpu.registers) (core_in cpu)
         ≡ some (after, t))
     × (after % 4 ≡ 0)
-MayRun image (atomic (updates part)) cpu =
-    IsWord image swap_word cpu.registers
-    × (part ≡ range (register_in cpu.registers 2) 8)
-    × (register_in cpu.registers 2 % 8 ≡ 0)
-MayRun _ _ _ = ⊥
+MayRun image (atomic access) cpu =
+    (i : Atomic) × IsNext image i cpu.registers
+    × (access ≡ access_by i (register_in cpu.registers))
+    × (register_in cpu.registers i.rn % byte_count i.size ≡ 0)
 
 abbrev pub Step : Image → Rights → (before after : Cpu Registers) → Type 0
 Step image (plain readable writable) before after =
@@ -87,8 +79,9 @@ Step image (plain readable writable) before after =
     × (step (around image readable writable) (counter_in before.registers) (core_in before)
         ≡ some (next, t))
     × Is after next t
-Step _ (atomic _) before after =
-    Is after (counter_in before.registers + 4) (swapped (core_in before))
+Step image (atomic _) before after =
+    (i : Atomic) × IsNext image i before.registers
+    × Is after (counter_in before.registers + 4) (performed i (core_in before))
 
 abbrev pub arm_chip : Chip
 arm_chip = record {

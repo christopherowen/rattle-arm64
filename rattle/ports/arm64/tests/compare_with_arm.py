@@ -26,12 +26,22 @@ EDGES = [0, 1, 2, 63, 64, 2**31, 2**32 - 1, 2**32, 2**63 - 1, 2**63, 2**63 + 1, 
 BUFFER, SPAN = 0x10000000, 0x8000  # the bytes that accesses use
 MIDDLE = BUFFER + 0x1000
 
+ATOMICS = dict(ldar='ldar', swpal='swpal', ldaddal='ldaddal', casal='casal')
+WIDTHS = dict(bits8=(1, 'b', 'w'), bits16=(2, 'h', 'w'), bits32=(4, '', 'w'), bits64=(8, '', 'x'))
+
+def atomic(op, size, rs, rt, rn):
+    width, suffix, letter = WIDTHS[size]
+    names = f'{letter}{rt}' if op == 'ldar' else f'{letter}{rs}, {letter}{rt}'
+    return f'atomic {op} {size} {rs} {rt} {rn}', f'{ATOMICS[op]}{suffix} {names}, [x{rn}]'
+
+def at_start(address): return ((address - BUFFER) * 37 + (address - BUFFER) // 256 * 11 + 5) % 256
+
 def reg(r): return 'sp' if r == 31 else f'x{r}'
 
 def make(rng):
     """One case: the AnTT term, the assembly, and the base register that has to be an address."""
     d, n, m, a = (rng.randrange(16) for _ in range(4))
-    kind = rng.choice(['three'] * 8 + ['two'] * 3 + 'msub cmp cset movz movk add_imm sub_imm load store load_under store_under jump jump_if cbz cbnz'.split())
+    kind = rng.choice(['three'] * 8 + ['two'] * 3 + 'msub cmp cset movz movk add_imm sub_imm load store load_under store_under jump jump_if cbz cbnz dmb'.split())
     if kind == 'three':
         op = rng.choice(list(THREE)); return f'three {op} {d} {n} {m}', f'{THREE[op]} x{d}, x{n}, x{m}', None
     if kind == 'two':
@@ -57,6 +67,7 @@ def make(rng):
         if rng.random() < .3: n = 31
         under = rng.choice([1, 8, 256, rng.randrange(1, 257)])
         return f'{kind} {d} {n} {under}', f'{"ldur" if kind == "load_under" else "stur"} x{d}, [{reg(n)}, #-{under}]', n
+    if kind == 'dmb': return 'dmb', 'dmb ish', None
     if kind == 'jump': return 'jump 2', 'b 1f', None
     if kind == 'jump_if': c = rng.choice(CONDITIONS); return f'jump_if {c} 2', f'b.{c} 1f', None
     return f'{kind} {n} 2', f'{kind} x{n}, 1f', None
@@ -100,10 +111,22 @@ def main():
         if base == 31: sp += 16 * rng.randrange(8)
         elif base is not None: regs[base] = MIDDLE + rng.randrange(64)
         cases.append((term, asm, regs, sp, flags))
+    # Each atomic at each size. Half of the exchanges expect what is there.
+    for op in ATOMICS:
+        for size in SIZES:
+            for k in range(16):
+                rs, rt, rn = 31 if op == 'ldar' else rng.randrange(16), rng.randrange(16), rng.randrange(16)
+                regs, width = [word(rng) for _ in range(16)], SIZES[size][0]
+                regs[rn] = MIDDLE + width * rng.randrange(64)
+                if op == 'casal' and k % 2 and rs != rn:
+                    there = sum(at_start(regs[rn] + b) << 8 * b for b in range(width))
+                    regs[rs] = there + (rng.getrandbits(64) >> 8 * width << 8 * width) % 2**64
+                term, asm = atomic(op, size, rs, rt, rn)
+                cases.append((term, asm, regs, MIDDLE, rng.randrange(16)))
     more = only_encoded(rng)
 
     # ---- The model
-    lines = [f'    probe {i} ({t}) {" ".join(map(str, r))} {sp} {f}' for i, (t, _, r, sp, f) in enumerate(cases)]
+    lines = [f'    {"probe_atomic" if t.startswith("atomic") else "probe"} {i} ({t}) (start {" ".join(map(str, r))} {sp} {f})' for i, (t, _, r, sp, f) in enumerate(cases)]
     chunks = [lines[i:i + 20] for i in range(0, len(lines), 20)]
     text = open(os.path.join(HERE, 'Probe.antt')).read()
     text += '\n'.join(f'part{k} : List ℕ\npart{k} = concat [\n' + ',\n'.join(c) + ' ]\n' for k, c in enumerate(chunks))
@@ -162,7 +185,7 @@ int main(void) {{
     native = platform.machine() in ('aarch64', 'arm64')
     with tempfile.TemporaryDirectory() as t:
         open(f'{t}/cases.S', 'w').write('\n'.join(asm) + '\n'); open(f'{t}/main.c', 'w').write(main_c)
-        subprocess.run(['gcc' if native else 'aarch64-linux-gnu-gcc', '-static', '-O1', '-o', f'{t}/cases', f'{t}/main.c', f'{t}/cases.S'], check=True)
+        subprocess.run(['gcc' if native else 'aarch64-linux-gnu-gcc', '-static', '-O1', '-march=armv8.1-a', '-o', f'{t}/cases', f'{t}/main.c', f'{t}/cases.S'], check=True)
         run = subprocess.run(([] if native else ['qemu-aarch64']) + [f'{t}/cases'], capture_output=True, text=True)
         if save := os.environ.get('SAVE'):
             os.makedirs(save, exist_ok=True); shutil.copy(f'{t}/cases', save)
@@ -179,7 +202,7 @@ int main(void) {{
         if a != b:
             bad += 1
             if bad <= 12: print(f'{t} / {code}:', '; '.join(f'{n}: model {x:#x}, processor {y:#x}' for n, x, y in zip(names, a, b) if x != y))
-    kinds = {c[0].split()[0] + (' ' + c[0].split()[1] if c[0].split()[0] in ('three', 'two', 'jump_if', 'cset', 'load', 'store') else '') for c in cases} | {t.split()[0] for t, _ in more}
+    kinds = {c[0].split()[0] + (' ' + c[0].split()[1] if c[0].split()[0] in ('three', 'two', 'jump_if', 'cset', 'load', 'store', 'atomic') else '') for c in cases} | {t.split()[0] for t, _ in more}
     print(f'{"FAIL" if bad else "PASS"}: {len(cases)} instructions run and {len(more)} more encodings, of {len(kinds)} forms, seed {seed}, on {"this processor" if native else "qemu"}: {bad} differ')
     sys.exit(bool(bad))
 

@@ -5,10 +5,12 @@
 
 -- What it means for a processor to do as `Rattle.assembler.specs.Arm64.Machine` says.
 
-from Prim.Native.Nat use ℕ, ◌%◌, ◌<◌, ◌^◌
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌<◌, ◌^◌
 from Rattle.assembler.specs.Loaded use Linked, Text
-from Rattle.assembler.specs.Arm64.Machine use Core, Flags, step
-from RattleFunction.Processor use Cpu, Image, Rights, plain
+from Rattle.assembler.specs.Arm64.Atomics use
+    Atomic, access_by, encode_atomic, fits_atomic, performed
+from Rattle.assembler.specs.Arm64.Machine use Core, Flags, byte_count, fetched, step
+from RattleFunction.Processor use Access, Cpu, Image, Rights, atomic, plain
 from RattleLanguage.Bytes use in_range
 from std.Bool use Bool, true
 from std.Option use some
@@ -62,3 +64,18 @@ mod _ (chip : Chip) where
           × ((next : Cpu chip.Registers)
               → chip.Step image (plain readable writable) cpu next
               → Shows next.registers after t × (next.bytes ≡ t.bytes))
+    pub exchanges :
+        (image : Image) (text : Text) (i : Atomic) (access : Access) (registers : chip.Registers)
+        (pc : ℕ) (s : Core)
+        → HasText image text
+        → Shows registers pc s
+        → fits_atomic i ≡ true
+        → fetched text 4 pc ≡ some (encode_atomic i)
+        → access ≡ access_by i s.register
+        → s.register i.rn % byte_count i.size ≡ 0
+        → let cpu : Cpu chip.Registers = record { registers = registers; bytes = s.bytes } in
+          chip.MayRun image (atomic access) cpu
+          × ((next : Cpu chip.Registers)
+              → chip.Step image (atomic access) cpu next
+              → Shows next.registers (pc + 4) (performed i s)
+                × (next.bytes ≡ (performed i s).bytes))

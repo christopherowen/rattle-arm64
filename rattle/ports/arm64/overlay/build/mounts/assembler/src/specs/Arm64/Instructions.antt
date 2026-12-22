@@ -44,6 +44,7 @@ pub data Instruction : Type 0 where
   jump_if : Condition → (words : ℕ) → Instruction
   cbz cbnz : (rt words : ℕ) → Instruction
   jump_to call_to ret : (rn : ℕ) → Instruction
+  dmb : Instruction  -- `dmb ish`, a full barrier
   svc : Instruction
 
 -- ---- Encodings
@@ -161,6 +162,7 @@ encode (cbnz rt words) = 0x1000000 * 0xB5 + 0x20 * words + rt
 encode (jump_to rn) = fields 0x6B0 31 0 rn 0
 encode (call_to rn) = fields 0x6B1 31 0 rn 0
 encode (ret rn) = fields 0x6B2 31 0 rn 0
+encode dmb = 0xD5033BBF
 encode svc = 0xD4000001
 
 -- The operands that fit their fields, and that mean what `Machine.antt` says.
@@ -192,4 +194,5 @@ fits (cbnz rt words) = is_general rt && ltb words 0x80000
 fits (jump_to rn) = is_general rn
 fits (call_to rn) = is_general rn
 fits (ret rn) = is_general rn
+fits dmb = true
 fits svc = true

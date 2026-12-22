@@ -3,6 +3,7 @@
 --
 -- New for ARM64, and in part follows Rattle's code and proofs for x86-64.
 
+pub mod Atomics
 pub mod Decoding
 pub mod Instructions
 pub mod Machine

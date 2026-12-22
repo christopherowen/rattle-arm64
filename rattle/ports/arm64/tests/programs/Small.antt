@@ -6,10 +6,11 @@
 from Prim.Native.Nat use ℕ
 from RattleLanguage.Syntax use
     Body, Constants, Function, Place, Static, StaticId, ThreadLocal, Ty, abort,
-    add, aggregate_constant, array, assign, binary, bool, call, cond, constant, copy, deref, eq,
+    add, aggregate_constant, array, assign, atomic_load, atomic_store, binary, bool, call,
+    compare_exchange, cond, constant, copy, deref, eq, fence, fetch,
     function, i32, int, intrinsic, isize, load, map_pages, next_constant, no_constants, raw_pointer,
-    remap_pages, return, scalar_constant, skip, static_pointer, store, strict, sub, system_call,
-    thread_local_pointer, u64, u8, unit, unmap_pages, user_abort, usize, ◌⨾◌
+    remap_pages, return, scalar_constant, seq_cst, skip, static_pointer, store, strict, sub, swap, system_call,
+    thread_local_pointer, u64, u8, unit, unmap_pages, user_abort, usize, wrapping, ◌⨾◌
 from RattleLanguage.Target use aarch64
 from RattleMini.Source use Source
 from native.Bool use eqb
@@ -91,7 +92,7 @@ with_main body = record {
   functions = λ id. elim (eqb id 0) [
     | true ↦
         some (
-          plain [] [ isize, bool, raw_pointer, word, word, raw_pointer, unit ] (int u8) body)
+          plain [] [ isize, bool, raw_pointer, word, word, raw_pointer, unit, int u8 ] (int u8) body)
     | false ↦ elim (eqb id 1) [ true ↦ some total | false ↦ none ]
   ];
   statics = statics;
@@ -155,3 +156,43 @@ copies =
             (intrinsic (system_call "write") [ constant (int i32) 1, copy 2, constant usize 8 ])
         ⨾ return (constant (int u8) 0)
         ⨾ skip)
+
+-- It uses each atomic operation on the counter, and then one on its first byte alone.
+abbrev pub atomics : Source
+atomics =
+    with_main
+      (assign 5 (static_pointer 6)
+        ⨾ assign 3 (intrinsic (atomic_load seq_cst word) [ copy 5 ])
+        ⨾ expect 3 7
+            (assign 6 (intrinsic (atomic_store seq_cst word) [ copy 5, constant word 10 ])
+              ⨾ assign 3 (intrinsic (swap seq_cst word) [ copy 5, constant word 20 ])
+              ⨾ expect 3 10
+                  (assign 3
+                      (intrinsic (fetch (add wrapping) seq_cst word) [ copy 5, constant word 5 ])
+                    ⨾ expect 3 20
+                        (assign 3
+                            (intrinsic (fetch (sub wrapping) seq_cst word)
+                              [ copy 5, constant word 1 ])
+                          ⨾ expect 3 25 exchanges))))
+  where
+    exchange : (expected new : ℕ) → Body → Body
+    exchange expected new rest =
+        assign 3
+          (intrinsic (compare_exchange seq_cst word)
+            [ copy 5, constant word expected, constant word new ])
+        ⨾ rest
+
+    exchanges : Body
+    exchanges =
+        exchange 24 612 (
+          expect 3 24 (
+            exchange 24 5 (
+              expect 3 612 (
+                assign 6 (intrinsic fence [])
+                ⨾ assign 7
+                    (intrinsic (fetch (add wrapping) seq_cst (int u8))
+                      [ copy 5, constant (int u8) 200 ])
+                ⨾ assign 1 (binary eq (int u8) (copy 7) (constant (int u8) 100))
+                ⨾ cond (copy 1) skip (abort user_abort ⨾ skip)
+                ⨾ assign 3 (load (at 5))
+                ⨾ expect 3 556 (return (constant (int u8) 3) ⨾ skip)))))

@@ -9,17 +9,17 @@
 
 from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌/◌
 from Prim.Native.String use String
+from Rattle.assembler.specs.Arm64.Atomics use Atomic, swpal
 from Rattle.assembler.specs.Arm64.Instructions use
     add_imm, cmp, cset, eq, lsr, movz, ret, sub_imm, svc, three, two, uxtw
 use Rattle.assembler.specs.Arm64.Instructions as A64
-from Rattle.assembler.specs.Arm64.Processor use swap_word
 from Rattle.base.specs.Item use item_id
 from Rattle.link.specs.Internal.Sections use in_pages
 from Rattle.object.specs.Object use Definition
 from Rattle.object.types use
     IgnoreAction, MapPages, Overflow, Panic, RemapPages, Settings, Start, SystemCall, UnmapPages,
     contents-Contents as Kinds, symbol-Runtime as Runtime, symbol-Symbol as Symbol
-from RattleMini.Arm64.Code use ahead_if_zero, emit
+from RattleMini.Arm64.Code use ahead_if_zero, emit, emit_atomic
 from RattleMini.Arm64.Words use put
 from RattleMini.Code use Code, bytes_of, nothing, piece, size_of, ◌++◌
 from RattleLanguage.Options use find
@@ -99,11 +99,15 @@ unmap_code = ahead_if_zero 1 (size_of (ask 215)) ++ (ask 215 ++ back)
 unfoldable pub unmap_region : (region : ℕ) → Code
 unmap_region region = emit (add_imm 0 1 0) ++ (put 1 region ++ ask 215)
 
+-- `swpal x1, x1, [x2]`
+abbrev pub take_slot : Atomic
+take_slot = record { does = swpal; size = A64.bits64; rs = 1; rt = 1; rn = 2 }
+
 unfoldable pub release : (slot region : ℕ) → Code
 release slot region =
     put 2 slot
     ++ (emit (movz 1 0 0)
-        ++ (piece 4 swap_word
+        ++ (emit_atomic take_slot
             ++ (ahead_if_zero 1 (size_of (unmap_region region)) ++ unmap_region region)))
 
 unfoldable pub make_room : (slots region : ℕ) → Code

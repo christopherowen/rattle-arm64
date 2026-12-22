@@ -11,7 +11,7 @@ from Rattle.assembler.specs.Arm64.Decoding use
     three_with, two_with
 from Rattle.assembler.specs.Arm64.Instructions use
     Condition, Instruction, Size, Three, Two, add_imm, jump, jump_if, call, call_to, jump_to, cbnz, cbz, cmp, code_of,
-    cset, encode, fields, fits, load, load_under, movk, movz, msub, opposite_of, ret, store,
+    cset, dmb, encode, fields, fits, load, load_under, movk, movz, msub, opposite_of, ret, store,
     store_top, store_under, sub_imm, svc, three, three_mid, three_top, two, two_mid, two_top
 from native.Bool use eqb, leb, ltb
 from std.Bool use Bool, false, true
@@ -231,6 +231,10 @@ mod _ (rm mid rn rd : ℕ) where
   unfolding from_fields by_top pick
   finds_ret = refl
 
+  finds_dmb : from_fields 0x6A8 rm mid rn rd ≡ some dmb
+  unfolding from_fields by_top pick
+  finds_dmb = refl
+
   finds_svc : from_fields 0x6A0 rm mid rn rd ≡ some svc
   unfolding from_fields by_top pick
   finds_svc = refl
@@ -443,5 +447,7 @@ decode_encode (call_to rn) fit =
 decode_encode (ret rn) fit =
     let bound : rn < 31 = grind_qf only fit in
     finds _ 0x6B2 31 0 rn 0 fit (omega, omega, omega only bound, omega) refl (finds_ret 31 0 rn 0)
+decode_encode dmb fit =
+    finds _ 0x6A8 3 14 29 31 fit (omega, omega, omega, omega) refl (finds_dmb 3 14 29 31)
 decode_encode svc fit =
     finds _ 0x6A0 0 0 0 1 fit (omega, omega, omega, omega) refl (finds_svc 0 0 0 1)

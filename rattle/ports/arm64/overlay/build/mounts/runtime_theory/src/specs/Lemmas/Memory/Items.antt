@@ -9,7 +9,7 @@
 from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
 from Rattle.assembler.specs.Loaded use Linked
 from Rattle.link.specs.Internal.Elf use load_address
-from Rattle.link.specs.Link use CanLink, definitions_of, is_from_linux
+from Rattle.link.specs.Link use CanLink, definitions_of
 from Rattle.link.specs.Loading use HasByte, HasBytes, ProcessImage
 from Rattle.link.specs.Memory use HasItem, HasProgram, initial_bytes, rights_of
 from Rattle.link.specs.Placement use IsInRange
@@ -22,7 +22,6 @@ from Rattle.object.types use
 from Rattle.runtime_theory.specs.Lemmas.Memory.Lists use
     IsIn, get_or-zeros, holds_of_one, length-replicate, one_passes, which_passes
 from RattleFunction.Processor use Image, Routine
-from RattleFunction.Proofs.Blocks use by_test
 from RattleInstances.Program use no_instances
 from RattleLanguage.Bytes use Range, end_of, in_range, range
 from RattleLanguage.Options use any, bind, only_if
@@ -122,19 +121,17 @@ mod _ (mapped : Mapped) where
     instance = no_instances;
   }
 
-  -- No item can have either symbol that Rattle keeps for a program's arguments.
   abbrev pub linked_of : (symbol_for : Routine → Option Symbol) → Linked
   linked_of symbol_for =
       let bounds = mapped.program.has_bounds in
       record {
         text = λ address.
             cond (in_range text_range address) ((image_of symbol_for).bytes address) none;
-        address = λ symbol. cond (is_from_linux symbol) load_address (address_of symbol);
+        address = address_of;
         start = load_address;
         end = image_end;
         has_symbol = λ symbol.
-            by_test (is_from_linux symbol) (λ is. rw is omega)
-              λ is_linked. rw is_linked (omega only (bounds.last symbol is_linked));
+            omega only (bounds.last symbol refl);
         in_user_space = omega only bounds.in_user_space;
       }
 

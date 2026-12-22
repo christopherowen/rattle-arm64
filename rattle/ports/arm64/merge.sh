@@ -30,6 +30,11 @@ while read -r path; do rm -r "${out:?}.new/$path"; done < "$here/removed"
   xargs sed -i 's/\b4096\b/65536/g; s/2 ^ 47/2 ^ 48/g')
 # The stack's shadow has to end below 2^64, for the longer stack addresses too.
 sed -i 's/2 ^ 15/2 ^ 14/g' "$out.new"/compiler/backend/refinement/function/src/{Agreement,Proofs/Moves}.antt
+# On x86-64 the arguments and the environment lie on Linux's stack, so no object may define them.
+# Here a program gets none, and its file defines the empty ones like any other static.
+sed -i '/^is_from_linux (Static id) = /d; s/^-- These two lie on Linux.s stack\. .*/-- Linux gives a program no statics here./' "$out.new/build/mounts/link/src/specs/Link.antt"
+# The scripts that check a verdict again. Ours go over them below.
+cp -R "$rattle/bootstrap/recheck" "$out.new/bootstrap/recheck"
 # The scripts that run the backend, and check its theorem for each program.
 cp "$rattle"/bootstrap/{modules.sh,imports,assemble.sh} "$out.new/bootstrap/"
 sed -i 's/4096/65536/g; s/x86_64/aarch64/g' "$out.new/bootstrap/assemble.sh"
