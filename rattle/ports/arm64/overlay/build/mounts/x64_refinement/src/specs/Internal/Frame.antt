@@ -1,0 +1,12 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- The parts of Rattle's `Internal/Frame.antt` that mention no processor.
+
+from RattleIeee.Float use Format
+from RattleLanguage.Syntax use IntTy
+
+pub data Scalar : Type 0 where
+  a_bool : Scalar
+  an_int : IntTy → Scalar
+  a_float : Format → Scalar

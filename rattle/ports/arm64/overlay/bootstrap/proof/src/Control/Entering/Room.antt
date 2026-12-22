@@ -1,0 +1,107 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- New for ARM64, and in part follows Rattle's code and proofs for x86-64.
+
+-- The prologue calls the routine for a stack overflow unless its frame fits.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Arm64.Instructions use add_imm, cmp, ge, sub, three
+from Rattle.assembler.specs.Arm64.Machine use flags_of, holds
+from Rattle.assembler.specs.Lemmas.Running use From, Goal, World, same_address
+from Rattle.assembler.specs.Loaded use Linked
+from Rattle.assembler.specs.Machine use Core
+from Rattle.assembler.specs.Words use flip_sign, invert
+from Rattle.object.types use symbol-Runtime as Runtime
+from RattleMini.Arm64.Code use ahead_if, emit
+from RattleMini.Arm64.Words use put
+from RattleMini.Code use size_of, ◌++◌
+from RattleMini.Item use routine_item
+from RattleMini.Frames use Plan
+from RattleMini.Statements.Calls use check_room, to_overflow
+from RattleMiniProof.Arm64.Accesses use puts
+from RattleMiniProof.Arm64.Jumps use jumps_if
+from RattleMiniProof.Arm64.Numbers use tests_less
+from RattleMiniProof.Arm64.Running use run
+from RattleMiniProof.Arm64.Worlds use run_code, then_mir
+from RattleMiniProof.Control.Entering.Opening use HasLowered
+from RattleMiniProof.Control.Entering.Referring use overflow_runs
+from RattleMiniProof.Host use Host, runner_of
+from RattleMiniProof.Machine.Placed use At, first_of, past, past-join, rest_of
+from native.Bool use ltb
+from std.Bool use false, not, true
+from std.Option use some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- The test is a signed one, so it also fails where the frame would start below 0.
+has_room_if : (stack limit size lowered : ℕ)
+    → (stack < 2 ^ 48) × (limit < 2 ^ 48) × (size < 2 ^ 30)
+    → lowered ≡ (stack + (2 ^ 64 - (size + 16))) % 2 ^ 64
+    → ltb (flip_sign lowered) (flip_sign limit) ≡ false
+    → (limit + size + 16 ≤ stack) × (lowered ≡ stack - 16 - size)
+has_room_if _ _ _ _ low is_lowered passes = grind_qf only (low, is_lowered, passes)
+
+passes_if : (lowered limit : ℕ)
+    → lowered < 2 ^ 64
+    → limit < 2 ^ 48
+    → holds ge (flags_of lowered (invert limit) 1) ≡ true
+    → ltb (flip_sign lowered) (flip_sign limit) ≡ false
+passes_if lowered limit first second holds_ge =
+    sym (tests_less lowered limit first (omega only second)) ∙ ap not holds_ge
+
+lowers : (stack size x y : ℕ)
+    → x ≡ (stack + 0) % 2 ^ 64
+    → y ≡ (size + 16) % 2 ^ 64
+    → stack < 2 ^ 48
+    → size < 2 ^ 30
+    → (x + invert y + 1) % 2 ^ 64 ≡ (stack + (2 ^ 64 - (size + 16))) % 2 ^ 64
+lowers stack size x y is_x is_y low small = omega only (is_x, is_y, low, small)
+
+pub room_runs :
+    {linked : Linked} (host : Host linked) {goal : Goal (runner_of host)}
+    {w : World (runner_of host)} {from : ℕ} {s : Core} (plan : Plan)
+    → At linked.text (check_room host.places plan) from
+    → (s.register 31 < 2 ^ 48) × (s.register 27 < 2 ^ 48) × (plan.size < 2 ^ 30)
+    → ((target : ℕ) (t : Core)
+        → host.places (routine_item Runtime.Overflow) ≡ some target
+        → From goal w (linked.start + target) t)
+    → ((t : Core)
+        → HasLowered (s.register 31 - 16 - plan.size) s t
+        → s.register 27 + plan.size + 16 ≤ s.register 31
+        → From goal w (past (check_room host.places plan) from) t)
+    → From goal w from s
+unfolding check_room
+room_runs host {from = from} {s = s} plan code low overflows fits =
+    let stops = to_overflow host.places in
+    let skips = ahead_if ge (size_of stops) in
+    let after_one = rest_of code in
+    let after_two = rest_of after_one in
+    let after_three = rest_of after_two in
+    let after_four = rest_of after_three in
+    let ends =
+      past-join (emit (add_imm 17 31 0)) _ from
+      ∙ past-join (put 16 (plan.size + 16)) _ _
+      ∙ past-join (emit (three sub 16 17 16)) _ _
+      ∙ past-join (emit (cmp 16 27)) _ _
+      ∙ past-join skips stops _ in
+    run_code (
+      run (add_imm 17 31 0) (first_of code) refl refl (
+        puts 16 (plan.size + 16) (omega only low) (first_of after_one) (
+          run (three sub 16 17 16) (first_of after_two) refl refl (
+            run (cmp 16 27) (first_of after_three) refl refl (
+              jumps_if ge (size_of stops) (first_of after_four)
+                (λ yes.
+                  let is_lowered = lowers (s.register 31) plan.size _ _ refl refl low.0 low.2 in
+                  let (has_room, has_low) =
+                    has_room_if (s.register 31) (s.register 27) plan.size _ low is_lowered
+                      (passes_if _ (s.register 27) omega low.1 yes) in
+                  then_mir (
+                    same_address ends
+                      (fits _ (record {
+                          has_low = has_low;
+                          has_old = omega only low;
+                          others = λ r first second. rw (first, second) refl;
+                          bytes = refl;
+                        })
+                        has_room)))
+                λ _. then_mir (overflow_runs host (rest_of after_four) overflows))))))

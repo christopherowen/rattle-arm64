@@ -1,0 +1,337 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- Changed for ARM64 from Rattle's `bootstrap/proof/src/Control/Entering/Opening.antt`.
+
+-- The prologue links the frame, and saves the registers that it needs.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Arm64.Instructions use add_imm, store_under, sub_imm
+from Rattle.assembler.specs.Lemmas.Bytes use load-stored, load_unchanged, stored_writes
+from Rattle.assembler.specs.Lemmas.Running use assume_words, same_address
+from Rattle.assembler.specs.Loaded use Linked
+from Rattle.assembler.specs.Machine use Core, load, set_bytes, stored
+from Rattle.assembler.specs.Running use From, Goal
+from Rattle.x64_refinement.specs.Convention use word_register
+from RattleFunction.Agreement use has_byte, is_private
+from RattleFunction.Proofs.Blocks use any_at
+from RattleFunction.Proofs.Frame use InFrame, frame_at_start, is_spill, no_slots
+from RattleMachine.Thread use Thread
+from RattleMini.Arm64.Code use emit, image_start
+from RattleMini.Arm64.Words use put
+from RattleMini.Code use Code, nothing, ◌++◌
+from RattleMini.Frames use image_depth, result_depth, spare_depth
+from RattleMini.Statements.Calls use link, note, spill_registers
+from RattleMiniProof.Activation.Changes use arguments_top, is_ordered, same_load
+from RattleMiniProof.Activation.Trees use world_on
+from RattleMiniProof.Arm64.Accesses use puts, stores_under
+from RattleMiniProof.Arm64.Running use run, same_place
+from RattleMiniProof.Arm64.Worlds use run_code, then_mir
+from RattleMiniProof.Control.Entering.Start use outermost
+from RattleMiniProof.Host use runner_of
+from RattleMiniProof.Invariant use
+    Activation, Described, HasRegisters, Heap, IsLaidOut, entry_core, frame_pointer, stack_pointer,
+    the_start
+from RattleMiniProof.Machine.Placed use
+    At, first_of, past, past-join, rest_of, size_of-nothing
+from native.Bool use eqb, ltb
+from std.Bool use Bool, false, true, ◌||◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- The words that the caller passes, and where the result goes.
+abbrev pub is_incoming : (r : ℕ) → Bool
+is_incoming r = ltb r 6 || eqb r 8
+
+abbrev spill_if : (index : ℕ) → Bool → Code
+spill_if index test = elim test [
+  | true ↦ emit (store_under (word_register index) 29 (spare_depth index))
+  | false ↦ nothing
+]
+
+-- What `check_room` leaves.
+pub record HasLowered (stack : ℕ) (s t : Core) : Type 0 where
+  pub has_low : t.register 16 ≡ stack
+  pub has_old : t.register 17 ≡ s.register 31
+  pub others : (r : ℕ)
+      → eqb r 16 ≡ false
+      → eqb r 17 ≡ false
+      → t.register r ≡ s.register r
+  pub bytes : t.bytes ≡ s.bytes
+
+mod _ {linked : Linked} (this : Activation linked) where
+  abbrev pub first_heap : Heap
+  first_heap = record { memory = this.start.memory; touched = this.start.touched }
+
+  -- Only the top of the frame has been written.
+  abbrev pub KeepsRest : (bytes : ℕ → ℕ) → Type 0
+  KeepsRest bytes =
+      (address : ℕ)
+      → (address + 64 < frame_pointer this) ⊎ (frame_pointer this + 16 ≤ address)
+      → bytes address ≡ this.start.cpu.bytes address
+
+  pub is_free : (address : ℕ)
+      → (this.host.setting.stack.start ≤ address) × (address < arguments_top this)
+      → is_private this.host.setting this.start.memory address ≡ true
+  is_free address inside =
+      is_spill
+        (frame_at_start {start = the_start this} {Describes = Described this}
+          this.is_entry.is_call.in_sync)
+        this.is_valid address inside.1 (grind_qf only (inside, (is_ordered this).is_inside))
+        λ _ _ never. absurd (cc only never)
+
+  in_frame : (bytes : ℕ → ℕ)
+      → KeepsRest bytes
+      → InFrame (the_start this) (Described this) no_slots this.start.memory bytes
+  in_frame bytes keeps =
+      let order = is_ordered this in
+      let first =
+        frame_at_start {start = the_start this} {Describes = Described this}
+          this.is_entry.is_call.in_sync in
+      record {
+        agree = λ id block address found has.
+            let cases : ((address + 64 < frame_pointer this) ⊎ (frame_pointer this + 16 ≤ address))
+                ⊎ ((this.host.setting.stack.start ≤ address) × (address < arguments_top this)) =
+              omega only (order.has_reserve, order.has_frame, order.has_return) in
+            elim cases [
+              | inl outside ↦ rw (keeps address outside) (first.agree id block address found has)
+              | inr inside ↦ absurd (
+                  grind_qf only (is_free address inside,
+                    any_at (has_byte address) this.start.memory id block found has))
+            ];
+        grows = first.grows;
+        blocks = first.blocks;
+        are_new = first.are_new;
+        keeps_callers = λ address above _. keeps address (omega only (above, order.has_return));
+      }
+
+  pub record IsOpen (count : ℕ) (s : Core) : Type 0 where
+    pub registers : HasRegisters this s
+    pub keeps_incoming : (r : ℕ)
+        → is_incoming r ≡ true
+        → s.register r ≡ (entry_core this).register r
+    pub keeps_rest : KeepsRest s.bytes
+    pub has_return_address :
+        load 8 (frame_pointer this + 8) s.bytes ≡ (entry_core this).register 30
+    pub saves_rbp : load 8 (frame_pointer this) s.bytes ≡ (entry_core this).register 29
+    pub has_image : load 8 (frame_pointer this - image_depth) s.bytes ≡ linked.start
+    pub has_result :
+        load 8 (frame_pointer this - result_depth) s.bytes ≡ (entry_core this).register 8
+    pub spilled : (index : ℕ)
+        → index < count
+        → index < 6
+        → load 8 (frame_pointer this - spare_depth index) s.bytes
+          ≡ (entry_core this).register (word_register index)
+
+  pub is_laid_out : {count : ℕ} {s : Core}
+      → IsOpen count s
+      → IsLaidOut this (outermost this) this.start.memory s.bytes
+  is_laid_out {s} opened = record {
+    in_frame = in_frame s.bytes opened.keeps_rest;
+    has_return_address = opened.has_return_address;
+    saves_rbp = opened.saves_rbp;
+    has_image = opened.has_image;
+    has_result_address = opened.has_result;
+  }
+
+  mod _ {goal : Goal (runner_of this.host)} {thread : Thread} where
+    abbrev Reaching : (pc : ℕ) → Core → Type 0
+    Reaching = From goal (world_on this this.start.frames thread first_heap)
+
+    -- Stores a register this far below another, which is in the top of the frame.
+    saves : (base r under address word from : ℕ) (s : Core)
+        → s.register r ≡ word
+        → eqb base 31 ≡ false
+        → At linked.text (emit (store_under r base under)) from
+        → address + under ≡ s.register base
+        → under ≤ 256
+        → (frame_pointer this ≤ address + 64) × (address ≤ frame_pointer this + 8)
+        → Reaching (past (emit (store_under r base under)) from) (set_bytes 8 address word s)
+        → Reaching from s
+    saves base r under address word from s has is_other code is_below small inside rest =
+        let order = is_ordered this in
+        run_code (
+          stores_under r base under address word has (rw is_other refl) is_below small
+            (λ a low high.
+              let is_hidden = is_free a (
+                omega only (low, high, inside, order.has_reserve, order.has_frame, order.has_return,
+                  order.has_plan)) in
+              grind_qf only is_hidden)
+            code (then_mir rest))
+
+    pub runs_spills : (count from : ℕ) (s : Core)
+        → At linked.text (spill_registers count) from
+        → IsOpen 0 s
+        → ((t : Core) → IsOpen count t → Reaching (past (spill_registers count) from) t)
+        → Reaching from s
+    unfolding spill_registers
+    runs_spills zero _ s _ opened rest = same_address (omega only size_of-nothing) (rest s opened)
+    runs_spills (suc index) from s code opened rest =
+        runs_spills index from s (first_of code) opened λ t now.
+          by_register (ltb index 6) refl _ t now (rest_of code)
+            λ u last. same_address (past-join _ _ from) (rest u last)
+      where
+        by_register : (test : Bool)
+            → ltb index 6 ≡ test
+            → (at : ℕ) (t : Core) → IsOpen index t
+            → At linked.text (spill_if index test) at
+            → ((u : Core) → IsOpen (suc index) u → Reaching (past (spill_if index test) at) u)
+            → Reaching at t
+        by_register false fails _ t now _ next = same_address (omega only size_of-nothing) (
+            next t (record {
+              registers = now.registers;
+              keeps_incoming = now.keeps_incoming;
+              keeps_rest = now.keeps_rest;
+              has_return_address = now.has_return_address;
+              saves_rbp = now.saves_rbp;
+              has_image = now.has_image;
+              has_result = now.has_result;
+              spilled = λ other _ is_register.
+                  now.spilled other (grind_qf only (fails, is_register)) is_register;
+            }))
+        by_register true holds at t now own next =
+            let order = is_ordered this in
+            let address = frame_pointer this - spare_depth index in
+            let facts : (address + spare_depth index ≡ frame_pointer this) × (index < 6) =
+              grind_qf only (holds, order.has_frame, order.has_plan) in
+            let word = t.register (word_register index) in
+            let writes = stored_writes 8 address word t.bytes in
+            let still = λ (other : ℕ) (apart : (other + 8 ≤ address) ⊎ (address + 8 ≤ other)).
+              same_load 8 other (set_bytes 8 address word t).bytes t.bytes
+                λ a low high. writes.keeps a (omega only (low, high, apart)) in
+            assume_words λ words.
+            saves 29 (word_register index) (spare_depth index) address word at t refl refl own
+              (facts.0 ∙ sym now.registers.rbp) (omega only facts) (omega only facts)
+              (next _ (record {
+                registers = record {
+                  rsp = now.registers.rsp;
+                  rbp = now.registers.rbp;
+                  others = now.registers.others;
+                };
+                keeps_incoming = now.keeps_incoming;
+                keeps_rest = λ a outside.
+                    writes.keeps a (omega only (outside, facts)) ∙ now.keeps_rest a outside;
+                has_return_address = still _ (omega only facts) ∙ now.has_return_address;
+                saves_rbp = still _ (omega only facts) ∙ now.saves_rbp;
+                has_image = still _ (omega only facts) ∙ now.has_image;
+                has_result = still _ (omega only facts) ∙ now.has_result;
+                spilled = λ other inside is_register.
+                    let cases : (other < index) ⊎ (other ≡ index) = omega only inside in
+                    elim cases [
+                      | inl before ↦
+                          still _ (omega only (facts, before))
+                          ∙ now.spilled other before is_register
+                      | inr same ↦ rw same (
+                          omega only (load-stored 8 address word t.bytes,
+                            words.register (word_register index),
+                            now.keeps_incoming (word_register index) (rw holds refl)))
+                    ];
+              }))
+
+    pub runs_opening : (from : ℕ) (s : Core)
+        → At linked.text link from
+        → At linked.text note (past link from)
+        → HasLowered (stack_pointer this) (entry_core this) s
+        → ((t : Core) → IsOpen 0 t → Reaching (past note (past link from)) t)
+        → Reaching from s
+    unfolding link note
+    runs_opening from s linking noting lowered rest = assume_words λ words.
+        let order = is_ordered this in
+        let top = frame_pointer this in
+        let entry = entry_core this in
+        let is_deep : (64 ≤ top) × (top + 16 ≡ entry.register 31) =
+          omega only (order.has_frame, order.has_plan, order.has_reserve) in
+        let old = lowered.has_old in
+        let after_one = rest_of linking in
+        let after_two = rest_of after_one in
+        let after_put = rest_of noting in
+        let base = s.register 29 in
+        let back = s.register 30 in
+        let place = s.register 8 in
+        let one = stored 8 top base s.bytes in
+        let two = stored 8 (top + 8) back one in
+        let three = stored 8 (top - 8) image_start two in
+        let first = stored_writes 8 top base s.bytes in
+        let second = stored_writes 8 (top + 8) back one in
+        let third = stored_writes 8 (top - 8) image_start two in
+        let fourth = stored_writes 8 (top - 16) place three in
+        saves 17 29 16 top base from s refl refl (first_of linking) (omega only (old, is_deep)) omega
+          (omega only is_deep) (
+          saves 17 30 8 (top + 8) back _ _ refl refl (first_of after_one) (omega only (old, is_deep))
+            omega (omega only is_deep) (
+            run_code (
+              run (sub_imm 29 17 16) (first_of after_two) refl refl (
+                run (add_imm 31 16 0) (rest_of after_two) refl refl (
+                  same_place (link_ends from) (
+                    puts 16 image_start omega (first_of noting) (then_mir (
+                      let is_top : (s.register 17 + (2 ^ 64 - 16)) % 2 ^ 64 ≡ top =
+                        omega only (old, is_deep, order.is_low) in
+                      saves 29 16 8 (top - 8) image_start _ _ refl refl (first_of after_put)
+                        (omega only (is_top, is_deep)) omega (omega only is_deep) (
+                        saves 29 8 16 (top - 16) place _ _ refl refl (rest_of after_put)
+                          (omega only (is_top, is_deep)) omega (omega only is_deep) (
+                          same_address (note_ends from) (
+                            rest _ (record {
+                              registers = record {
+                                rsp = omega only (lowered.has_low, order.is_low, order.has_frame);
+                                rbp = is_top;
+                                others = λ r is_kept.
+                                    let differs : (eqb r 16 ≡ false) × (eqb r 17 ≡ false)
+                                        × (eqb r 31 ≡ false) × (eqb r 29 ≡ false) =
+                                      grind_qf only is_kept in
+                                    rw (differs.0, differs.2, differs.3)
+                                      (lowered.others r differs.0 differs.1);
+                              };
+                              keeps_incoming = λ r is_in.
+                                  let differs : (eqb r 16 ≡ false) × (eqb r 17 ≡ false)
+                                      × (eqb r 31 ≡ false) × (eqb r 29 ≡ false) =
+                                    grind_qf only is_in in
+                                  rw (differs.0, differs.2, differs.3)
+                                    (lowered.others r differs.0 differs.1);
+                              keeps_rest = λ a outside.
+                                  fourth.keeps a (omega only (outside, is_deep))
+                                  ∙ third.keeps a (omega only (outside, is_deep))
+                                  ∙ second.keeps a (omega only (outside, is_deep))
+                                  ∙ first.keeps a (omega only outside)
+                                  ∙ λ i. lowered.bytes i a;
+                              has_return_address =
+                                  load_unchanged 8 (top + 8) fourth (omega only is_deep)
+                                  ∙ load_unchanged 8 (top + 8) third (omega only is_deep)
+                                  ∙ omega only
+                                      (load-stored 8 (top + 8) back one, words.register 30,
+                                        lowered.others 30 refl refl);
+                              saves_rbp =
+                                  load_unchanged 8 top fourth (omega only is_deep)
+                                  ∙ load_unchanged 8 top third (omega only is_deep)
+                                  ∙ load_unchanged 8 top second (omega only is_deep)
+                                  ∙ omega only
+                                      (load-stored 8 top base s.bytes, words.register 29,
+                                        lowered.others 29 refl refl);
+                              has_image =
+                                  load_unchanged 8 (top - 8) fourth (omega only is_deep)
+                                  ∙ omega only
+                                      (load-stored 8 (top - 8) image_start two,
+                                        this.host.starts_there);
+                              has_result =
+                                  omega only
+                                    (load-stored 8 (top - 16) place three, words.register 8,
+                                      lowered.others 8 refl refl);
+                              spilled = λ _ never. absurd (omega only never);
+                            }))))))))))))
+      where
+        link_ends : (from : ℕ)
+            → past link from
+              ≡ past (emit (add_imm 31 16 0)) (past (emit (sub_imm 29 17 16)) (
+                past (emit (store_under 30 17 8)) (past (emit (store_under 29 17 16)) from)))
+        link_ends from =
+            past-join (emit (store_under 29 17 16)) _ from
+            ∙ past-join (emit (store_under 30 17 8)) _ _
+            ∙ past-join (emit (sub_imm 29 17 16)) _ _
+        note_ends : (from : ℕ)
+            → past note (past link from)
+              ≡ past (emit (store_under 8 29 result_depth)) (
+                past (emit (store_under 16 29 image_depth))
+                  (past (put 16 image_start) (past link from)))
+        note_ends from =
+            past-join (put 16 image_start) _ _
+            ∙ past-join (emit (store_under 16 29 image_depth)) _ _

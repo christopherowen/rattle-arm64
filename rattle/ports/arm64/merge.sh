@@ -1,0 +1,42 @@
+#!/bin/bash
+# merge.sh RATTLE OUT: writes a copy of Rattle's theories to OUT, with ours for ARM64 laid over them.
+#
+# RATTLE is a checkout of the pinned Rattle where `bootstrap/mounts/generate.sh` has run. Rattle's own
+# files stay as they are, but for those in `overlay/`, which replace theirs, and `removed`, which only
+# x86-64 needs. The proof names its target `x86_64`, and that becomes `aarch64`.
+set -euo pipefail
+shopt -s inherit_errexit
+export LC_ALL=C
+here=$(cd "$(dirname "$0")" && pwd) rattle=$1 out=$2
+rm -rf "$out.new"
+mkdir -p "$out.new"
+
+while read -r folder; do
+  mkdir -p "$out.new/${folder%/*}"
+  cp -RL "$rattle/$folder" "$out.new/$folder"  # links would lead back to RATTLE
+done < "$here/folders"
+while read -r path; do rm -r "${out:?}.new/$path"; done < "$here/removed"
+
+# Addresses have 48 bits.
+(cd "$out.new" && grep -rlE --include='*.antt' 'x86_64|2 \^ 47|is_for_x86' \
+  bootstrap build/mounts/{assembler,x64_refinement} compiler/backend/refinement/{behavior,function}/src |
+  xargs sed -i 's/\bx86_64\b/aarch64/g; s/2 ^ 47/2 ^ 48/g; s/is_for_x86/is_for_arm64/g')
+# The stack's shadow has to end below 2^64, for the longer stack addresses too.
+sed -i 's/2 ^ 15/2 ^ 14/g' "$out.new"/compiler/backend/refinement/function/src/{Agreement,Proofs/Moves}.antt
+cp -R "$here/overlay/." "$out.new/"
+# No library names one that isn't here.
+python3 -I - "$out.new" <<'PY'
+import json, pathlib, sys
+for project in pathlib.Path(sys.argv[1]).rglob("antt-project.json"):
+    it = json.loads(project.read_text())
+    it["mounts"] = {
+        name: path for name, path in it.get("mounts", {}).items()
+        if (project.parent / path / "antt-project.json").exists()
+    }
+    project.write_text(json.dumps(it, indent=2))
+PY
+
+# Files that didn't change keep their times, and OUT is never half written.
+mkdir -p "$out"
+rsync --archive --checksum --delete "$out.new/" "$out/"
+rm -rf "$out.new"

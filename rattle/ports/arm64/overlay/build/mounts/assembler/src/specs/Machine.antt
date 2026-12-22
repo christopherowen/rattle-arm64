@@ -1,0 +1,15 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- Changed for ARM64 from Rattle's `build/mounts/assembler/src/specs/Machine.antt`.
+
+-- What the proofs take from the machine. `Arm64.Machine` says what the instructions do.
+
+pub from Rattle.assembler.specs.Arm64.Machine use
+    Core, Flags, holds as test, set_bytes, set_flags, set_register
+pub from Rattle.assembler.specs.Words use
+    bit, bit_count, byte_count, direction, flip_sign, float_in, float_operation, float_part,
+    format_of, HasFloat, immediate_word, invert, is_negative, magnitude, negate, negate_if,
+    other_precision, truncated_word, wrap
+unfoldable pub from Rattle.assembler.specs.Words use
+    load, signed_div, signed_rem, signed_shr, stored

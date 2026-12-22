@@ -1,0 +1,64 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- Changed for ARM64 from Rattle's `build/mounts/assembler/src/specs/Follows.antt`.
+
+-- What it means for a processor to do as `Rattle.assembler.specs.Arm64.Machine` says.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌<◌, ◌^◌
+from Rattle.assembler.specs.Loaded use Linked, Text
+from Rattle.assembler.specs.Arm64.Machine use Core, Flags, step
+from RattleFunction.Processor use Cpu, Image, Rights, plain
+from RattleLanguage.Bytes use in_range
+from std.Bool use Bool, true
+from std.Option use some
+from std.Path use ◌≡◌
+
+abbrev pub HasText : Image → Text → Type 0
+HasText image text =
+    (address n : ℕ)
+    → text address ≡ some n
+    → (image.bytes address ≡ some n) × (in_range image.code address ≡ true)
+
+-- The linked program's text is the image's code.
+abbrev pub HasCode : Image → Linked → Type 0
+HasCode image linked = HasText image linked.text
+
+-- A processor without its ABI.
+pub record Chip : Type 1 where
+  pub Registers : Type 0
+  pub program_counter : Registers → ℕ
+  pub MayRun : Image → Rights → Cpu Registers → Type 0
+  pub Step : Image → Rights → (before after : Cpu Registers) → Type 0
+  pub register : Registers → (r : ℕ) → ℕ
+  pub flags : Registers → Flags
+
+mod _ (chip : Chip) where
+  abbrev pub core_of : Cpu chip.Registers → Core
+  core_of cpu = record {
+    register = chip.register cpu.registers;
+    flags = chip.flags cpu.registers;
+    bytes = cpu.bytes;
+  }
+
+  pub record Shows (registers : chip.Registers) (pc : ℕ) (s : Core) : Type 0 where
+    pub is_at : chip.program_counter registers ≡ pc
+    pub register : chip.register registers ≡ s.register
+    pub flags : chip.flags registers ≡ s.flags
+
+  pub record Follows : Type 0 where
+    pub are_words : (registers : chip.Registers) (r : ℕ) → chip.register registers r < 2 ^ 64
+    pub is_whole : (registers : chip.Registers) → chip.program_counter registers % 4 ≡ 0
+    pub steps :
+        (image : Image) (text : Text) (readable writable : (address : ℕ) → Bool)
+        (registers : chip.Registers) (pc after : ℕ) (s t : Core)
+        → HasText image text
+        → Shows registers pc s
+        → step (record { text = text; may_read = readable; may_write = writable }) pc s
+          ≡ some (after, t)
+        → after % 4 ≡ 0
+        → let cpu : Cpu chip.Registers = record { registers = registers; bytes = s.bytes } in
+          chip.MayRun image (plain readable writable) cpu
+          × ((next : Cpu chip.Registers)
+              → chip.Step image (plain readable writable) cpu next
+              → Shows next.registers after t × (next.bytes ≡ t.bytes))

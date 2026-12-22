@@ -1,0 +1,41 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- The parts of Rattle's `Machine/Encoder.antt` that mention no processor.
+
+-- Numbers as bytes, lowest first.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌
+from Rattle.assembler.specs.Lemmas.Bytes use low_bytes-suc
+from Rattle.object.specs.Code use little_endian
+from native.Nat use pow-succ'
+from std.List use [], ◌++◌, ◌∷◌
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+
+pub first_byte : (count low high : ℕ)
+    → low < 256
+    → little_endian (suc count) (low + 256 * high) ≡ low ∷ little_endian count high
+unfolding little_endian
+first_byte count low high small =
+    let a : (low + 256 * high) % 256 ≡ low = omega only small in
+    let b : (low + 256 * high) / 256 ≡ high = omega only small in rw (a, b)
+
+pub two_parts : (size more low high : ℕ)
+    → little_endian (size + more) (low % 256 ^ size + 256 ^ size * high)
+      ≡ little_endian size low ++ little_endian more high
+unfolding little_endian
+two_parts zero more low high =
+    let same : low % 256 ^ 0 + 256 ^ 0 * high ≡ high = omega in
+    let count : 0 + more ≡ more = omega in rw (same, count)
+two_parts (suc size) more low high =
+    let rest = low / 256 % 256 ^ size + 256 ^ size * high in
+    let same : low % 256 ^ suc size + 256 ^ suc size * high ≡ low % 256 + 256 * rest =
+      omega only (low_bytes-suc size low, ap (λ n. n * high) (pow-succ' 256 size)) in
+    let count : suc size + more ≡ suc (size + more) = omega in
+    rw (same, count)
+      (first_byte (size + more) (low % 256) rest omega
+        ∙ ap (λ it. (low % 256) ∷ it) (two_parts size more (low / 256) high))
+
+pub no_bytes : (n : ℕ) → little_endian 0 n ≡ []
+unfolding little_endian
+no_bytes _ = refl

@@ -1,0 +1,124 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- The parts of Rattle's `assembler/specs/Machine.antt` that mention no processor.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+from Rattle.assembler.specs.Instructions use
+    Bits16, Bits32, Bits64, Bits8, Double, FloatOp, Precision, Rounding, Single, TiesEven,
+    TowardNegative, TowardPositive, TowardZero, Width
+use RattleIeee.Arithmetic
+use RattleIeee.Bits as FloatBits
+use RattleIeee.Compare
+use RattleIeee.Convert
+use RattleIeee.Float as Ieee
+from RattleIntegers.Integer use negsuc, pos, ℤ
+from RattleLanguage.Syntax use i64
+from RattleLanguage.Value use fits, to_bits
+from native.Bool use eqb, leb
+from std.Bool use Bool, cond, not, true, ◌&&◌
+from std.Path use ◌≡◌
+
+-- ## Words
+
+abbrev pub wrap : ℕ → ℕ
+wrap n = n % 2 ^ 64
+
+abbrev pub negate : ℕ → ℕ
+negate a = wrap (2 ^ 64 - a)
+
+abbrev pub invert : ℕ → ℕ
+invert a = 2 ^ 64 - 1 - a
+
+abbrev pub is_negative : ℕ → Bool
+is_negative a = leb (2 ^ 63) a
+
+abbrev pub negate_if : Bool → ℕ → ℕ
+negate_if flips a = cond flips (negate a) a
+
+abbrev pub magnitude : ℕ → ℕ
+magnitude a = negate_if (is_negative a) a
+
+-- Turns the signed order into the unsigned one.
+abbrev pub flip_sign : ℕ → ℕ
+flip_sign a = wrap (a + 2 ^ 63)
+
+unfoldable pub signed_div : ℕ → ℕ → ℕ
+signed_div a b = negate_if (is_negative a) (negate_if (is_negative b) (magnitude a / magnitude b))
+
+unfoldable pub signed_rem : ℕ → ℕ → ℕ
+signed_rem a b = negate_if (is_negative a) (magnitude a % magnitude b)
+
+unfoldable pub signed_shr : (a amount : ℕ) → ℕ
+signed_shr a amount = cond (is_negative a) (invert (invert a / 2 ^ amount)) (a / 2 ^ amount)
+
+-- An immediate or an offset, in two's complement.
+abbrev pub immediate_word : ℤ → ℕ
+immediate_word (pos n) = n
+immediate_word (negsuc n) = 2 ^ 64 - (n + 1)
+
+-- ## Words in memory, low byte first
+
+unfoldable pub load : (count address : ℕ) (bytes : ℕ → ℕ) → ℕ
+load zero address bytes = 0
+load (suc count) address bytes = bytes address % 256 + 256 * load count (address + 1) bytes
+
+-- The memory once a word's low `count` bytes are stored.
+unfoldable pub stored : (count address word : ℕ) (bytes : ℕ → ℕ) → ℕ → ℕ
+stored zero address word bytes a = bytes a
+stored (suc count) address word bytes a =
+    cond (eqb a address) (word % 256) (stored count (address + 1) (word / 256) bytes a)
+
+abbrev pub byte_count : Width → ℕ
+byte_count Bits8 = 1
+byte_count Bits16 = 2
+byte_count Bits32 = 4
+byte_count Bits64 = 8
+
+abbrev pub bit_count : Width → ℕ
+bit_count w = 8 * byte_count w
+
+abbrev pub bit : Bool → ℕ
+bit b = cond b 1 0
+
+-- ## Floats
+
+abbrev pub format_of : Precision → Ieee.Format
+format_of Single = Ieee.binary32
+format_of Double = Ieee.binary64
+
+abbrev pub float_part : Precision → (word : ℕ) → ℕ
+float_part Single word = word % 2 ^ 32
+float_part Double word = word
+
+abbrev pub float_in : Precision → (word : ℕ) → Ieee.Float
+float_in p word = FloatBits.of_bits (format_of p) (float_part p word)
+
+-- The word's low bits are this float, or any NaN if it is one.
+abbrev pub HasFloat : Precision → (word : ℕ) → Ieee.Float → Type 0
+HasFloat p word x =
+    cond (Ieee.is_nan x) (FloatBits.nan_bits (format_of p) (float_part p word) ≡ true)
+      (float_part p word ≡ FloatBits.to_bits (format_of p) x)
+
+abbrev pub direction : Rounding → Arithmetic.Rounding
+direction TiesEven = Arithmetic.ties_even
+direction TowardNegative = Arithmetic.toward_negative
+direction TowardPositive = Arithmetic.toward_positive
+direction TowardZero = Arithmetic.toward_zero
+
+abbrev pub float_operation : FloatOp → Ieee.Format → (left right : Ieee.Float) → Ieee.Float
+float_operation FloatOp.Add format x y = Arithmetic.add format x y
+float_operation FloatOp.Sub format x y = Arithmetic.sub format x y
+float_operation FloatOp.Mul format x y = Arithmetic.mul format x y
+float_operation FloatOp.Div format x y = Arithmetic.div format x y
+float_operation FloatOp.Sqrt format _ y = Arithmetic.sqrt format y
+float_operation (FloatOp.Round way) format _ y = Arithmetic.to_whole (direction way) format y
+
+abbrev pub other_precision : Precision → Precision
+other_precision Single = Double
+other_precision Double = Single
+
+abbrev pub truncated_word : Ieee.Float → ℕ
+truncated_word x =
+    let n = Convert.to_signed 65 x in
+    cond (not (Ieee.is_nan x) && fits i64 n) (to_bits i64 n) (2 ^ 63)

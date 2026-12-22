@@ -1,0 +1,78 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- New for ARM64, and in part follows Rattle's code and proofs for x86-64.
+
+-- Loops that end when a register is zero.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌
+from RattleMini.Arm64.Code use ahead_if_zero, behind, until_zero
+from Rattle.assembler.specs.Arm64.Machine use Around, Core
+from RattleMiniProof.Arm64.Jumps use ahead_if_zero_size, behind_size, jumps_back, jumps_if_zero
+from RattleMiniProof.Arm64.Running use From, Goal, Runs, same_place
+from RattleMini.Code use Code, size_of, ◌++◌
+from RattleMiniProof.Machine.Placed use At, first_of, past, past-join, rest_of
+from std.Path use refl, ◌∙◌, ◌≡◌
+
+mod _ {around : Around} (goal : Goal around) where
+  -- `Is k` holds with at most `k` turns to go. The body may also leave the loop, by a jump to 4 bytes
+  -- past its end.
+  pub loops_or_leaves : (r : ℕ) (body : Code) {from : ℕ} {s : Core} {Then : Core → Type 0}
+      (Is : ℕ → Core → Type 0)
+      → At around.text (until_zero r body) from
+      → ((k : ℕ) (t : Core) → Is k t → t.register r ≡ 0 → Then t)
+      → ((t : Core) → Is 0 t → t.register r ≡ 0)
+      → ((k start : ℕ) (t : Core) → Is (suc k) t → ¬ (t.register r ≡ 0)
+          → At around.text body start
+          → ((u : Core) → Is k u → From goal (past body start) u)
+          → ((u : Core) → Then u → From goal (past body start + 4) u)
+          → From goal start t)
+      → (k : ℕ)
+      → Is k s
+      → Runs goal (until_zero r body) from s Then
+  unfolding until_zero
+  loops_or_leaves r body {from} {Then = Then} Is at ends stops turns k is rest = turn k _ is
+    where
+      forth : Code
+      forth = ahead_if_zero r (size_of body + 4)
+
+      back : Code
+      back = behind (4 + size_of body + 4)
+
+      whole : past (forth ++ body ++ back) from ≡ past back (past body (past forth from))
+      whole = past-join forth (body ++ back) from ∙ past-join body back _
+
+      sizes : (size_of forth ≡ 4) × (size_of back ≡ 4)
+      sizes = (ahead_if_zero_size r _ (first_of at), behind_size _ (rest_of (rest_of at)))
+
+      out : (k : ℕ) (t : Core)
+          → Is k t
+          → t.register r ≡ 0
+          → From goal (past forth from + (size_of body + 4)) t
+      out k t is is_zero = same_place (whole ∙ omega only sizes) (rest t (ends k t is is_zero))
+
+      turn : (k : ℕ) (t : Core) → Is k t → From goal from t
+      turn zero t is =
+          jumps_if_zero r (size_of body + 4) (first_of at) (out zero t is)
+            λ some_left. absurd (some_left (stops t is))
+      turn (suc k) t is =
+          jumps_if_zero r (size_of body + 4) (first_of at) (out (suc k) t is) λ some_left.
+            turns k _ t is some_left (first_of (rest_of at))
+              (λ u now.
+                jumps_back (4 + size_of body + 4) (rest_of (rest_of at)) (omega only sizes)
+                  (turn k u now))
+              λ u done. same_place (whole ∙ omega only sizes) (rest u done)
+
+  pub loops : (r : ℕ) (body : Code) {from : ℕ} {s : Core} {Then : Core → Type 0} (Is : ℕ → Core → Type 0)
+      → At around.text (until_zero r body) from
+      → ((k : ℕ) (t : Core) → Is k t → t.register r ≡ 0 → Then t)
+      → ((t : Core) → Is 0 t → t.register r ≡ 0)
+      → ((k start : ℕ) (t : Core) → Is (suc k) t → ¬ (t.register r ≡ 0)
+          → At around.text body start
+          → Runs goal body start t (Is k))
+      → (k : ℕ)
+      → Is k s
+      → Runs goal (until_zero r body) from s Then
+  loops r body Is at ends stops turns =
+      loops_or_leaves r body Is at ends stops
+        λ k start t is some_left code again _. turns k start t is some_left code again

@@ -1,0 +1,81 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What `compare_with_arm.py` asks of the model. It appends the cases to this text.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌
+from Rattle.assembler.specs.Arm64.Instructions use
+    Condition, Instruction, Size, Three, Two, adc, adcs, add, add_imm, adds, and, asr, bits16, bits32,
+    bits64, bits8, call, call_to, cbnz, cbz, clz, cmp, cset, encode, eor, eq, ge, gt, hi, hs, jump,
+    jump_if, jump_to, le, lo, load, load_under, ls, lsl, lsr, lt, mi, movk, movz, msub, mul, ne,
+    orr, pl, rbit, ret, sbc, sbcs, store, store_under, sub, sub_imm, subs, svc, sxtb, sxth, sxtw,
+    three, two, udiv, umulh, uxtb, uxth, uxtw, vc, vs
+from Rattle.assembler.specs.Arm64.Machine use Access, Around, Core, access_of, bit, no_access, reads, step, writes
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+
+concat : List (List ℕ) → List ℕ
+concat [] = []
+concat (first ∷ rest) = first ++ concat rest
+
+nth : List ℕ → ℕ → ℕ
+nth [] _ = 0
+nth (it ∷ _) zero = it
+nth (_ ∷ rest) (suc n) = nth rest n
+
+in_buffer : ℕ → Bool
+in_buffer a = leb 0x10000000 a && ltb a 0x10008000
+
+at_start : ℕ → ℕ
+at_start a = let i = a - 0x10000000 in (i * 37 + i / 256 * 11 + 5) % 256
+
+-- The bytes that differ from the start, weighted by where they are.
+summed : (bytes : ℕ → ℕ) (count address : ℕ) → ℕ
+summed _ zero _ = 0
+summed bytes (suc count) address =
+    cond (eqb (bytes address) (at_start address)) 0
+      ((address - 0x10000000 + 1) * (bytes address + 1))
+    + summed bytes count (address + 1)
+
+touched : Access → (bytes : ℕ → ℕ) → ℕ
+touched (writes start count) bytes = summed bytes count start
+touched _ _ = 0
+
+registers : (register : ℕ → ℕ) (count from : ℕ) → List ℕ
+registers _ zero _ = []
+registers register (suc count) from = register from ∷ registers register count (from + 1)
+
+text_of : Instruction → ℕ → Option ℕ
+text_of i address = cond (leb 0x40000 address && ltb address 0x40004) (some (byte (address - 0x40000) (encode i))) none
+  where
+    byte : ℕ → ℕ → ℕ
+    byte zero w = w % 256
+    byte (suc n) w = byte n (w / 256)
+
+shown : Instruction → Access → Option (ℕ × Core) → List ℕ
+shown _ _ none = [ 0 ]
+shown i access (some (pc, s)) =
+    encode i ∷ registers s.register 16 0
+      ++ [ s.register 31,
+        8 * bit s.flags.negative + 4 * bit s.flags.zero + 2 * bit s.flags.carry + bit s.flags.overflow,
+        bit (eqb pc 0x40008), touched access s.bytes ]
+
+probe : ℕ → Instruction → (x0 x1 x2 x3 x4 x5 x6 x7 x8 x9 x10 x11 x12 x13 x14 x15 sp flags : ℕ) → List ℕ
+probe _ i x0 x1 x2 x3 x4 x5 x6 x7 x8 x9 x10 x11 x12 x13 x14 x15 sp flags =
+    let s : Core = record {
+      register = λ r. cond (eqb r 31) sp
+          (nth [ x0, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15 ] r);
+      flags = record {
+        negative = eqb (flags / 8) 1;
+        zero = eqb (flags / 4 % 2) 1;
+        carry = eqb (flags / 2 % 2) 1;
+        overflow = eqb (flags % 2) 1;
+      };
+      bytes = at_start;
+    } in
+    let around : Around =
+      record { text = text_of i; may_read = in_buffer; may_write = in_buffer } in
+    shown i (access_of i s) (step around 0x40000 s)
+

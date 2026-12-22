@@ -1,0 +1,302 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- New for ARM64, and in part follows Rattle's code and proofs for x86-64.
+
+-- The code that computes into one register: numbers, places in the frame, and what is loaded from there.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Instructions use Bits16, Bits32, Bits64, Bits8, Width
+from Rattle.assembler.specs.Words use load as read, wrap
+use Rattle.assembler.specs.Words as Mini
+from RattleMini.Arm64.Code use emit
+from Rattle.assembler.specs.Arm64.Instructions use add_imm, load, movk, movz, sub_imm, three
+use Rattle.assembler.specs.Arm64.Instructions as A64
+from Rattle.assembler.specs.Arm64.Machine use Around, Core, all_from, byte_count, set_register
+from RattleMiniProof.Arm64.Running use From, Goal, Runs, assume_words, run, same_place
+from RattleMiniProof.Arm64.Station use
+    Changed, IsAt, Station, all_allowed, read_same, set_changed, still_at
+from RattleMini.Arm64.Words use
+    is_leaf, is_working, leaf_code, over_frame, put, put_part, size_for, under_frame
+from RattleFunction.Proofs.Blocks use by_test
+from RattleMini.Code use Code, nothing, ◌++◌
+from RattleMini.Words use
+    Word, above, address_of, below, binary, choose, compare_bytes, long_quotient, long_remainder,
+    number, thread_pointer, unary
+from RattleMiniProof.Machine.Meaning use AllIn, CanCompute, value
+from RattleMiniProof.Machine.Placed use At, first_of, past, past-join, rest_of, size_of-nothing
+from native.Bool use eqb, ltb
+from native.Nat use pow-succ'
+from std.Bool use Bool, cond, false, true
+from std.Path use ap, fun_ext, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- A register that is kept is not one of those that code uses.
+pub apart : (r used : ℕ) → is_working used ≡ true → is_working r ≡ false → eqb r used ≡ false
+apart _ _ works kept = grind_qf only (works, kept)
+
+-- One register has this number, and nothing else is changed.
+pub record Sets (r n : ℕ) (s t : Core) : Type 0 where
+  pub has : t.register r ≡ n
+  pub others : (other : ℕ) → eqb other r ≡ false → t.register other ≡ s.register other
+  pub bytes : (address : ℕ) → t.bytes address ≡ s.bytes address
+  pub flags : t.flags ≡ s.flags
+
+itself : (r : ℕ) → eqb r r ≡ true
+itself _ = grind_qf
+
+pub sets : (r n : ℕ) (s : Core) → Sets r (wrap n) s (set_register r n s)
+sets r n s = record {
+  has = let own : eqb r r ≡ true = grind_qf in rw own refl;
+  others = λ other differs. rw differs refl;
+  bytes = λ _. refl;
+  flags = refl;
+}
+
+pub sets_as : {r m n : ℕ} {s t : Core} → Sets r m s t → m ≡ n → Sets r n s t
+sets_as it same =
+    record { has = it.has ∙ same; others = it.others; bytes = it.bytes; flags = it.flags }
+
+pub sets_twice : {r m n : ℕ} {s t u : Core} → Sets r m s t → Sets r n t u → Sets r n s u
+sets_twice first second = record {
+  has = second.has;
+  others = λ other differs. second.others other differs ∙ first.others other differs;
+  bytes = λ address. second.bytes address ∙ first.bytes address;
+  flags = second.flags ∙ first.flags;
+}
+
+pub sets_changed : {r n stack depth : ℕ} {s t : Core}
+    → is_working r ≡ true
+    → Sets r n s t
+    → Changed stack depth s t
+sets_changed {r} works it = record {
+  registers = λ other kept. it.others other (grind_qf only (works, kept));
+  bytes = λ address _. it.bytes address;
+}
+
+-- So it is the machine's own way of saying it.
+pub sets_is : (r n : ℕ) {s t : Core} → n < 2 ^ 64 → Sets r n s t → t ≡ set_register r n s
+sets_is r n {s} {t} small it =
+    let register : t.register ≡ (set_register r n s).register = fun_ext λ other.
+      by_test (eqb other r)
+        (λ same.
+          let is_it : other ≡ r = grind_qf only same in
+          rw (is_it, itself r) (it.has ∙ omega only small))
+        λ differs. rw differs (it.others other differs) in
+    λ i. record { register = register i; flags = it.flags i; bytes = fun_ext it.bytes i }
+
+pub read_small : (count start : ℕ) (bytes : ℕ → ℕ) → read count start bytes < 256 ^ count
+unfolding read
+read_small zero _ _ = omega
+read_small (suc count) start bytes =
+    omega only (read_small count (start + 1) bytes, pow-succ' 256 count)
+
+mod _ {around : Around} (goal : Goal around) where
+  -- Code after code.
+  pub chain : {a b : Code} {from : ℕ} {s : Core} {First Then : Core → Type 0}
+      → Runs goal a from s First
+      → ((t : Core) → First t → Runs goal b (past a from) t Then)
+      → Runs goal (a ++ b) from s Then
+  chain {a} {b} {from} one after rest =
+      one λ t has. after t has λ u done. same_place (past-join a b from) (rest u done)
+
+  pub runs_nothing : {from : ℕ} {s : Core} {Then : Core → Type 0} → Then s → Runs goal nothing from s Then
+  runs_nothing {from} has rest = same_place (ap (from +◌) size_of-nothing ∙ omega) (rest _ has)
+
+  -- `old` is the register's number before, and `new` is what it should be after.
+  part_runs : (r place part old new : ℕ) {from : ℕ} {s : Core}
+      → (let unit = 2 ^ (16 * place) in
+          wrap (old / (unit * 0x10000) * (unit * 0x10000) + part * unit + old % unit) ≡ new)
+      → (part ≡ 0 → old ≡ new)
+      → s.register r ≡ old
+      → At around.text (put_part r place part) from
+      → Runs goal (put_part r place part) from s (Sets r new s)
+  unfolding put_part
+  part_runs r place part old new {from} {s} puts skips has = by_part (eqb part 0) refl
+    where
+      Code' : Bool → Code
+      Code' test = elim test [ true ↦ nothing | false ↦ emit (movk r part place) ]
+      by_part : (test : Bool)
+          → eqb part 0 ≡ test
+          → At around.text (Code' test) from
+          → Runs goal (Code' test) from s (Sets r new s)
+      by_part true is_zero _ rest =
+          runs_nothing (
+            record {
+              has = has ∙ skips (grind_qf only is_zero);
+              others = λ _ _. refl;
+              bytes = λ _. refl;
+              flags = refl;
+            }) rest
+      by_part false _ at rest =
+          run (movk r part place) at refl refl (rest _ (sets_as (sets r _ s) (rw has puts)))
+
+  pub put_runs : (r n : ℕ) {from : ℕ} {s : Core}
+      → At around.text (put r n) from
+      → Runs goal (put r n) from s (Sets r (n % 2 ^ 64) s)
+  unfolding put
+  put_runs r n {s = s} at =
+      let low = n % 0x10000 in
+      let first = first_of at in
+      let rest = rest_of at in
+      chain
+        (λ after. run (movz r low 0) first refl refl (after _ (sets_as (sets r _ s) omega)))
+        λ t one.
+          chain
+            (part_runs r 1 (n / 0x10000 % 0x10000) low (n % 0x100000000) omega (λ it. omega only it)
+              one.has (first_of rest))
+            λ u two'.
+              chain
+                (part_runs r 2 (n / 0x100000000 % 0x10000) (n % 0x100000000) (n % 0x1000000000000)
+                  omega (λ it. omega only it) two'.has (first_of (rest_of rest)))
+                λ v three' after.
+                  part_runs r 3 (n / 0x1000000000000 % 0x10000) (n % 0x1000000000000) (n % 2 ^ 64)
+                    omega (λ it. omega only it) three'.has (rest_of (rest_of rest))
+                    λ w four. after w (sets_twice one (sets_twice two' (sets_twice three' four)))
+
+  -- `sub r, x29, r`, or the same with a small immediate.
+  pub under_at : (r offset pointer : ℕ) {from : ℕ} {s : Core}
+      → eqb 29 r ≡ false
+      → s.register 29 ≡ pointer
+      → offset ≤ pointer
+      → At around.text (under_frame r offset) from
+      → Runs goal (under_frame r offset) from s (Sets r (pointer - offset) s)
+  unfolding under_frame
+  under_at r offset pointer {from} {s} differs has_pointer inside code rest = assume_words λ words.
+      by_size (words 29) (ltb offset 2048) refl code rest
+    where
+      Code' : Bool → Code
+      Code' test = elim test [
+        | true ↦ emit (sub_imm r 29 offset)
+        | false ↦ put r offset ++ emit (three A64.sub r 29 r)
+      ]
+      by_size : s.register 29 < 2 ^ 64 → (test : Bool)
+          → ltb offset 2048 ≡ test
+          → At around.text (Code' test) from
+          → Runs goal (Code' test) from s (Sets r (pointer - offset) s)
+      by_size small true is_small at rest =
+          run (sub_imm r 29 offset) at refl refl
+            (rest _ (sets_as (sets r _ s)
+              (rw has_pointer (omega only (inside, rw has_pointer at small, is_small)))))
+      by_size small false _ at rest =
+          chain (put_runs r offset (first_of at))
+            (λ t has after.
+              let there : t.register 29 ≡ pointer = has.others 29 differs ∙ has_pointer in
+              run (three A64.sub r 29 r) (rest_of at) refl refl
+                (after _ (
+                  sets_twice has
+                    (sets_as (sets r _ t)
+                      (rw (there, has.has) (omega only (inside, rw has_pointer at small)))))))
+            rest
+
+mod _ {around : Around} (goal : Goal around) (station : Station around) {bytes : ℕ → ℕ} where
+  abbrev Standing : Core → Type 0
+  Standing = IsAt station.frame station.stack bytes
+
+  pub under_runs : (r offset : ℕ) {from : ℕ} {s : Core}
+      → eqb 29 r ≡ false
+      → Standing s
+      → offset ≤ station.frame.pointer
+      → At around.text (under_frame r offset) from
+      → Runs goal (under_frame r offset) from s (Sets r (station.frame.pointer - offset) s)
+  under_runs r offset differs at_frame inside code =
+      under_at goal r offset station.frame.pointer differs at_frame.pointer inside code
+
+  pub over_runs : (r offset : ℕ) {from : ℕ} {s : Core}
+      → eqb 29 r ≡ false
+      → Standing s
+      → station.frame.pointer + offset < 2 ^ 64
+      → At around.text (over_frame r offset) from
+      → Runs goal (over_frame r offset) from s (Sets r (station.frame.pointer + offset) s)
+  unfolding over_frame
+  over_runs r offset {from} {s} differs at_frame inside code =
+      by_size (ltb offset 2048) code
+    where
+      Code' : Bool → Code
+      Code' test = elim test [
+        | true ↦ emit (add_imm r 29 offset)
+        | false ↦ put r offset ++ emit (three A64.add r 29 r)
+      ]
+      by_size : (test : Bool)
+          → At around.text (Code' test) from
+          → Runs goal (Code' test) from s (Sets r (station.frame.pointer + offset) s)
+      by_size true at rest =
+          run (add_imm r 29 offset) at refl refl
+            (rest _ (sets_as (sets r _ s) (rw at_frame.pointer (omega only inside))))
+      by_size false at rest =
+          chain goal (put_runs goal r offset (first_of at))
+            (λ t has after.
+              let pointer : t.register 29 ≡ station.frame.pointer =
+                has.others 29 differs ∙ at_frame.pointer in
+              run (three A64.add r 29 r) (rest_of at) refl refl
+                (after _ (
+                  sets_twice has
+                    (sets_as (sets r _ t) (rw (pointer, has.has) (omega only inside))))))
+            rest
+
+  same_count : (w : Width) → byte_count (size_for w) ≡ Mini.byte_count w
+  same_count Bits8 = refl
+  same_count Bits16 = refl
+  same_count Bits32 = refl
+  same_count Bits64 = refl
+
+  read_word : (w : Width) (start : ℕ) → wrap (read (Mini.byte_count w) start bytes) ≡ read (Mini.byte_count w) start bytes
+  read_word Bits8 start = omega only (read_small 1 start bytes)
+  read_word Bits16 start = omega only (read_small 2 start bytes)
+  read_word Bits32 start = omega only (read_small 4 start bytes)
+  read_word Bits64 start = omega only (read_small 8 start bytes)
+
+  -- `ldr r, [r]`.
+  pub loads : (w : Width) (r address : ℕ) {from : ℕ} {s : Core}
+      → eqb r 31 ≡ false
+      → Standing s
+      → s.register r ≡ address
+      → AllIn station.rights.may_read address (Mini.byte_count w)
+      → At around.text (emit (load (size_for w) r r 0)) from
+      → Runs goal (emit (load (size_for w) r r 0)) from s
+          (Sets r (read (Mini.byte_count w) address bytes) s)
+  loads w r address {s = s} not_sp at_frame has may code rest = assume_words λ words.
+      let there : wrap (s.register r + byte_count (size_for w) * 0) ≡ address =
+        rw has (omega only (rw has at (words r))) in
+      let allowed : all_from around.may_read (byte_count (size_for w)) address ≡ true =
+        rw (same_count w) (all_allowed around.may_read _ address λ a above below. (station.reads a (may a above below)).0) in
+      let same : read (byte_count (size_for w)) address s.bytes ≡ read (Mini.byte_count w) address bytes =
+        rw (same_count w) (read_same _ address s.bytes bytes λ a above below.
+          at_frame.has_bytes a (station.reads a (may a above below)).1) in
+      run (load (size_for w) r r 0) code (rw (not_sp, there, allowed) refl) refl
+        (rest _ (sets_as (sets r _ s) (rw there (ap wrap same ∙ read_word w address))))
+
+  twice : (n : ℕ) → n % 2 ^ 64 % 2 ^ 64 ≡ n % 2 ^ 64
+  twice _ = omega
+
+  -- What a leaf's code computes, in any register but those that hold the frame and the stack.
+  pub leaf_runs : (word : Word) (r : ℕ) {from : ℕ} {s : Core}
+      → is_leaf word ≡ true
+      → (eqb 29 r ≡ false) × (eqb r 31 ≡ false)
+      → is_working r ≡ true
+      → CanCompute station.frame station.rights bytes word
+      → Standing s
+      → At around.text (leaf_code word r) from
+      → Runs goal (leaf_code word r) from s (Sets r (value station.frame bytes word) s)
+  unfolding leaf_code is_leaf value CanCompute
+  leaf_runs (number n) r _ _ _ _ _ at rest =
+      put_runs goal r (n % 2 ^ 64) at λ t it. rest t (sets_as it (twice n))
+  leaf_runs (below offset) r _ apart _ can standing at rest =
+      under_runs r offset apart.0 standing can at rest
+  leaf_runs (above offset) r _ apart _ can standing at rest =
+      over_runs r offset apart.0 standing can at rest
+  leaf_runs thread_pointer r {s = s} _ _ _ _ standing at rest = assume_words λ words.
+      run (add_imm r 28 0) at refl refl
+        (rest _ (sets_as (sets r _ s) (omega only (standing.thread, words 28))))
+  leaf_runs (Word.load w address) r leaf apart works (can, may) standing at rest =
+      chain goal (leaf_runs address r leaf apart works can standing (first_of at))
+        (λ t it after.
+          loads w r _ apart.1 (still_at standing (sets_changed {depth = 0} works it)) it.has may
+            (rest_of at) λ u last. after u (sets_twice it last))
+        rest
+  leaf_runs (address_of _) _ never _ _ _ _ _ _ = absurd (cc only never)
+  leaf_runs (unary _ _) _ never _ _ _ _ _ _ = absurd (cc only never)
+  leaf_runs (binary _ _ _) _ never _ _ _ _ _ _ = absurd (cc only never)
+  leaf_runs (choose _ _ _) _ never _ _ _ _ _ _ = absurd (cc only never)
+  leaf_runs (long_quotient _ _ _ _ _) _ never _ _ _ _ _ _ = absurd (cc only never)
+  leaf_runs (long_remainder _ _ _ _ _) _ never _ _ _ _ _ _ = absurd (cc only never)
+  leaf_runs (compare_bytes _ _ _) _ never _ _ _ _ _ _ = absurd (cc only never)

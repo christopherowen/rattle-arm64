@@ -1,0 +1,34 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- The parts of Rattle's `Internal/Codegen.antt` that mention no processor.
+
+from Rattle.assembler.specs.Instructions use Bits16, Bits32, Bits64, Bits8, Width
+from Rattle.x64_refinement.specs.Internal.Frame use Scalar, a_bool, a_float, an_int
+from RattleIeee.Float use binary32, binary64
+from RattleLanguage.Syntax use IntTy, i16, i32, i8, u16, u32, u8
+from RattleLanguage.Value use is_signed
+from std.Bool use Bool, false, true
+
+abbrev pub int_width : IntTy → Width
+int_width u8 = Bits8
+int_width i8 = Bits8
+int_width u16 = Bits16
+int_width i16 = Bits16
+int_width u32 = Bits32
+int_width i32 = Bits32
+int_width _ = Bits64
+
+abbrev pub scalar_width : Scalar → Width
+scalar_width a_bool = Bits8
+scalar_width (an_int ty) = int_width ty
+scalar_width (a_float binary32) = Bits32
+scalar_width (a_float binary64) = Bits64
+
+abbrev pub has_sign : Scalar → Bool
+has_sign (an_int ty) = is_signed ty
+has_sign _ = false
+
+abbrev pub is_narrow : Width → Bool
+is_narrow Bits64 = false
+is_narrow _ = true

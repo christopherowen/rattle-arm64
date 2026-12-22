@@ -1,0 +1,536 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- New for ARM64, and in part follows Rattle's code and proofs for x86-64.
+
+-- A word's code computes its value.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Words use load as read, wrap
+use Rattle.assembler.specs.Words as Mini
+from RattleMini.Arm64.Code use ahead, ahead_if_zero, emit
+from Rattle.assembler.specs.Arm64.Instructions use add_imm, load, load_under, three
+use Rattle.assembler.specs.Arm64.Instructions as A64
+from Rattle.assembler.specs.Arm64.Machine use Around, Core, all_from, at_under, set_register
+from RattleMiniProof.Arm64.Comparison use compares
+from RattleMiniProof.Arm64.Division use divides
+from RattleMiniProof.Arm64.Jumps use ahead_size, jumps, jumps_if_zero
+from RattleMiniProof.Arm64.Leaves use
+    Sets, apart, chain, leaf_runs, loads, put_runs, sets, sets_as, sets_changed
+from RattleMiniProof.Arm64.Operators use Gives, binary_runs, unary_runs
+from RattleMiniProof.Arm64.Running use From, Goal, Runs, assume_words, run, same_place
+from RattleMiniProof.Arm64.Station use
+    Changed, IsAt, Station, all_allowed, read_same, reloads, set_changed, shallower, slot, spill_fits,
+    spills, still_aside, still_at, then_changed
+from RattleMini.Arm64.Words use
+    binary_code, dividing, in_half, into, is_leaf, is_working, item_address, leaf_code,
+    comparison, long_division, put, reload, size_for, spill, unary_code
+from RattleMini.Code use Code, given, invalid, mention, size_of, ◌++◌
+from RattleMini.Item use Item
+from RattleMini.Words use
+    Binary, Half, Word, above, address_of, below, binary, choose, compare_bytes, high,
+    long_quotient, long_remainder, low, number, thread_pointer, unary
+use RattleMini.Words as Mini'
+from RattleMiniProof.Machine.Meaning use
+    AllIn, CanApply, CanCompute, address_for, apply, compared, half_of, joined, value
+from RattleMiniProof.Machine.Placed use
+    At, first_of, given_code, not_invalid, past, past-join, rest_of, was_given
+from RattleMini.Frames use image_depth
+from native.Bool use eqb, ltb
+from std.Bool use Bool, cond, false, true
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+mod _ {around : Around} (goal : Goal around) (station : Station around) {bytes : ℕ → ℕ} where
+  abbrev pub Standing : Core → Type 0
+  Standing = IsAt station.frame station.stack bytes
+
+  -- `x0` has this number, and only working registers and deeper temporaries are changed.
+  pub record Computed (n depth : ℕ) (s t : Core) : Type 0 where
+    pub has : t.register 0 ≡ n
+    pub changed : Changed station.stack depth s t
+
+  abbrev pub Code' : Word → (depth : ℕ) → Code
+  Code' = into station.frame.places
+
+  abbrev pub value' : Word → ℕ
+  value' = value station.frame bytes
+
+  gives_changed : {n depth : ℕ} {s t : Core} → Gives n s t → Changed station.stack depth s t
+  gives_changed it = record { registers = it.registers; bytes = λ a _. it.bytes a }
+
+  computed_gives : {m n depth : ℕ} {s t u : Core}
+      → Changed station.stack depth s t → Gives m t u → m ≡ n → Computed n depth s u
+  computed_gives first it same =
+      record { has = it.has ∙ same; changed = then_changed first (gives_changed it) }
+
+  computed_sets : {n depth : ℕ} {s t u : Core}
+      → Changed station.stack depth s t → Sets 0 n t u → Computed n depth s u
+  computed_sets first it =
+      record { has = it.has; changed = then_changed first (sets_changed refl it) }
+
+  -- In any place, and from any state that stands where the function stands.
+  abbrev pub Computes : Code → (n depth : ℕ) → Type 0
+  Computes code n depth =
+      (from : ℕ) (s : Core)
+      → Standing s
+      → At around.text code from
+      → Runs goal code from s (Computed n depth s)
+
+  -- ---- Temporaries
+
+  pub record Aside (n depth : ℕ) (s t : Core) : Type 0 where
+    pub held : read 8 (slot goal station depth) t.bytes ≡ n
+    pub is_word : n < 2 ^ 64
+    pub small : 8 * depth + 8 ≤ 256
+    pub changed : Changed station.stack depth s t
+
+  pub puts_aside : {code : Code} {n depth from : ℕ} {s : Core}
+      → Computes code n depth
+      → Standing s
+      → At around.text (code ++ spill depth) from
+      → Runs goal (code ++ spill depth) from s (Aside n depth s)
+  puts_aside {depth = depth} {from} {s} runs standing at rest =
+      chain goal (runs from s standing (first_of at))
+        (λ t it after. assume_words λ words.
+          spills goal station depth (rest_of at) (still_at standing it.changed).stack_pointer
+            λ u (more, held).
+              after u (
+                record {
+                  held = held ∙ it.has;
+                  is_word = subst (λ n. n < 2 ^ 64) it.has (words 0);
+                  small = spill_fits goal station (rest_of at);
+                  changed = then_changed it.changed more;
+                }))
+        rest
+
+  -- It stays aside while deeper temporaries are used.
+  pub later : {n depth deeper : ℕ} {s t u : Core}
+      → depth < deeper
+      → Aside n depth s t
+      → Changed station.stack deeper t u
+      → Aside n depth s u
+  later order it more = record {
+    held = still_aside goal station order it.small more ∙ it.held;
+    is_word = it.is_word;
+    small = it.small;
+    changed = then_changed it.changed (shallower (omega only order) more);
+  }
+
+  pub later_sets : {n depth r m : ℕ} {s t u : Core}
+      → is_working r ≡ true
+      → Aside n depth s t
+      → Sets r m t u
+      → Aside n depth s u
+  later_sets {depth = depth} works it more =
+      later {deeper = suc depth} omega it (sets_changed works more)
+
+  pub takes_back : {n depth from : ℕ} {s t : Core} (r : ℕ)
+      → Aside n depth s t
+      → t.register 31 ≡ station.stack
+      → At around.text (reload r depth) from
+      → Runs goal (reload r depth) from t (Sets r n t)
+  takes_back {n} {depth} {t = t} r it is_stack at rest =
+      reloads goal station r depth at is_stack it.small λ u same.
+        rest u (
+          subst (Sets r n t) (sym same)
+            (sets_as (sets r (read 8 (slot goal station depth) t.bytes) t)
+              (rw it.held (omega only it.is_word))))
+
+  -- ---- Words
+
+  leaf : (word : Word) (depth : ℕ)
+      → is_leaf word ≡ true
+      → CanCompute station.frame station.rights bytes word
+      → Computes (leaf_code word 0) (value' word) depth
+  leaf word depth is can from s standing at rest =
+      leaf_runs goal station word 0 is (refl, refl) refl can standing at λ t it.
+        rest t (record { has = it.has; changed = sets_changed refl it })
+
+  finds_item : (item : Item) (depth : ℕ)
+      → Computes (item_address station.frame.places item) (address_for station.frame item) depth
+  unfolding item_address
+  finds_item item depth from s standing at rest = by_place (station.frame.places item) refl
+    where
+      Rest : Option ℕ → Code
+      Rest place = elim place [
+        | some offset ↦
+            given (ltb offset (2 ^ 31))
+              (emit (load_under 0 29 image_depth) ++ put 16 offset ++ emit (three A64.add 0 0 16))
+        | none ↦ invalid
+      ]
+
+      by_place : (place : Option ℕ) → station.frame.places item ≡ place → From goal from s
+      by_place none is_place = absurd (not_invalid (rw is_place at (rest_of at)))
+      by_place (some offset) is_place = assume_words λ words.
+          let own = rw is_place at (rest_of at) in
+          let (passes, same) = was_given _ _ own in
+          let both = given_code _ _ own in
+          let second = rest_of both in
+          let (near, is_low) = station.fits.places item offset is_place in
+          let image = station.frame.image in
+          let pointer = station.frame.pointer in
+          let there : at_under 29 image_depth s ≡ pointer - image_depth =
+            rw standing.pointer (omega only (station.has_room, station.fits.pointer)) in
+          let may : all_from around.may_read 8 (pointer - image_depth) ≡ true =
+            all_allowed around.may_read 8 _ station.reads_image in
+          let has_image : read 8 (pointer - image_depth) s.bytes ≡ image =
+            read_same 8 _ s.bytes bytes
+              (λ a above _. standing.has_bytes a (omega only (above, station.has_room)))
+            ∙ standing.image in
+          let start : past (mention item) from ≡ from = omega only in
+          let ends : past (item_address station.frame.places item) from
+              ≡ past (emit (three A64.add 0 0 16))
+                  (past (put 16 offset)
+                    (past (emit (load_under 0 29 image_depth)) (past (mention item) from))) =
+            past-join (mention item) _ from
+            ∙ rw is_place (
+                ap (λ it. past it (past (mention item) from)) same
+                ∙ past-join _ _ _
+                ∙ past-join _ _ _) in
+          same_place start (
+            run (load_under 0 29 image_depth) (first_of both) (rw (there, may) refl) refl (
+              put_runs goal 16 offset (first_of second) λ t it.
+                let base : t.register 0 ≡ image =
+                  it.others 0 refl ∙ rw (there, has_image) (omega only is_low) in
+                run (three A64.add 0 0 16) (rest_of second) refl refl (
+                  same_place ends (
+                    rest _ (
+                      record {
+                        has = rw (base, it.has, is_place) (omega only (near, is_low));
+                        changed =
+                          then_changed (set_changed 0 _ refl)
+                            (then_changed (sets_changed refl it) (record {
+                              registers = λ r idle. rw (apart r 0 refl idle) refl;
+                              bytes = λ _ _. refl;
+                            }));
+                      })))))
+
+  operand_leaf : (op : Binary) (a b' : Word) (depth : ℕ)
+      → is_leaf b' ≡ true
+      → CanCompute station.frame station.rights bytes b'
+      → CanApply op (value' b')
+      → Computes (Code' a depth) (value' a) depth
+      → Computes (Code' a depth ++ leaf_code b' 16 ++ binary_code op 16)
+          (apply op (value' a) (value' b')) depth
+  operand_leaf op a b' depth is can can_apply runs_a from s standing at rest =
+      let second = rest_of at in
+      chain goal (runs_a from s standing (first_of at))
+        (λ t one.
+          chain goal
+            (leaf_runs goal station b' 16 is (refl, refl) refl can (still_at standing one.changed)
+              (first_of second))
+            λ u two' after.
+              let left : u.register 0 ≡ value' a = two'.others 0 refl ∙ one.has in
+              binary_runs goal op 16 u refl refl (rw two'.has can_apply) (rest_of second) λ v it.
+                after v
+                  (computed_gives (then_changed one.changed (sets_changed refl two')) it
+                    (rw (left, two'.has) refl)))
+        rest
+
+  operand_aside : (op : Binary) (a b' : Word) (depth : ℕ)
+      → CanApply op (value' b')
+      → Computes (Code' a (depth + 1)) (value' a) (depth + 1)
+      → Computes (Code' b' depth) (value' b') depth
+      → Computes
+          ((Code' b' depth ++ spill depth) ++ Code' a (depth + 1) ++ reload 1 depth ++ binary_code op 1)
+          (apply op (value' a) (value' b')) depth
+  operand_aside op a b' depth can_apply runs_a runs_b from s standing at rest =
+      let second = rest_of at in
+      let third = rest_of second in
+      chain goal (puts_aside runs_b standing (first_of at))
+        (λ t one.
+          let standing_t = still_at standing one.changed in
+          chain goal (runs_a _ t standing_t (first_of second)) λ u two'.
+            let kept = later omega one two'.changed in
+            let is_stack = (still_at standing_t two'.changed).stack_pointer in
+            chain goal (takes_back 1 kept is_stack (first_of third)) λ v back after.
+              let left : v.register 0 ≡ value' a = back.others 0 refl ∙ two'.has in
+              binary_runs goal op 1 v refl refl (rw back.has can_apply) (rest_of third) λ w it.
+                after w
+                  (computed_gives (then_changed kept.changed (sets_changed refl back)) it
+                    (rw (left, back.has) refl)))
+        rest
+
+  chooses : (test : Word) (first second : Code) (one other depth : ℕ)
+      → Computes (Code' test depth) (value' test) depth
+      → (¬ (value' test ≡ 0) → Computes first one depth)
+      → (value' test ≡ 0 → Computes second other depth)
+      → Computes
+          (Code' test depth
+            ++ ahead_if_zero 0 (size_of first + 4)
+            ++ first
+            ++ ahead (size_of second)
+            ++ second)
+          (cond (eqb (value' test) 0) other one) depth
+  chooses test first second one other depth runs_test runs_first runs_second from s standing at rest =
+      let to_skip = rest_of at in
+      let to_first = rest_of to_skip in
+      let to_over = rest_of to_first in
+      let to_second = rest_of to_over in
+      let skip = ahead_if_zero 0 (size_of first + 4) in
+      let over = ahead (size_of second) in
+      chain goal (runs_test from s standing (first_of at))
+        (λ t it after.
+          let standing_t = still_at standing it.changed in
+          let start = past (Code' test depth) from in
+          let ends = past-join skip _ start ∙ past-join first _ _ ∙ past-join over second _ in
+          jumps_if_zero 0 (size_of first + 4) (first_of to_skip)
+            (λ is_zero.
+              let holds : value' test ≡ 0 = sym it.has ∙ is_zero in
+              same_place (omega only (ahead_size _ (first_of to_over))) (
+                runs_second holds _ t standing_t to_second λ u last.
+                  same_place ends (
+                    after u (
+                      record {
+                        has = last.has ∙ rw holds refl;
+                        changed = then_changed it.changed last.changed;
+                      }))))
+            λ is_not.
+              let fails : ¬ (value' test ≡ 0) = λ same. is_not (it.has ∙ same) in
+              let test_fails : eqb (value' test) 0 ≡ false = grind_qf only fails in
+              runs_first fails _ t standing_t (first_of to_first) λ u last.
+                jumps (size_of second) (first_of to_over) (
+                  same_place (ends ∙ omega only) (
+                    after u (
+                      record {
+                        has = last.has ∙ rw test_fails refl;
+                        changed = then_changed it.changed last.changed;
+                      }))))
+        rest
+
+  -- ---- Long division
+
+  record Halves (a b' c d depth : ℕ) (s t : Core) : Type 0 where
+    quotient_low : t.register 0 ≡ half_of low (joined a b' / joined c d)
+    quotient_high : t.register 2 ≡ half_of high (joined a b' / joined c d)
+    remainder_low : t.register 3 ≡ half_of low (joined a b' % joined c d)
+    remainder_high : t.register 4 ≡ half_of high (joined a b' % joined c d)
+    changed : Changed station.stack depth s t
+
+  long_runs : {code_a code_b code_c code_d last : Code} (a b' c d n depth : ℕ)
+      → 0 < joined c d
+      → Computes code_a a (depth + 3)
+      → Computes code_b b' (depth + 2)
+      → Computes code_c c (depth + 1)
+      → Computes code_d d depth
+      → ((from : ℕ) (s t : Core)
+        → Halves a b' c d depth s t
+        → At around.text last from
+        → Runs goal last from t (Computed n depth s))
+      → Computes
+          ((code_d ++ spill depth)
+            ++ (code_c ++ spill (depth + 1))
+            ++ (code_b ++ spill (depth + 2))
+            ++ code_a
+            ++ dividing depth
+            ++ last)
+          n depth
+  unfolding dividing
+  long_runs a b' c d n depth positive runs_a runs_b runs_c runs_d finish from s standing at rest =
+      let to_c = rest_of at in
+      let to_b = rest_of to_c in
+      let to_a = rest_of to_b in
+      let to_dividing = rest_of to_a in
+      let first_back = first_of to_dividing in
+      let second_back = rest_of first_back in
+      let third_back = rest_of second_back in
+      chain goal (puts_aside runs_d standing (first_of at))
+        (λ t has_d.
+          let standing_t = still_at standing has_d.changed in
+          chain goal (puts_aside runs_c standing_t (first_of to_c)) λ u has_c.
+            let standing_u = still_at standing_t has_c.changed in
+            chain goal (puts_aside runs_b standing_u (first_of to_b)) λ v has_b.
+              let standing_v = still_at standing_u has_b.changed in
+              chain goal (runs_a _ v standing_v (first_of to_a)) λ w has_a.
+                let is_stack = (still_at standing_v has_a.changed).stack_pointer in
+                let late_b = later omega has_b has_a.changed in
+                let late_c = later omega has_c late_b.changed in
+                let late_d = later omega has_d late_c.changed in
+                chain goal
+                  (chain goal (takes_back 5 late_d is_stack (first_of first_back)) λ w1 is_d.
+                    chain goal
+                      (takes_back 1 (later_sets refl late_c is_d)
+                        (is_d.others 31 refl ∙ is_stack) (first_of second_back))
+                      λ w2 is_c.
+                        chain goal
+                          (takes_back 2 (later_sets refl (later_sets refl late_b is_d) is_c)
+                            (is_c.others 31 refl ∙ is_d.others 31 refl ∙ is_stack)
+                            (first_of third_back))
+                          λ w3 is_b after_all.
+                            let has_a0 : w3.register 0 ≡ a =
+                              is_b.others 0 refl ∙ is_c.others 0 refl ∙ is_d.others 0 refl ∙ has_a.has in
+                            let has_c1 : w3.register 1 ≡ c = is_b.others 1 refl ∙ is_c.has in
+                            let has_d5 : w3.register 5 ≡ d =
+                              is_b.others 5 refl ∙ is_c.others 5 refl ∙ is_d.has in
+                            divides goal w3 (rest_of third_back) (rw (has_c1, has_d5) positive)
+                              λ x (low_q, high_q, low_r, high_r, registers, same_bytes).
+                                after_all x (
+                                  record {
+                                    quotient_low = low_q ∙ rw (has_a0, is_b.has, has_c1, has_d5) refl;
+                                    quotient_high = high_q ∙ rw (has_a0, is_b.has, has_c1, has_d5) refl;
+                                    remainder_low = low_r ∙ rw (has_a0, is_b.has, has_c1, has_d5) refl;
+                                    remainder_high = high_r ∙ rw (has_a0, is_b.has, has_c1, has_d5) refl;
+                                    changed =
+                                      then_changed late_d.changed (
+                                        then_changed (sets_changed refl is_d) (
+                                          then_changed (sets_changed refl is_c) (
+                                            then_changed (sets_changed refl is_b)
+                                              (record {
+                                                registers = registers;
+                                                bytes = λ address _. same_bytes address;
+                                              }))));
+                                  }))
+                  λ x halves. finish _ s x halves (rest_of to_dividing))
+        rest
+
+  picks : (half : Half) (low_word high_word m depth : ℕ) {from : ℕ} (s t : Core)
+      → t.register low_word ≡ half_of low m
+      → t.register high_word ≡ half_of high m
+      → Changed station.stack depth s t
+      → At around.text (in_half half low_word high_word) from
+      → Runs goal (in_half half low_word high_word) from t (Computed (half_of half m) depth s)
+  unfolding in_half
+  picks low r _ m depth s t is_low _ changed at rest = assume_words λ words.
+      run (add_imm 0 r 0) at refl refl (
+        rest _ (
+          record {
+            has = omega only (words r) ∙ is_low;
+            changed = then_changed changed (set_changed 0 _ refl);
+          }))
+  picks high _ r m depth s t _ is_high changed at rest = assume_words λ words.
+      run (add_imm 0 r 0) at refl refl (
+        rest _ (
+          record {
+            has = omega only (words r) ∙ is_high;
+            changed = then_changed changed (set_changed 0 _ refl);
+          }))
+
+  -- ---- Bytes
+
+  reads_here : (start count : ℕ) (s : Core)
+      → Standing s
+      → AllIn station.rights.may_read start count
+      → AllIn around.may_read start count
+        × ((a : ℕ) → start ≤ a → a < start + count → s.bytes a ≡ bytes a)
+  reads_here start count s standing may =
+      (λ a above below. (station.reads a (may a above below)).0,
+        λ a above below. standing.has_bytes a (station.reads a (may a above below)).1)
+
+  bytes_compared : {code_left code_right code_count : Code} (left right count depth : ℕ)
+      → AllIn station.rights.may_read left count
+      → AllIn station.rights.may_read right count
+      → Computes code_left left (depth + 2)
+      → Computes code_right right depth
+      → Computes code_count count (depth + 1)
+      → Computes
+          ((code_right ++ spill depth)
+            ++ (code_count ++ spill (depth + 1))
+            ++ code_left
+            ++ reload 1 (depth + 1)
+            ++ reload 3 depth
+            ++ comparison)
+          (compared count left right bytes) depth
+  bytes_compared left right count depth may_left may_right runs_left runs_right runs_count from s
+      standing at rest =
+      let to_count = rest_of at in
+      let to_left = rest_of to_count in
+      let to_first = rest_of to_left in
+      let to_second = rest_of to_first in
+      chain goal (puts_aside runs_right standing (first_of at))
+        (λ t has_right.
+          let standing_t = still_at standing has_right.changed in
+          chain goal (puts_aside runs_count standing_t (first_of to_count)) λ u has_count.
+            let standing_u = still_at standing_t has_count.changed in
+            chain goal (runs_left _ u standing_u (first_of to_left)) λ v has_left.
+              let is_stack = (still_at standing_u has_left.changed).stack_pointer in
+              let late_count = later omega has_count has_left.changed in
+              let late_right = later omega has_right late_count.changed in
+              chain goal (takes_back 1 late_count is_stack (first_of to_first)) λ w is_count.
+                chain goal
+                  (takes_back 3 (later_sets refl late_right is_count)
+                    (is_count.others 31 refl ∙ is_stack) (first_of to_second))
+                  λ x is_right after.
+                    let so_far =
+                      then_changed late_right.changed
+                        (then_changed (sets_changed refl is_count) (sets_changed refl is_right)) in
+                    let standing_x = still_at standing so_far in
+                    let on_left = reads_here left count x standing_x may_left in
+                    let on_right = reads_here right count x standing_x may_right in
+                    compares goal station.is_low bytes left right count x (rest_of to_second)
+                      (is_right.others 0 refl ∙ is_count.others 0 refl ∙ has_left.has, is_right.has,
+                        is_right.others 1 refl ∙ is_count.has)
+                      on_left.0 on_right.0 on_left.1 on_right.1
+                      λ y it.
+                        after y (
+                          record {
+                            has = it.has;
+                            changed =
+                              then_changed so_far
+                                (record {
+                                  registers = it.registers;
+                                  bytes = λ address _. it.same_bytes address;
+                                });
+                          }))
+        rest
+
+  pub word_runs : (word : Word) (depth : ℕ)
+      → CanCompute station.frame station.rights bytes word
+      → Computes (Code' word depth) (value' word) depth
+  unfolding into value CanCompute is_leaf
+  word_runs (number n) depth can = leaf (number n) depth refl can
+  word_runs (below n) depth can = leaf (below n) depth refl can
+  word_runs (above n) depth can = leaf (above n) depth refl can
+  word_runs thread_pointer depth can = leaf thread_pointer depth refl can
+  word_runs (address_of item) depth _ = finds_item item depth
+  word_runs (Word.load w address) depth can = λ from s standing at rest.
+      chain goal (word_runs address depth can.0 from s standing (first_of at))
+        (λ t it after.
+          loads goal station w 0 _ refl (still_at standing it.changed) it.has can.1 (rest_of at)
+            λ u last. after u (computed_sets it.changed last))
+        rest
+  word_runs (unary op a) depth can = λ from s standing at rest.
+      chain goal (word_runs a depth can from s standing (first_of at))
+        (λ t it after.
+          unary_runs goal op t (rest_of at) λ u last.
+            after u (computed_gives it.changed last (rw it.has refl)))
+        rest
+  word_runs (binary op a b') depth can =
+      by_leaf (is_leaf b') refl (word_runs a depth can.0) (word_runs a (depth + 1) can.0)
+        (word_runs b' depth can.1)
+    where
+      Whole : Bool → Code
+      Whole test = elim test [
+        | true ↦ Code' a depth ++ leaf_code b' 16 ++ binary_code op 16
+        | false ↦
+            (Code' b' depth ++ spill depth) ++ Code' a (depth + 1) ++ reload 1 depth
+            ++ binary_code op 1
+      ]
+      by_leaf : (test : Bool)
+          → is_leaf b' ≡ test
+          → Computes (Code' a depth) (value' a) depth
+          → Computes (Code' a (depth + 1)) (value' a) (depth + 1)
+          → Computes (Code' b' depth) (value' b') depth
+          → Computes (Whole test) (apply op (value' a) (value' b')) depth
+      by_leaf true is runs_a _ _ = operand_leaf op a b' depth is can.1 can.2 runs_a
+      by_leaf false _ _ runs_a runs_b = operand_aside op a b' depth can.2 runs_a runs_b
+  word_runs (choose test a b') depth can =
+      chooses test (Code' a depth) (Code' b' depth) (value' a) (value' b') depth
+        (word_runs test depth can.0) (λ is_not. word_runs a depth (can.1 is_not))
+        λ is_zero. word_runs b' depth (can.2 is_zero)
+  word_runs (long_quotient half a b' c d) depth can =
+      let m = joined (value' a) (value' b') / joined (value' c) (value' d) in
+      long_runs (value' a) (value' b') (value' c) (value' d) (half_of half m) depth can.4
+        (word_runs a (depth + 3) can.0) (word_runs b' (depth + 2) can.1)
+        (word_runs c (depth + 1) can.2) (word_runs d depth can.3)
+        λ from s t it at. picks half 0 2 m depth s t it.quotient_low it.quotient_high it.changed at
+  word_runs (long_remainder half a b' c d) depth can =
+      let m = joined (value' a) (value' b') % joined (value' c) (value' d) in
+      long_runs (value' a) (value' b') (value' c) (value' d) (half_of half m) depth can.4
+        (word_runs a (depth + 3) can.0) (word_runs b' (depth + 2) can.1)
+        (word_runs c (depth + 1) can.2) (word_runs d depth can.3)
+        λ from s t it at. picks half 3 4 m depth s t it.remainder_low it.remainder_high it.changed at
+  word_runs (compare_bytes left right count) depth can =
+      bytes_compared (value' left) (value' right) (value' count) depth can.3 can.4
+        (word_runs left (depth + 2) can.0) (word_runs right depth can.1)
+        (word_runs count (depth + 1) can.2)

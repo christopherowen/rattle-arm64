@@ -1,0 +1,151 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- New for ARM64, and in part follows Rattle's code and proofs for x86-64.
+--
+-- Taken from Rattle's `bootstrap/proof/src/Machine/X64/Division.antt`, which proves the same loop for
+-- x86-64. Only the part about numbers is here, with its names made public.
+
+-- Division a bit at a time, as numbers.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleFunction.Proofs.Blocks use by_test
+from native.Bool use ltb
+from native.Nat use div-add-mod, div-eq_of_lt-le, mul-le-mul_left, mul-le-mul_right, pow-succ'
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- The dividend's bits above the last `left` have been divided. `both` has the other bits at its top,
+-- and the quotient at its bottom.
+pub record Divided (left a b both remainder limit : ℕ) : Type 0 where
+  pub scale : ℕ
+  pub top : ℕ
+  pub rest : ℕ
+  pub quotient : ℕ
+  pub is_whole : scale * 2 ^ left ≡ 2 ^ 128
+  pub splits : a ≡ top * 2 ^ left + rest
+  pub is_rest : rest < 2 ^ left
+  pub divides : top ≡ quotient * b + remainder
+  pub is_small : remainder < limit
+  pub shares : both ≡ rest * scale + quotient
+  pub is_top : top < scale
+
+pub at_first : (a b : ℕ) → a < 2 ^ 128 → 0 < b → Divided 128 a b a 0 b
+at_first a b fits positive = record {
+  scale = 1;
+  top = 0;
+  rest = a;
+  quotient = 0;
+  is_whole = refl;
+  splits = omega only;
+  is_rest = fits;
+  divides = omega only;
+  is_small = positive;
+  shares = omega only;
+  is_top = omega only;
+}
+
+pub at_last :
+    {a b both remainder : ℕ} → Divided 0 a b both remainder b → (both ≡ a / b) × (remainder ≡ a % b)
+at_last {a} {b} {both} {remainder} it =
+    let none_left : it.rest ≡ 0 = omega only it.is_rest in
+    let whole : a ≡ it.quotient * b + remainder = omega only (it.splits, none_left, it.divides) in
+    let quotient : a / b ≡ it.quotient =
+      div-eq_of_lt-le b (omega only whole) (omega only (whole, it.is_small)) in
+    let shares : both ≡ it.quotient =
+      it.shares ∙ ap (λ n. n * it.scale + it.quotient) none_left ∙ omega only in
+    (shares ∙ sym quotient, omega only (whole, rw quotient at (div-add-mod a b)))
+
+pub has_room :
+    {left a b both remainder : ℕ} → Divided (suc left) a b both remainder b → remainder < 2 ^ 127
+has_room {left} it =
+    let positive : 1 ≤ 2 ^ left = omega only (it.is_rest, pow-succ' 2 left) in
+    omega only (it.divides, it.is_top, rw (pow-succ' 2 left) at it.is_whole,
+      mul-le-mul_left it.scale positive)
+
+doubled_with :
+    (carry rest : ℕ) {left a b both remainder low high : ℕ}
+    (it : Divided (suc left) a b both remainder b)
+    → carry ≤ 1
+    → it.rest ≡ carry * 2 ^ left + rest
+    → rest < 2 ^ left
+    → low < 2 ^ 128
+    → low + 2 ^ 128 * high ≡ 2 * (both + 2 ^ 128 * remainder)
+    → Divided left a b low high (2 * b)
+doubled_with carry rest {left} {b} {both} {remainder} {low} {high} it is_bit splits is_rest fits
+      same =
+    let whole : 2 * (it.scale * 2 ^ left) ≡ 2 ^ 128 =
+      omega only (rw (pow-succ' 2 left) at it.is_whole) in
+    let positive : 1 ≤ b = omega only it.is_small in
+    let is_below : it.quotient < it.scale =
+      omega only (it.divides, it.is_top, mul-le-mul_left it.quotient positive) in
+    let near : suc rest * it.scale ≤ 2 ^ left * it.scale = mul-le-mul_right it.scale is_rest in
+    let carried : carry * (2 * (it.scale * 2 ^ left)) ≡ carry * 2 ^ 128 = ap (carry *◌) whole in
+    let twice : 2 * both ≡ carry * 2 ^ 128 + (2 * (rest * it.scale) + 2 * it.quotient) =
+      omega only (rw splits at it.shares, carried) in
+    let short : 2 * (rest * it.scale) + 2 * it.quotient < 2 ^ 128 =
+      omega only (near, whole, is_below) in
+    let parts : (low ≡ 2 * (rest * it.scale) + 2 * it.quotient) × (high ≡ 2 * remainder + carry) =
+      omega only (same, twice, short, fits) in
+    record {
+      scale = 2 * it.scale;
+      top = 2 * it.top + carry;
+      rest = rest;
+      quotient = 2 * it.quotient;
+      is_whole = omega only whole;
+      splits = omega only (rw (pow-succ' 2 left) at it.splits, splits);
+      is_rest = is_rest;
+      divides = omega only (it.divides, parts);
+      is_small = omega only (it.is_small, parts, is_bit);
+      shares = omega only parts;
+      is_top = omega only (it.is_top, is_bit);
+    }
+
+pub doubled : {left a b both remainder low high : ℕ}
+    → Divided (suc left) a b both remainder b
+    → low < 2 ^ 128
+    → low + 2 ^ 128 * high ≡ 2 * (both + 2 ^ 128 * remainder)
+    → Divided left a b low high (2 * b)
+doubled {left} it fits same =
+    by_test (ltb it.rest (2 ^ left))
+      (λ below. doubled_with 0 it.rest it omega (omega only) (grind_qf only below) fits same)
+      λ above.
+        let is_above : 2 ^ left ≤ it.rest = grind_qf only above in
+        doubled_with 1 (it.rest - 2 ^ left) it omega (omega only is_above)
+          (omega only (is_above, it.is_rest, pow-succ' 2 left)) fits same
+
+pub kept_back : {left a b both remainder : ℕ}
+    → Divided left a b both remainder (2 * b)
+    → remainder < b
+    → Divided left a b both remainder b
+kept_back it below = record {
+  scale = it.scale;
+  top = it.top;
+  rest = it.rest;
+  quotient = it.quotient;
+  is_whole = it.is_whole;
+  splits = it.splits;
+  is_rest = it.is_rest;
+  divides = it.divides;
+  is_small = below;
+  shares = it.shares;
+  is_top = it.is_top;
+}
+
+pub taken : {left a b both remainder new_both new_remainder : ℕ}
+    → Divided left a b both remainder (2 * b)
+    → new_both ≡ both + 1
+    → new_remainder + b ≡ remainder
+    → Divided left a b new_both new_remainder b
+taken it more less = record {
+  scale = it.scale;
+  top = it.top;
+  rest = it.rest;
+  quotient = it.quotient + 1;
+  is_whole = it.is_whole;
+  splits = it.splits;
+  is_rest = it.is_rest;
+  divides = omega only (it.divides, less);
+  is_small = omega only (it.is_small, less);
+  shares = omega only (it.shares, more);
+  is_top = it.is_top;
+}

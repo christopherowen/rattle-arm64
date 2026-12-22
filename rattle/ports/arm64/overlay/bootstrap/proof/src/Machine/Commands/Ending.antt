@@ -1,0 +1,38 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- The parts of Rattle's `Machine/Commands/Ending.antt` that mention no processor.
+
+-- From the bytes that code has written to those that a command means.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌
+from Rattle.assembler.specs.Machine use stored
+from Rattle.x64_refinement.specs.Convention use word_bytes
+from Rattle.x64_refinement.specs.Lemmas.Values use bytes_of_low_part, word_bytes-suc
+from RattleMiniProof.Machine.Commands.Written use is_written, nothing_written, written_more
+from RattleMiniProof.Machine.Meaning use joined, written
+from std.Path use ap, sym, ◌∙◌, ◌≡◌
+
+pub stored_is_written : (count address word : ℕ) (bytes : ℕ → ℕ) (a : ℕ)
+    → stored count address word bytes a ≡ written address count (word_bytes word) bytes a
+stored_is_written count address word bytes a =
+    ap (λ start. stored count start word bytes a) {x = address} {y = address + 0} (omega only)
+    ∙ is_written
+        (written_more (nothing_written address 0 0 (word_bytes word) bytes (omega only)) 0 count
+          word 0 count (omega only) λ i _. ap (word_bytes word) (omega only))
+        a
+
+pub low_bytes : (low high i : ℕ) → i < 8 → word_bytes low i ≡ word_bytes (joined low high) (0 + i)
+low_bytes low high i inside =
+    bytes_of_low_part 8 low (joined low high) (omega only) i inside
+    ∙ ap (word_bytes (joined low high)) (omega only)
+
+pub high_bytes :
+    (low high i : ℕ) → low < 2 ^ 64 → word_bytes high i ≡ word_bytes (joined low high) (8 + i)
+high_bytes low high i is_word =
+    let n = joined low high in
+    let shifted : high ≡ n / 256 / 256 / 256 / 256 / 256 / 256 / 256 / 256 = omega only is_word in
+    ap (λ it. word_bytes it i) shifted
+    ∙ rw (← word_bytes-suc, ← word_bytes-suc, ← word_bytes-suc, ← word_bytes-suc, ← word_bytes-suc,
+          ← word_bytes-suc, ← word_bytes-suc, ← word_bytes-suc)
+        (ap (word_bytes n) (omega only))

@@ -1,0 +1,266 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- New for ARM64, and in part follows Rattle's code and proofs for x86-64.
+
+-- The loop that compares bytes.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Words use invert, load as read, wrap
+from RattleMini.Arm64.Code use ahead_if, emit, until_zero
+from Rattle.assembler.specs.Arm64.Instructions use add_imm, bits8, cmp, hi, lo, load, movz, sub_imm
+from Rattle.assembler.specs.Arm64.Machine use Around, Core, all_from, flags_of, holds
+from RattleMiniProof.Arm64.Jumps use ahead_if_size, jumps_if
+from RattleMiniProof.Arm64.Leaves use apart, put_runs
+from RattleMiniProof.Arm64.Loops use loops_or_leaves
+from RattleMiniProof.Arm64.Numbers use tests_above, tests_below
+from RattleMiniProof.Arm64.Running use
+    From, Goal, Runs, assume_bytes, assume_words, run, same_place
+from RattleMini.Arm64.Words use comparison, comparison_step, is_working, next_byte, put
+from RattleMini.Code use Code, size_of, ◌++◌
+from RattleMiniProof.Machine.Meaning use AllIn, compared
+from RattleMiniProof.Machine.Placed use At, first_of, past, past-join, rest_of
+from native.Bool use eqb, ltb
+from std.Bool use Bool, false, true
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+mod _ (count left right : ℕ) (bytes : ℕ → ℕ) where
+  is_below :
+      ltb (bytes left) (bytes right) ≡ true → compared (suc count) left right bytes ≡ 2 ^ 64 - 1
+  unfolding compared
+  is_below holds = rw holds refl
+
+  is_above :
+      ltb (bytes left) (bytes right) ≡ false
+      → ltb (bytes right) (bytes left) ≡ true
+      → compared (suc count) left right bytes ≡ 1
+  unfolding compared
+  is_above first second = rw (first, second) refl
+
+  is_same :
+      ltb (bytes left) (bytes right) ≡ false
+      → ltb (bytes right) (bytes left) ≡ false
+      → compared (suc count) left right bytes ≡ compared count (left + 1) (right + 1) bytes
+  unfolding compared
+  is_same first second = rw (first, second) refl
+
+nothing_left : (left right : ℕ) (bytes : ℕ → ℕ) → compared 0 left right bytes ≡ 0
+unfolding compared
+nothing_left _ _ _ = refl
+
+read_one : (address : ℕ) (bytes : ℕ → ℕ) → bytes address < 256 → wrap (read 1 address bytes) ≡ bytes address
+unfolding read
+read_one _ _ small = omega only small
+
+one_allowed : (test : ℕ → Bool) (address : ℕ) → test address ≡ true → all_from test 1 address ≡ true
+unfolding all_from
+one_allowed _ _ can = rw can refl
+
+says_below : (x y a b' : ℕ) → x ≡ a → y ≡ b' → a < 256 → b' < 256
+    → holds lo (flags_of x (invert y) 1) ≡ ltb a b'
+says_below x y a b' is_a is_b a_small b_small =
+    rw (is_a, is_b) (tests_below a b' (omega only a_small) (omega only b_small))
+
+says_above : (x y a b' : ℕ) → x ≡ a → y ≡ b' → a < 256 → b' < 256
+    → holds hi (flags_of x (invert y) 1) ≡ ltb b' a
+says_above x y a b' is_a is_b a_small b_small =
+    rw (is_a, is_b) (tests_above a b' (omega only a_small) (omega only b_small))
+
+mod _ {around : Around} (goal : Goal around)
+    (is_low : (address : ℕ) → around.may_read address ≡ true → address + 1 < 2 ^ 64)
+    (bytes : ℕ → ℕ) where
+  -- `x0` has the answer, only working registers are changed, and memory is as it was.
+  pub record Compares (whole : ℕ) (s t : Core) : Type 0 where
+    pub has : t.register 0 ≡ whole
+    pub registers : (r : ℕ) → is_working r ≡ false → t.register r ≡ s.register r
+    pub same_bytes : (a : ℕ) → t.bytes a ≡ s.bytes a
+
+  -- What is left to compare gives the whole answer.
+  record Comparing (whole : ℕ) (s : Core) (left_over : ℕ) (t : Core) : Type 0 where
+    left : ℕ
+    right : ℕ
+    at_left : t.register 4 ≡ left
+    at_right : t.register 3 ≡ right
+    count : t.register 1 ≡ left_over
+    so_far : t.register 0 ≡ 0
+    reads_left : AllIn around.may_read left left_over
+    reads_right : AllIn around.may_read right left_over
+    same_left : (a : ℕ) → left ≤ a → a < left + left_over → t.bytes a ≡ bytes a
+    same_right : (a : ℕ) → right ≤ a → a < right + left_over → t.bytes a ≡ bytes a
+    answer : compared left_over left right bytes ≡ whole
+    registers : (r : ℕ) → is_working r ≡ false → t.register r ≡ s.register r
+    same_bytes : (a : ℕ) → t.bytes a ≡ s.bytes a
+
+  runs_step : {from : ℕ} (whole left_over : ℕ) (s t : Core)
+      → At around.text comparison_step from
+      → Comparing whole s (suc left_over) t
+      → ((u : Core) → Comparing whole s left_over u → From goal (past comparison_step from) u)
+      → ((u : Core) → Compares whole s u → From goal (past comparison_step from + 4) u)
+      → From goal from t
+  unfolding comparison_step
+  runs_step {from} whole k s t at it again leave = assume_words λ words. assume_bytes λ are_bytes.
+      let left = it.left in
+      let right = it.right in
+      let minus : ℕ = 0xFFFF_FFFF_FFFF_FFFF in
+      let skip_above = ahead_if hi (size_of next_byte + 4) in
+      let unless_above = skip_above ++ next_byte in
+      let unless_below = emit (movz 0 1 0) ++ unless_above in
+      let skip_below = ahead_if lo (size_of unless_below + 4) in
+      let to_right = rest_of at in
+      let to_test = rest_of to_right in
+      let to_put = rest_of to_test in
+      let to_skip = rest_of to_put in
+      let to_one = rest_of to_skip in
+      let to_skip_above = rest_of to_one in
+      let to_next = rest_of to_skip_above in
+      let to_left' = rest_of to_next in
+      let to_right' = rest_of to_left' in
+      let ends =
+        past-join (emit (load bits8 2 4 0)) _ from
+        ∙ past-join (emit (load bits8 5 3 0)) _ _
+        ∙ past-join (emit (cmp 2 5)) _ _
+        ∙ past-join (put 0 minus) _ _ in
+      let below_ends = ends ∙ past-join skip_below unless_below _ in
+      let above_ends =
+        below_ends ∙ past-join (emit (movz 0 1 0)) _ _ ∙ past-join skip_above next_byte _ in
+      let next_ends =
+        above_ends
+        ∙ past-join (emit (movz 0 0 0)) _ _
+        ∙ past-join (emit (add_imm 4 4 1)) _ _
+        ∙ past-join (emit (add_imm 3 3 1)) _ _ in
+      let can_left = it.reads_left left omega omega in
+      let can_right = it.reads_right right omega omega in
+      let low_left = is_low left can_left in
+      let low_right = is_low right can_right in
+      let here_left : t.bytes left ≡ bytes left = it.same_left left omega omega in
+      let here_right : t.bytes right ≡ bytes right = it.same_right right omega omega in
+      let small_left : bytes left < 256 = omega only (here_left, are_bytes left) in
+      let small_right : bytes right < 256 = omega only (here_right, are_bytes right) in
+      let at_left : wrap (t.register 4 + 1 * 0) ≡ left = omega only (it.at_left, low_left) in
+      let at_right : wrap (t.register 3 + 1 * 0) ≡ right = omega only (it.at_right, low_right) in
+      let is_left : wrap (read 1 (wrap (t.register 4 + 1 * 0)) t.bytes) ≡ bytes left =
+        rw at_left (read_one left t.bytes (are_bytes left) ∙ here_left) in
+      let is_right : wrap (read 1 (wrap (t.register 3 + 1 * 0)) t.bytes) ≡ bytes right =
+        rw at_right (read_one right t.bytes (are_bytes right) ∙ here_right) in
+      let kept : (r : ℕ) → is_working r ≡ false → (eqb r 2 ≡ false) × (eqb r 5 ≡ false) =
+        λ r idle. (apart r 2 refl idle, apart r 5 refl idle) in
+      run (load bits8 2 4 0) (first_of at) (rw at_left (one_allowed _ left can_left)) refl (
+        run (load bits8 5 3 0) (first_of to_right) (rw at_right (one_allowed _ right can_right)) refl (
+          run (cmp 2 5) (first_of to_test) refl refl (
+            put_runs goal 0 minus (first_of to_put) λ v put'.
+              let below_said : holds lo v.flags ≡ ltb (bytes left) (bytes right) =
+                ap (holds lo) put'.flags ∙ says_below _ _ _ _ is_left is_right small_left small_right in
+              let above_said : holds hi v.flags ≡ ltb (bytes right) (bytes left) =
+                ap (holds hi) put'.flags ∙ says_above _ _ _ _ is_left is_right small_left small_right in
+              let idle_v : (r : ℕ) → is_working r ≡ false → v.register r ≡ s.register r =
+                λ r idle. put'.others r (apart r 0 refl idle) ∙ rw ((kept r idle).0, (kept r idle).1) (it.registers r idle) in
+              let bytes_v : (a : ℕ) → v.bytes a ≡ s.bytes a = λ a. put'.bytes a ∙ it.same_bytes a in
+              jumps_if lo (size_of unless_below + 4) (first_of to_skip)
+                (λ is_lo.
+                  same_place (omega only below_ends) (
+                    leave v (
+                      record {
+                        has =
+                          put'.has
+                          ∙ sym (is_below k left right bytes (sym below_said ∙ is_lo))
+                          ∙ it.answer;
+                        registers = idle_v;
+                        same_bytes = bytes_v;
+                      })))
+                λ not_lo. run (movz 0 1 0) (first_of to_one) refl refl (
+                  jumps_if hi (size_of next_byte + 4) (first_of to_skip_above)
+                    (λ is_hi.
+                      same_place (omega only above_ends) (
+                        leave _ (
+                          record {
+                            has =
+                              sym
+                                (is_above k left right bytes (sym below_said ∙ not_lo)
+                                  (sym above_said ∙ is_hi))
+                              ∙ it.answer;
+                            registers = λ r idle. rw (apart r 0 refl idle) (idle_v r idle);
+                            same_bytes = bytes_v;
+                          })))
+                    λ not_hi. run (movz 0 0 0) (first_of to_next) refl refl (
+                      run (add_imm 4 4 1) (first_of to_left') refl refl (
+                        run (add_imm 3 3 1) (first_of to_right') refl refl (
+                          run (sub_imm 1 1 1) (rest_of to_right') refl refl (
+                            same_place next_ends (
+                              again _ (
+                                record {
+                                  left = left + 1;
+                                  right = right + 1;
+                                  at_left = omega only (put'.others 4 refl, it.at_left, low_left);
+                                  at_right = omega only (put'.others 3 refl, it.at_right, low_right);
+                                  count = omega only (put'.others 1 refl, it.count, words 1);
+                                  so_far = refl;
+                                  reads_left = λ a above below.
+                                    it.reads_left a (omega only above) (omega only below);
+                                  reads_right = λ a above below.
+                                    it.reads_right a (omega only above) (omega only below);
+                                  same_left = λ a above below.
+                                    bytes_v a ∙ sym (it.same_bytes a)
+                                    ∙ it.same_left a (omega only above) (omega only below);
+                                  same_right = λ a above below.
+                                    bytes_v a ∙ sym (it.same_bytes a)
+                                    ∙ it.same_right a (omega only above) (omega only below);
+                                  answer =
+                                    sym
+                                      (is_same k left right bytes (sym below_said ∙ not_lo)
+                                        (sym above_said ∙ not_hi))
+                                    ∙ it.answer;
+                                  registers = λ r idle.
+                                    rw (apart r 0 refl idle, apart r 1 refl idle, apart r 3 refl idle,
+                                      apart r 4 refl idle) (idle_v r idle);
+                                  same_bytes = bytes_v;
+                                }))))))))))
+
+  pub compares : {from : ℕ} (left right count : ℕ) (s : Core)
+      → At around.text comparison from
+      → (s.register 0 ≡ left) × (s.register 3 ≡ right) × (s.register 1 ≡ count)
+      → AllIn around.may_read left count
+      → AllIn around.may_read right count
+      → ((a : ℕ) → left ≤ a → a < left + count → s.bytes a ≡ bytes a)
+      → ((a : ℕ) → right ≤ a → a < right + count → s.bytes a ≡ bytes a)
+      → Runs goal comparison from s (Compares (compared count left right bytes) s)
+  unfolding comparison
+  compares {from} left right count s at has reads_left reads_right same_left same_right rest =
+      assume_words λ words.
+        let whole = compared count left right bytes in
+        let second = rest_of at in
+        let ends = past-join _ _ from ∙ past-join _ _ _ in
+        run (add_imm 4 0 0) (first_of at) refl refl (
+          run (movz 0 0 0) (first_of second) refl refl (
+            loops_or_leaves goal 1 comparison_step
+              {Then = Compares whole s}
+              (Comparing whole s) (rest_of second)
+              (λ k t it done.
+                let none' : k ≡ 0 = sym it.count ∙ done in
+                record {
+                  has =
+                    it.so_far
+                    ∙ sym (nothing_left it.left it.right bytes)
+                    ∙ ap (λ n. compared n it.left it.right bytes) (sym none')
+                    ∙ it.answer;
+                  registers = it.registers;
+                  same_bytes = it.same_bytes;
+                })
+              (λ t it. it.count)
+              (λ k start t it _ code again leave. runs_step whole k s t code it again leave)
+              count
+              (record {
+                left = left;
+                right = right;
+                at_left = omega only (has, words 0);
+                at_right = has.1;
+                count = has.2;
+                so_far = refl;
+                reads_left = reads_left;
+                reads_right = reads_right;
+                same_left = same_left;
+                same_right = same_right;
+                answer = refl;
+                registers = λ r idle. rw (apart r 0 refl idle, apart r 4 refl idle) refl;
+                same_bytes = λ _. refl;
+              })
+              λ t it. same_place ends (rest t it)))
