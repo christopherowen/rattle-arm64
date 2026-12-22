@@ -1,15 +1,16 @@
 # ARM64 port
 
 **Unfinished.** This is a port of Rattle's small, verified backend (`bootstrap/backend` and
-`bootstrap/proof`) to ARM64 Linux. It can't compile a program yet: the linker, the runtime's
-routines and the start code are still to come, and so is the theorem about a whole executable.
+`bootstrap/proof`) to ARM64 Linux. It is proved that the code of each function does what the function's
+MIR says. It can't build a program yet: the linker, the runtime's routines and the start code are still
+to come, and so is the theorem about a whole executable.
 
 Nothing outside this folder has changed, so Rattle builds and works on x86-64 as before. `merge.sh`
 writes a second copy of the theories, with the target changed and `overlay/` laid over it.
 
 ## What is proved
 
-Each file below is admitted by AnTT with no holes: 72 files with 894 declarations. AnTT took
+Each file below is admitted by AnTT with no holes: 79 files with 1,013 declarations. AnTT took
 unchanged imports from its cache.
 
 | Part | Where |
@@ -19,14 +20,17 @@ unchanged imports from its cache.
 | The code generator | `overlay/bootstrap/backend/src` |
 | Words, operators, division, comparisons, copies and fills, and every kind of command | `overlay/bootstrap/proof/src/Arm64` |
 | Passing arguments, calls, returns, loops, and entering a function with its stack check | `overlay/bootstrap/proof/src/Control` |
+| Every statement, and calls of the runtime's routines | `overlay/bootstrap/proof/src/Control/{Statements,Routines}` |
+
+With these, Rattle's own `bootstrap/proof/src/Functions.antt` checks unchanged in the merged copy. Its
+`simulates` says that a function's code, wherever it is placed, simulates the function. It assumes what
+`Host` states of the executable, and that the runtime's routines do their work.
 
 ## What is not
 
-- Calls to the runtime's routines, and the theorem that joins all statements (`Control/Routines`,
-  `Control/Statements`).
-- Constants, tables and statics (`Data`), the linker (`Link`), the runtime, and the theorem about an
-  executable (`Theorem`, `Functions`). Rattle's files for these are in the merged copy, but they
-  still speak of x86-64 and do not check there.
+- Constants, tables and statics (`Data`), the linker (`Link`), the runtime's routines (`Runtime`), and
+  the theorem about an executable (`Theorem`). Rattle's files for these are in the merged copy, but 25
+  of them still speak of x86-64 and do not check there.
 - Floats, atomics and threads. A function that needs them becomes one that reports a stack overflow,
   which the theorem allows.
 
@@ -42,7 +46,7 @@ You need AnTT and the libraries that `bootstrap/mounts/generate.sh` writes. From
 ```bash
 ./merge.sh ../.. /tmp/rattle-arm64
 cd /tmp/rattle-arm64/bootstrap/proof
-antt check src/Control/Entering.antt src/Arm64/Commands.antt
+antt check src/Functions.antt
 ```
 
 ```bash

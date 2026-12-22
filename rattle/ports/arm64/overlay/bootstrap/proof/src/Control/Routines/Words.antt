@@ -1,0 +1,161 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- Changed for ARM64 from Rattle's `bootstrap/proof/src/Control/Routines/Words.antt`.
+
+-- Putting up to six words in the registers for arguments.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.assembler.specs.Lemmas.Running use same_address
+from Rattle.assembler.specs.Loaded use Linked
+from Rattle.assembler.specs.Machine use Core, set_register
+from Rattle.assembler.specs.Running use From, Goal
+from Rattle.x64_refinement.specs.Convention use word_register
+from RattleDenotation.Expressions use Locals, read
+use RattleFunction.Frames as Stack
+from RattleLanguage.Options use traverse
+from RattleLanguage.Proofs.Options use bind_found
+from RattleLanguage.Syntax use Operand
+from RattleLanguage.Value use Value
+from RattleMachine.Thread use Thread
+from RattleMemory.Memory use Memory
+from RattleMini.Statements.Calls use Passed, as_word, pass, pass_all, put
+from RattleMiniProof.Activation.Trees use world_on
+from RattleMiniProof.Control.Arguments.Filling use sets_own
+from RattleMiniProof.Control.Claims use IsAt
+from RattleMiniProof.Control.Passing use
+    FitsWord, IsInWord, IsInside, is_small_word, put_runs, word_for, word_found
+from RattleMiniProof.Host use runner_of
+from RattleMiniProof.Invariant use Activation, Heap, IsFrame, IsLaidOut, Scope, frame_pointer
+from RattleMiniProof.Machine.Placed use first_of, past, past-join, rest_of, size_of-nothing
+from native.Bool use eqb, leb, ltb
+from native.List use length, take
+from std.Bool use cond, false, true
+from std.List use List, [], ◌++◌ as append, ◌∷◌
+from std.Option use Option, some, some-injective
+from std.Path use ap, refl, subst, subst⁻¹, ◌∙◌, ◌≡◌
+
+pub traverse-take : {A B : Type 0} (f : A → Option B) (count : ℕ) (list : List A) (results : List B)
+    → traverse f list ≡ some results
+    → traverse f (take count list) ≡ some (take count results)
+traverse-take _ zero _ _ _ = refl
+traverse-take _ (suc _) [] results found = rw (← some-injective [] results found)
+traverse-take f (suc count) (first ∷ rest) results found =
+    let (b, head, more) = bind_found (f first) _ found in
+    let (others, tail, same) = bind_found (traverse f rest) _ more in
+    rw (← some-injective (b ∷ others) results same, head, traverse-take f count rest others tail)
+
+is_argument : (index : ℕ) → index < 6 → (eqb 29 index ≡ false) × (eqb index 31 ≡ false)
+is_argument index small = (grind_qf only small, grind_qf only small)
+
+sets_other_word : (index other word : ℕ) (s : Core)
+    → index < 6
+    → leb 6 other ≡ true
+    → (set_register index word s).register other ≡ s.register other
+sets_other_word index other word s small is =
+    let differs : eqb other index ≡ false = grind_qf only (small, is) in rw differs refl
+
+leaves_earlier : (index j word : ℕ) (s : Core)
+    → j < index
+    → (set_register index word s).register j ≡ s.register j
+leaves_earlier index j word s before =
+    let differs : eqb j index ≡ false = grind_qf only before in rw differs refl
+
+pub record SetFrom (index : ℕ) (s t : Core) : Type 0 where
+  -- `x0` to `x5` take the words.
+  pub saved : (r : ℕ) → leb 6 r ≡ true → t.register r ≡ s.register r
+  pub bytes : t.bytes ≡ s.bytes
+  pub earlier : (j : ℕ) → j < index → t.register (word_register j) ≡ s.register (word_register j)
+
+mod _ {linked : Linked} (this : Activation linked) (memory : Memory) where
+  abbrev pub AreWords : (bytes : ℕ → ℕ) → List Passed → List Value → Type 0
+  AreWords _ [] [] = Unit
+  AreWords bytes (it ∷ others) (value ∷ rest) =
+      (IsInside this it × IsInWord this memory value (word_for this bytes it) × FitsWord value)
+      × AreWords bytes others rest
+  AreWords _ _ _ = ⊥
+
+  abbrev pub InRegisters : (register : ℕ → ℕ) (index : ℕ) → List Value → Type 0
+  InRegisters _ _ [] = Unit
+  InRegisters register index (value ∷ rest) =
+      (index < 6 × FitsWord value × IsInWord this memory value (register (word_register index)))
+      × InRegisters register (suc index) rest
+
+  pub words_found :
+      {scope : Scope this} {locals : Locals} {bytes : ℕ → ℕ} (operands : List Operand)
+      (passed : List Passed) (values : List Value)
+      → traverse (as_word this.context this.plan) operands ≡ some passed
+      → traverse (read this.context locals) operands ≡ some values
+      → IsFrame this scope locals memory bytes
+      → ((address : ℕ) → bytes address < 256)
+      → AreWords bytes passed values
+  words_found [] passed values found are_read _ _ =
+      rw (← some-injective [] passed found, ← some-injective [] values are_read) tt
+  words_found {locals} (first ∷ rest) passed values found are_read frame are_bytes =
+      let (it, is_it, more) = bind_found (as_word this.context this.plan first) _ found in
+      let (others, are_others, same) =
+        bind_found (traverse (as_word this.context this.plan) rest) _ more in
+      let (value, is_read, later) = bind_found (read this.context locals first) _ are_read in
+      let (last, are_last, equal) = bind_found (traverse (read this.context locals) rest) _ later in
+      rw (← some-injective (it ∷ others) passed same, ← some-injective (value ∷ last) values equal)
+        (word_found this first it value is_it is_read frame are_bytes,
+          words_found rest others last are_others are_last frame are_bytes)
+
+  pub with_more : {bytes : ℕ → ℕ} (passed more : List Passed) (values extra : List Value)
+      → AreWords bytes passed values
+      → AreWords bytes more extra
+      → AreWords bytes (append passed more) (append values extra)
+  with_more [] _ [] _ _ later = later
+  with_more (_ ∷ others) more (_ ∷ rest) extra first later =
+      (first.0, with_more others more rest extra first.1 later)
+  with_more [] _ (_ ∷ _) _ never _ = absurd never
+  with_more (_ ∷ _) _ [] _ never _ = absurd never
+
+mod _ {linked : Linked} {this : Activation linked} {goal : Goal (runner_of this.host)}
+    {scope : Scope this} {h : Heap} {frames : List Stack.Frame} {thread : Thread} {bytes : ℕ → ℕ}
+    (frame : IsLaidOut this scope h.memory bytes) where
+  pub passes_all : (passed : List Passed) (values : List Value) (index from : ℕ) (s : Core)
+      → index + length values ≤ 6
+      → AreWords this h.memory s.bytes passed values
+      → IsAt this (pass_all index passed) from
+      → s.register 29 ≡ frame_pointer this
+      → ((t : Core)
+          → SetFrom index s t
+          → InRegisters this h.memory t.register index values
+          → From goal (world_on this frames thread h) (past (pass_all index passed) from) t)
+      → From goal (world_on this frames thread h) from s
+  unfolding pass_all pass
+  passes_all [] [] _ _ s _ _ _ _ rest =
+      same_address (omega only size_of-nothing) (
+        rest s (record { saved = λ _ _. refl; bytes = refl; earlier = λ _ _. refl }) tt)
+  passes_all (it ∷ others) (value ∷ more) index from s fits words code has_rbp rest =
+      let r = word_register index in
+      let is_early : index < 6 = omega only fits in
+      let test : ltb index 6 ≡ true = grind_qf only is_early in
+      let same : pass index it ≡ put r it = rw test in
+      let word = word_for this s.bytes it in
+      let u = set_register r word s in
+      let kept = λ (other : ℕ) (is : leb 6 other ≡ true).
+        sets_other_word index other word s is_early is in
+      put_runs {scope = scope} r it (is_argument index is_early) (subst (λ c. IsAt this c from) same (first_of code)) has_rbp
+        frame words.0.0
+        (passes_all others more (suc index) _ u (omega only fits) words.1
+          (subst (λ c. IsAt this (pass_all (suc index) others) (past c from)) same (rest_of code))
+          (kept 29 refl ∙ has_rbp)
+          λ t set given.
+            same_address
+              (past-join _ _ from ∙ ap (λ c. past (pass_all (suc index) others) (past c from)) same)
+              (rest t
+                (record {
+                  saved = λ other is. set.saved other is ∙ kept other is;
+                  bytes = set.bytes;
+                  earlier = λ j before.
+                      set.earlier j (omega only before)
+                      ∙ leaves_earlier index j word s before;
+                })
+                ((is_early, words.0.2,
+                    subst⁻¹ (IsInWord this h.memory value)
+                      (set.earlier index omega ∙ sets_own r word s (is_small_word this s.bytes it)) words.0.1),
+                  given)))
+  passes_all [] (_ ∷ _) _ _ _ _ never _ _ _ = absurd never
+  passes_all (_ ∷ _) [] _ _ _ _ never _ _ _ = absurd never

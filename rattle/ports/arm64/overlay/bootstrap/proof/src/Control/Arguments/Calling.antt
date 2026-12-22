@@ -51,25 +51,25 @@ from std.Logic use inl, inr
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
 -- What the last two instructions change: `x8` and `x30`.
-ready_to_go : (place back : ℕ) → Core → Core
+unfoldable pub ready_to_go : (place back : ℕ) → Core → Core
 ready_to_go place back u = set_register 30 back (set_register 8 place u)
 
-keeps_other : (u : Core) (place back r : ℕ)
+pub keeps_other : (u : Core) (place back r : ℕ)
     → (eqb r 30 ≡ false) × (eqb r 8 ≡ false)
     → (ready_to_go place back u).register r ≡ u.register r
 unfolding ready_to_go
 keeps_other _ _ _ _ apart = rw (apart.0, apart.1) refl
 
-held_other : (t : Core) (n r : ℕ)
+pub held_other : (t : Core) (n r : ℕ)
     → eqb r 16 ≡ false → (set_register 16 n t).register r ≡ t.register r
 held_other _ _ _ differs = rw differs refl
 
-saved_rank : (r : ℕ) → is_kept r ≡ true → rank r ≡ 7
+pub saved_rank : (r : ℕ) → is_kept r ≡ true → rank r ≡ 7
 saved_rank r is_kept =
     let first : ltb r 6 ≡ false = grind_qf only is_kept in
     let second : eqb r 17 ≡ false = grind_qf only is_kept in rw (first, second) refl
 
-size_of_call : {text : Text} {from : ℕ} {a : Code}
+pub size_of_call : {text : Text} {from : ℕ} {a : Code}
     → Placed.At text (a ++ emit (call_to 16)) from
     → size_of (emit (call_to 16)) ≡ 4
 size_of_call at = (emitted (call_to 16) (rest_of at)).1
