@@ -13,12 +13,20 @@ from Rattle.assembler.specs.Arm64.Instructions use
     add_imm, cmp, cset, eq, lsr, movz, ret, sub_imm, svc, three, two, uxtw
 use Rattle.assembler.specs.Arm64.Instructions as A64
 from Rattle.assembler.specs.Arm64.Processor use swap_word
+from Rattle.base.specs.Item use item_id
+from Rattle.link.specs.Internal.Sections use in_pages
+from Rattle.object.specs.Object use Definition
+from Rattle.object.types use
+    IgnoreAction, MapPages, Overflow, Panic, RemapPages, Settings, Start, SystemCall, UnmapPages,
+    contents-Contents as Kinds, symbol-Runtime as Runtime, symbol-Symbol as Symbol
 from RattleMini.Arm64.Code use ahead_if_zero, emit
 from RattleMini.Arm64.Words use put
-from RattleMini.Code use Code, nothing, piece, size_of, ◌++◌
+from RattleMini.Code use Code, bytes_of, nothing, piece, size_of, ◌++◌
 from RattleLanguage.Options use find
+from RattleLemmas.Text use codes
 from RattleLinux.SystemCalls use same_name
 from native.Bool use eqb
+from native.List use replicate
 from std.Bool use cond, false, true
 from std.List use List, [], ◌∷◌
 from std.Option use Option, none, some
@@ -26,6 +34,14 @@ from std.Option use Option, none, some
 -- The convention's `reserved_stack`.
 abbrev pub reserve : ℕ
 reserve = 4112
+
+-- What the main thread claims. Linux lets a stack have 8 MiB, with the arguments and environment.
+abbrev pub main_stack : ℕ
+main_stack = 0x40_0000
+
+-- What a spawn would map, with `locals` bytes of thread locals. Nothing starts a thread yet.
+abbrev pub region_for : (stack_size locals : ℕ) → ℕ
+region_for stack_size locals = in_pages stack_size + in_pages locals
 
 -- `brk #0`, which ends the process with SIGTRAP.
 unfoldable pub overflow_code : Code
@@ -113,3 +129,80 @@ map_code slots region =
     ++ (emit (movz 16 63 0)
         ++ (emit (three lsr 17 0 16)
             ++ (ahead_if_zero 17 (size_of (make_room slots region)) ++ (make_room slots region ++ back))))
+
+-- ## Starting
+
+-- A `struct sigaction` whose handler is `SIG_IGN`. It is among the code, which never changes.
+unfoldable pub ignore_action : List ℕ
+ignore_action = 1 ∷ replicate 31 0
+
+-- The process ends unless `x0` is 0.
+unfoldable pub need_zero : Code
+need_zero = ahead_if_zero 0 (size_of overflow_code) ++ overflow_code
+
+-- `rt_sigprocmask(3, probe, 0, 8)`, with the probe in `x19`. Linux reads the probe, which grows the
+-- stack down to it, and then refuses with `EINVAL`, as there is no operation 3.
+unfoldable pub claim_stack : Code
+claim_stack =
+    emit (add_imm 19 A64.sp 0)
+    ++ (put 1 main_stack
+        ++ (emit (three A64.sub 19 19 1)
+            ++ (emit (movz 0 3 0)
+                ++ (emit (add_imm 1 19 0)
+                    ++ (emit (movz 2 0 0)
+                        ++ (emit (movz 3 8 0) ++ (ask 135 ++ (emit (add_imm 0 0 22) ++ need_zero))))))))
+
+-- `rt_sigaction(SIGPIPE, action, 0, 8)`
+unfoldable pub ignore_pipes : (action : ℕ) → Code
+ignore_pipes action =
+    emit (movz 0 13 0)
+    ++ (put 1 action ++ (emit (movz 2 0 0) ++ (emit (movz 3 8 0) ++ (ask 134 ++ need_zero))))
+
+-- The stack's lowest page is the one above the probe. `x27` is where frames have to end, and `x28`,
+-- from which thread locals count, is 0, as the main thread has the executable's own copy of them.
+unfoldable pub set_limits : Code
+set_limits =
+    emit (movz 1 16 0)
+    ++ (emit (three lsr 19 19 1)
+        ++ (emit (add_imm 19 19 1)
+            ++ (emit (three A64.lsl 19 19 1)
+                ++ (put 1 reserve ++ (emit (three A64.add 27 19 1) ++ emit (movz 28 0 0))))))
+
+-- Calls `main`, whose result is the exit code.
+unfoldable pub start_code : (action main : ℕ) → Code
+start_code action main =
+    claim_stack
+    ++ (ignore_pipes action
+        ++ (set_limits
+            ++ (put 16 main ++ (emit (A64.call_to 16) ++ exit_code))))
+
+-- ## What the linker lays out
+
+abbrev pub coded : Runtime → List ℕ → Definition
+coded name bytes = record {
+  declaration = record { symbol = Symbol.Runtime name; name = []; interface = [] };
+  contents = Kinds.Code (record { bytes = bytes; relocations = [] });
+}
+
+abbrev pub coded_calls : List (String × ℕ × ℕ) → List Definition
+coded_calls [] = []
+coded_calls (first ∷ rest) =
+    coded (SystemCall (item_id [ codes first.0 ])) (bytes_of (call_code first.1 first.2))
+    ∷ coded_calls rest
+
+-- The addresses are those in memory. `slots` are the 16 bytes of `Settings`.
+unfoldable pub runtime_definitions : (action slots main region : ℕ) → List Definition
+runtime_definitions action slots main region =
+    record {
+      declaration = record { symbol = Symbol.Runtime Settings; name = []; interface = [] };
+      contents = Kinds.Zeroed 16 8;
+    }
+    ∷ coded IgnoreAction ignore_action
+    ∷ coded Start (bytes_of (start_code action main))
+    ∷ coded Overflow (bytes_of overflow_code)
+    ∷ coded Panic (bytes_of panic_code)
+    ∷ coded MapPages (bytes_of (map_code slots region))
+    ∷ coded UnmapPages (bytes_of unmap_code)
+    ∷ coded RemapPages (bytes_of remap_code)
+    ∷ coded (SystemCall (item_id [ codes "exit_group" ])) (bytes_of exit_code)
+    ∷ coded_calls numbered_calls

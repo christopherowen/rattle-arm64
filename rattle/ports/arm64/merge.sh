@@ -30,6 +30,9 @@ while read -r path; do rm -r "${out:?}.new/$path"; done < "$here/removed"
   xargs sed -i 's/\b4096\b/65536/g; s/2 ^ 47/2 ^ 48/g')
 # The stack's shadow has to end below 2^64, for the longer stack addresses too.
 sed -i 's/2 ^ 15/2 ^ 14/g' "$out.new"/compiler/backend/refinement/function/src/{Agreement,Proofs/Moves}.antt
+# The scripts that run the backend. The theorem's own check isn't in them yet.
+cp "$rattle"/bootstrap/{modules.sh,imports,assemble.sh} "$out.new/bootstrap/"
+sed -i -e 's/4096/65536/g; s/x86_64/aarch64/g' -e '/^# The theorem, for the modules/,/proof.log >&2/d' "$out.new/bootstrap/assemble.sh"
 python3 -I "$here/shared.py" "$rattle" "$out.new"
 cp -R "$here/overlay/." "$out.new/"
 # No library names one that isn't here.

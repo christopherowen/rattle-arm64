@@ -4,15 +4,15 @@
 `bootstrap/proof`) to ARM64 Linux. It is proved that the code of each function does what the function's
 MIR says, that the runtime's routines do what their callers need, that the linker's file is one that
 Linux loads where the linker says, and that Rattle's theorem about whole programs holds with ARM64's
-pages. It can't build a program yet: the start code is still to come, and so are the proofs about
-constants and statics and the theorem about a whole executable.
+pages. It builds whole ARM64 executables, and four small ones run as they should under QEMU. The proof
+of a whole executable is still to come: the start code, constants and statics, and the final theorem.
 
 Nothing outside this folder has changed, so Rattle builds and works on x86-64 as before. `merge.sh`
 writes a second copy of the theories, with the target changed and `overlay/` laid over it.
 
 ## What is proved
 
-Each file below is admitted by AnTT with no holes: 131 files with 1,757 declarations. Some of them are
+Each file below is admitted by AnTT with no holes: 133 files with 1,815 declarations. Some of them are
 Rattle's own, which `merge.sh` and `shared.py` change only in their numbers, target or imports; the rest
 are in `overlay/`. AnTT took unchanged imports from its cache.
 
@@ -44,9 +44,10 @@ declarations. It says what the start code and the data still owe.
 
 ## What is not
 
-- Constants, tables and statics (`Data`), the start code, the last step of the backend (`Program.antt`),
-  and the theorem about an executable (`Theorem`). Rattle's files for these are in the merged copy, but
-  they still speak of x86-64 and do not check there.
+- That the start code (`start_code` in `overlay/bootstrap/backend/src/Runtime.antt`) does what a program
+  needs. It is only tested.
+- The proofs for constants, tables and statics (`Data`), and the theorem about an executable (`Theorem`).
+  Rattle's files for these are in the merged copy, but they still speak of x86-64 and do not check there.
 - Calls that take a list or a header of buffers, such as `readv` and `sendmsg`. They have no routine yet,
   so a function that needs one becomes one that reports a stack overflow.
 - Floats, atomics and threads. A function that needs them becomes one that reports a stack overflow,
@@ -57,10 +58,10 @@ declarations. It says what the start code and the data still owe.
 - The model of the processor, as on x86-64. `tests/compare_with_arm.py` compares it with GNU's assembler
   and with QEMU. It has not been run on ARM64 hardware, and it doesn't cover `swpal`, `udf` or `brk`.
 - `overlay/build/mounts/linux/src/specs/Kernel.antt`, which says what Linux does at each call: the
-  numbers of the calls, how it reads their arguments, and which registers it keeps. Nothing compares
-  this file with a real kernel yet.
+  numbers of the calls, how it reads their arguments, and which registers it keeps. The small programs
+  use some of these calls under QEMU, but nothing compares this file with a real kernel yet.
 - `overlay/build/mounts/link/src/specs/Loading.antt`, which says how Linux loads a static executable with
-  fixed addresses. No file of this linker has been loaded by a real kernel yet.
+  fixed addresses. QEMU loads this linker's files, but no real kernel has yet.
 
 ## How to check it
 
@@ -76,7 +77,14 @@ antt check src/Functions.antt
 tests/compare_with_arm.py "$(command -v antt)" /tmp/rattle-arm64
 ```
 
-The second needs an ARM64 machine, or `aarch64-linux-gnu-gcc` and `qemu-aarch64`.
+```bash
+mkdir /tmp/programs && ANTT=$(command -v antt) tests/run_programs.sh /tmp/rattle-arm64 /tmp/programs
+```
+
+The second needs an ARM64 machine, or `aarch64-linux-gnu-gcc` and `qemu-aarch64`. The third compiles the
+programs in `tests/programs`, which are MIR written by hand, and runs them there. One uses system calls,
+recursion, a thread local, a static and pages, one copies its input, one runs out of stack, and one
+panics.
 
 ## Differences from x86-64
 

@@ -1,0 +1,157 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Small programs, as MIR written by hand. `tests/run_programs.sh` compiles and runs them.
+
+from Prim.Native.Nat use ℕ
+from RattleLanguage.Syntax use
+    Body, Constants, Function, Place, Static, StaticId, ThreadLocal, Ty, abort,
+    add, aggregate_constant, array, assign, binary, bool, call, cond, constant, copy, deref, eq,
+    function, i32, int, intrinsic, isize, load, map_pages, next_constant, no_constants, raw_pointer,
+    remap_pages, return, scalar_constant, skip, static_pointer, store, strict, sub, system_call,
+    thread_local_pointer, u64, u8, unit, unmap_pages, user_abort, usize, ◌⨾◌
+from RattleLanguage.Target use aarch64
+from RattleMini.Source use Source
+from native.Bool use eqb
+from std.Bool use false, true
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+
+abbrev pub word : Ty
+word = int u64
+
+abbrev pub text : List ℕ → Constants
+text [] = no_constants
+text (first ∷ rest) = next_constant (scalar_constant (int u8) first) (text rest)
+
+abbrev pub at : (pointer : ℕ) → Place
+at pointer = deref (copy pointer) word
+
+abbrev pub plain : (parameters variables : List Ty) (result : Ty) → Body → Function
+plain parameters variables result body = record {
+  generics = record { parameter_count = 0; terms = [] };
+  parameters = parameters;
+  result = result;
+  variables = variables;
+  body = body;
+}
+
+-- Function 1 adds the numbers up to its argument, and calls itself for all but the last.
+abbrev pub total : Function
+total =
+    plain [ word ] [ bool, word, word ] word
+      (assign 1 (binary eq word (copy 0) (constant word 0))
+        ⨾ cond (copy 1)
+            (return (constant word 0) ⨾ skip)
+            (assign 2 (binary (sub strict) word (copy 0) (constant word 1))
+              ⨾ call 3 (function 1 []) [ copy 2 ]
+              ⨾ assign 2 (binary (add strict) word (copy 0) (copy 3))
+              ⨾ return (copy 2)
+              ⨾ skip)
+        ⨾ skip)
+
+-- Static 5 is this line, and 6 is a counter that starts at 7.
+abbrev pub line : Static
+line = record {
+  id = 5;
+  terms = [];
+  type = array (int u8) 6;
+  initial = aggregate_constant (array (int u8) 6) 0 (text [ 104, 101, 108, 108, 111, 10 ]);
+  writable = false;
+}
+
+abbrev pub counter : Static
+counter = record {
+  id = 6;
+  terms = [];
+  type = word;
+  initial = scalar_constant word 7;
+  writable = true;
+}
+
+abbrev pub statics : StaticId → Option Static
+statics id = elim (eqb id 5) [
+  | true ↦ some line
+  | false ↦ elim (eqb id 6) [ true ↦ some counter | false ↦ none ]
+]
+
+abbrev pub with_main : Body → Source
+with_main body = record {
+  declarations = record {
+    target = aarch64;
+    limits = record { max_type_depth = 64 };
+    types = λ _. none;
+    impls = λ _. none;
+    any_trait = 0;
+    thread_locals = λ id. elim (eqb id 7) [
+      | true ↦ some (record { terms = []; type = word })
+      | false ↦ none
+    ];
+  };
+  functions = λ id. elim (eqb id 0) [
+    | true ↦
+        some (
+          plain [] [ isize, bool, raw_pointer, word, word, raw_pointer, unit ] (int u8) body)
+    | false ↦ elim (eqb id 1) [ true ↦ some total | false ↦ none ]
+  ];
+  statics = statics;
+  main = 0;
+}
+
+-- Stops the program unless the word is this number.
+abbrev pub expect : (local n : ℕ) → Body → Body
+expect local n rest =
+    assign 1 (binary eq word (copy local) (constant word n))
+    ⨾ cond (copy 1) skip (abort user_abort ⨾ skip)
+    ⨾ rest
+
+-- It uses each part of the runtime once. Moving pages is always refused, which gives null.
+abbrev pub all_parts : Source
+all_parts =
+    with_main
+      (assign 2 (static_pointer 5)
+        ⨾ assign 0
+            (intrinsic (system_call "write") [ constant (int i32) 1, copy 2, constant usize 6 ])
+        ⨾ call 3 (function 1 []) [ constant word 1000 ]
+        ⨾ expect 3 500500
+            (assign 5 (thread_local_pointer 7)
+              ⨾ assign 3 (load (at 5))
+              ⨾ expect 3 0
+                  (store (at 5) (constant word 99)
+                    ⨾ assign 3 (load (at 5))
+                    ⨾ expect 3 99
+                        (assign 5 (static_pointer 6)
+                          ⨾ assign 3 (load (at 5))
+                          ⨾ expect 3 7
+                              (assign 2 (intrinsic map_pages [ constant usize 65536 ])
+                                ⨾ store (at 2) (constant word 123456789)
+                                ⨾ assign 5
+                                    (intrinsic remap_pages
+                                      [ copy 2, constant usize 65536, constant usize 1048576 ])
+                                ⨾ assign 1 (binary eq raw_pointer (copy 5) (constant raw_pointer 0))
+                                ⨾ cond (copy 1) skip (abort user_abort ⨾ skip)
+                                ⨾ assign 3 (load (at 2))
+                                ⨾ expect 3 123456789
+                                    (assign 6 (intrinsic unmap_pages [ copy 2, constant usize 65536 ])
+                                      ⨾ return (constant (int u8) 42)
+                                      ⨾ skip))))))
+
+-- Ends with SIGTRAP, as its stack is too small.
+abbrev pub overflows : Source
+overflows =
+    with_main (call 3 (function 1 []) [ constant word 100000000 ] ⨾ return (constant (int u8) 1) ⨾ skip)
+
+-- Ends with SIGILL.
+abbrev pub panics : Source
+panics = with_main (abort user_abort ⨾ skip)
+
+-- Copies 8 bytes from its input to its output.
+abbrev pub copies : Source
+copies =
+    with_main
+      (assign 2 (static_pointer 6)
+        ⨾ assign 0 (intrinsic (system_call "read") [ constant (int i32) 0, copy 2, constant usize 8 ])
+        ⨾ assign 0
+            (intrinsic (system_call "write") [ constant (int i32) 1, copy 2, constant usize 8 ])
+        ⨾ return (constant (int u8) 0)
+        ⨾ skip)
