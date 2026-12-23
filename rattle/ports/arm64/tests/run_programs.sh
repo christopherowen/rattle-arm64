@@ -8,8 +8,9 @@
 # A new folder in WORK gets each program's files. The executable is its `program`.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd) tree=$(realpath "$1") work=$(realpath "$2"); shift 2
-[ $# -gt 0 ] || set -- all_parts overflows panics copies atomics
-[ "$(uname -m)" = aarch64 ] && run=() || run=(qemu-aarch64)
+# The last two need Linux itself: QEMU lays out the arguments, and 8.2 has no `pwritev2` for a panic's message.
+if [ "$(uname -m)" = aarch64 ]; then run=() native=(reports inputs); else run=(qemu-aarch64) native=(); fi
+[ $# -gt 0 ] || set -- all_parts overflows panics copies atomics "${native[@]}"
 
 build() {
   local folder=$work/$1
@@ -33,6 +34,9 @@ check() {
   else echo "$1: FAILED with status $status, output '$output'"; return 1; fi
 }
 
+# errors_of COMMAND...: what goes to the standard error, which is a pipe here
+errors_of() { "$@" 2>&1 > /dev/null; }
+
 for name; do build "$name" & done
 wait
 failed=0
@@ -43,6 +47,8 @@ for name; do
     panics) check panics 132 '' < /dev/null ;;
     atomics) check atomics 3 '' < /dev/null ;;
     copies) printf 'sparkle!' | check copies 0 'sparkle!' ;;
+    reports) (run=(errors_of); check reports 132 hello < /dev/null) ;;
+    inputs) "$here/check_inputs.py" "$work/inputs/program" ;;
   esac || failed=1
 done 2>&1
 exit $failed

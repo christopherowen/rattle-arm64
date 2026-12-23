@@ -3,13 +3,13 @@
 
 -- Small programs, as MIR written by hand. `tests/run_programs.sh` compiles and runs them.
 
-from Prim.Native.Nat use ℕ
+from Prim.Native.Nat use ℕ, ◌-◌, ◌^◌
 from RattleLanguage.Syntax use
-    Body, Constants, Function, Place, Static, StaticId, ThreadLocal, Ty, abort,
-    add, aggregate_constant, array, assign, atomic_load, atomic_store, binary, bool, call,
-    compare_exchange, cond, constant, copy, deref, eq, fence, fetch,
-    function, i32, int, intrinsic, isize, load, map_pages, next_constant, no_constants, raw_pointer,
-    remap_pages, return, scalar_constant, seq_cst, skip, static_pointer, store, strict, sub, swap, system_call,
+    Body, Constants, Function, Operand, Place, Statement, Static, StaticId, ThreadLocal, Ty, abort,
+    add, address_of, aggregate_constant, array, assign, atomic_load, atomic_store, binary, bool,
+    call, compare_exchange, cond, constant, copy, deref, eq, fence, fetch, function, further, i32,
+    int, intrinsic, isize, load, map_pages, next_constant, no_constants, raw_pointer, remap_pages,
+    return, scalar_constant, seq_cst, skip, static_pointer, store, strict, sub, swap, system_call,
     thread_local_pointer, u64, u8, unit, unmap_pages, user_abort, usize, wrapping, ◌⨾◌
 from RattleLanguage.Target use aarch64
 from RattleMini.Source use Source
@@ -92,7 +92,9 @@ with_main body = record {
   functions = λ id. elim (eqb id 0) [
     | true ↦
         some (
-          plain [] [ isize, bool, raw_pointer, word, word, raw_pointer, unit, int u8 ] (int u8) body)
+          plain []
+            [ isize, bool, raw_pointer, word, word, raw_pointer, unit, int u8, usize, usize ]
+            (int u8) body)
     | false ↦ elim (eqb id 1) [ true ↦ some total | false ↦ none ]
   ];
   statics = statics;
@@ -196,3 +198,36 @@ atomics =
                 ⨾ cond (copy 1) skip (abort user_abort ⨾ skip)
                 ⨾ assign 3 (load (at 5))
                 ⨾ expect 3 556 (return (constant (int u8) 3) ⨾ skip)))))
+
+-- Prints a line as a panic does, and ends with SIGILL.
+abbrev pub reports : Source
+reports =
+    with_main
+      (assign 2 (static_pointer 5)
+        ⨾ assign 0 (intrinsic (system_call "report") [ copy 2, constant usize 6 ])
+        ⨾ abort user_abort
+        ⨾ skip)
+
+-- Prints the six addresses that the start code found, which are in static 2001, then `argc`, which is
+-- before `argv`, and then the memory from `argv` to the end of the strings.
+abbrev pub inputs : Source
+inputs =
+    with_main
+      (assign 5 (static_pointer 2001)
+        ⨾ print (copy 5) (constant usize 48)
+        ⨾ assign 2 (load (found 3 raw_pointer))
+        ⨾ assign 8 (load (found 2 usize))
+        ⨾ assign 9 (load (found 3 usize))
+        ⨾ assign 8 (binary (sub wrapping) usize (copy 8) (copy 9))
+        ⨾ assign 5 (address_of (further (deref (copy 2) usize) (constant isize (2 ^ 64 - 1))))
+        ⨾ print (copy 5) (constant usize 8)
+        ⨾ print (copy 2) (copy 8)
+        ⨾ return (constant (int u8) 0)
+        ⨾ skip)
+  where
+    print : (start size : Operand) → Statement
+    print start size =
+        assign 0 (intrinsic (system_call "write") [ constant (int i32) 1, start, size ])
+
+    found : (index : ℕ) → Ty → Place
+    found index type = further (deref (copy 5) type) (constant usize index)
