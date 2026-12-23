@@ -69,7 +69,8 @@ narrow_from index (suc count) bits =
     elim (eqb (bits % 2) 1) [ true ↦ emit (two uxtw index index) | false ↦ nothing ]
     ++ narrow_from (index + 1) count (bits / 2)
 
--- A call's name, its number on ARM64, and the bits of the arguments that are a `u32`.
+-- A call's name, its number on ARM64, and the bits of the arguments that are a `u32`. Bit 6 is for an
+-- answer that has flags of `open`.
 abbrev pub numbered_calls : List (String × ℕ × ℕ)
 numbered_calls = [ ("read", 63, 1), ("write", 64, 1), ("openat", 56, 13), ("lseek", 62, 5),
     ("pread64", 67, 1), ("pwrite64", 68, 1), ("close", 57, 1), ("dup", 23, 1), ("dup3", 24, 7),
@@ -94,16 +95,21 @@ numbered_calls = [ ("read", 63, 1), ("write", 64, 1), ("openat", 56, 13), ("lsee
     ("getsockopt_sndtimeo", 209, 7), ("getsockopt_tcp_info", 209, 7), ("getsockopt_ip_ttl", 209, 7),
     ("nanosleep", 101, 0), ("clock_nanosleep", 115, 3), ("ppoll", 73, 2), ("readv", 65, 1),
     ("writev", 66, 1), ("preadv", 69, 1), ("pwritev", 70, 1), ("preadv2", 286, 33),
-    ("pwritev2", 287, 33), ("recvmsg", 212, 5), ("sendmsg", 211, 5) ]
+    ("pwritev2", 287, 33), ("recvmsg", 212, 5), ("sendmsg", 211, 5), ("pipe2", 59, 2),
+    ("fcntl_dupfd", 25, 7), ("fcntl_getfd", 25, 3), ("fcntl_setfd", 25, 7), ("fcntl_getfl", 25, 67),
+    ("fcntl_getlk", 25, 3), ("fcntl_setlk", 25, 3), ("fcntl_setlkw", 25, 3),
+    ("fcntl_ofd_getlk", 25, 3), ("fcntl_ofd_setlk", 25, 3), ("fcntl_ofd_setlkw", 25, 3),
+    ("fcntl_dupfd_cloexec", 25, 7), ("fcntl_setpipe_sz", 25, 7), ("fcntl_getpipe_sz", 25, 3),
+    ("fcntl_add_seals", 25, 7), ("fcntl_get_seals", 25, 3) ]
 
--- `openat` has four flags in other places on ARM64: bits 14 and 15 change places with bits 16 and
--- 17. With `a`, `b` and `c` for `x2` without its lowest 14, 16 and 18 bits, that adds
+-- `open` has four flags in other places on ARM64: bits 14 and 15 change places with bits 16 and 17.
+-- With `a`, `b` and `c` for the register without its lowest 14, 16 and 18 bits, that adds
 -- `(a - 5 * b + 4 * c) * 0xC000`.
-unfoldable pub move_flags : Code
-move_flags =
+unfoldable pub move_flags : (register : ℕ) → Code
+move_flags register =
     emit (movz 9 2 0)
     ++ (emit (movz 10 14 0)
-        ++ (emit (three lsr 11 2 10)
+        ++ (emit (three lsr 11 register 10)
             ++ (emit (three lsr 12 11 9)
                 ++ (emit (three lsr 13 12 9)
                     ++ (emit (movz 10 5 0)
@@ -112,13 +118,25 @@ move_flags =
                                 ++ (emit (three A64.add 11 11 13)
                                     ++ (emit (movz 10 0xC000 0)
                                         ++ (emit (three A64.mul 11 11 10)
-                                            ++ emit (three A64.add 2 2 11)))))))))))
+                                            ++ emit (three A64.add register register 11)))))))))))
 
-abbrev pub moves_flags : (number : ℕ) → Code
-moves_flags number = elim (eqb number 56) [ true ↦ move_flags | false ↦ nothing ]
+-- The register where a call takes such flags: `openat` in `x2`, and `pipe2` in `x1`.
+abbrev pub flags_register : (number : ℕ) → Option ℕ
+flags_register number = cond (eqb number 56) (some 2) (cond (eqb number 59) (some 1) none)
+
+abbrev pub moves_flags : (register : Option ℕ) → Code
+moves_flags none = nothing
+moves_flags (some register) = move_flags register
+
+-- `x0` if bit 6 is set.
+abbrev pub answer_register : (bits : ℕ) → Option ℕ
+answer_register bits = cond (eqb (bits / 64 % 2) 1) (some 0) none
 
 unfoldable pub call_code : (number bits : ℕ) → Code
-call_code number bits = narrow_from 0 6 bits ++ (moves_flags number ++ (ask number ++ back))
+call_code number bits =
+    narrow_from 0 6 bits
+    ++ (moves_flags (flags_register number)
+        ++ (ask number ++ (moves_flags (answer_register bits) ++ back)))
 
 -- The number of `pwritev2`. With these options, which are reserved, it is the call `report`.
 abbrev pub report_number : ℕ

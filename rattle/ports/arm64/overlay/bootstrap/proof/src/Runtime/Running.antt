@@ -10,11 +10,11 @@ from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌<◌, ◌^◌
 from Rattle.assembler.specs.Arm64.Instructions use movz, ret, svc
 from Rattle.assembler.specs.Arm64.Machine use Core, fetched, set_register
 from Rattle.assembler.specs.Arm64.Processor use
-    Registers, arm_chip, around, code_text, core_in
+    Registers, arm_chip, around, code_text, core_in, register_in
 from Rattle.assembler.specs.Follows use HasText, Shows
 from Rattle.assembler.specs.Lemmas.Chip use arm_follows
 from Rattle.assembler.specs.Running use Abi, processor_of
-from Rattle.linux.specs.Kernel use Resumed, linux_for, service_of, svc_word
+from Rattle.linux.specs.Kernel use Resumed, linux_for, service_of, svc_word, usual_answer
 from RattleFunction.Processor use Image, plain
 from RattleIntegers.Integer use ℤ
 from RattleLanguage.Bytes use in_range
@@ -47,8 +47,17 @@ is_code image address n = by_place (in_range image.code address) refl
 
 -- The thread after a call. Only the scratch bytes are known to be as before.
 pub record Answered (result : ℤ) (s u : Core) : Type 0 where
-  pub has_result : from_bits i64 (u.register 0) ≡ result
+  pub has_result : from_bits i64 (usual_answer s.register (u.register 0)) ≡ result
   pub keeps : (r : ℕ) → eqb r 0 ≡ false → u.register r ≡ s.register r
+
+pub shown_answer : {before after : Registers} {result : ℤ} {pc : ℕ} {s : Core}
+    → Shows arm_chip before pc s
+    → Resumed before result after
+    → from_bits i64 (usual_answer s.register (register_in after 0)) ≡ result
+shown_answer {after = after} shows resumed =
+    ap (λ (register : ℕ → ℕ). from_bits i64 (usual_answer register (register_in after 0)))
+      (sym shows.register)
+    ∙ resumed.has_result
 
 -- The state in which `ask number` asks.
 abbrev pub asking : (number : ℕ) → Core → Core
@@ -225,7 +234,7 @@ mod _ {abi : Abi arm_chip} (build : Build (processor_of arm_chip abi)) where
           for_linux.is_linux resumes in
       then (core_in after)
         (record {
-          has_result = resumed.has_result;
+          has_result = shown_answer shows resumed;
           keeps = λ r other.
               resumed.keeps r other ∙ ap (λ (register : ℕ → ℕ). register r) shows.register;
         })

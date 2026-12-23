@@ -1,0 +1,137 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- `pipe2` and each command of `fcntl` that Rattle has, on a pipe and a folder. `tests/run_programs.sh` runs it.
+
+from Build.Small use plain, with_main
+from Prim.Native.Nat use suc, ℕ, ◌-◌, ◌^◌
+from Prim.Native.String use String
+from RattleLanguage.Syntax use
+    Body, Operand, Place, Ty, assign, binary, bit_and, bool, cond, constant, copy, deref, eq, further,
+    int, intrinsic, isize, load, map_pages, raw_pointer, return, skip, store, system_call, u32, u8,
+    usize, ◌⨾◌
+from RattleMini.Source use Source
+from native.Bool use eqb
+from std.Bool use false, true
+from std.List use List, [], ◌∷◌
+from std.Option use none, some
+
+pub data Step : Type 0 where
+  asks : (name : String) → List Operand → (answer : ℕ) → Step
+  -- `F_GETFL` answers `flags`, as far as `among` has them. QEMU always adds O_LARGEFILE, and 8.2 in
+  -- the place of O_NOFOLLOW.
+  finds_flags : (descriptor among flags : ℕ) → Step
+  -- A `u32` in the memory that local 2 points to.
+  puts holds : (index n : ℕ) → Step
+
+abbrev pub n32 : ℕ → Operand
+n32 = constant (int u32)
+
+abbrev pub error : ℕ → ℕ
+error n = 2 ^ 64 - n
+
+abbrev pub memory : Operand
+memory = copy 2
+
+-- Closing the first two descriptors gives the pipe those numbers: 0 reads and 1 writes.
+abbrev pub steps : List Step
+steps = [
+  asks "close" [ n32 0 ] 0,
+  asks "close" [ n32 1 ] 0,
+  puts 0 0xffff_ffff,
+  asks "pipe2" [ memory, n32 0x8_4000 ] 0,  -- O_CLOEXEC and O_DIRECT, which ARM64 has elsewhere
+  holds 0 0,
+  holds 1 1,
+  finds_flags 1 0x1_4003 0x4001,
+  asks "fcntl_getfd" [ n32 0, n32 1 ] 1,
+  asks "fcntl_setfd" [ n32 0, n32 2, n32 0 ] 0,
+  asks "fcntl_getfd" [ n32 0, n32 1 ] 0,
+  asks "fcntl_dupfd" [ n32 0, n32 0, n32 100 ] 100,
+  asks "fcntl_getfd" [ n32 100, n32 1 ] 0,
+  asks "fcntl_dupfd_cloexec" [ n32 0, n32 1030, n32 200 ] 200,
+  asks "fcntl_getfd" [ n32 200, n32 1 ] 1,
+  -- With O_DIRECT, a read ends where a write did.
+  puts 0 0x6261,
+  asks "write" [ n32 1, memory, constant usize 1 ] 1,
+  asks "write" [ n32 1, memory, constant usize 2 ] 2,
+  puts 0 0,
+  asks "read" [ n32 100, memory, constant usize 8 ] 1,
+  holds 0 0x61,
+  asks "read" [ n32 200, memory, constant usize 8 ] 2,
+  holds 0 0x6261,
+  asks "fcntl_setpipe_sz" [ n32 1, n32 1031, n32 0x2_0000 ] 0x2_0000,
+  asks "fcntl_getpipe_sz" [ n32 0, n32 1032 ] 0x2_0000,
+  -- A pipe has no seals, and only a descriptor that writes may add one.
+  asks "fcntl_add_seals" [ n32 0, n32 1033, n32 8 ] (error 1),
+  asks "fcntl_get_seals" [ n32 0, n32 1034 ] (error 22),
+  -- The lock's type is first: 0 to read, 1 to write, 2 for none. Word 6 is the owner, which is -1 for
+  -- a lock of an open file. Only the commands for such locks want 0 there. The writing end takes one,
+  -- and the reading end finds it.
+  puts 0 1,
+  puts 1 0,
+  asks "fcntl_ofd_setlk" [ n32 1, n32 37, memory ] 0,
+  puts 0 0,
+  asks "fcntl_ofd_getlk" [ n32 0, n32 36, memory ] 0,
+  holds 0 1,
+  holds 6 0xffff_ffff,
+  puts 0 0,
+  puts 6 1,
+  asks "fcntl_getlk" [ n32 0, n32 5, memory ] 0,
+  holds 0 1,
+  holds 6 0xffff_ffff,
+  puts 0 0,
+  asks "fcntl_setlk" [ n32 0, n32 6, memory ] (error 11),
+  puts 0 2,
+  puts 6 0,
+  asks "fcntl_ofd_setlkw" [ n32 1, n32 38, memory ] 0,
+  puts 0 0,
+  puts 6 1,
+  asks "fcntl_setlkw" [ n32 0, n32 7, memory ] 0,
+  puts 0 1,
+  puts 6 0,
+  asks "fcntl_ofd_getlk" [ n32 1, n32 36, memory ] 0,
+  holds 0 0,
+  asks "close" [ n32 0 ] 0,
+  asks "fcntl_getfl" [ n32 0, n32 3 ] (error 9),
+  -- `/`, with O_PATH, O_DIRECTORY, O_NOFOLLOW and O_NOCTTY, which Linux forgets.
+  puts 0 0x2f,
+  asks "openat" [ n32 0xffff_ff9c, memory, n32 0x23_0100, n32 0, constant usize 2 ] 0,
+  finds_flags 0 0x23_4000 0x23_0000
+]
+
+abbrev pub place : (index : ℕ) → Place
+place index = further (deref memory (int u32)) (constant usize index)
+
+abbrev pub ends_with : (status : ℕ) → Body
+ends_with status = return (constant (int u8) status) ⨾ skip
+
+abbrev pub needs : (number : ℕ) → Ty → (local n : ℕ) → Body → Body
+needs number type local n rest =
+    assign 1 (binary eq type (copy local) (constant type n))
+    ⨾ cond (copy 1) skip (ends_with number)
+    ⨾ rest
+
+-- The status is the number of the first step that went wrong, counted from 1, or 0.
+abbrev pub takes : (number : ℕ) → List Step → Body
+takes _ [] = ends_with 0
+takes number (asks name operands answer ∷ rest) =
+    assign 0 (intrinsic (system_call name) operands)
+    ⨾ needs number isize 0 answer (takes (suc number) rest)
+takes number (finds_flags descriptor among flags ∷ rest) =
+    assign 0 (intrinsic (system_call "fcntl_getfl") [ n32 descriptor, n32 3 ])
+    ⨾ assign 0 (binary bit_and isize (copy 0) (constant isize among))
+    ⨾ needs number isize 0 flags (takes (suc number) rest)
+takes number (puts index n ∷ rest) = store (place index) (n32 n) ⨾ takes (suc number) rest
+takes number (holds index n ∷ rest) =
+    assign 3 (load (place index)) ⨾ needs number (int u32) 3 n (takes (suc number) rest)
+
+abbrev pub descriptors : Source
+descriptors = record (with_main skip) {
+  functions = λ id. elim (eqb id 0) [
+    | true ↦
+        some (
+          plain [] [ isize, bool, raw_pointer, int u32 ] (int u8)
+            (assign 2 (intrinsic map_pages [ constant usize 65536 ]) ⨾ takes 1 steps))
+    | false ↦ none
+  ];
+}

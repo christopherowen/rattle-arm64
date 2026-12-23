@@ -28,8 +28,8 @@ DIFFERENT = {
     'epoll_event': 'epoll_ctl epoll_pwait epoll_pwait2', 'EPOLL_PACKED': '',  # only x86-64 packs it
     'stat': 'fstat newfstatat',  # its members have another order, and some another size
     '__old_kernel_stat': '', '__kernel_old_dev_t': '',  # no paired call uses these
-    # These are other bits. `openat` can be in a pair, as `moved_flags` is for it.
-    **dict.fromkeys(['O_DIRECT', 'O_DIRECTORY', 'O_LARGEFILE', 'O_NOFOLLOW'], 'fanotify_init fcntl open_by_handle_at openat2 pipe2'),
+    # These are other bits. `openat`, `pipe2` and `fcntl` can be in a pair, as `moved_flags` is for them.
+    **dict.fromkeys(['O_DIRECT', 'O_DIRECTORY', 'O_LARGEFILE', 'O_NOFOLLOW'], 'fanotify_init open_by_handle_at openat2'),
 }
 
 def names(machine, headers):
