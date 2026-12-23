@@ -8,11 +8,12 @@ from Rattle.assembler.specs.Arm64.Atomics use
     Atomic, Sharing, casal, encode_atomic, ldaddal, ldar, performed, swpal
 from Rattle.assembler.specs.Arm64.Instructions use
     Condition, Instruction, Size, Three, Two, adc, adcs, add, add_imm, adds, and, asr, bits16, bits32,
-    bits64, bits8, call, call_to, cbnz, cbz, clz, cmp, cset, dmb, encode, eor, eq, ge, gt, hi, hs, jump,
-    jump_if, jump_to, le, lo, load, load_under, ls, lsl, lsr, lt, mi, movk, movz, msub, mul, ne,
+    bits64, bits8, call, call_to, cbnz, cbz, clz, cmp, cset, dmb, encode, eor, eq, fadd, fcmp, fcvt, fdiv,
+    float, fmov_from, fmov_to, fmul, fsub, ge, gt, hi, hs, jump, jump_if, jump_to, le, lo, load, load_under, ls, lsl, lsr, lt, mi, movk, movz, msub, mul, ne,
     orr, pl, rbit, ret, sbc, sbcs, store, store_under, sub, sub_imm, subs, svc, sxtb, sxth, sxtw,
     three, two, udiv, umulh, uxtb, uxth, uxtw, vc, vs
-from Rattle.assembler.specs.Arm64.Machine use Access, Around, Core, access_of, bit, byte_count, no_access, reads, step, writes
+from Rattle.assembler.specs.Instructions use Double, Single
+from Rattle.assembler.specs.Arm64.Machine use Access, Around, Core, access_of, bit, byte_count, in_float, no_access, reads, step, writes
 from native.Bool use eqb, leb, ltb
 from std.Bool use Bool, cond, false, true, ◌&&◌
 from std.List use List, [], ◌++◌, ◌∷◌
@@ -63,12 +64,15 @@ shown word access (some (pc, s)) =
       ++ [ s.register 31,
         8 * bit s.flags.negative + 4 * bit s.flags.zero + 2 * bit s.flags.carry + bit s.flags.overflow,
         bit (eqb pc 0x40008), touched access s.bytes ]
+      ++ registers s.register 16 (in_float 0)
 
+-- `d0` starts with what `x15` has, `d1` with `x14`, and so on. So a mix-up of the two kinds shows.
 start : (x0 x1 x2 x3 x4 x5 x6 x7 x8 x9 x10 x11 x12 x13 x14 x15 sp flags : ℕ) → Core
 start x0 x1 x2 x3 x4 x5 x6 x7 x8 x9 x10 x11 x12 x13 x14 x15 sp flags =
     record {
       register = λ r. cond (eqb r 31) sp
-          (nth [ x0, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15 ] r);
+          (nth [ x0, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15 ]
+            (cond (ltb r 32) r (47 - r)));
       flags = record {
         negative = eqb (flags / 8) 1;
         zero = eqb (flags / 4 % 2) 1;

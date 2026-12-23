@@ -7,12 +7,14 @@
 
 from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌
 from Rattle.assembler.specs.Arm64.Decoding use
-    by_top, checked, condition_with, decode, from_fields, guess, mapped, or_else, pick, size_with,
-    three_with, two_with
+    by_top, checked, condition_with, decode, float_with, from_fields, guess, mapped, or_else, other_float, pick,
+    size_with, three_with, two_with
 from Rattle.assembler.specs.Arm64.Instructions use
-    Condition, Instruction, Size, Three, Two, add_imm, jump, jump_if, call, call_to, jump_to, cbnz, cbz, cmp, code_of,
-    cset, dmb, encode, fields, fits, load, load_under, movk, movz, msub, opposite_of, ret, store,
+    Arithmetic, Condition, Instruction, Size, Three, Two, add_imm, jump, jump_if, call, call_to, jump_to, cbnz, cbz,
+    cmp, code_of, cset, dmb, encode, fcmp, fcvt, fcvt_mid, fields, fits, float, float_mid, float_top, fmov_from, fmov_to, load, load_under, movk, movz, msub, opposite_of, ret, store,
     store_top, store_under, sub_imm, svc, three, three_mid, three_top, two, two_mid, two_top
+from Rattle.assembler.specs.Instructions use Precision
+from Rattle.assembler.specs.Words use other_precision
 from native.Bool use eqb, leb, ltb
 from std.Bool use Bool, false, true
 from std.Option use Option, none, some, some-injective
@@ -239,6 +241,39 @@ mod _ (rm mid rn rd : ℕ) where
   unfolding from_fields by_top pick
   finds_svc = refl
 
+-- ---- Floats
+
+finds_float : (op : Arithmetic) (p : Precision) (rm rn rd : ℕ)
+    → from_fields (float_top p) rm (float_mid op) rn rd ≡ some (float op p rd rn rm)
+unfolding from_fields by_top pick mapped or_else size_with two_with three_with float_with
+finds_float Arithmetic.fadd Precision.Single _ _ _ = refl
+finds_float Arithmetic.fsub Precision.Single _ _ _ = refl
+finds_float Arithmetic.fmul Precision.Single _ _ _ = refl
+finds_float Arithmetic.fdiv Precision.Single _ _ _ = refl
+finds_float Arithmetic.fadd Precision.Double _ _ _ = refl
+finds_float Arithmetic.fsub Precision.Double _ _ _ = refl
+finds_float Arithmetic.fmul Precision.Double _ _ _ = refl
+finds_float Arithmetic.fdiv Precision.Double _ _ _ = refl
+
+finds_fcmp : (p : Precision) (rm rn : ℕ) → from_fields (float_top p) rm 8 rn 0 ≡ some (fcmp p rn rm)
+unfolding from_fields by_top pick mapped or_else size_with two_with three_with float_with other_float
+finds_fcmp Precision.Single _ _ = refl
+finds_fcmp Precision.Double _ _ = refl
+
+finds_fcvt : (to : Precision) (rn rd : ℕ)
+    → from_fields (float_top (other_precision to)) 2 (fcvt_mid to) rn rd ≡ some (fcvt to rd rn)
+unfolding from_fields by_top pick mapped or_else size_with two_with three_with float_with other_float
+finds_fcvt Precision.Single _ _ = refl
+finds_fcvt Precision.Double _ _ = refl
+
+finds_fmov_to : (rn rd : ℕ) → from_fields 0x4F3 7 0 rn rd ≡ some (fmov_to rd rn)
+unfolding from_fields by_top pick mapped or_else size_with two_with three_with float_with other_float
+finds_fmov_to _ _ = refl
+
+finds_fmov_from : (rn rd : ℕ) → from_fields 0x4F3 6 0 rn rd ≡ some (fmov_from rd rn)
+unfolding from_fields by_top pick mapped or_else size_with two_with three_with float_with other_float
+finds_fmov_from _ _ = refl
+
 -- ---- All of them
 
 finds : (i : Instruction) (top rm mid rn rd : ℕ)
@@ -451,3 +486,31 @@ decode_encode dmb fit =
     finds _ 0x6A8 3 14 29 31 fit (omega, omega, omega, omega) refl (finds_dmb 3 14 29 31)
 decode_encode svc fit =
     finds _ 0x6A0 0 0 0 1 fit (omega, omega, omega, omega) refl (finds_svc 0 0 0 1)
+decode_encode (float op p vd vn vm) fit =
+    let bounds : (vd < 32) × (vn < 32) × (vm < 32) = grind_qf only fit in
+    finds _ (float_top p) vm (float_mid op) vn vd fit
+      (omega only bounds, mids op, omega only bounds, omega only bounds) refl (finds_float op p vm vn vd)
+  where
+    mids : (op : Arithmetic) → float_mid op < 64
+    mids Arithmetic.fadd = omega
+    mids Arithmetic.fsub = omega
+    mids Arithmetic.fmul = omega
+    mids Arithmetic.fdiv = omega
+decode_encode (fcmp p vn vm) fit =
+    let bounds : (vn < 32) × (vm < 32) = grind_qf only fit in
+    finds _ (float_top p) vm 8 vn 0 fit (omega only bounds, omega, omega only bounds, omega) refl
+      (finds_fcmp p vm vn)
+decode_encode (fcvt to vd vn) fit =
+    let bounds : (vd < 32) × (vn < 32) = grind_qf only fit in
+    finds _ (float_top (other_precision to)) 2 (fcvt_mid to) vn vd fit
+      (omega, mids to, omega only bounds, omega only bounds) refl (finds_fcvt to vn vd)
+  where
+    mids : (to : Precision) → fcvt_mid to < 64
+    mids Precision.Single = omega
+    mids Precision.Double = omega
+decode_encode (fmov_to vd rn) fit =
+    let bounds : (vd < 32) × (rn < 31) = grind_qf only fit in
+    finds _ 0x4F3 7 0 rn vd fit (omega, omega, omega only bounds, omega only bounds) refl (finds_fmov_to rn vd)
+decode_encode (fmov_from rd vn) fit =
+    let bounds : (rd < 31) × (vn < 32) = grind_qf only fit in
+    finds _ 0x4F3 6 0 vn rd fit (omega, omega, omega only bounds, omega only bounds) refl (finds_fmov_from vn rd)

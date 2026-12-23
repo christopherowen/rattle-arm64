@@ -19,7 +19,7 @@ from Rattle.assembler.specs.Lemmas.Atomics use same_atomic
 from Rattle.assembler.specs.Lemmas.Bytes use load-stored, load_cong
 from Rattle.assembler.specs.Running use Abi, processor_of
 from Rattle.assembler.specs.Words use invert, load, stored, wrap
-from Rattle.linux.specs.Kernel use own_service
+from Rattle.linux.specs.Kernel use may_change, own_service
 from RattleFunction.Processor use updates
 from RattleFunction.Proofs.Blocks use by_test
 from RattleIntegers.Integer use negsuc, pos, ℤ
@@ -384,7 +384,7 @@ mod _ {abi : Abi arm_chip} {build : Build (processor_of arm_chip abi)} (for_linu
           registers shows)
     where
       kept : (u : Core)
-          → ((r : ℕ) → eqb r 0 ≡ false → u.register r ≡ s.register r)
+          → ((r : ℕ) → may_change r ≡ false → u.register r ≡ s.register r)
           → Keeps build start u
       kept _ same r is_high = same r (grind_qf only is_high) ∙ keeps r is_high
 

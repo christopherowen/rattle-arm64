@@ -1,0 +1,77 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- Changed for ARM64 from Rattle's `bootstrap/backend/src/Statements/Floats.antt`.
+
+-- The operations that need a float instruction. The operands go in `v0` and `v1`.
+
+from Prim.Native.Nat use ℕ
+use Rattle.assembler.specs.Arm64.Instructions as A64
+from Rattle.assembler.specs.Arm64.Instructions use
+    Arithmetic, Condition, cset, fadd, fcmp, fcvt, fdiv, float, fmov_from, fmov_to, fmul, fsub, ls,
+    mi, two, uxtw
+from Rattle.assembler.specs.Instructions use Double, Precision, Single
+from RattleDenotation.Context use Context, concrete
+from RattleIeee.Float use Format, binary32, binary64
+from RattleLanguage.Options use bind, ◌>>=◌
+from RattleLanguage.Syntax use
+    BinaryOp, Operand, Rvalue, Ty, add, binary, div, eq, ge, gt, le, lt, mul, ne, rounding_cast, sub
+from RattleLanguage.Types use Concrete, scalar
+from RattleMini.Arm64.Code use emit
+from RattleMini.Code use Code, nothing, ◌++◌
+from RattleMini.Frames use Home, Plan
+from RattleMini.Statements.Calls use as_word, keep_result, put
+from std.Option use Option, none, some
+
+abbrev pub precision_for : Format → Precision
+precision_for binary32 = Single
+precision_for binary64 = Double
+
+abbrev pub precision_of : Concrete → Option Precision
+precision_of (scalar (Ty.float format)) = some (precision_for format)
+precision_of (scalar (Ty.maybe_nan format)) = some (precision_for format)
+precision_of _ = none
+
+abbrev pub arithmetic : Arithmetic → Precision → Code
+arithmetic op p = emit (float op p 0 0 1) ++ emit (fmov_from 0 0)
+
+abbrev pub comparison : Condition → Precision → Code
+comparison condition p = emit (fcmp p 0 1) ++ emit (cset condition 0)
+
+-- With a NaN `fcmp` sets C and V, and only `ne` of these conditions holds.
+abbrev pub instructions : BinaryOp → Precision → Option Code
+instructions (add _) p = some (arithmetic fadd p)
+instructions (sub _) p = some (arithmetic fsub p)
+instructions (mul _) p = some (arithmetic fmul p)
+instructions (div _) p = some (arithmetic fdiv p)
+instructions eq p = some (comparison A64.eq p)
+instructions ne p = some (comparison A64.ne p)
+instructions gt p = some (comparison A64.gt p)
+instructions ge p = some (comparison A64.ge p)
+instructions lt p = some (comparison mi p)
+instructions le p = some (comparison ls p)
+instructions _ _ = none
+
+-- The operand is still in `x0`. To its own format it only loses the bits above.
+abbrev pub conversion : (from to : Precision) → Code
+conversion Single Double = emit (fcvt Double 0 0) ++ emit (fmov_from 0 0)
+conversion Double Single = emit (fcvt Single 0 0) ++ emit (fmov_from 0 0)
+conversion Single Single = emit (two uxtw 0 0)
+conversion Double Double = nothing
+
+mod _ (context : Context) (plan : Plan) where
+  unfoldable pub in_float : (v : ℕ) → Operand → Option Code
+  in_float v a = bind (as_word context plan a) λ it. some (put 0 it ++ emit (fmov_to v 0))
+
+  unfoldable pub float_code : Rvalue → (result : Home) → Option Code
+  float_code (binary op ty a b) result = do
+    code ← concrete context ty >>= precision_of >>= instructions op
+    first ← in_float 0 a
+    second ← in_float 1 b
+    some (first ++ second ++ code ++ keep_result result)
+  float_code (rounding_cast _ from to a) result = do
+    old ← concrete context from >>= precision_of
+    new ← concrete context to >>= precision_of
+    first ← in_float 0 a
+    some (first ++ conversion old new ++ keep_result result)
+  float_code _ _ = none

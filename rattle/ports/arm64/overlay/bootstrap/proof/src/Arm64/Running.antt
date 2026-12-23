@@ -11,10 +11,11 @@ from Rattle.assembler.specs.Words use stored, wrap
 from Rattle.object.specs.Code use little_endian
 from RattleMini.Arm64.Code use emit, emit_atomic
 from Rattle.assembler.specs.Arm64.Instructions use
-    Instruction, add_imm, call, call_to, cbnz, cbz, cmp, cset, dmb, encode, fits, jump, jump_if, jump_to,
+    Instruction, add_imm, call, call_to, cbnz, cbz, cmp, cset, dmb, encode, fcmp, fcvt, fits, float, fmov_from,
+    fmov_to, jump, jump_if, jump_to,
     load, load_under, movk, movz, msub, ret, store, store_under, sub_imm, svc, three, two
 from Rattle.assembler.specs.Arm64.Machine use
-    Around, Core, byte_count, execute, fetch, fetched, may_run, next, set_register, step
+    Around, Core, byte_count, execute, fetch, fetched, in_float, may_run, next, set_register, step
 from RattleMiniProof.Arm64.Decoding use decode_encode
 from RattleMini.Code use Code, bytes_before, piece, size_of
 from RattleMiniProof.Machine.Placed use At, given_code, past, was_given
@@ -111,7 +112,12 @@ execute_words (load _ rt _ _) _ {s} words = set_words s rt _ words
 execute_words (load_under rt _ _) _ {s} words = set_words s rt _ words
 execute_words (call _) _ {s} words = set_words s 30 _ words
 execute_words (call_to _) _ {s} words = set_words s 30 _ words
+execute_words (float _ _ vd _ _) _ {s} words = set_words s (in_float vd) _ words
+execute_words (fcvt _ vd _) _ {s} words = set_words s (in_float vd) _ words
+execute_words (fmov_to vd _) _ {s} words = set_words s (in_float vd) _ words
+execute_words (fmov_from rd _) _ {s} words = set_words s rd _ words
 execute_words (cmp _ _) _ words = words
+execute_words (fcmp _ _ _) _ words = words
 execute_words (store _ _ _ _) _ words = words
 execute_words (store_under _ _ _) _ words = words
 execute_words (jump _) _ words = words
@@ -150,6 +156,11 @@ execute_bytes (load_under _ _ _) _ bytes = bytes
 execute_bytes (call _) _ bytes = bytes
 execute_bytes (call_to _) _ bytes = bytes
 execute_bytes (cmp _ _) _ bytes = bytes
+execute_bytes (float _ _ _ _ _) _ bytes = bytes
+execute_bytes (fcmp _ _ _) _ bytes = bytes
+execute_bytes (fcvt _ _ _) _ bytes = bytes
+execute_bytes (fmov_to _ _) _ bytes = bytes
+execute_bytes (fmov_from _ _) _ bytes = bytes
 execute_bytes (store size _ _ _) _ bytes = stored_small (byte_count size) _ _ _ bytes
 execute_bytes (store_under _ _ _) _ bytes = stored_small 8 _ _ _ bytes
 execute_bytes (jump _) _ bytes = bytes

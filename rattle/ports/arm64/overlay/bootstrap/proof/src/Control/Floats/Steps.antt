@@ -1,0 +1,351 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- Changed for ARM64 from Rattle's `bootstrap/proof/src/Control/Floats/Steps.antt`.
+
+-- The words that the float instructions leave in `x0`.
+
+from Prim.Native.Nat use ℕ, ◌*◌, ◌/◌, ◌^◌
+from Rattle.assembler.specs.Arm64.Floats use exact, is_signaling, nan_of, quieted, resized
+use Rattle.assembler.specs.Arm64.Instructions as A64
+from Rattle.assembler.specs.Arm64.Instructions use
+    Arithmetic, Condition, cset, fadd, fcmp, fcvt, fdiv, float, fmov_from, fmul, fsub, ls, mi, two,
+    uxtw
+from Rattle.assembler.specs.Arm64.Machine use
+    Core, bit, flags_between, holds, in_float, same, set_register
+from Rattle.assembler.specs.Instructions use Double, FloatOp, Precision, Single
+from Rattle.assembler.specs.Lemmas.Running use From, Goal, Runner, World, same_address
+from Rattle.assembler.specs.Loaded use Linked
+from Rattle.assembler.specs.Words use
+    float_in, float_operation, float_part, format_of, other_precision, wrap
+from Rattle.x64_refinement.specs.Lemmas.Values use Represents
+from RattleIeee.Bits use of_bits, to_bits
+use RattleIeee.Compare
+from RattleIeee.Convert use rounded
+from RattleIeee.Float use
+    Float, Format, binary32, binary64, canonical_nan, canonicalize, down, fin, inf, is_nan, nan, up
+from RattleLanguage.Floats use float_result
+from RattleLanguage.Operators use float_binary
+from RattleLanguage.Syntax use BinaryOp, Mode, add, div, eq, ge, gt, le, lt, mul, ne, sub
+from RattleLanguage.Value use Provenance, Value, bool
+from RattleLemmas.Tests use Passes
+from RattleMini.Arm64.Code use emit
+from RattleMini.Code use Code, ◌++◌
+from RattleMini.Statements.Floats use arithmetic, comparison, conversion, instructions
+from RattleMiniProof.Arm64.Running use run
+from RattleMiniProof.Arm64.Worlds use run_code, then_mir
+from RattleMiniProof.Control.Floats.Theory use FitsFormat, IsPattern, operation_fits, rounded_fits
+from RattleMiniProof.Control.Floats.Values use
+    IsResult, eq-seen, float_type, is_own_rounding, le-seen, lt-seen, operation-seen,
+    represents_result, seen
+from RattleMiniProof.Machine.Placed use At, first_of, past, past-join, rest_of, size_of-nothing
+from RattleMiniProof.Machine.Processor use KeepsSaved
+from RattleSep.Proofs.Ieee.Bits use of_bits-fits, of_bits-to_bits, to_bits-lt
+from RattleSep.Proofs.Ieee.Class use fits
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.Option use some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- Which NaN comes out
+
+-- This is a value of the format, and the wanted one, or else both are NaNs.
+record Gives (f : Format) (given wanted : Float) : Type 0 where
+  is_held : FitsFormat f given
+  same : canonicalize given ≡ canonicalize wanted
+
+abbrev HeldBy : Format → Float → Type 0
+HeldBy f x = Passes (fits f x)
+
+held : (f : Format) (x : Float) → HeldBy f x → FitsFormat f x
+held f x passes = record {
+  is_small = to_bits-lt f x passes;
+  reads_back = of_bits-to_bits f x passes;
+}
+
+quieted_fits : (f : Format) (x : Float) → HeldBy f x → HeldBy f (quieted x)
+unfolding fits
+quieted_fits f (nan _ _ _) passes = grind
+quieted_fits _ (inf _) passes = passes
+quieted_fits _ _ passes = passes
+
+nan_of_fits : (f : Format) (x y : Float) → HeldBy f x → HeldBy f y → HeldBy f (nan_of x y)
+nan_of_fits f x y first second = by_choice (is_signaling x || (is_nan x && not (is_signaling y)))
+  where
+    by_choice : (b : Bool) → HeldBy f (quieted (cond b x y))
+    by_choice true = quieted_fits f x first
+    by_choice false = quieted_fits f y second
+
+nan_of_is_nan :
+    (x y : Float) → is_nan x || is_nan y ≡ true → canonicalize (nan_of x y) ≡ canonical_nan
+nan_of_is_nan (nan _ true _) (nan _ true _) _ = refl
+nan_of_is_nan (nan _ true _) (nan _ false _) _ = refl
+nan_of_is_nan (nan _ true _) _ _ = refl
+nan_of_is_nan (nan _ false _) _ _ = refl
+nan_of_is_nan _ (nan _ _ _) _ = refl
+nan_of_is_nan _ _ never = absurd (cc only never)
+
+abbrev named : Arithmetic → FloatOp
+named fadd = FloatOp.Add
+named fsub = FloatOp.Sub
+named fmul = FloatOp.Mul
+named fdiv = FloatOp.Div
+
+exact_is_named :
+    (op : Arithmetic) (f : Format) (x y : Float) → exact op f x y ≡ float_operation (named op) f x y
+exact_is_named fadd _ _ _ = refl
+exact_is_named fsub _ _ _ = refl
+exact_is_named fmul _ _ _ = refl
+exact_is_named fdiv _ _ _ = refl
+
+exact_nan : (op : Arithmetic) (f : Format) (x y : Float)
+    → is_nan x || is_nan y ≡ true
+    → exact op f x y ≡ canonical_nan
+exact_nan fadd _ (nan _ _ _) _ _ = refl
+exact_nan fsub _ (nan _ _ _) _ _ = refl
+exact_nan fmul _ (nan _ _ _) _ _ = refl
+exact_nan fdiv _ (nan _ _ _) _ _ = refl
+exact_nan fadd _ _ (nan _ _ _) _ = refl
+exact_nan fsub _ _ (nan _ _ _) _ = refl
+exact_nan fmul _ _ (nan _ _ _) _ = refl
+exact_nan fdiv _ _ (nan _ _ _) _ = refl
+exact_nan _ _ _ _ never = absurd (cc only never)
+
+calculates : (op : Arithmetic) (f : Format) (x y : Float)
+    → HeldBy f x
+    → HeldBy f y
+    → Gives f
+        (cond (is_nan x || is_nan y) (nan_of x y) (exact op f x y))
+        (float_operation (named op) f x y)
+calculates op f x y first second = by_nan (is_nan x || is_nan y) refl
+  where
+    by_nan : (b : Bool)
+        → is_nan x || is_nan y ≡ b
+        → Gives f (cond b (nan_of x y) (exact op f x y)) (float_operation (named op) f x y)
+    by_nan true is = record {
+      is_held = held f (nan_of x y) (nan_of_fits f x y first second);
+      same =
+          nan_of_is_nan x y is
+          ∙ sym (ap canonicalize (exact_nan op f x y is))
+          ∙ ap canonicalize (exact_is_named op f x y);
+    }
+    by_nan false _ =
+        rw (exact_is_named op f x y)
+          (record { is_held = operation_fits (named op) f x y; same = refl })
+
+-- A smaller payload has its high digits only, and a larger one gets zeros below.
+resizes : (new : Precision) (x : Float)
+    → let old = format_of (other_precision new) in
+      HeldBy old x
+      → Gives (format_of new) (resized old (format_of new) x) (rounded (format_of new) x)
+unfolding fits
+resizes Single (nan s q p) passes = record {
+  is_held = held binary32 (nan s true (p * 2 ^ 22 / 2 ^ 51)) (grind only passes);
+  same = refl;
+}
+resizes Double (nan s q p) passes = record {
+  is_held = held binary64 (nan s true (p * 2 ^ 51 / 2 ^ 22)) (grind only passes);
+  same = refl;
+}
+resizes new (inf s) _ = record { is_held = rounded_fits (format_of new) (inf s); same = refl }
+resizes new (fin s m e) _ = record {
+  is_held = rounded_fits (format_of new) (fin s m e);
+  same = refl;
+}
+
+-- A pattern is a word, so a register holds it as it is.
+in_register : (f : Format) {given wanted : Float}
+    → Gives f given wanted
+    → IsResult f (wrap (wrap (to_bits f given))) wanted
+in_register f {given} it =
+    let same : wrap (wrap (to_bits f given)) ≡ to_bits f given = by_format f it.is_held.is_small in
+    record {
+      is_small = rw same it.is_held.is_small;
+      is =
+          ap (λ n. canonicalize (of_bits f n)) same
+          ∙ ap canonicalize it.is_held.reads_back
+          ∙ it.same;
+    }
+  where
+    by_format : (f : Format) {n : ℕ} → IsPattern f n → wrap (wrap n) ≡ n
+    by_format binary32 small = omega only small
+    by_format binary64 small = omega only small
+
+-- ---- The conditions after `fcmp`
+
+both_ways : (s t : Bool) (a b : ℕ)
+    → let below = Compare.below s a t b in
+      (Compare.below t b s a ≡ (not (Compare.level s a t b) && same below false))
+      × ((Compare.below t b s a || Compare.level t b s a) ≡ same below false)
+both_ways false false a b = (grind, grind)
+both_ways false true a b = (grind, grind)
+both_ways true false a b = (grind, grind)
+both_ways true true a b = (grind, grind)
+
+-- Without a NaN, a value is below, level or above. With one it is none of them.
+swapped_order : (x y : Float)
+    → (Compare.lt y x ≡ holds A64.gt (flags_between x y))
+      × (Compare.le y x ≡ holds A64.ge (flags_between x y))
+swapped_order (nan _ _ _) (nan _ _ _) = (refl, refl)
+swapped_order (nan _ _ _) (inf _) = (refl, refl)
+swapped_order (nan _ _ _) (fin _ _ _) = (refl, refl)
+swapped_order (inf _) (nan _ _ _) = (refl, refl)
+swapped_order (fin _ _ _) (nan _ _ _) = (refl, refl)
+swapped_order (inf true) (inf true) = (refl, refl)
+swapped_order (inf true) (inf false) = (refl, refl)
+swapped_order (inf false) (inf true) = (refl, refl)
+swapped_order (inf false) (inf false) = (refl, refl)
+swapped_order (inf true) (fin _ _ _) = (refl, refl)
+swapped_order (inf false) (fin _ _ _) = (refl, refl)
+swapped_order (fin _ _ _) (inf true) = (refl, refl)
+swapped_order (fin _ _ _) (inf false) = (refl, refl)
+swapped_order (fin s m e) (fin t n d) = both_ways s t (m * up e * down d) (n * up d * down e)
+
+level_or_below : (x y : Float) → Compare.le x y ≡ holds ls (flags_between x y)
+level_or_below x y = by_order (Compare.lt x y) (Compare.eq x y)
+  where
+    by_order : (b c : Bool) → b || c ≡ (not (not b) || c)
+    by_order true _ = refl
+    by_order false _ = refl
+
+-- ---- What the code leaves
+
+-- `x0` has this, and the frame's registers and the memory are as they were.
+abbrev pub Leaves : (Result : ℕ → Type 0) (s t : Core) → Type 0
+Leaves Result s t = KeepsSaved s t × (s.bytes ≡ t.bytes) × Result (t.register 0)
+
+kept_aside : (first second : ℕ) (s : Core)
+    → KeepsSaved s (set_register 0 second (set_register (in_float 0) first s))
+kept_aside _ _ _ r saved =
+    let not_0 : eqb r 0 ≡ false = grind_qf only saved in
+    let not_32 : eqb r 32 ≡ false = grind_qf only saved in rw (not_0, not_32) refl
+
+mod _ {linked : Linked} {runner : Runner linked} {goal : Goal runner} {w : World runner} {from : ℕ}
+    (s : Core) where
+  abbrev pub Runs : Code → (Result : ℕ → Type 0) → Type 0
+  Runs code Result =
+      At linked.text code from
+      → ((t : Core) → Leaves Result s t → From goal w (past code from) t)
+      → From goal w from s
+
+  mod _ (p : Precision) where
+    abbrev x : Float
+    x = float_in p (s.register (in_float 0))
+
+    abbrev y : Float
+    y = float_in p (s.register (in_float 1))
+
+    runs_arithmetic : (op : Arithmetic)
+        → Runs
+            (arithmetic op p)
+            λ word. IsResult (format_of p) word (float_operation (named op) (format_of p) x y)
+    runs_arithmetic op at then = run_code (
+        run (float op p 0 0 1) (first_of at) refl refl (
+          run (fmov_from 0 0) (rest_of at) refl refl (
+            then_mir (
+              same_address (past-join _ _ from) (
+                then _ (kept_aside _ _ s, refl,
+                  in_register (format_of p)
+                    (calculates op (format_of p) x y (of_bits-fits _ _) (of_bits-fits _ _))))))))
+
+    runs_comparison :
+        (c : Condition) → Runs (comparison c p) λ word. word ≡ bit (holds c (flags_between x y))
+    runs_comparison c at then = run_code (
+        run (fcmp p 0 1) (first_of at) refl refl (
+          run (cset c 0) (rest_of at) refl refl (
+            then_mir (
+              same_address (past-join _ _ from) (
+                then _
+                  (λ r saved. let not_0 : eqb r 0 ≡ false = grind_qf only saved in rw not_0 refl,
+                    refl, is_word (holds c (flags_between x y))))))))
+      where
+        is_word : (b : Bool) → wrap (bit b) ≡ bit b
+        is_word true = refl
+        is_word false = refl
+
+    weaken : (code : Code) (Old New : ℕ → Type 0)
+        → Runs code Old
+        → ((word : ℕ) → Old word → New word)
+        → (listed : Code) → some code ≡ some listed
+        → Runs listed New
+    weaken code _ New runs implies listed same =
+        subst (λ it. Runs it New) (some-injective code listed same)
+          λ at then. runs at λ t (keeps, bytes, old). then t (keeps, bytes, implies _ old)
+
+    mod _ (Public : Provenance → Type 0) (forgets a b : Bool) (result : Value) where
+      by_arithmetic : (op : Arithmetic) (mode : Mode) (listed : Code)
+          → some (arithmetic op p) ≡ some listed
+          → float_result mode
+              (float_type (format_of p) forgets)
+              (float_operation (named op) (format_of p) (seen a x) (seen b y))
+            ≡ some result
+          → Runs listed λ word. Represents Public word result
+      by_arithmetic op mode listed same gives =
+          weaken _ _ _ (runs_arithmetic op)
+            (λ word has. represents_result Public (format_of p) word _ mode forgets result has (
+              ap (float_result mode (float_type (format_of p) forgets))
+                (sym (operation-seen (named op) (format_of p) a b x y))
+              ∙ gives))
+            listed same
+
+      by_test : (c : Condition) (wanted : Bool)
+          → wanted ≡ holds c (flags_between x y)
+          → (listed : Code) → some (comparison c p) ≡ some listed
+          → some (bool wanted) ≡ some result
+          → Runs listed λ word. Represents Public word result
+      by_test c wanted agree listed same gives =
+          weaken _ _ _ (runs_comparison c)
+            (λ word has.
+              subst (Represents Public word) (some-injective (bool wanted) result gives)
+                (has ∙ ap bit (sym agree)))
+            listed same
+
+      pub runs_operator : (op : BinaryOp) (listed : Code)
+          → instructions op p ≡ some listed
+          → float_binary op (float_type (format_of p) forgets) (seen a x) (seen b y) ≡ some result
+          → Runs listed λ word. Represents Public word result
+      runs_operator (add mode) = by_arithmetic fadd mode
+      runs_operator (sub mode) = by_arithmetic fsub mode
+      runs_operator (mul mode) = by_arithmetic fmul mode
+      runs_operator (div mode) = by_arithmetic fdiv mode
+      runs_operator eq = by_test A64.eq _ (eq-seen a b x y)
+      runs_operator ne = by_test A64.ne _ (ap not (eq-seen a b x y))
+      runs_operator gt = by_test A64.gt _ (lt-seen b a y x ∙ (swapped_order x y).0)
+      runs_operator ge = by_test A64.ge _ (le-seen b a y x ∙ (swapped_order x y).1)
+      runs_operator lt = by_test mi _ (lt-seen a b x y)
+      runs_operator le = by_test ls _ (le-seen a b x y ∙ level_or_below x y)
+      runs_operator _ = λ _ never. absurd (cc only never)
+
+  abbrev pub Rounds : (old new : Precision) (word : ℕ) → Type 0
+  Rounds old new word =
+      IsResult (format_of new) word
+        (rounded (format_of new) (float_in old (s.register (in_float 0))))
+
+  runs_change : (new : Precision)
+      → Runs (emit (fcvt new 0 0) ++ emit (fmov_from 0 0)) (Rounds (other_precision new) new)
+  runs_change new at then = run_code (
+      run (fcvt new 0 0) (first_of at) refl refl (
+        run (fmov_from 0 0) (rest_of at) refl refl (
+          then_mir (
+            same_address (past-join _ _ from) (
+              then _ (kept_aside _ _ s, refl,
+                in_register (format_of new) (resizes new _ (of_bits-fits _ _))))))))
+
+  -- The operand is still in `x0`.
+  pub runs_conversion : (old new : Precision)
+      → s.register 0 ≡ s.register (in_float 0)
+      → IsPattern (format_of old) (float_part old (s.register (in_float 0)))
+      → Runs (conversion old new) (Rounds old new)
+  runs_conversion Single Double _ _ = runs_change Double
+  runs_conversion Double Single _ _ = runs_change Single
+  runs_conversion Single Single same is_small = λ at then. run_code (
+      run (two uxtw 0 0) at refl refl (
+        then_mir (
+          then _ (λ r saved. let not_0 : eqb r 0 ≡ false = grind_qf only saved in rw not_0 refl,
+            refl,
+            subst (Rounds Single Single) (omega only (same, is_small))
+              (is_own_rounding binary32 _ is_small)))))
+  runs_conversion Double Double same is_small = λ _ then.
+      same_address (omega only size_of-nothing) (
+        then s (λ _ _. refl, refl,
+          subst (Rounds Double Double) (sym same) (is_own_rounding binary64 _ is_small)))

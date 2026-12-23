@@ -23,7 +23,8 @@ from RattleMiniProof.Arm64.Jumps use jumps_if_zero
 from RattleMiniProof.Arm64.Running use AreWords, run, set_words, word_fetched
 from RattleMiniProof.Machine.Placed use At, first_of, past, rest_of
 from RattleMiniProof.Runtime.Running use
-    Answered, Here, IsForLinux, Keeps, Serves, answers, asks, gets, goes_back, serves, shown_words, text
+    Answered, Here, IsForLinux, Keeps, Serves, answers, asks, gets, goes_back, is_untouched, serves,
+    shown_words, text
 from RattleThreads.Build use Build
 from RattleThreads.Kernel use ends_process, unmaps
 from RattleThreads.Stubs use Condition, OnResult, Requests, RunsWithin
@@ -35,8 +36,8 @@ from std.Path use refl, ◌∙◌, ◌≡◌
 -- A routine may change this register.
 pub still : (start s : Core) (r n : ℕ)
     → leb 18 r ≡ false
-    → ((q : ℕ) → leb 18 q ≡ true → s.register q ≡ start.register q)
-    → (q : ℕ) → leb 18 q ≡ true → (set_register r n s).register q ≡ start.register q
+    → ((q : ℕ) → is_untouched q ≡ true → s.register q ≡ start.register q)
+    → (q : ℕ) → is_untouched q ≡ true → (set_register r n s).register q ≡ start.register q
 still _ _ r _ is_low keeps q is_high =
     let differs : eqb q r ≡ false = grind_qf only (is_low, is_high) in rw differs (keeps q is_high)
 

@@ -7,6 +7,8 @@
 -- these encodings, and what `Machine.antt` says that they do.
 
 from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌-◌
+from Rattle.assembler.specs.Instructions use Double, Precision, Single
+from Rattle.assembler.specs.Words use other_precision
 from native.Bool use ltb
 from std.Bool use Bool, true, ◌&&◌
 
@@ -22,6 +24,9 @@ pub data Three : Type 0 where
 -- `rd` gets op `rn`.
 pub data Two : Type 0 where
   rbit clz uxtb uxth uxtw sxtb sxth sxtw : Two
+
+pub data Arithmetic : Type 0 where
+  fadd fsub fmul fdiv : Arithmetic
 
 pub data Condition : Type 0 where
   eq ne hs lo mi pl vs vc hi ls ge lt gt le : Condition
@@ -45,6 +50,12 @@ pub data Instruction : Type 0 where
   cbz cbnz : (rt words : ℕ) → Instruction
   jump_to call_to ret : (rn : ℕ) → Instruction
   dmb : Instruction  -- `dmb ish`, a full barrier
+  -- `vd`, `vn` and `vm` are float registers.
+  float : Arithmetic → Precision → (vd vn vm : ℕ) → Instruction  -- `vd` gets `vn` op `vm`
+  fcmp : Precision → (vn vm : ℕ) → Instruction
+  fcvt : (to : Precision) → (vd vn : ℕ) → Instruction  -- from the other precision
+  fmov_to : (vd rn : ℕ) → Instruction  -- all 64 bits, as they are
+  fmov_from : (rd vn : ℕ) → Instruction
   svc : Instruction
 
 -- ---- Encodings
@@ -137,6 +148,20 @@ store_top bits16 = 0x3C8
 store_top bits32 = 0x5C8
 store_top bits64 = 0x7C8
 
+abbrev pub float_top : Precision → ℕ
+float_top Single = 0xF1
+float_top Double = 0xF3
+
+abbrev pub float_mid : Arithmetic → ℕ
+float_mid fadd = 10
+float_mid fsub = 14
+float_mid fmul = 2
+float_mid fdiv = 6
+
+abbrev pub fcvt_mid : (to : Precision) → ℕ
+fcvt_mid Single = 16
+fcvt_mid Double = 48
+
 abbrev pub fields : (top rm mid rn rd : ℕ) → ℕ
 fields top rm mid rn rd = 0x200000 * top + 0x10000 * rm + 0x400 * mid + 0x20 * rn + rd
 
@@ -164,6 +189,11 @@ encode (call_to rn) = fields 0x6B1 31 0 rn 0
 encode (ret rn) = fields 0x6B2 31 0 rn 0
 encode dmb = 0xD5033BBF
 encode svc = 0xD4000001
+encode (float op p vd vn vm) = fields (float_top p) vm (float_mid op) vn vd
+encode (fcmp p vn vm) = fields (float_top p) vm 8 vn 0
+encode (fcvt to vd vn) = fields (float_top (other_precision to)) 2 (fcvt_mid to) vn vd
+encode (fmov_to vd rn) = fields 0x4F3 7 0 rn vd
+encode (fmov_from rd vn) = fields 0x4F3 6 0 vn rd
 
 -- The operands that fit their fields, and that mean what `Machine.antt` says.
 abbrev pub is_general : ℕ → Bool
@@ -171,6 +201,9 @@ is_general r = ltb r 31
 
 abbrev pub is_base : ℕ → Bool
 is_base r = ltb r 32
+
+abbrev pub is_float : ℕ → Bool
+is_float v = ltb v 32
 
 abbrev pub fits : Instruction → Bool
 fits (three _ rd rn rm) = is_general rd && (is_general rn && is_general rm)
@@ -196,3 +229,8 @@ fits (call_to rn) = is_general rn
 fits (ret rn) = is_general rn
 fits dmb = true
 fits svc = true
+fits (float _ _ vd vn vm) = is_float vd && (is_float vn && is_float vm)
+fits (fcmp _ vn vm) = is_float vn && is_float vm
+fits (fcvt _ vd vn) = is_float vd && is_float vn
+fits (fmov_to vd rn) = is_float vd && is_general rn
+fits (fmov_from rd vn) = is_general rd && is_float vn

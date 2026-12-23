@@ -13,14 +13,18 @@
 from Prim.Native.Nat use
     bit_and, bit_or, bit_xor, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
 from Rattle.assembler.specs.Loaded use sign_extend
-from Rattle.assembler.specs.Words use invert, load as read, signed_shr, stored, wrap
+from Rattle.assembler.specs.Words use float_in, invert, load as read, signed_shr, stored, wrap
 from Rattle.assembler.specs.Arm64.Decoding use decode
+from Rattle.assembler.specs.Arm64.Floats use calculated, converted
 from Rattle.assembler.specs.Arm64.Instructions use
     Condition, Instruction, Size, Three, Two, adc, adcs, add, add_imm, adds, and, asr, jump, jump_if, call,
-    call_to, jump_to, bits8, cbnz, cbz, clz, cmp, cset, bits64, eor, eq, ge, gt, bits16, hi, hs, le, lo, load,
+    call_to, jump_to, bits8, cbnz, cbz, clz, cmp, cset, bits64, eor, eq, fcmp, fcvt, float, fmov_from, fmov_to,
+    ge, gt, bits16, hi, hs, le, lo, load,
     load_under, ls, lsl, lsr, lt, mi, movk, movz, msub, mul, ne, orr, pl, rbit, ret, sbc, sbcs,
     store, store_under, sub, sub_imm, subs, svc, sxtb, sxth, sxtw, three, two, udiv, umulh, uxtb,
     uxth, uxtw, vc, vs, bits32
+use RattleIeee.Compare
+from RattleIeee.Float use Float, is_nan
 from RattleLemmas.Bits use count_leading_zeros
 from native.Bool use eqb, leb, ltb
 from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
@@ -33,9 +37,14 @@ pub record Flags : Type 0 where
   pub overflow : Bool
 
 pub record Core : Type 0 where
-  pub register : (r : ℕ) → ℕ  -- 31 is `sp`
+  pub register : (r : ℕ) → ℕ  -- 31 is `sp`, and `in_float` says what those above it are
   pub flags : Flags
   pub bytes : (address : ℕ) → ℕ
+
+-- Where the low 64 bits of the float register `v` are. An instruction that writes one of these clears
+-- the bits above, and none reads them.
+abbrev pub in_float : (v : ℕ) → ℕ
+in_float v = 32 + v
 
 abbrev pub set_register : (r word : ℕ) → Core → Core
 set_register r word s =
@@ -72,6 +81,15 @@ flags_of x y carry =
       carry = leb (2 ^ 64) (x + y + carry);
       overflow = same (is_high x) (is_high y) && not (same (is_high total) (is_high x));
     }
+
+-- The manual's `FPCompare`. Only a NaN sets the last.
+abbrev pub flags_between : (x y : Float) → Flags
+flags_between x y = record {
+  negative = Compare.lt x y;
+  zero = Compare.eq x y;
+  carry = not (Compare.lt x y);
+  overflow = is_nan x || is_nan y;
+}
 
 abbrev pub bit : Bool → ℕ
 bit b = cond b 1 0
@@ -190,6 +208,16 @@ execute (load_under rt rn under) _ s = set_register rt (read 8 (at_under rn unde
 execute (store_under rt rn under) _ s = set_bytes 8 (at_under rn under s) (s.register rt) s
 execute (call _) pc s = set_register 30 (pc + 4) s
 execute (call_to _) pc s = set_register 30 (pc + 4) s
+execute (float op p vd vn vm) _ s =
+    set_register (in_float vd)
+      (calculated op p (s.register (in_float vn)) (s.register (in_float vm))) s
+execute (fcmp p vn vm) _ s =
+    set_flags
+      (flags_between (float_in p (s.register (in_float vn))) (float_in p (s.register (in_float vm)))) s
+execute (fcvt to vd vn) _ s =
+    set_register (in_float vd) (converted to (s.register (in_float vn))) s
+execute (fmov_to vd rn) _ s = set_register (in_float vd) (s.register rn) s
+execute (fmov_from rd vn) _ s = set_register rd (s.register (in_float vn)) s
 execute _ _ s = s
 
 -- A branch of this many words, from a field that counts up to `limit` and then from below zero.

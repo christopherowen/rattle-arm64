@@ -14,7 +14,7 @@ from Rattle.assembler.specs.Arm64.Processor use
 from Rattle.assembler.specs.Follows use HasText, Shows
 from Rattle.assembler.specs.Lemmas.Chip use arm_follows
 from Rattle.assembler.specs.Running use Abi, processor_of
-from Rattle.linux.specs.Kernel use Resumed, linux_for, service_of, svc_word, usual_answer
+from Rattle.linux.specs.Kernel use Resumed, linux_for, may_change, service_of, svc_word, usual_answer
 from RattleFunction.Processor use Image, plain
 from RattleIntegers.Integer use ℤ
 from RattleLanguage.Bytes use in_range
@@ -29,8 +29,8 @@ from RattleThreads.Build use Build
 from RattleThreads.Kernel use Kernel, Service
 from RattleThreads.Stubs use
     Condition, HasImage, OnResult, RunsTo, RunsWithin, has_run, knows_image, runs_one
-from native.Bool use eqb, leb
-from std.Bool use Bool, cond, false, true
+from native.Bool use leb, ltb
+from std.Bool use Bool, cond, false, true, ◌&&◌
 from std.Option use Option, none, some
 from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
 
@@ -45,10 +45,14 @@ is_code image address n = by_place (in_range image.code address) refl
     by_place true is_inside found = (found, is_inside)
     by_place false _ never = absurd (cc only never)
 
+-- The general registers that no routine writes.
+abbrev pub is_untouched : (r : ℕ) → Bool
+is_untouched r = leb 18 r && ltb r 32
+
 -- The thread after a call. Only the scratch bytes are known to be as before.
 pub record Answered (result : ℤ) (s u : Core) : Type 0 where
   pub has_result : from_bits i64 (usual_answer s.register (u.register 0)) ≡ result
-  pub keeps : (r : ℕ) → eqb r 0 ≡ false → u.register r ≡ s.register r
+  pub keeps : (r : ℕ) → may_change r ≡ false → u.register r ≡ s.register r
 
 pub shown_answer : {before after : Registers} {result : ℤ} {pc : ℕ} {s : Core}
     → Shows arm_chip before pc s
@@ -249,9 +253,9 @@ mod _ {abi : Abi arm_chip} (build : Build (processor_of arm_chip abi)) where
 
   -- ## Returning
 
-  -- A routine writes only the first 18 registers.
+  -- Of the general registers, a routine writes only the first 18.
   abbrev pub Keeps : (start s : Core) → Type 0
-  Keeps start s = (r : ℕ) → leb 18 r ≡ true → s.register r ≡ start.register r
+  Keeps start s = (r : ℕ) → is_untouched r ≡ true → s.register r ≡ start.register r
 
   pub goes_back : {scratch readable writable : ℕ → Bool} {bytes : ℕ → ℕ} {Done : Condition build}
       {pc : ℕ} {start s : Core}

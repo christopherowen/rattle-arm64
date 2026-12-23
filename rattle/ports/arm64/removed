@@ -1,10 +1,7 @@
 bootstrap/backend/src/Runtime/Drafts.antt
-bootstrap/backend/src/Statements/Floats.antt
 bootstrap/backend/src/Streams.antt
 bootstrap/backend/src/X64.antt
 bootstrap/proof/src/Control/Atomics
-bootstrap/proof/src/Control/Floats
-bootstrap/proof/src/Control/Floats.antt
 bootstrap/proof/src/Data/Descriptors.antt
 bootstrap/proof/src/Machine/Commands/Addresses.antt
 bootstrap/proof/src/Machine/Commands/Bulk.antt
