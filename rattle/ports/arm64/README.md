@@ -39,9 +39,9 @@ The theorem is `pieces_meet_claim`, in `overlay/bootstrap/proof/src/Theorem.antt
 | The start code: from the first instruction to `main`, with its stack claimed, and the arguments and environment where `std::env` reads them | `overlay/bootstrap/proof/src/{Starting,Data/Given.antt,Theorem/Started.antt}` |
 | The theorem about whole programs, with ARM64's pages | Rattle's own `compiler/backend/refinement/threads` |
 
-The seven libraries that `merge.sh` changes have 303 files with 4,495 declarations, and Rattle's library
+The seven libraries that `merge.sh` changes have 310 files with 4,633 declarations, and Rattle's library
 about whole programs has 128 files with 2,549. Many of them are Rattle's own, which `merge.sh` and
-`shared.py` change only in their numbers, target or imports; 161 files are in `overlay/`. All of them
+`shared.py` change only in their numbers, target or imports; 165 files are in `overlay/`. All of them
 were checked from nothing, without AnTT's cache.
 
 The system calls are those of Rattle's standard library that mean the same on both processors:
@@ -57,10 +57,11 @@ The system calls are those of Rattle's standard library that mean the same on bo
 
 ## What was run
 
-Under QEMU 8.2, with the code as it is now. The first five are written in Rattle and went through the whole route
-below, so AnTT's core has checked each one's claim. "The same" means the same bytes and status as the x86-64
-executable that Rattle's own compiler makes of the source. `cat` is Rattle's own, `greets`, `picks` and `calls` are in
-`tests/rattle`, each a folder beside a `MODULE.bazel` that has Rattle, and `passes` isn't in this repository.
+Under QEMU 8.2, before the port had floats. The executables of the programs written by hand are still the same, and the
+others weren't built again. The first five are written in Rattle and went through the whole route below, so AnTT's core
+has checked each one's claim. "The same" means the same bytes and status as the x86-64 executable that Rattle's own
+compiler makes of the source. `cat` is Rattle's own, `greets`, `picks` and `calls` are in `tests/rattle`, each a folder
+beside a `MODULE.bazel` that has Rattle, and `passes` isn't in this repository.
 
 - Rattle's `cat`: the same on 300 inputs of up to 200,000 bytes.
 - `passes`, which reads a list and allocates `Vec`s: the same on 900 inputs. An earlier build also gave the same as a
@@ -80,13 +81,16 @@ executable that Rattle's own compiler makes of the source. `cat` is Rattle's own
 - 9,568 instructions, each on random or extreme operands, against the model: no difference
   (`tests/compare_with_arm.py`).
 
-On an Apple M5, in a virtual machine with Linux 6.8 and pages of 4 KiB, also with the code as it is now:
+On an Apple M5, in a virtual machine with Linux 6.8 and pages of 4 KiB, with the code as it is now:
 
+- `tests/programs/Floats.antt`, by hand too: each operation on floats that the port has, in both formats. All gave what
+  they should, also under QEMU 8.2 and 10.0, and in the x86-64 executable that Rattle's small backend makes of the program.
 - The same 5 programs, and the first with a stack limit of 512 KiB, where it stops as an overflow does.
 - A panic's message, which `pwritev2` prints.
 - 15,500 starts with fixed and random arguments and variables. Their count, lists and strings were as `Inputs.antt`
   says (`tests/check_inputs.py`), and so were those of 200 starts on an x86-64 kernel (7.0).
-- 4,484 instructions against the model, atomics among them: no difference.
+- 6,076 instructions against the model, atomics and floats among them: no difference, and none under QEMU 8.2 and 10.0. The
+  floats include signed zeros, subnormals, infinities, NaNs of both kinds, and cases halfway between two results.
 - `last_pages`, a small program that asks for pages until some lie in the last 64 KiB below `2 ^ 48`, and uses them.
 - All 93 system calls, in 360 requests of which some fail (`tests/compare_calls.py`). Linux got the same number and
   arguments as from C, and gave the same results and bytes. Where an answer is different each time, as that of
@@ -101,11 +105,13 @@ On real kernels in an emulated computer, with pages of 64 KiB, which is what the
 - `check_inputs.py`: it passed 500 starts on each of three kernels, and 500 more with the stack at the very top, as when
   Linux doesn't place it at random.
 
-Not yet run: programs that Rattle's compiler made on an ARM64 processor.
+Not yet run: programs that Rattle's compiler made on an ARM64 processor, and one of those with floats anywhere.
 
 ## What it can't compile
 
-- Floats.
+- The operations on floats that Rattle's small backend lacks on x86-64 too, such as square roots, `min` and conversions
+  between floats and integers. The port has `+`, `-`, `*`, `/`, the comparisons, negation, `abs`, and conversions between
+  `f32` and `f64`.
 - Threads, and locks that wait. So `println!` and a buffered standard output are missing too, but
   `std::io::write` isn't. "Threads" below has a design.
 - `epoll_ctl` and `epoll_pwait`. `struct epoll_event` has 12 bytes on x86-64 and 16 on ARM64, so
@@ -126,7 +132,8 @@ theorem allows. `assemble.sh` lists such functions in `stubs`, so look there bef
 A mistake in one of these could make the theorem say less than it seems to.
 
 - `overlay/build/mounts/assembler/src/specs/Arm64`: what each instruction does. Compared with a processor
-  as above, one thread at a time, but only the encodings of `br`, `blr`, `ret`, `bl` and `svc`.
+  as above, one thread at a time, but only the encodings of `br`, `blr`, `ret`, `bl` and `svc`. Floats need a
+  processor that has them (FEAT_FP), and the rules are those for an `FPCR` of 0, with which Linux starts a program.
 - `overlay/build/mounts/linux/src/specs/Kernel.antt`: what Linux does at each call, for pages of 64 KiB.
   Nothing compares this file with a kernel, but for the programs above. The numbers and the flags agree with the
   header files of Linux 6.8 for both processors. In it:

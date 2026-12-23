@@ -20,7 +20,7 @@ from std.Option use Option, none, some
 from std.Path use ◌≡◌
 
 pub record Registers : Type 0 where
-  pub general : (r : ℕ) → ℕ  -- 31 is `sp`
+  pub general : (r : ℕ) → ℕ  -- by the numbers that `Core` has
   pub flags : Flags
   pub place : ℕ  -- of the next instruction, in words
 

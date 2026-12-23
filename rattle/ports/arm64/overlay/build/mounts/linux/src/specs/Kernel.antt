@@ -28,7 +28,7 @@ from RattleLanguage.Value use from_bits
 from RattleLinux.Proofs use Indirect, indirect_calls, indirect_row
 from RattleThreads.Kernel use
     Kernel, Service, claims_stack, ends_process, maps, reads_size, sets_up, stack_limit, unmaps
-from native.Bool use eqb, ltb
+from native.Bool use eqb, leb, ltb
 from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
 from std.List use List, [], ◌∷◌
 from std.Option use Option, none, some
@@ -164,12 +164,16 @@ service_of image (some next) register =
       (cond (eqb next udf_word) (some (ends_process panicked))
         (cond (eqb next brk_word) (some (ends_process overflowed)) none))
 
--- After a call only `x0` has changed, but for the flags.
+-- A call answers in `x0`. Linux keeps the float registers too, but nothing here needs that.
+abbrev pub may_change : (r : ℕ) → Bool
+may_change r = eqb r 0 || leb 32 r
+
+-- The flags may be anything.
 pub record Resumed (before : Registers) (result : ℤ) (after : Registers) : Type 0 where
   pub is_next : counter_in after ≡ counter_in before + 4
   pub has_result :
       from_bits i64 (usual_answer (register_in before) (register_in after 0)) ≡ result
-  pub keeps : (r : ℕ) → eqb r 0 ≡ false → register_in after r ≡ register_in before r
+  pub keeps : (r : ℕ) → may_change r ≡ false → register_in after r ≡ register_in before r
 
 abbrev pub linux_for : (abi : Abi arm_chip) → Image → Kernel (processor_of arm_chip abi)
 linux_for _ image = record {

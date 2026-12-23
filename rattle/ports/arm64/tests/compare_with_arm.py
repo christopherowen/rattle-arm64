@@ -3,8 +3,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Compares the ARM64 model (assembler/src/specs/Arm64) with GNU's assembler and a real or emulated processor.
 
-Every condition on every set of flags, every operator on operands at the edges, and random instructions run
-once as AnTT computes `encode`, `execute` and `next`, and once as machine code. Run it on arm64, or with aarch64-linux-gnu-gcc and qemu-aarch64.
+Every condition on every set of flags, every operator on operands at the edges, NaNs and halfway cases among them, and random
+instructions run once as AnTT computes `encode`, `execute` and `next`, and once as machine code. Run it on arm64, or with aarch64-linux-gnu-gcc and qemu-aarch64.
 
 usage: compare_with_arm.py ANTT TREE [CASES] [SEED]
 
@@ -13,7 +13,7 @@ TREE is what merge.sh wrote. This adds a module to its backend library, and take
 With SAVE=FOLDER in the environment it also leaves the machine code there as `cases`, and what the model says
 that it prints as `expected`. Then `./cases | tr ' ' '\\n' | cmp - expected` compares any arm64 Linux with the model.
 """
-import os, platform, random, re, shutil, subprocess, sys, tempfile
+import os, platform, random, re, shutil, struct, subprocess, sys, tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 THREE = dict(add='add', adds='adds', sub='sub', subs='subs', adc='adc', adcs='adcs', sbc='sbc', sbcs='sbcs',
@@ -34,6 +34,36 @@ def atomic(op, size, rs, rt, rn):
     names = f'{letter}{rt}' if op == 'ldar' else f'{letter}{rs}, {letter}{rt}'
     return f'atomic {op} {size} {rs} {rt} {rn}', f'{ATOMICS[op]}{suffix} {names}, [x{rn}]'
 
+# Each format: its register's letter, the bits of its fraction, and those of its exponent.
+FORMATS = dict(Single=('s', 23, 8), Double=('d', 52, 11))
+OTHER = dict(Single='Double', Double='Single')
+
+def forms(p, d, n, m):
+    """Every float instruction of a format: the operators, `fcmp` and `fcvt`."""
+    a, b = FORMATS[p][0], FORMATS[OTHER[p]][0]
+    for op in ('fadd', 'fsub', 'fmul', 'fdiv'): yield f'float {op} {p} {d} {n} {m}', f'{op} {a}{d}, {a}{n}, {a}{m}'
+    yield f'fcmp {p} {n} {m}', f'fcmp {a}{n}, {a}{m}'
+    yield f'fcvt {OTHER[p]} {d} {n}', f'fcvt {b}{d}, {a}{n}'
+
+def moves(d, n): return [(f'fmov_to {d} {n}', f'fmov d{d}, x{n}'), (f'fmov_from {d} {n}', f'fmov x{d}, d{n}')]
+
+def edges(p):
+    """A format's magnitudes where something changes, as bits. Pairs of them also give results halfway between two values."""
+    _, t, e = FORMATS[p]
+    unit, inf, quiet = 1 << t, (1 << e) - 1 << t, 1 << t - 1
+    one = inf // 2 // unit * unit
+    return [0, 1, 3, unit - 1, unit, one - (t + 1) * unit, one - unit, one, one + 1, one + unit,  # to 2, with 2^-(t+1) and 1/2
+            inf - (t + 2) * unit - 1, inf - (t + 2) * unit, inf - 1, inf,                         # half of the largest's last digit
+            inf + 1, inf + quiet - 1, inf + quiet, inf + quiet + quiet // 3]                      # NaNs, two of them signaling
+
+def halfway():
+    """Doubles halfway between two singles, and their neighbours. Above the largest single lies 2^128."""
+    def value(x): return struct.unpack('<f', struct.pack('<I', x))[0]
+    for x in edges('Single')[:-5]:
+        above = 2.0**128 if x == 0x7F7FFFFF else value(x + 1)
+        middle = struct.unpack('<Q', struct.pack('<d', (value(x) + above) / 2))[0]
+        yield from (middle - 1, middle, middle + 1)
+
 def at_start(address): return ((address - BUFFER) * 37 + (address - BUFFER) // 256 * 11 + 5) % 256
 
 def reg(r): return 'sp' if r == 31 else f'x{r}'
@@ -41,7 +71,7 @@ def reg(r): return 'sp' if r == 31 else f'x{r}'
 def make(rng):
     """One case: the AnTT term, the assembly, and the base register that has to be an address."""
     d, n, m, a = (rng.randrange(16) for _ in range(4))
-    kind = rng.choice(['three'] * 8 + ['two'] * 3 + 'msub cmp cset movz movk add_imm sub_imm load store load_under store_under jump jump_if cbz cbnz dmb'.split())
+    kind = rng.choice(['three'] * 8 + ['two'] * 3 + 'msub cmp cset movz movk add_imm sub_imm load store load_under store_under jump jump_if cbz cbnz dmb float'.split())
     if kind == 'three':
         op = rng.choice(list(THREE)); return f'three {op} {d} {n} {m}', f'{THREE[op]} x{d}, x{n}, x{m}', None
     if kind == 'two':
@@ -68,6 +98,7 @@ def make(rng):
         under = rng.choice([1, 8, 256, rng.randrange(1, 257)])
         return f'{kind} {d} {n} {under}', f'{"ldur" if kind == "load_under" else "stur"} x{d}, [{reg(n)}, #-{under}]', n
     if kind == 'dmb': return 'dmb', 'dmb ish', None
+    if kind == 'float': return *rng.choice([*forms('Single', d, n, m), *forms('Double', d, n, m), *moves(d, n)]), None
     if kind == 'jump': return 'jump 2', 'b 1f', None
     if kind == 'jump_if': c = rng.choice(CONDITIONS); return f'jump_if {c} 2', f'b.{c} 1f', None
     return f'{kind} {n} 2', f'{kind} x{n}, 1f', None
@@ -78,6 +109,7 @@ def only_encoded(rng):
     c = rng.choice(CONDITIONS)
     return [(f'jump_to {n}', f'br x{n}'), (f'call_to {n}', f'blr x{n}'), (f'ret {n}', f'ret x{n}'), ('svc', 'svc #0'),
             (f'jump {0x4000000 - k}', f'b .-{4 * k}'), (f'call {0x4000000 - k}', f'bl .-{4 * k}'), (f'call {k}', f'bl .+{4 * k}'),
+            *forms('Single', 31, 16, n), *forms('Double', n, 31, 16), *moves(30, 16),
             (f'jump_if {c} {0x80000 - k}', f'b.{c} .-{4 * k}'), (f'cbz {n} {0x80000 - k}', f'cbz x{n}, .-{4 * k}'), (f'cbnz {n} {0x80000 - k}', f'cbnz x{n}, .-{4 * k}')]
 
 def systematic(rng):
@@ -94,6 +126,19 @@ def systematic(rng):
     for op in TWO:
         for x in EDGES + [0x7F, 0xFF, 0x7FFF, 0xFFFF, 0x7FFFFFFF]: yield f'two {op} 1 2', TWO[op].format(1, 2), {2: x}, 0
 
+def floats(rng):
+    """Each float instruction on all pairs of edges with random signs, and on values near each other."""
+    for p, (_, t, e) in FORMATS.items():
+        def signed(x): return x + (rng.getrandbits(1) << t + e)
+        def near(): return signed((1 << e - 1) - rng.randrange(4) << t) + rng.getrandbits(t)
+        pairs = [(signed(x), signed(y)) for x in edges(p) for y in edges(p)] + [(near(), near()) for _ in range(60)]
+        for term, asm in forms(p, 1, 2, 3):
+            if term.startswith('fcvt'): some = [(x + sign, 0) for x in [*edges(p), *(halfway() if p == 'Double' else [])] for sign in (0, 1 << t + e)]
+            else: some = pairs
+            # `d2` and `d3` start with what `x13` and `x12` have. Bits above a single's own mean nothing.
+            for x, y in some: yield term, asm, {r: v + (rng.getrandbits(64 - t - e - 1) << t + e + 1) for r, v in ((13, x), (12, y))}, rng.randrange(16)
+    for term, asm in moves(1, 2): yield term, asm, {r: 2**63 + r for r in range(16)}, 0
+
 def word(rng): return rng.choice(EDGES) if rng.random() < .5 else rng.getrandbits(rng.choice([8, 32, 64]))
 
 def main():
@@ -102,7 +147,7 @@ def main():
     seed = int(sys.argv[4]) if len(sys.argv) > 4 else random.randrange(2**32)
     rng = random.Random(seed)
     cases = []
-    for term, asm, some, flags in systematic(rng):
+    for term, asm, some, flags in [*systematic(rng), *floats(rng)]:
         cases.append((term, asm, [some.get(r, word(rng)) for r in range(16)], MIDDLE, flags))
     for _ in range(count):
         term, asm, base = make(rng)
@@ -143,7 +188,7 @@ def main():
     if out.returncode: sys.exit(f'antt nf failed: {(out.stdout + out.stderr)[:3000]}')
     body = out.stdout[out.stdout.rindex('='):] if '=' in out.stdout else out.stdout
     model = [int(x) for x in re.findall(r'\d+', body)]
-    per = 1 + 16 + 1 + 1 + 1 + 1
+    per = 1 + 16 + 1 + 1 + 1 + 1 + 16
     assert len(model) == len(more) + per * len(cases), (len(model), out.stdout[:500])
 
     # ---- The processor
@@ -153,20 +198,20 @@ def main():
     for i, (_, code) in enumerate(more): asm.append(f'more{i}: {code}')
     for i, (_, code, *_rest) in enumerate(cases):
         asm += [f'case{i}: stp x19, x30, [sp, #-16]!', '  mov x19, sp', '  mov x20, x0', '  ldr x1, [x20, #128]', '  mov sp, x1', '  ldr x1, [x20, #136]', '  msr nzcv, x1',
-                *[f'  ldr x{r}, [x20, #{8 * r}]' for r in range(16)], '  mov x21, #1', f'word{i}: {code}', '  mov x21, #0', '1:',
+                *[f'  ldr x{r}, [x20, #{8 * r}]\n  fmov d{15 - r}, x{r}' for r in range(16)], '  mov x21, #1', f'word{i}: {code}', '  mov x21, #0', '1:',
                 *[f'  str x{r}, [x20, #{8 * r}]' for r in range(16)], '  mov x1, sp', '  str x1, [x20, #128]', '  mrs x1, nzcv', '  str x1, [x20, #136]',
-                '  str x21, [x20, #144]', '  mov sp, x19', '  ldp x19, x30, [sp], #16', '  ret']
+                '  str x21, [x20, #144]', *[f'  str d{r}, [x20, #{152 + 8 * r}]' for r in range(16)], '  mov sp, x19', '  ldp x19, x30, [sp], #16', '  ret']
     asm.append('.section .note.GNU-stack,"",@progbits')
-    data = ',\n'.join('{{' + ', '.join(f'{x}ull' for x in r) + f'}}, {sp}ull, {f << 28}ull, 0}}' for _, _, r, sp, f in cases)
+    data = ',\n'.join('{{' + ', '.join(f'{x}ull' for x in r) + f'}}, {sp}ull, {f << 28}ull, 0, {{0}}}}' for _, _, r, sp, f in cases)
     main_c = f'''
 #include <stdio.h>
 #include <stdint.h>
 #include <sys/mman.h>
-struct state {{ uint64_t x[16], sp, flags, taken; }} states[] = {{ {data} }};
+struct state {{ uint64_t x[16], sp, flags, taken, d[16]; }} states[] = {{ {data} }};
 extern uint64_t cases[], more[];
 static void call(uint64_t f, struct state *s) {{
   register uint64_t x0 asm("x0") = (uint64_t)s; register uint64_t x9 asm("x9") = f;
-  asm volatile("blr x9" : "+r"(x0), "+r"(x9) :: "x1","x2","x3","x4","x5","x6","x7","x8","x10","x11","x12","x13","x14","x15","x20","x21","x30","memory","cc");
+  asm volatile("blr x9" : "+r"(x0), "+r"(x9) :: "x1","x2","x3","x4","x5","x6","x7","x8","x10","x11","x12","x13","x14","x15","x20","x21","x30",{", ".join(f'"v{r}"' for r in range(16))},"memory","cc");
 }}
 int main(void) {{
   uint8_t *b = mmap((void *){BUFFER}, {SPAN}, 3, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
@@ -179,7 +224,9 @@ int main(void) {{
     for (int a = 0; a < {SPAN}; a++) if (b[a] != (a * 37 + a / 256 * 11 + 5) % 256) sum += (uint64_t)(a + 1) * (b[a] + 1);
     printf("%u", *(uint32_t *)cases[2 * i + 1]);
     for (int r = 0; r < 16; r++) printf(" %lu", states[i].x[r]);
-    printf(" %lu %lu %lu %lu\\n", states[i].sp, states[i].flags >> 28, states[i].taken, sum);
+    printf(" %lu %lu %lu %lu", states[i].sp, states[i].flags >> 28, states[i].taken, sum);
+    for (int r = 0; r < 16; r++) printf(" %lu", states[i].d[r]);
+    puts("");
   }}
 }}'''
     native = platform.machine() in ('aarch64', 'arm64')
@@ -196,13 +243,14 @@ int main(void) {{
     bad = 0
     for i, (t, code) in enumerate(more):
         if model[i] != real[i]: bad += 1; print(f'ENCODING {t} / {code}: model {model[i]:#x}, assembler {real[i]:#x}')
-    names = ['encoding'] + [f'x{r}' for r in range(16)] + ['sp', 'flags', 'taken', 'bytes']
+    names = ['encoding'] + [f'x{r}' for r in range(16)] + ['sp', 'flags', 'taken', 'bytes'] + [f'd{r}' for r in range(16)]
     for i, (t, code, regs, sp, flags) in enumerate(cases):
-        a, b = (v[len(more) + per * i:][:per] for v in (model, real))
+        start = len(more) + per * i
+        a, b = (v[start:start + per] for v in (model, real))
         if a != b:
             bad += 1
             if bad <= 12: print(f'{t} / {code}:', '; '.join(f'{n}: model {x:#x}, processor {y:#x}' for n, x, y in zip(names, a, b) if x != y))
-    kinds = {c[0].split()[0] + (' ' + c[0].split()[1] if c[0].split()[0] in ('three', 'two', 'jump_if', 'cset', 'load', 'store', 'atomic') else '') for c in cases} | {t.split()[0] for t, _ in more}
+    kinds = {' '.join(t.split()[:2 if t.split()[0] in ('three', 'two', 'jump_if', 'cset', 'load', 'store', 'atomic', 'float', 'fcmp', 'fcvt') else 1]) for t, *_ in cases + more}
     print(f'{"FAIL" if bad else "PASS"}: {len(cases)} instructions run and {len(more)} more encodings, of {len(kinds)} forms, seed {seed}, on {"this processor" if native else "qemu"}: {bad} differ')
     sys.exit(bool(bad))
 
