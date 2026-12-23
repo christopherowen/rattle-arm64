@@ -1,0 +1,223 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Threads that share memory with store buffers, as x86-64 has them. If each access is `ldapr`, `stlr`, `swpal`,
+-- `ldaddal` or `casal`, then ARM64 gave no other results in the small programs that `litmus/compare.py` ran. That is a
+-- test, and not a proof.
+--
+-- Each thread has a queue of stores. A load sees its own thread's queue first, and then the memory. The oldest store
+-- of a queue can reach the memory at any time. A swap, an exchange and a fence wait until the queue is empty.
+
+pub mod Joining
+pub mod Shapes
+
+from Explore.Keys use Key, by_key, lists, numbers, pairs
+from Explore.Model use Model
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌
+from native.Bool use eqb
+from native.List use get_or, set
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Path use refl, ◌≡◌
+
+-- ## Programs
+
+-- A place is a number, and so are a register and a thread.
+pub data Instruction : Type 0 where
+  load : (register place : ℕ) → Instruction
+  store : (place value : ℕ) → Instruction
+  -- These read the place and write it, in one step.
+  swap : (register place value : ℕ) → Instruction
+  exchange : (register place old new : ℕ) → Instruction
+  fence : Instruction
+  jump : (to : ℕ) → Instruction
+  jump_if : (register value to : ℕ) → Instruction
+  -- The thread fails if the register has another value.
+  expect : (register value : ℕ) → Instruction
+  -- Calls of the kernel. `sleep` returns at once if the place doesn't have this value.
+  begin : (thread : ℕ) → Instruction
+  sleep : (place value : ℕ) → Instruction
+  wake : (place : ℕ) → Instruction
+
+pub record Rules : Type 0 where
+  pub program : List (List Instruction)  -- of each thread
+  -- Whether a call of the kernel waits until the thread's queue is empty. Here it is a choice. On a real machine, the
+  -- kernel or a fence before the call has to see to it.
+  pub calls_wait : Bool
+  -- Whether a sleeping thread may wake without a reason, as Linux allows.
+  pub may_wake_early : Bool
+
+-- ## The state
+
+pub data Status : Type 0 where
+  waits_to_begin : Status
+  runs : Status
+  sleeps : Status
+  has_failed : Status
+
+pub record Thread : Type 0 where
+  pub status : Status
+  pub at : ℕ  -- the next instruction
+  pub registers : List ℕ
+  pub queue : List (ℕ × ℕ)  -- places and values, the oldest first
+  pub sleeps_at : ℕ
+
+pub record Machine : Type 0 where
+  pub memory : List ℕ
+  pub threads : List Thread
+
+-- ## The steps
+
+abbrev pub if_so : {A : Type 0} → Bool → List A → List A
+if_so true them = them
+if_so false _ = []
+
+abbrev pub seen_by : (place : ℕ) → (queue : List (ℕ × ℕ)) → (value : ℕ) → ℕ
+seen_by _ [] value = value
+seen_by place (oldest ∷ rest) value = seen_by place rest (cond (eqb oldest.0 place) oldest.1 value)
+
+abbrev pub is_empty : {A : Type 0} → List A → Bool
+is_empty [] = true
+is_empty (_ ∷ _) = false
+
+abbrev pub is_sleeping : Status → Bool
+is_sleeping sleeps = true
+is_sleeping waits_to_begin = false
+is_sleeping runs = false
+is_sleeping has_failed = false
+
+abbrev pub is_unstarted : Status → Bool
+is_unstarted waits_to_begin = true
+is_unstarted runs = false
+is_unstarted sleeps = false
+is_unstarted has_failed = false
+
+abbrev pub idle : Thread
+idle = record { status = has_failed; at = 0; registers = []; queue = []; sleeps_at = 0 }
+
+abbrev pub on : Thread → Thread
+on thread = record thread { at = suc thread.at }
+
+abbrev pub with_register : Thread → (register value : ℕ) → Thread
+with_register thread register value = record thread { registers = set thread.registers register value }
+
+abbrev pub instruction_at : List Instruction → (at : ℕ) → List Instruction
+instruction_at [] _ = []
+instruction_at (first ∷ _) zero = first ∷ []
+instruction_at (_ ∷ rest) (suc at) = instruction_at rest at
+
+abbrev pub woken_at : (place : ℕ) → Thread → Thread
+woken_at place thread =
+    cond (is_sleeping thread.status && eqb thread.sleeps_at place) (record thread { status = runs; sleeps_at = 0 }) thread
+
+mod _ (rules : Rules) (now : Machine) (id : ℕ) (thread : Thread) where
+  abbrev pub with_thread : Thread → Machine
+  with_thread it = record now { threads = set now.threads id it }
+
+  -- What the thread does to the memory when its queue is empty.
+  abbrev pub locked : (place value : ℕ) → Thread → List Machine
+  locked place value it =
+      if_so (is_empty thread.queue)
+        (record { memory = set now.memory place value; threads = set now.threads id it } ∷ [])
+
+  abbrev pub calls : List Machine → List Machine
+  calls them = if_so (is_empty thread.queue || cond rules.calls_wait false true) them
+
+  abbrev pub does : Instruction → List Machine
+  does (load register place) =
+      with_thread (on (with_register thread register (seen_by place thread.queue (get_or now.memory place 0)))) ∷ []
+  does (store place value) = with_thread (on (record thread { queue = thread.queue ++ ((place, value) ∷ []) })) ∷ []
+  does (swap register place value) =
+      locked place value (on (with_register thread register (get_or now.memory place 0)))
+  does (exchange register place old new) =
+      let found = get_or now.memory place 0 in
+      locked place (cond (eqb found old) new found) (on (with_register thread register found))
+  does fence = if_so (is_empty thread.queue) (with_thread (on thread) ∷ [])
+  does (jump to) = with_thread (record thread { at = to }) ∷ []
+  does (jump_if register value to) =
+      with_thread (cond (eqb (get_or thread.registers register 0) value) (record thread { at = to }) (on thread)) ∷ []
+  does (expect register value) =
+      with_thread (cond (eqb (get_or thread.registers register 0) value) (on thread) idle) ∷ []
+  does (begin other) =
+      let child = get_or now.threads other idle in
+      calls (record now {
+        threads = set (set now.threads id (on thread)) other
+          (cond (is_unstarted child.status) (record child { status = runs }) idle);
+      } ∷ [])
+  does (sleep place value) =
+      calls (with_thread
+        (cond (eqb (get_or now.memory place 0) value) (record thread { status = sleeps; at = suc thread.at; sleeps_at = place })
+          (on thread)) ∷ [])
+  does (wake place) =
+      calls (record now { threads = map (woken_at place) (set now.threads id (on thread)) } ∷ [])
+
+  abbrev pub does_next : List Instruction → List Machine
+  does_next [] = []
+  does_next (instruction ∷ _) = does instruction
+
+  abbrev pub by_status : Status → List Machine
+  by_status runs = does_next (instruction_at (get_or rules.program id []) thread.at)
+  by_status sleeps = if_so rules.may_wake_early (with_thread (record thread { status = runs; sleeps_at = 0 }) ∷ [])
+  by_status waits_to_begin = []
+  by_status has_failed = []
+
+  abbrev pub drains : List (ℕ × ℕ) → List Machine
+  drains [] = []
+  drains (oldest ∷ rest) =
+      record { memory = set now.memory oldest.0 oldest.1; threads = set now.threads id (record thread { queue = rest }) }
+        ∷ []
+
+  abbrev pub thread_steps : List Machine
+  thread_steps = drains thread.queue ++ by_status thread.status
+
+abbrev pub steps_from : Rules → Machine → (id : ℕ) → List Thread → List Machine
+steps_from _ _ _ [] = []
+steps_from rules now id (thread ∷ rest) = thread_steps rules now id thread ++ steps_from rules now (suc id) rest
+
+-- ## Comparing states, for the search
+
+abbrev pub statuses : Key Status
+statuses =
+    by_key (elim [ waits_to_begin ↦ 0 | runs ↦ 1 | sleeps ↦ 2 | has_failed ↦ 3 ])
+      (λ n. cond (eqb n 0) waits_to_begin (cond (eqb n 1) runs (cond (eqb n 2) sleeps has_failed)))
+      (elim [ waits_to_begin ↦ refl | runs ↦ refl | sleeps ↦ refl | has_failed ↦ refl ]) numbers
+
+abbrev pub threads : Key Thread
+threads =
+    by_key (λ it. ((it.at, (it.status, it.sleeps_at)), (it.registers, it.queue)))
+      (λ it. record {
+        status = it.0.1.0; at = it.0.0; registers = it.1.0; queue = it.1.1; sleeps_at = it.0.1.1;
+      }) (λ _. refl)
+      (pairs (pairs numbers (pairs statuses numbers)) (pairs (lists numbers) (lists (pairs numbers numbers))))
+
+abbrev pub states : Key Machine
+states =
+    by_key (λ it. (it.threads, it.memory)) (λ it. record { memory = it.1; threads = it.0 }) (λ _. refl)
+      (pairs (lists threads) (lists numbers))
+
+-- ## The model
+
+abbrev pub thread_with : Status → Thread
+thread_with status = record { status = status; at = 0; registers = 0 ∷ 0 ∷ 0 ∷ 0 ∷ []; queue = []; sleeps_at = 0 }
+
+-- Each thread has four registers, and all numbers are 0 at first.
+abbrev pub running : Rules → (memory : List ℕ) → (statuses : List Status) → Model Machine
+running rules memory statuses = record {
+  first = record { memory = memory; threads = map thread_with statuses };
+  next = λ now. steps_from rules now 0 now.threads;
+  key = states;
+}
+
+-- ## What to ask of a state
+
+abbrev pub has_not_failed : Status → Bool
+has_not_failed has_failed = false
+has_not_failed waits_to_begin = true
+has_not_failed runs = true
+has_not_failed sleeps = true
+
+abbrev pub is_running : Status → Bool
+is_running runs = true
+is_running waits_to_begin = false
+is_running sleeps = false
+is_running has_failed = false

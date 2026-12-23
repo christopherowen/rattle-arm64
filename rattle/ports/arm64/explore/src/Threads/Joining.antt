@@ -1,0 +1,151 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A thread starts another, sleeps until that one is finished, and takes over its stack. This is a design to try before
+-- anybody proves it for a real runtime, and it follows the one that Rattle has for x86-64: the child offers its stack in
+-- a slot with one exchange, after which it uses no memory, and the parent takes it out with a swap.
+
+from Explore.Model use IsReachable, Model, MustEnd
+from Explore.Ranks use explored_to_the_end, is_explored_to_the_end
+from Explore.Search use Room, all, failure, is_explored, is_not_stuck, size
+from Explore.Theorems use explored, fails
+from Explore.Threads use
+    Instruction, Machine, Rules, Thread, begin, exchange, expect, has_not_failed, is_empty, jump, jump_if, load, running,
+    runs, sleep, store, swap, waits_to_begin, wake
+from Prim.Native.Nat use ℕ
+from native.Bool use eqb
+from native.List use length
+from std.Bool use Bool, false, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Path use refl, ◌≡◌
+
+abbrev argument : ℕ
+argument = 0
+abbrev result : ℕ
+result = 1
+abbrev is_finished : ℕ
+is_finished = 2
+abbrev slot : ℕ
+slot = 3  -- 1 while a stack is in it
+abbrev stack : ℕ
+stack = 4
+
+abbrev pub parent : List Instruction
+parent =
+    store argument 5
+      ∷ begin 1
+      ∷ load 0 is_finished  -- 2
+      ∷ jump_if 0 1 6
+      ∷ sleep is_finished 0
+      ∷ jump 2
+      ∷ load 1 result  -- 6
+      ∷ expect 1 6
+      ∷ swap 2 slot 0
+      ∷ jump_if 2 0 13  -- the child hasn't offered its stack yet, so a new one is needed
+      ∷ store stack 7
+      ∷ load 3 stack
+      ∷ expect 3 7
+      ∷ []
+
+abbrev pub child : List Instruction
+child =
+    store stack 1
+      ∷ load 0 argument
+      ∷ expect 0 5
+      ∷ store result 6
+      ∷ store is_finished 1
+      ∷ wake is_finished
+      ∷ store stack 2
+      ∷ exchange 1 slot 0 1
+      ∷ []
+
+abbrev pub joining : (child : List Instruction) (calls_wait may_wake_early : Bool) → Rules
+joining child calls_wait may_wake_early = record {
+  program = parent ∷ child ∷ [];
+  calls_wait = calls_wait;
+  may_wake_early = may_wake_early;
+}
+
+abbrev pub model : Rules → Model Machine
+model rules = running rules (0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ []) (runs ∷ waits_to_begin ∷ [])
+
+abbrev pub room : Room
+room = record { bits = 14; looks = 1000000 }
+
+-- No thread has read a value that it shouldn't.
+abbrev pub is_right : Machine → Bool
+is_right now = all (λ thread. has_not_failed thread.status) now.threads
+
+abbrev pub have_ended : List (List Instruction) → List Thread → Bool
+have_ended [] [] = true
+have_ended [] (_ ∷ _) = false
+have_ended (_ ∷ _) [] = false
+have_ended (program ∷ programs) (thread ∷ threads) =
+    eqb thread.at (length program) && (is_empty thread.queue && (has_not_failed thread.status && have_ended programs threads))
+
+abbrev pub is_over : Rules → Machine → Bool
+is_over rules now = have_ended rules.program now.threads
+
+-- ## The design
+
+abbrev pub design : Rules
+design = joining child true false
+
+design_checked : is_explored_to_the_end (model design) room is_right (is_over design) ≡ true
+design_checked = refl
+
+-- No thread fails, and both end, even if the kernel never wakes one without a reason.
+pub threads_join : (now : Machine) → IsReachable (model design) now
+    → (is_right now ≡ true) × MustEnd (model design) (is_over design) now
+threads_join = explored_to_the_end (model design) room is_right (is_over design) design_checked
+
+-- If it does, then the parent may go round for ever, but no thread fails.
+abbrev pub restless : Rules
+restless = joining child true true
+
+restless_checked : is_explored (model restless) room is_right ≡ true
+restless_checked = refl
+
+pub threads_join_if_woken_early : (now : Machine) → IsReachable (model restless) now → is_right now ≡ true
+threads_join_if_woken_early = explored (model restless) room is_right restless_checked
+
+states_of_design : size (model design) room ≡ 114
+states_of_design = refl
+
+-- ## The same with a bug put in
+
+-- The child wakes the parent before it says that it is finished: the parent can sleep for ever.
+abbrev pub wakes_first : Rules
+wakes_first =
+    joining
+      (load 0 argument ∷ store result 6 ∷ wake is_finished ∷ store is_finished 1 ∷ exchange 1 slot 0 1 ∷ []) true false
+
+pub a_wake_is_lost :
+    (now : Machine) × IsReachable (model wakes_first) now
+      × (is_not_stuck (model wakes_first) (is_over wakes_first) now ≡ false)
+a_wake_is_lost =
+    fails (model wakes_first) (is_not_stuck (model wakes_first) (is_over wakes_first))
+      (failure (model wakes_first) room (is_not_stuck (model wakes_first) (is_over wakes_first))) refl
+
+-- The right child, but the kernel looks while the child's store still waits in its queue: the same. So the design needs
+-- a kernel whose calls order what came before them.
+abbrev pub hasty_calls : Rules
+hasty_calls = joining child false false
+
+pub a_store_is_missed :
+    (now : Machine) × IsReachable (model hasty_calls) now
+      × (is_not_stuck (model hasty_calls) (is_over hasty_calls) now ≡ false)
+a_store_is_missed =
+    fails (model hasty_calls) (is_not_stuck (model hasty_calls) (is_over hasty_calls))
+      (failure (model hasty_calls) room (is_not_stuck (model hasty_calls) (is_over hasty_calls))) refl
+
+-- The child still uses its stack after it has offered it.
+abbrev pub offers_early : Rules
+offers_early =
+    joining
+      (load 0 argument ∷ store result 6 ∷ store is_finished 1 ∷ wake is_finished ∷ exchange 1 slot 0 1 ∷ store stack 2 ∷ [])
+      true false
+
+pub two_use_one_stack :
+    (now : Machine) × IsReachable (model offers_early) now × (is_right now ≡ false)
+two_use_one_stack = fails (model offers_early) is_right (failure (model offers_early) room is_right) refl

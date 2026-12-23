@@ -1,0 +1,169 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What holds of the machines, and the tests that show it.
+
+from Explore.Keys use both
+from Explore.Machines use
+    Cluster, Leader, Phase, Setting, Status, Worker, asks, awaits, gathers, gave_up, has_stopped, is_awake, is_done,
+    joins, machines, rests, sends, works
+from Explore.Model use Among, IsReachable, MustEnd
+from Explore.Search use Room, all, any, gets_on, is_explored, is_not_stuck
+from Explore.Theorems use ends, explored, of_all
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌≤◌
+from native.Bool use eqb, eqb-eq-true_iff, leb, leb-eq-true_iff
+from native.List use length
+from std.Bool use Bool, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Option use none, some
+from std.Path use refl, ◌≡◌
+
+-- ## The statement
+
+-- The first commands, the latest first.
+abbrev pub counted : (count : ℕ) → List ℕ
+counted zero = []
+counted (suc count) = count ∷ counted count
+
+abbrev pub is_status : (one other : Status) → Bool
+is_status works works = true
+is_status joins joins = true
+is_status is_done is_done = true
+is_status has_stopped has_stopped = true
+is_status gave_up gave_up = true
+is_status _ _ = false
+
+abbrev pub any_with : Status → Cluster → Bool
+any_with status now = is_status status now.leader.status || any (λ worker. is_status status worker.status) now.workers
+
+-- No machine works any more.
+abbrev pub is_over : Cluster → Bool
+is_over now = not (is_awake now.leader.status) && all (λ worker. not (is_awake worker.status)) now.workers
+
+abbrev pub all_did_all : Setting → Cluster → Bool
+all_did_all setting now =
+    is_status is_done now.leader.status
+      && all (λ worker. is_status is_done worker.status && eqb (length worker.did) setting.commands) now.workers
+
+pub record GoesWell (setting : Setting) : Type 0 where
+  -- Each worker has done the leader's first commands, in the leader's order and none twice.
+  pub is_in_order : (now : Cluster) → IsReachable (machines setting) now
+      → (worker : Worker) → Among worker now.workers
+      → (worker.did ≡ counted (length worker.did)) × (length worker.did ≤ now.leader.issued)
+  -- A worker that says that it is done has done all.
+  pub has_done_all : (now : Cluster) → IsReachable (machines setting) now
+      → (worker : Worker) → Among worker now.workers
+      → is_status is_done worker.status ≡ true
+      → length worker.did ≡ setting.commands
+  -- No machine gives up if none has stopped.
+  pub gives_up_for_a_reason : (now : Cluster) → IsReachable (machines setting) now
+      → any_with gave_up now ≡ true
+      → any_with has_stopped now ≡ true
+  -- Whatever happens, each machine comes to an end: it is done, or has given up, or has stopped.
+  pub ends : (now : Cluster) → IsReachable (machines setting) now → MustEnd (machines setting) is_over now
+
+-- ## The tests
+
+abbrev pub is_counted : List ℕ → Bool
+is_counted [] = true
+is_counted (number ∷ rest) = eqb number (length rest) && is_counted rest
+
+abbrev pub is_fine : Setting → Cluster → Worker → Bool
+is_fine setting now worker =
+    (is_counted worker.did && leb (length worker.did) now.leader.issued)
+      && (not (is_status is_done worker.status) || eqb (length worker.did) setting.commands)
+
+-- Each step makes this less. A command that hasn't begun counts for more than all that it brings.
+abbrev pub left_of_phase : Setting → Phase → ℕ
+left_of_phase _ rests = 0
+left_of_phase _ gathers = 1
+left_of_phase setting (sends _ index) = 2 + 10 * (setting.workers - index)
+left_of_phase setting (awaits _ index) = 50 + (setting.workers - index)
+left_of_phase setting (asks _ index) = 60 + 5 * (setting.workers - index)
+
+abbrev pub left_of_leader : Setting → Leader → Bool → ℕ
+left_of_leader _ _ false = 0
+left_of_leader setting leader true =
+    1 + (100 * (setting.commands - leader.issued) + left_of_phase setting leader.phase)
+
+abbrev pub left_of : Worker → Bool → ℕ
+left_of _ false = 0
+left_of worker true =
+    2 + (3 * (length worker.over_fast + length worker.over_slow)
+      + (elim worker.waits_for [ none ↦ 0 | some _ ↦ 2 ] + elim worker.answers [ false ↦ 0 | true ↦ 1 ]))
+
+abbrev pub left_of_all : List Worker → ℕ
+left_of_all [] = 0
+left_of_all (worker ∷ rest) = left_of worker (is_awake worker.status) + left_of_all rest
+
+abbrev pub left : Setting → Cluster → ℕ
+left setting now = left_of_leader setting now.leader (is_awake now.leader.status) + left_of_all now.workers
+
+abbrev pub has_reason : Cluster → Bool
+has_reason now = not (any_with gave_up now) || any_with has_stopped now
+
+abbrev pub ends_with : Setting → (is_final : Cluster → Bool) → Cluster → Bool
+ends_with setting is_final now =
+    is_not_stuck (machines setting) is_final now && gets_on (machines setting) (left setting) now
+
+abbrev pub passes : Setting → (is_final : Cluster → Bool) → Cluster → Bool
+passes setting is_final now =
+    (all (is_fine setting now) now.workers && has_reason now) && ends_with setting is_final now
+
+-- ## What the tests show
+
+is_counted_out : (did : List ℕ) → is_counted did ≡ true → did ≡ counted (length did)
+is_counted_out [] _ = refl
+is_counted_out (number ∷ rest) is_true =
+    let (first, others) = both (eqb number (length rest)) (is_counted rest) is_true in
+    λ i. (eqb-eq-true_iff number (length rest)).0 first i ∷ is_counted_out rest others i
+
+if_then : (one other : Bool) → not one || other ≡ true → one ≡ true → other ≡ true
+if_then true _ is_true _ = is_true
+if_then false _ _ never = absurd (cc only never)
+
+mod _ (setting : Setting) (room : Room) (is_final : Cluster → Bool)
+    (is_checked : is_explored (machines setting) room (passes setting is_final) ≡ true) where
+  parts : (now : Cluster) → IsReachable (machines setting) now
+      → (all (is_fine setting now) now.workers && has_reason now ≡ true) × (ends_with setting is_final now ≡ true)
+  parts now reachable =
+      both (all (is_fine setting now) now.workers && has_reason now) (ends_with setting is_final now)
+        (explored (machines setting) room (passes setting is_final) is_checked now reachable)
+
+  fine : (now : Cluster) → IsReachable (machines setting) now → (worker : Worker) → Among worker now.workers
+      → (is_counted worker.did && leb (length worker.did) now.leader.issued ≡ true)
+        × (not (is_status is_done worker.status) || eqb (length worker.did) setting.commands ≡ true)
+  fine now reachable worker among =
+      both (is_counted worker.did && leb (length worker.did) now.leader.issued)
+        (not (is_status is_done worker.status) || eqb (length worker.did) setting.commands)
+        (of_all (is_fine setting now) now.workers
+          (both (all (is_fine setting now) now.workers) (has_reason now) (parts now reachable).0).0 worker among)
+
+  pub must_end : (now : Cluster) → IsReachable (machines setting) now → MustEnd (machines setting) is_final now
+  must_end =
+      ends (machines setting) is_final (left setting)
+        (λ now reachable.
+          (both (is_not_stuck (machines setting) is_final now) (gets_on (machines setting) (left setting) now)
+            (parts now reachable).1).0)
+        λ now reachable.
+        (both (is_not_stuck (machines setting) is_final now) (gets_on (machines setting) (left setting) now)
+          (parts now reachable).1).1
+
+pub goes_well : (setting : Setting) (room : Room)
+    → is_explored (machines setting) room (passes setting is_over) ≡ true
+    → GoesWell setting
+goes_well setting room is_checked = record {
+  is_in_order = λ now reachable worker among.
+      let (order, count) = both (is_counted worker.did) (leb (length worker.did) now.leader.issued)
+            (fine setting room is_over is_checked now reachable worker among).0 in
+      (is_counted_out worker.did order, (leb-eq-true_iff (length worker.did) now.leader.issued).0 count);
+  has_done_all = λ now reachable worker among says.
+      (eqb-eq-true_iff (length worker.did) setting.commands).0
+        (if_then (is_status is_done worker.status) (eqb (length worker.did) setting.commands)
+          (fine setting room is_over is_checked now reachable worker among).1 says);
+  gives_up_for_a_reason = λ now reachable gives_up.
+      if_then (any_with gave_up now) (any_with has_stopped now)
+        (both (all (is_fine setting now) now.workers) (has_reason now)
+          (parts setting room is_over is_checked now reachable).0).1 gives_up;
+  ends = must_end setting room is_over is_checked;
+}

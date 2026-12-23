@@ -1,0 +1,65 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Four machines, a leader and three workers, at the sizes that AnTT can explore with its usual limits. The README has
+-- the sizes that were run with higher ones.
+
+from Explore.Machines use Setting, fast, machines, slow, together
+from Explore.Machines.Facts use GoesWell, all_did_all, goes_well, is_over, must_end, passes
+from Explore.Model use MustEnd, stays
+from Explore.Search use Room, is_explored, size
+from Prim.Native.Nat use ℕ
+from std.Bool use true
+from std.List use [], ◌∷◌
+from std.Path use refl, ◌≡◌
+
+-- Commands of every kind, in every order.
+abbrev pub real : (commands workers window stops : ℕ) → Setting
+real commands workers window stops = record {
+  commands = commands;
+  workers = workers;
+  window = window;
+  kinds = fast ∷ slow ∷ together ∷ [];
+  stops = stops;
+  sends_marks = true;
+  asks_after_slow = true;
+}
+
+abbrev pub room : Room
+room = record { bits = 16; looks = 10000000 }
+
+-- ## Three commands, and one machine stops at any moment
+
+three_commands_one_stop : is_explored (machines (real 3 3 2 1)) room (passes (real 3 3 2 1) is_over) ≡ true
+three_commands_one_stop = refl
+
+pub one_stops : GoesWell (real 3 3 2 1)
+one_stops = goes_well (real 3 3 2 1) room three_commands_one_stop
+
+-- ## Two commands, and any of the four machines stop
+
+two_commands_all_stop : is_explored (machines (real 2 3 2 4)) room (passes (real 2 3 2 4) is_over) ≡ true
+two_commands_all_stop = refl
+
+pub all_may_stop : GoesWell (real 2 3 2 4)
+all_may_stop = goes_well (real 2 3 2 4) room two_commands_all_stop
+
+-- ## Nobody stops: then every machine does all commands
+
+three_commands :
+    is_explored (machines (real 3 3 2 0)) room (passes (real 3 3 2 0) (all_did_all (real 3 3 2 0))) ≡ true
+three_commands = refl
+
+pub all_finish : MustEnd (machines (real 3 3 2 0)) (all_did_all (real 3 3 2 0)) (machines (real 3 3 2 0)).first
+all_finish = must_end (real 3 3 2 0) room (all_did_all (real 3 3 2 0)) three_commands (machines (real 3 3 2 0)).first stays
+
+-- ## For the reader: how many states these are
+
+states_one_stop : size (machines (real 3 3 2 1)) room ≡ 36266
+states_one_stop = refl
+
+states_all_stop : size (machines (real 2 3 2 4)) room ≡ 9972
+states_all_stop = refl
+
+states_no_stop : size (machines (real 3 3 2 0)) room ≡ 6926
+states_no_stop = refl

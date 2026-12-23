@@ -1,0 +1,49 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The same machines with a bug put in. The check fails, and the search gives a way to a state that is wrong.
+
+from Explore.Machines use Cluster, Setting, fast, machines, slow, together
+from Explore.Machines.Checks use room
+from Explore.Machines.Facts use is_fine, is_over, passes
+from Explore.Model use IsReachable
+from Explore.Search use all, failure, is_explored
+from Explore.Theorems use fails
+from std.Bool use Bool, false, true
+from std.List use [], ◌∷◌
+from std.Path use refl, ◌≡◌
+
+abbrev is_right : Setting → Cluster → Bool
+is_right setting now = all (is_fine setting now) now.workers
+
+-- ## No marks: a worker doesn't know that it has to wait for the fast link
+
+abbrev pub without_marks : Setting
+without_marks = record {
+  commands = 2; workers = 3; window = 2; kinds = fast ∷ slow ∷ together ∷ []; stops = 0;
+  sends_marks = false; asks_after_slow = true;
+}
+
+no_marks_is_refused : is_explored (machines without_marks) room (passes without_marks is_over) ≡ false
+no_marks_is_refused = refl
+
+pub no_marks_goes_wrong : (now : Cluster) × IsReachable (machines without_marks) now × (is_right without_marks now ≡ false)
+no_marks_goes_wrong =
+    fails (machines without_marks) (is_right without_marks) (failure (machines without_marks) room (is_right without_marks))
+      refl
+
+-- ## The leader doesn't ask after the slow link: what it sends over the fast one can arrive first
+
+abbrev pub without_asking : Setting
+without_asking = record {
+  commands = 2; workers = 3; window = 2; kinds = fast ∷ slow ∷ together ∷ []; stops = 0;
+  sends_marks = true; asks_after_slow = false;
+}
+
+no_asking_is_refused : is_explored (machines without_asking) room (passes without_asking is_over) ≡ false
+no_asking_is_refused = refl
+
+pub no_asking_goes_wrong : (now : Cluster) × IsReachable (machines without_asking) now × (is_right without_asking now ≡ false)
+no_asking_goes_wrong =
+    fails (machines without_asking) (is_right without_asking) (failure (machines without_asking) room (is_right without_asking))
+      refl

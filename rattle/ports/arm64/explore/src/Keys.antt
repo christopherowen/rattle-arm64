@@ -1,0 +1,87 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- How the search compares states and finds them again. A model puts its key together from the ones here.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌
+from native.Bool use eqb, eqb-eq-true_iff
+from std.Bool use Bool, false, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+pub record Key (A : Type 0) : Type 0 where
+  pub same : A → A → Bool
+  pub is_same : (a b : A) → same a b ≡ true → a ≡ b
+  -- Where the search puts it. Any function will do, but the search is slow if many states have the same code.
+  pub code : A → ℕ
+
+abbrev pub mix : ℕ → ℕ → ℕ
+mix a b = (a * 1000003 + b) % 4294967296
+
+pub both : (a b : Bool) → a && b ≡ true → (a ≡ true) × (b ≡ true)
+both true true _ = (refl, refl)
+both true false never = absurd (cc only never)
+both false _ never = absurd (cc only never)
+
+abbrev pub numbers : Key ℕ
+numbers = record { same = eqb; is_same = λ a b. (eqb-eq-true_iff a b).0; code = λ a. a }
+
+-- If `write` loses nothing, since `read` gives it back.
+abbrev pub by_key : {A B : Type 0} (write : A → B) (read : B → A) → ((a : A) → read (write a) ≡ a) → Key B → Key A
+by_key write read is_back key = record {
+  same = λ a b. key.same (write a) (write b);
+  is_same = λ a b is_true. sym (is_back a) ∙ ap read (key.is_same (write a) (write b) is_true) ∙ is_back b;
+  code = λ a. key.code (write a);
+}
+
+abbrev pub number_of : Bool → ℕ
+number_of false = 0
+number_of true = 1
+
+abbrev pub bools : Key Bool
+bools = by_key number_of (λ n. eqb n 1) (λ a. elim a as (λ a. eqb (number_of a) 1 ≡ a) [ false ↦ refl | true ↦ refl ]) numbers
+
+abbrev pub pairs : {A B : Type 0} → Key A → Key B → Key (A × B)
+pairs one other = record {
+  same = λ a b. one.same a.0 b.0 && other.same a.1 b.1;
+  is_same = λ a b is_true.
+      let (first, second) = both (one.same a.0 b.0) (other.same a.1 b.1) is_true in
+      λ i. (one.is_same a.0 b.0 first i, other.is_same a.1 b.1 second i);
+  code = λ a. mix (one.code a.0) (other.code a.1);
+}
+
+mod _ {A : Type 0} (key : Key A) where
+  abbrev pub same_lists : List A → List A → Bool
+  same_lists [] [] = true
+  same_lists [] (_ ∷ _) = false
+  same_lists (_ ∷ _) [] = false
+  same_lists (a ∷ more) (b ∷ others) = key.same a b && same_lists more others
+
+  pub are_same : (all others : List A) → same_lists all others ≡ true → all ≡ others
+  are_same [] [] _ = refl
+  are_same [] (_ ∷ _) never = absurd (cc only never)
+  are_same (_ ∷ _) [] never = absurd (cc only never)
+  are_same (a ∷ more) (b ∷ others) is_true =
+      let (first, rest) = both (key.same a b) (same_lists more others) is_true in
+      λ i. key.is_same a b first i ∷ are_same more others rest i
+
+  abbrev pub code_of : List A → ℕ
+  code_of [] = 7
+  code_of (a ∷ more) = mix (code_of more) (key.code a + 1)
+
+  abbrev pub lists : Key (List A)
+  lists = record { same = same_lists; is_same = are_same; code = code_of }
+
+  abbrev pub as_list : Option A → List A
+  as_list none = []
+  as_list (some a) = a ∷ []
+
+  abbrev pub from_list : List A → Option A
+  from_list [] = none
+  from_list (a ∷ _) = some a
+
+  abbrev pub options : Key (Option A)
+  options =
+      by_key as_list from_list
+        (λ a. elim a as (λ a. from_list (as_list a) ≡ a) [ none ↦ refl | some _ ↦ refl ]) lists

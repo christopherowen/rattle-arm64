@@ -1,0 +1,12 @@
+AArch64 R+ldapr+stlr+casal_fails
+{ 0:X20=x; 0:X21=y; 0:X22=z; 1:X20=x; 1:X21=y; 1:X23=w; }
+ P0                | P1                ;
+ MOV W1,#1         | MOV W1,#2         ;
+ STLR W1,[X20]     | STLR W1,[X21]     ;
+ MOV W2,#9         | MOV W2,#9         ;
+ MOV W3,#8         | MOV W3,#8         ;
+ CASAL W2,W3,[X22] | CASAL W2,W3,[X23] ;
+ MOV W5,#1         | LDAPR W4,[X20]    ;
+ STLR W5,[X21]     |                   ;
+locations [0:X2; 1:X2; 1:X4; x; y; z; w;]
+exists (1:X4=0 /\ [y]=2)

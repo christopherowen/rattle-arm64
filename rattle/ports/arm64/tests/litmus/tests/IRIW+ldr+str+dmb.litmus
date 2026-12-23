@@ -1,0 +1,8 @@
+AArch64 IRIW+ldr+str+dmb
+{ 0:X20=x; 1:X21=y; 2:X20=x; 2:X21=y; 3:X20=x; 3:X21=y; }
+ P0           | P1           | P2           | P3           ;
+ MOV W1,#1    | MOV W1,#1    | LDR W0,[X20] | LDR W0,[X21] ;
+ STR W1,[X20] | STR W1,[X21] | DMB ISH      | DMB ISH      ;
+              |              | LDR W4,[X21] | LDR W4,[X20] ;
+locations [2:X0; 2:X4; 3:X0; 3:X4; x; y;]
+exists (2:X0=1 /\ 2:X4=0 /\ 3:X0=1 /\ 3:X4=0)

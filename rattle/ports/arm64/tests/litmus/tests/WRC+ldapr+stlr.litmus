@@ -1,0 +1,8 @@
+AArch64 WRC+ldapr+stlr
+{ 0:X20=x; 1:X20=x; 1:X21=y; 2:X20=x; 2:X21=y; }
+ P0            | P1             | P2             ;
+ MOV W1,#1     | LDAPR W0,[X20] | LDAPR W0,[X21] ;
+ STLR W1,[X20] | MOV W3,#1      | LDAPR W2,[X20] ;
+               | STLR W3,[X21]  |                ;
+locations [1:X0; 2:X0; 2:X2; x; y;]
+exists (1:X0=1 /\ 2:X0=1 /\ 2:X2=0)

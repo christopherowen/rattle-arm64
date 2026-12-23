@@ -1,0 +1,143 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The search, and the check of what it found. Nothing is proved about the search, and nothing needs to be.
+
+from Explore.Model use Model
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌/◌
+from native.Bool use eqb, ltb
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+
+abbrev pub all : {A : Type 0} → (A → Bool) → List A → Bool
+all _ [] = true
+all test (first ∷ rest) = test first && all test rest
+
+abbrev pub any : {A : Type 0} → (A → Bool) → List A → Bool
+any _ [] = false
+any test (first ∷ rest) = test first || any test rest
+
+-- ## What was found
+
+-- States by the lowest bits of their codes, the lowest bit first.
+pub data Found (State : Type 0) : Type 0 where
+  nothing : Found State
+  these : List State → Found State
+  by_bit : (clear set : Found State) → Found State
+
+mod _ {State : Type 0} where
+  abbrev pub near : (bits code : ℕ) → Found State → List State
+  near _ _ nothing = []
+  near _ _ (these states) = states
+  near zero _ (by_bit _ _) = []
+  near (suc bits) code (by_bit clear set) =
+      cond (eqb (code % 2) 0) (near bits (code / 2) clear) (near bits (code / 2) set)
+
+  abbrev pub with_state : (bits code : ℕ) → State → Found State → Found State
+  with_state _ _ state (these states) = these (state ∷ states)
+  with_state zero _ state nothing = these (state ∷ [])
+  with_state zero _ _ (by_bit clear set) = by_bit clear set
+  with_state (suc bits) code state nothing =
+      cond (eqb (code % 2) 0) (by_bit (with_state bits (code / 2) state nothing) nothing)
+        (by_bit nothing (with_state bits (code / 2) state nothing))
+  with_state (suc bits) code state (by_bit clear set) =
+      cond (eqb (code % 2) 0) (by_bit (with_state bits (code / 2) state clear) set)
+        (by_bit clear (with_state bits (code / 2) state set))
+
+  abbrev pub all_found : (State → Bool) → Found State → Bool
+  all_found _ nothing = true
+  all_found test (these states) = all test states
+  all_found test (by_bit clear set) = all_found test clear && all_found test set
+
+  -- Adds to `count`, so that it needs no room.
+  abbrev pub count_of : List State → (count : ℕ) → ℕ
+  count_of [] count = count
+  count_of (_ ∷ rest) count = count_of rest (suc count)
+
+  abbrev pub size_from : Found State → (count : ℕ) → ℕ
+  size_from nothing count = count
+  size_from (these states) count = count_of states count
+  size_from (by_bit clear set) count = size_from set (size_from clear count)
+
+  abbrev pub has : Model State → (bits : ℕ) → Found State → State → Bool
+  has model bits found state = any (model.key.same state) (near bits (model.key.code state) found)
+
+-- ## The search
+
+-- How many bits of a code to use, and the most states to look at, counting one again each time that it comes up.
+pub record Room : Type 0 where
+  pub bits : ℕ
+  pub looks : ℕ
+
+mod _ {State : Type 0} (model : Model State) where
+  abbrev pub search_from : (bits looks : ℕ) (todo : List State) → Found State → Found State
+  search_from _ zero _ found = found
+  search_from _ (suc _) [] found = found
+  search_from bits (suc looks) (state ∷ todo) found =
+      let code = model.key.code state in
+      cond (any (model.key.same state) (near bits code found)) (search_from bits looks todo found)
+        (search_from bits looks (model.next state ++ todo) (with_state bits code state found))
+
+  abbrev pub search : Room → Found State
+  search room = search_from room.bits room.looks (model.first ∷ []) nothing
+
+  -- ## The check
+
+  abbrev pub is_complete : (bits : ℕ) → Found State → Bool
+  is_complete bits found =
+      has model bits found model.first && all_found (λ state. all (has model bits found) (model.next state)) found
+
+  abbrev pub is_explored : Room → (test : State → Bool) → Bool
+  is_explored room test = let found = search room in is_complete room.bits found && all_found test found
+
+  -- How many states there are. This is only for the reader.
+  abbrev pub size : Room → ℕ
+  size room = size_from (search room) 0
+
+  -- ## Tests
+
+  abbrev pub is_stopped : State → Bool
+  is_stopped state = elim (model.next state) [ [] ↦ true | _ ∷ _ ↦ false ]
+
+  -- The model doesn't stop here, unless this state is final.
+  abbrev pub is_not_stuck : (is_final : State → Bool) → State → Bool
+  is_not_stuck is_final state = elim (model.next state) [ [] ↦ is_final state | _ ∷ _ ↦ true ]
+
+  -- Each step makes `left` less, so the model can't go on for ever.
+  abbrev pub gets_on : (left : State → ℕ) → State → Bool
+  gets_on left state = all (λ after. ltb (left after) (left state)) (model.next state)
+
+  -- ## A way to a state that fails
+
+  -- Each state still to look at has the states before it, the latest first.
+  abbrev pub each_after : List State → (before : List State) → List (List State)
+  each_after [] _ = []
+  each_after (state ∷ rest) before = (state ∷ before) ∷ each_after rest before
+
+  abbrev pub failure_from :
+      (test : State → Bool) (bits looks : ℕ) (todo : List (List State)) → Found State → Option (List State)
+  failure_from _ _ zero _ _ = none
+  failure_from _ _ (suc _) [] _ = none
+  failure_from test bits (suc looks) ([] ∷ todo) found = failure_from test bits looks todo found
+  failure_from test bits (suc looks) ((state ∷ before) ∷ todo) found =
+      cond (has model bits found state) (failure_from test bits looks todo found)
+        (cond (test state)
+          (failure_from test bits looks (todo ++ each_after (model.next state) (state ∷ before))
+            (with_state bits (model.key.code state) state found))
+          (some (state ∷ before)))
+
+  -- The way has the fewest steps, since the search looks at states in the order in which it meets them.
+  abbrev pub failure : Room → (test : State → Bool) → Option (List State)
+  failure room test = failure_from test room.bits room.looks ((model.first ∷ []) ∷ []) nothing
+
+  abbrev pub is_way : List State → Bool
+  is_way [] = false
+  is_way (state ∷ []) = model.key.same state model.first
+  is_way (state ∷ before ∷ rest) = any (model.key.same state) (model.next before) && is_way (before ∷ rest)
+
+  abbrev pub is_failure : (test : State → Bool) → Option (List State) → Bool
+  is_failure _ none = false
+  is_failure _ (some []) = false
+  is_failure test (some (state ∷ before)) =
+      is_way (state ∷ before) && elim (test state) [ true ↦ false | false ↦ true ]

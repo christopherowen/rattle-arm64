@@ -134,8 +134,8 @@ A mistake in one of these could make the theorem say less than it seems to.
 
 ## Threads: a design
 
-None of this is written in AnTT or proved, and herd7 hasn't been run. What is said of ARM's memory model is from
-memory, and has to be checked against `aarch64.cat`.
+The port has none of this yet. What is said here of ARM's memory model was run in herd7 7.59 with Arm's `aarch64.cat`
+(`tests/litmus`), except where it says otherwise. Those are tests of small programs, and no proof.
 
 **Why it needs work.** `RattleThreads.Machine` gives each thread a buffer of stores, as x86-64 has. There, only a load
 may pass an older store. ARM64 lets other pairs pass each other too, even a store an older load ("load buffering"). The
@@ -144,14 +144,21 @@ theorem is true today because no thread starts.
 **Stage 1, ordered accesses.** Any memory that another thread can reach is read with `ldapr` (or `ldar`) and written with
 `stlr`, `swpal`, `ldaddal` or `casal`; the fence is `dmb ish`. `ldr` and `str` stay only for places in the frame that
 MIR has no address of, and the check `may_run` refuses any others. Then a load may pass an older store and nothing
-else, as on x86-64, so the machine and its proofs can stay: 41,356 lines in `threads/src/Proofs`. It needs:
+else, as on x86-64, so the machine and its proofs can stay: 41,356 lines in `threads/src/Proofs`. With `ldar`, not even
+that load may pass. So `ldapr` is enough, and is the weaker of the two. It needs:
 
-- a trusted model of ARM64's memory for the instructions used, by steps, in which each thread has a view and may promise
-  a store before it does it (as in Promising-ARM);
+- a trusted model of ARM64's memory for the instructions used, by steps. A store never comes before an older load here
+  (LB is forbidden, even if only the loads or only the stores are ordered), so no thread has to promise a store before
+  it does it, as in Promising-ARM. Stage 2 needs that;
 - a proof that a program with only such accesses does nothing in that model that it can't do in `RattleThreads.Machine`;
-- care in two places. The machine empties the buffer at every locked instruction, but a `casal` that fails stores
-  nothing, so it may not order an older store before a later load: it probably needs a `dmb ish` after it. And `ldapr`
-  and `stlr` want aligned addresses, so other accesses have to go byte by byte.
+- care in two places. The machine empties the buffer at every system call, but `svc` is no fence. So either the kernel's
+  own code orders the stores before it, or a `dmb ish` goes before the call. And `ldapr` and `stlr` want aligned
+  addresses, so other accesses have to go byte by byte. (Both are from memory. System calls,
+  accesses that aren't aligned and mixed sizes weren't run in herd7.)
+
+A `casal` that fails needs no fence after it in stage 1. It stores nothing, but it still reads with acquire, and such a
+read waits for an older `stlr`: SB and R are forbidden with it. After a plain `str` they are allowed, so in stage 2 it
+does need a `dmb ish`.
 
 **Stage 2, faster code.** Plain `ldr` and `str` for MIR's plain accesses, because MIR without races can't tell. This
 replaces `Buffers.antt` and the program's steps in `Machine.antt`, and most of `Landing` (6,220 lines), `Sharing`
@@ -165,22 +172,21 @@ and `Kernel.antt` gets `clone` (220; on ARM64 the thread pointer comes before th
 `Threads` and `Locking` in Rattle's `compiler/backend/runtime/theory/lemmas`; `has_no_threads` in `IsBuilt`; each thread's own statics, with
 `x28` and `x27`; and `Control/Atomics` for more than one thread. The proofs about one function on one thread stay.
 
-**Two checks come first**, because a wrong model or protocol costs far more to find in a proof:
+**Two checks came first**, because a wrong model or protocol costs far more to find in a proof:
 
-1. *Litmus tests against Arm's published model.* herd7 runs `aarch64.cat` on MP, SB, LB, S, R, 2+2W, WRC, IRIW, ISA2 and
-   CoRR, each with every mix of `ldr`, `ldapr`, `ldar`, `str`, `stlr`, `dmb ish` and the atomics, a failing `casal`
-   included. Our model runs the same tests. It must allow every result that herd7 allows. The one to watch is LB with
-   plain accesses: ARM allows it, and simpler models leave it out. It must also forbid what stage 1
-   relies on, or stage 1's proof can't work.
-2. *An explorer of small models, written in AnTT.* A model has a first state, a function that lists the states after a
-   state, and a test. The explorer collects a list of states. One theorem, proved once, says: if the list has the first
-   state, has every state after each of its states, and each passes the test, then every state that can be reached
-   passes. AnTT checks those three conditions by computing, so "all states checked" is itself a proof, and the
-   search needn't be trusted. It covers the sizes that were run and no others.
-
-   Its first two models are a protocol between four machines, with messages that are late or lost and a machine that
-   stops, and the design above: start, slot, wait, wake and exit for two or three threads, on the memory of
-   stage 1. Both are to pass before anybody starts on their general proofs.
+1. *Litmus tests against Arm's published model*, in `tests/litmus`. `run.py` has MP, SB, LB, S, R, 2+2W, WRC, IRIW, ISA2
+   and CoRR with plain and ordered accesses, and SB and R with each fence and atomic in between: 73 tests, all as
+   `expected.txt` said before they were run. With `ldapr` and `stlr`, only SB and R are allowed. With `ldr` and `str`, all
+   but CoRR are, LB too. `compare.py` ran 17,768 more
+   programs of stage 1's instructions, with two to four threads, and compared every result with what store buffers give.
+   ARM64 had no other result in any of them, and the same results in all but 36, where it had fewer. The same with `ldr`
+   and `str` does find differences. A trusted model has to pass these tests too.
+2. *An explorer of small models, written in AnTT*, in [`explore`](explore). One theorem says: if a list has the first state, has
+   every state after each of its states, and each passes a test, then every state that can be reached passes. AnTT
+   checks this by computing, so the search needn't be trusted. It covers the sizes that were run and no others. Two
+   models pass: a protocol between four machines of which any may stop, and start, slot, wait, wake and exit for
+   two threads on store buffers. The second also shows that the design fails if a system call can overtake the caller's
+   stores. Three threads weren't tried.
 
 ## How to check it
 

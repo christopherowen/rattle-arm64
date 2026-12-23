@@ -1,0 +1,9 @@
+AArch64 WRC+ldr+str+dmb
+{ 0:X20=x; 1:X20=x; 1:X21=y; 2:X20=x; 2:X21=y; }
+ P0           | P1           | P2           ;
+ MOV W1,#1    | LDR W0,[X20] | LDR W0,[X21] ;
+ STR W1,[X20] | DMB ISH      | DMB ISH      ;
+              | MOV W5,#1    | LDR W4,[X20] ;
+              | STR W5,[X21] |              ;
+locations [1:X0; 2:X0; 2:X4; x; y;]
+exists (1:X0=1 /\ 2:X0=1 /\ 2:X4=0)

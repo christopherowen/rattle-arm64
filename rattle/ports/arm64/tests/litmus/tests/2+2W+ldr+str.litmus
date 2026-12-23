@@ -1,0 +1,9 @@
+AArch64 2+2W+ldr+str
+{ 0:X20=x; 0:X21=y; 1:X20=x; 1:X21=y; }
+ P0           | P1           ;
+ MOV W1,#1    | MOV W1,#1    ;
+ STR W1,[X20] | STR W1,[X21] ;
+ MOV W3,#2    | MOV W3,#2    ;
+ STR W3,[X21] | STR W3,[X20] ;
+locations [x; y;]
+exists ([x]=1 /\ [y]=1)
