@@ -9,7 +9,7 @@
 from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
 from Rattle.assembler.specs.Arm64.Instructions use add_imm, dmb, movz, sub_imm, svc, three
 use Rattle.assembler.specs.Arm64.Instructions as A64
-from Rattle.assembler.specs.Arm64.Machine use Core, execute, fetched
+from Rattle.assembler.specs.Arm64.Machine use Core, execute
 from Rattle.assembler.specs.Arm64.Processor use
     Registers, arm_chip, around, code_text, core_in, counter_in, register_in
 from Rattle.assembler.specs.Follows use Shows
@@ -17,7 +17,7 @@ from Rattle.assembler.specs.Lemmas.Chip use arm_follows
 from Rattle.assembler.specs.Arm64.Decoding use or_else, pick
 from Rattle.assembler.specs.Running use Abi, processor_of
 from Rattle.linux.specs.Kernel use
-    Resumed, brk_word, holds_ignore, linux_for, own_service, service_of, svc_word
+    brk_word, holds_ignore, linux_for, own_service, service_of, svc_word
 from RattleBehavior.Behavior use overflowed
 from RattleFunction.Processor use Cpu, Image
 from RattleIntegers.Integer use negsuc, pos, ℤ
@@ -35,7 +35,7 @@ from RattleMiniProof.Arm64.Running use
     From, Goal, assume_bytes, emitted, run, same_place, word_fetched
 from RattleMiniProof.Machine.Placed use At, first_of, past, past-join, rest_of
 from RattleMiniProof.Runtime.Running use
-    Answered, answered_at, asking, asking_at, ends_asking, is_code, shown_answer
+    Answered, answered_at, asking, asking_at, ends_asking, is_answered, is_between, is_code, serves
 from RattleMiniProof.Runtime.Values use sign_of
 from RattleThreads.Kernel use Kernel, Service, claims_stack, ends_process, sets_up
 from RattleThreads.Machine use Host, stack_above, with_bytes
@@ -45,7 +45,7 @@ from native.Bool use ltb
 from std.Bool use Bool, cond, false, true, ◌||◌
 from std.Logic use inl
 from std.Option use Option, get_or, none, some
-from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
 -- How far below the first stack pointer the stack ends, and where the probe is.
 abbrev pub top_from : (sp : ℕ) → ℕ
@@ -123,19 +123,6 @@ mod _ {abi : Abi arm_chip} (host : Host (processor_of arm_chip abi)) where
   at_last done = record { reaches = λ _ _ _ registers shows. done registers shows }
 
   mod _ (for_linux : IsLinuxHost) where
-    serves : {word pc : ℕ} {s : Core} {service : Service}
-        → fetched host_text 4 pc ≡ some word
-        → service_of host.image (some word) s.register ≡ some service
-        → (registers : Registers)
-        → Shows arm_chip registers pc s
-        → host.kernel.service_at registers ≡ some service
-    serves {word} {service = service} is_word found registers shows =
-        subst⁻¹
-          (λ (kernel : Kernel (processor_of arm_chip abi)).
-            kernel.service_at registers ≡ some service)
-          for_linux.is_linux
-          (rw (shows.is_at, shows.register, is_word) found)
-
     -- Unless `x0` is 0, the process ends as if its stack had run out.
     pub needs_zero : {Then : Condition} {given : Option Range} {pc : ℕ} {s : Core}
         → At host_text need_zero pc
@@ -148,7 +135,7 @@ mod _ {abi : Abi arm_chip} (host : Host (processor_of arm_chip abi)) where
             same_place (past-join (ahead_if_zero 0 (size_of overflow_code)) overflow_code pc)
               (then is_zero))
           λ _. at_last λ registers shows.
-            gives_up (serves (word_fetched brk_word omega (rest_of at)) refl registers shows)
+            gives_up (serves host for_linux.is_linux (word_fetched brk_word omega (rest_of at)) refl refl shows)
 
     asks : {Then : Condition} {given : Option Range} {pc : ℕ} {s : Core} {service : Service}
         (number : ℕ)
@@ -165,7 +152,9 @@ mod _ {abi : Abi arm_chip} (host : Host (processor_of arm_chip abi)) where
         let (_, _, is_word) = emitted svc (first_of (rest_of own)) in
         run (movz 8 number 0) (first_of at) refl refl (
           run dmb (first_of own) refl refl (
-            at_last λ registers shows. then registers shows (serves is_word found registers shows)))
+            at_last λ registers shows.
+              then registers shows
+                (serves host for_linux.is_linux is_word (is_between number at) found shows)))
 
     -- Where the thread is once Linux has answered. Its memory may be new.
     answered : {before after : Registers} {result : ℤ} {pc : ℕ} {s : Core} (number : ℕ)
@@ -175,23 +164,11 @@ mod _ {abi : Abi arm_chip} (host : Host (processor_of arm_chip abi)) where
         → host.kernel.Resumes before result after
         → let u = core_in (record { registers = after; bytes = bytes }) in
           Shows arm_chip after (answered_at number pc) u × Answered result (asking number s) u
-    unfolding ask
-    answered {before} {after} {result} {pc} number _ at shows resumes =
-        let (_, size, _) = emitted svc (first_of (rest_of (rest_of at))) in
-        let resumed : Resumed before result after =
+    answered {before} {after} {result} number bytes at shows resumes =
+        is_answered number bytes at shows (
           subst
             (λ (kernel : Kernel (processor_of arm_chip abi)). kernel.Resumes before result after)
-            for_linux.is_linux resumes in
-        (record {
-          is_at = resumed.is_next ∙ rw shows.is_at (omega only size);
-          register = refl;
-          flags = refl;
-        },
-          record {
-            has_result = shown_answer shows resumed;
-            keeps = λ r other.
-                resumed.keeps r other ∙ ap (λ (register : ℕ → ℕ). register r) shows.register;
-          })
+            for_linux.is_linux resumes)
 
     -- A thread that has this core runs on.
     goes_on : {Then : Condition} {given : Option Range} {registers : Registers} {pc : ℕ}

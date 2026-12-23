@@ -3,7 +3,9 @@
 This is a port of Rattle's small, verified backend (`bootstrap/backend` and `bootstrap/proof`) to ARM64
 Linux. **Its theorem covers whole executables:** if Rattle has proved that a program keeps `main`'s
 contract, then the process that ARM64 Linux makes of the executable keeps it too, down to the machine
-code. AnTT admits all of it, with no holes and no axioms.
+code. AnTT admits all of it, with no holes and no axioms. A program that starts threads is covered only if the
+processor orders its memory as x86-64 does. The code is made for that, but it isn't proved yet that ARM64 then does
+("Threads", below).
 
 It compiles programs written in Rattle: `retarget.sh` has the prover state a program's verdict for ARM64, and
 `bootstrap/recheck` compiles the program and has AnTT's core check the whole claim again. The code isn't optimized,
@@ -22,27 +24,29 @@ The theorem is `pieces_meet_claim`, in `overlay/bootstrap/proof/src/Theorem.antt
 - `executable_meets_claim`: with Rattle's own verdict on the MIR (`IsVerified`), the process keeps the
   claim. `MeetsClaim`, in `overlay/build/mounts/linux/src/specs/Claim.antt`, says what that means. The
   process never crashes, never uses memory that it doesn't have, shows only what the contract allows, and
-  ends if the contract says so. It may still stop because its stack or memory runs out. All of this holds for
-  every list of arguments and every environment that Linux may start it with (`HasInputs`, in
+  ends if the contract says so, provided that each thread and each buffered store gets its turn, and that calls return
+  and stop where the contract counts on that. It may still stop because its stack or memory runs out. All of this
+  holds for every list of arguments and every environment that Linux may start it with (`HasInputs`, in
   `overlay/build/mounts/linux/src/specs/Inputs.antt`), and the claim may speak of them.
 
-`assemble.sh` checks the theorem for each program that it compiles.
+`assemble.sh` checks `pieces_are_compiled` for each program, and `recheck.sh` checks its claim too. Both hold for the
+pieces that the backend computes (`AreComputed`).
 
 | Part | Where |
 |---|---|
 | A model of the ARM64 instructions that the backend uses, and one processor that does as it says | `overlay/build/mounts/assembler/src/specs/Arm64` |
 | Atomics, with `ldar`, `swpal`, `ldaddal`, `casal` and `dmb` | `…/specs/Arm64/Atomics.antt`, `overlay/bootstrap/proof/src/Control/Atomics` |
 | The code generator, and that each function's code does what its MIR says | `overlay/bootstrap/backend/src`, `overlay/bootstrap/proof/src/{Arm64,Control}` |
-| The runtime's routines: overflow, panic with its message, exit, pages, and 93 system calls (below) | `overlay/bootstrap/{backend,proof}/src/Runtime` |
+| The runtime's routines: overflow, panic with its message, exit, pages, threads, and 93 system calls (below) | `overlay/bootstrap/{backend,proof}/src/Runtime` |
 | The linker: Linux maps each item at its place, with its bytes and rights | `overlay/bootstrap/proof/src/{Link,Link.antt}` |
 | Constants, tables and statics are in memory as MIR has them | `overlay/bootstrap/proof/src/Data` |
 | The start code: from the first instruction to `main`, with its stack claimed, and the arguments and environment where `std::env` reads them | `overlay/bootstrap/proof/src/{Starting,Data/Given.antt,Theorem/Started.antt}` |
 | The theorem about whole programs, with ARM64's pages | Rattle's own `compiler/backend/refinement/threads` |
 
-The seven libraries that `merge.sh` changes have 311 files with 4,705 declarations, and Rattle's library
+The seven libraries that `merge.sh` changes have 314 files with 4,781 declarations, and Rattle's library
 about whole programs has 128 files with 2,549. Many of them are Rattle's own, which `merge.sh` and
 `shared.py` change only in their numbers, target or imports, and in a few lines about where a function's frame
-has its locals; 166 files are in `overlay/`. All of them were checked from nothing, without AnTT's cache.
+has its locals; 169 files are in `overlay/`. All of them were checked from nothing, without AnTT's cache.
 
 The system calls are those of Rattle's standard library that mean the same on both processors:
 
@@ -57,11 +61,11 @@ The system calls are those of Rattle's standard library that mean the same on bo
 
 ## What was run
 
-Under QEMU 8.2, before the port had floats and ordered accesses. The programs written by hand were built and run again
-since then, and the others weren't. The first five are written in Rattle and went through the whole route below, so
-AnTT's core has checked each one's claim. "The same" means the same bytes and status as the x86-64 executable that
-Rattle's own compiler makes of the source. `cat` is Rattle's own, `greets`, `picks` and `calls` are in `tests/rattle`, each a folder
-beside a `MODULE.bazel` that has Rattle, and `passes` isn't in this repository.
+Under QEMU 8.2, before the port had floats, ordered accesses and threads. The programs written by hand were built and
+run again since then, and the others weren't. The first five are written in Rattle and went through the whole route
+below, so AnTT's core has checked each one's claim. "The same" means the same bytes and status as the x86-64 executable
+that Rattle's own compiler makes of the source. `cat` is Rattle's own, `greets`, `picks` and `calls` are in
+`tests/rattle`, each a folder beside a `MODULE.bazel` that has Rattle, and `passes` isn't in this repository.
 
 - Rattle's `cat`: the same on 300 inputs of up to 200,000 bytes.
 - `passes`, which reads a list and allocates `Vec`s: the same on 900 inputs. An earlier build also gave the same as a
@@ -85,6 +89,13 @@ On an Apple M5, in a virtual machine with Linux 6.8 and pages of 4 KiB, with the
 
 - `tests/programs/Floats.antt`, by hand too: each operation on floats that the port has, in both formats. All gave what
   they should, also under QEMU 8.2 and 10.0, and in the x86-64 executable that Rattle's small backend makes of the program.
+- `tests/programs/Threads.antt`, by hand too: 2 rounds of 40 threads, more than there are processors. They meet deep in
+  a recursion (in the second round with 309 of 320 KiB of stack used), count with atomics and under a lock that sleeps,
+  and `main` waits until all have counted. It passed 1,000 times in a row, and 100 times each under QEMU 8.2 and 10.0.
+  With one of its three wakes left out it hung, 3 times of 3 for each, and with a thread's stack 64 KiB too low or too
+  high, or its parent's, it was killed. A second program waits for 1.2 seconds, by the clock.
+- `tests/threads.c`: a new thread starts with the registers and the stack that `Kernel.antt` says, a wait that is stopped
+  keeps those that it should, and waits and wakes answered as expected.
 - The same 5 programs, and the first with a stack limit of 512 KiB, where it stops as an overflow does.
 - `shifts` in `tests/programs/Small.antt`, which reads, writes and moves words that aren't at a multiple of 8. It passes
   under QEMU 8.2 as a Neoverse N1 too, where each unaligned `ldapr` and `stlr` faults.
@@ -101,6 +112,11 @@ On an Apple M5, in a virtual machine with Linux 6.8 and pages of 4 KiB, with the
   arguments as from C, and gave the same results and bytes. Where an answer is different each time, as that of
   `clock_gettime`, the test looks at a part of it instead. The kernels of `tests/machine`, below, gave the same.
 
+On a DGX Spark (Cortex-X925 and A725, Linux 6.17.0-1032-nvidia, pages of 4 KiB), with the code as it was before each
+`casal` got its `cbz`: all of `run_programs.sh` but `frames` and `last_pages`, the 6,204 instructions, `threads.c` 20
+times, and 15,000 starts. `threads` passed 5,000 times: 1,000 each on all cores, only the big ones, only the small ones,
+one of each, and a single one.
+
 On real kernels in an emulated computer, with pages of 64 KiB, which is what the theorem is about, and of 4 KiB
 ([`tests/machine`](tests/machine/README.md)):
 
@@ -109,16 +125,16 @@ On real kernels in an emulated computer, with pages of 64 KiB, which is what the
   M5.
 - `check_inputs.py`: it passed 500 starts on each of three kernels, and 500 more with the stack at the very top, as when
   Linux doesn't place it at random.
+- `threads` of `Threads.antt`, 30 times in a row, `waits`, and `threads.c`, on each of the three.
 
-Not yet run: programs that Rattle's compiler made on an ARM64 processor, and one of those with floats anywhere.
+Not yet run: programs that Rattle's compiler made on an ARM64 processor, and one of those with floats,
+threads or `println!` anywhere.
 
 ## What it can't compile
 
 - The operations on floats that Rattle's small backend lacks on x86-64 too, such as square roots, `min` and conversions
   between floats and integers. The port has `+`, `-`, `*`, `/`, the comparisons, negation, `abs`, and conversions between
   `f32` and `f64`.
-- Threads, and locks that wait. So `println!` and a buffered standard output are missing too, but
-  `std::io::write` isn't. "Threads" below has a design.
 - `epoll_ctl` and `epoll_pwait`. `struct epoll_event` has 12 bytes on x86-64 and 16 on ARM64, so
   Rattle's description of the call isn't true here. `ppoll` is proved.
 - `fstat` and `newfstatat`, whose structure differs (`statx` is proved).
@@ -139,11 +155,11 @@ A mistake in one of these could make the theorem say less than it seems to.
 - `overlay/build/mounts/assembler/src/specs/Arm64`: what each instruction does. Compared with a processor
   as above, one thread at a time, but only the encodings of `br`, `blr`, `ret`, `bl` and `svc`. Every program needs a
   processor with FEAT_LRCPC, for `ldapr`: ARMv8.3 and later have it, and some older ones, such as the Neoverse N1.
-  Atomics need FEAT_LSE, and floats FEAT_FP. The rules for floats are those for an `FPCR` of 0, with which Linux starts a
-  program.
+  Atomics, and the runtime when Linux refuses pages or a thread, need FEAT_LSE, and floats need FEAT_FP. The rules for
+  floats are those for an `FPCR` of 0, with which Linux starts a program.
 - `overlay/build/mounts/linux/src/specs/Kernel.antt`: what Linux does at each call, for pages of 64 KiB.
-  Nothing compares this file with a kernel, but for the programs above. The numbers and the flags agree with the
-  header files of Linux 6.8 for both processors. In it:
+  Nothing compares this file with a kernel, but for the programs above and `tests/threads.c`. The numbers and the
+  flags agree with the header files of Linux 6.8 for both processors. In it:
   - `arm_calls` pairs ARM64's 52 numbers with x86-64's, from Linux 6.8's `include/uapi/asm-generic/unistd.h`. The call
     then does what Rattle's own table says, so each pair also claims that the two processors agree on its arguments,
     structures and results. `tests/compare_headers.py` compares the names, constants and structures in the headers that
@@ -153,28 +169,36 @@ A mistake in one of these could make the theorem say less than it seems to.
   - `moved_flags` changes the four flags of `open` that have other bits, from `arch/arm64/include/uapi/asm/fcntl.h`.
     `as_usual` does so for `openat` and `pipe2`, and `usual_answer` for what `fcntl` answers to `F_GETFL`;
   - `asked_by` reads lists and headers of buffers with Rattle's `Listed.list_service`, which takes `struct iovec` and
-    `struct user_msghdr` to be the same on both.
+    `struct user_msghdr` to be the same on both;
+  - `clone`, `futex`, `exit`, `sched_yield` and what a new thread starts with (`Forked`), from Linux 6.8's
+    `kernel/fork.c`, `kernel/exit.c`, `kernel/futex` and `arch/arm64/kernel/process.c`. A call may change `x8`:
+    `arch/arm64/kernel/signal.c` does so when a wait with a time is stopped and goes on. That Linux keeps memory in order
+    from a `clone` to the new thread, and from a wake to the return of the wait, is assumed, and that no access to a
+    page is under way once `munmap` has taken it away.
 - `overlay/build/mounts/linux/src/specs/Inputs.antt`: where Linux puts the arguments and the environment (`HoldsEach`,
   `addresses_from`, `HasInputs`), from `create_elf_tables` in `fs/binfmt_elf.c` and `copy_strings` in `fs/exec.c`. It
   takes for granted that there is at least one argument, as Linux does since 5.18.
 - `overlay/build/mounts/link/src/specs/Loading.antt`: how Linux loads a static executable at a fixed
   address.
+- `antt nf` and the end of Rattle's `bootstrap/assemble.sh`, which compute the program's pieces and join them to a file.
 - `overlay/build/mounts/linux/src/specs/{Executable,Claim}.antt`: the statement, now for all inputs. It assumes that a
   probe within 8 MiB of the stack pointer grows the stack, or is refused.
 - `RattleThreads.Machine`, the semantics of MIR, and AnTT, as on x86-64, but for the size of pages and where addresses
-  end. The machine orders memory as x86-64 does. ARM64 allows more, so this holds only because no program here starts a
-  thread. AnTT computes with native numbers, characters and strings here, as Rattle's own project files have it.
+  end. The machine orders memory as x86-64 does. Nothing proves yet that ARM64 does so for this code, so **don't rely on
+  the theorem yet for a program that starts a thread**. "Threads" says what is missing. AnTT computes with native
+  numbers, characters and strings here, as Rattle's own project files have it.
 
 ## Threads: a design
 
-The port has the ordered accesses of stage 1, and a proof about ARM64's memory in [`memory`](memory/README.md), which
-nothing uses so far. It has nothing else of this yet. What is said here of ARM's memory model was run in herd7 7.59 with
-Arm's `aarch64.cat` (`tests/litmus`), except where it says otherwise. Those are tests of small programs, and no proof.
+The port has the ordered accesses and the routines of stage 1, and a proof about ARM64's memory in
+[`memory`](memory/README.md). Nothing yet joins the two, so nothing proves that ARM64 stays within the machine. What is
+said here of ARM's memory model was run in herd7 7.59 with Arm's `aarch64.cat` (`tests/litmus`), except where it says
+otherwise. Those are tests of small programs, and no proof.
 System calls, and accesses that aren't aligned, weren't run in it.
 
 **Why it needs work.** `RattleThreads.Machine` gives each thread a buffer of stores, as x86-64 has. There, only a load
-may pass an older store. ARM64 lets other pairs pass each other too, even a store an older load ("load buffering"). The
-theorem is true today because no thread starts.
+may pass an older store. ARM64 lets other pairs pass each other too, even a store an older load ("load buffering"). So
+the theorem about a program with threads says nothing certain about ARM64 yet.
 
 **Stage 1, ordered accesses.** Any memory that another thread can reach is read with `ldapr` (or `ldar`) and written with
 `stlr`, `swpal`, `ldaddal` or `casal`; the fence is `dmb ish`. `ldr` and `str` stay only for places in the frame that
@@ -187,19 +211,21 @@ size, and `ldr` and `str` only where the thread has the right to write. `RattleT
 byte that is mapped, writable, and in no use by another thread's system call, and to many threads at once. So the
 theorem would allow `ldr` and `str` at all of these. Only the proof about each function keeps them to its thread's
 private stack, and to what its MIR wrote since it last synchronized (`is_writable` in `RattleFunction.Operations`). That
-may be on the heap too. So `assemble.sh` also runs `tests/plain_accesses.py`, which looks where each `ldr` and `str` of
-the finished program gets its address, and fails if that isn't the frame. Inside the frame, only that proof keeps them
-out of storage that MIR hasn't written since then.
+may be on the heap too. The proof about each routine keeps them below the stack pointer. So `assemble.sh` also runs
+`tests/plain_accesses.py`, which looks where each `ldr` and `str` of the finished program gets its address, and fails if
+that isn't the frame. Inside the frame, only the proof about each function keeps them out of storage that MIR hasn't
+written since then.
 
 - `ldapr` and `stlr` may fault at other addresses: FEAT_LSE2 allows some, but not every processor has it. So the code
   tests a pointer first, and goes byte by byte if it has to.
-- The machine wants an empty buffer when a thread starts another, sleeps, wakes one or unmaps memory, but `svc` is no
-  fence, and some calls of Linux 6.8 return without one. So a `dmb ish` goes before each `svc`. One goes after it too,
-  or a later `ldapr` could pass what Linux reads and writes for the caller. `Kernel.antt` doesn't ask for the two, so
-  the theorem doesn't show them, but that test does.
+- The machine wants an empty buffer when a thread starts another, sleeps, wakes or unmaps, but `svc` is no fence, and some
+  calls of Linux 6.8 return without one. So a `dmb ish` goes before each `svc`. One goes after it too, or a later `ldapr`
+  could pass what Linux reads and writes for the caller. In `Kernel.antt` a call without the two has no service, so the
+  theorem shows that they are there. That a thread also runs the first, and doesn't jump past it, is in the proofs of the
+  routines and of the start code, and `plain_accesses.py` looks for such jumps.
 - A `casal` that fails lets a later `str` pass the `ldr` of its expected value, which no store buffer does. So a `cbz`
   on that value goes right before it, to the next instruction. herd7 shows both, but `tests/litmus` doesn't have these
-  programs. The theorem doesn't show this either, but that test does.
+  programs. The theorem doesn't show this, but `plain_accesses.py` does.
 - The price, on an Apple M5: programs that sort, sieve, follow pointers, move structs and call themselves took 0.98 to
   1.03 times as long as before. Copies of 32 KiB took 1.7 times as long, and 10 times from or to an address that isn't a
   multiple of 8. A move to a higher address that overlaps goes from the end down, so it tests the ends and not the
@@ -224,13 +250,14 @@ does need a `dmb ish`.
 replaces `Buffers.antt` and the program's steps in `Machine.antt`, and most of `Landing` (6,220 lines), `Sharing`
 (13,985) and `Steps` (11,214) has to be proved again. Do it only if stage 1 is measured to be too slow.
 
-**The statement** stays `MeetsClaim`, for processes of many threads. `linux_for` gets a real `Forks`, which is `⊥` now,
-and `Kernel.antt` gets `clone` (220; on ARM64 the thread pointer comes before the child's identifier), `futex` (98) and
-`exit` (93).
+**The statement** stays `MeetsClaim`, which speaks of processes with many threads.
 
-**Proofs to redo or add**, in either stage: routines that start a thread, wait and wake, after `Spawn`, `Slots`,
-`Threads` and `Locking` in Rattle's `compiler/backend/runtime/theory/lemmas`; `has_no_threads` in `IsBuilt`; each thread's own statics, with
-`x28` and `x27`; and `Control/Atomics` for more than one thread. The proofs about one function on one thread stay.
+**The routines** are done, and proved on the machine as it is, in
+`overlay/bootstrap/proof/src/Runtime/{Waiting,Spawning,Beginning}.antt`. A new thread gets a region of its own, with its
+stack below its thread locals, and `x27` and `x28` for them. When its function has returned, it asks Linux to unmap the
+region and ends without a stack. A wait may return early in the machine, so the theorem doesn't show how long one with a
+time takes. `waits` tests that. The proofs about one function on one thread stayed as they were, `Control/Atomics` among
+them: they let other threads write before each step.
 
 **Two checks came first**, because a wrong model or protocol costs far more to find in a proof:
 
@@ -306,5 +333,6 @@ The compiler also writes an x86-64 executable. Don't use that one: its verdict i
 - A program finds its arguments and environment through addresses that the start code stores, as on x86-64.
 - `x29` is the frame pointer, `x28` the thread pointer and `x27` the stack's limit. The place for a
   result that goes by address is in `x8`.
+- A thread that ends asks Linux to unmap its stack. On x86-64 it can leave the stack for the next thread, which is faster.
 - The model wants every instruction at a multiple of 4, each access at a multiple of its size, and `sp` at a
   multiple of 16 for each access through it.

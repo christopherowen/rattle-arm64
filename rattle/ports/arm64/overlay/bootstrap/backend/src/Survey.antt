@@ -147,9 +147,6 @@ has_no_routine (routine_item (Runtime.SystemCall id)) =
         (item_id [ codes "exit_group" ]
           ∷ item_id [ codes "report" ]
           ∷ map (λ (it : String × ℕ × ℕ). item_id [ codes it.0 ]) numbered_calls))
-has_no_routine (routine_item Runtime.Spawn) = true
-has_no_routine (routine_item Runtime.Wait) = true
-has_no_routine (routine_item Runtime.Wake) = true
 has_no_routine _ = false
 
 needs : List Item → String
@@ -213,7 +210,9 @@ of_definitions (first ∷ rest) =
 
 -- `put` leaves out the parts of an address that are 0, and none of these are.
 pub survey_runtime : List String
-survey_runtime = of_definitions (runtime_definitions 0x41_0010 0x41_0010 0x41_0010 0x41_0010 0x1_0000)
+survey_runtime =
+    of_definitions
+      (runtime_definitions 0x41_0010 0x41_0010 0x41_0010 0x41_0010 0x1_0000 0x1_0000 0x41_0000)
 
 pub first_need : Source → List String
 first_need source = [ needs [ function_item (callee source.main no_args) ] ]

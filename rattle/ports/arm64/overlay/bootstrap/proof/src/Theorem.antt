@@ -27,7 +27,7 @@ from RattleLinuxInputs.Inputs use Inputs, linux_loader
 from RattleMini.Linker use jobs, piece_count
 from RattleMini.Linker.Directory use Hints, places
 from RattleMini.Program use
-    define, is_complete, linked_piece, piece, program_of, runtime_or_nothing, usual_config
+    define, first_local, is_complete, linked_piece, piece, program_of, runtime_or_nothing, usual_config
 from RattleMini.Source use Source
 from RattleMiniProof.Link use pieces_are_linked
 from RattleMiniProof.Link.Claim use ArePieces, file_from
@@ -50,7 +50,7 @@ mod _ (source : Source) (ids : List StaticId) (hints : Hints) where
 
   abbrev Linked : List (List ℕ) → Type 0
   Linked =
-      ArePieces hints (runtime_or_nothing source ids (places hints) hints.sizes.locals)
+      ArePieces hints (runtime_or_nothing source ids (places hints) hints.sizes.locals (first_local hints))
         (define source ids (places hints))
 
   has_first : 0 < piece_count hints

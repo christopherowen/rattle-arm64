@@ -17,7 +17,7 @@ from Rattle.assembler.specs.Arm64.Machine use
 from Rattle.assembler.specs.Arm64.Processor use
     MayRun, Registers, around, code_text, core_in, counter_in, register_in
 from Rattle.assembler.specs.Lemmas.Atomics use has_top
-from Rattle.linux.specs.Kernel use brk_word, service_of, svc_word, udf_word
+from Rattle.linux.specs.Kernel use brk_word, called_at, service_of, svc_word, udf_word
 from RattleFunction.Processor use Cpu, Image, Rights, atomic, plain
 from RattleLists.Cases use by_test
 from RattleThreads.Kernel use Service
@@ -117,11 +117,10 @@ mod _ (image : Image) (cpu : Cpu Registers) where
   abbrev here : Option ℕ
   here = fetched (code_text image) 4 (counter_in cpu.registers)
 
-  -- A request to the kernel isn't an ordinary instruction.
-  pub is_not_run : (rights : Rights)
+  asks_for_nothing : (rights : Rights)
       → MayRun image rights cpu
       → service_of image here (register_in cpu.registers) ≡ none
-  is_not_run (plain readable writable) (to, t, gives, _) = by_word here refl
+  asks_for_nothing (plain readable writable) (to, t, gives, _) = by_word here refl
     where
       own : Around
       own = around image readable writable
@@ -145,7 +144,7 @@ mod _ (image : Image) (cpu : Cpu Registers) where
               λ not_udf. by_test (eqb word brk_word)
                 (λ same. absurd (never brk_word same (rw decodes_brk refl)))
                 λ not_brk. rw (not_svc, not_udf, not_brk) refl
-  is_not_run (atomic _) (i, is_next, _, _) =
+  asks_for_nothing (atomic _) (i, is_next, _, _) =
       let word = encode_atomic i in
       let is_top : word / 0x200000 % 512 ≡ sharing_top i.does = has_top i is_next.fits in
       let (not_udf, not_svc, not_brk) = tops i.does in
@@ -163,3 +162,7 @@ mod _ (image : Image) (cpu : Cpu Registers) where
           (differs svc_word 0xA0 refl not_svc, differs udf_word 0 refl not_udf,
             differs brk_word 0xA1 refl not_brk)
           refl
+
+  -- A request to the kernel isn't an ordinary instruction.
+  pub is_not_run : (rights : Rights) → MayRun image rights cpu → called_at image cpu.registers ≡ none
+  is_not_run rights may = rw (asks_for_nothing rights may) refl

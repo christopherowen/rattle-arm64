@@ -19,7 +19,7 @@ from RattleLemmas.Quantifiers use All
 from RattleMini.Data use local_contents
 from RattleMini.Item use Item, local_item
 from RattleMini.Linker.Directory use Hints, places
-from RattleMini.Program use define, is_complete, runtime_or_nothing
+from RattleMini.Program use define, first_local, is_complete, runtime_or_nothing
 from RattleMini.Runtime use runtime_definitions
 from RattleMini.Source use Source
 from RattleMini.Symbols use symbol_at
@@ -43,17 +43,17 @@ abbrev names_local : Symbol → Bool
 names_local (Symbol.ThreadLocal _) = true
 names_local _ = false
 
-runtime_has_none : (bounds action slots main region : ℕ)
+runtime_has_none : (bounds action slots main region locals first : ℕ)
     → any (λ (it : Definition). names_local (symbol_of it))
-        (runtime_definitions bounds action slots main region)
+        (runtime_definitions bounds action slots main region locals first)
       ≡ false
 unfolding runtime_definitions
-runtime_has_none _ _ _ _ _ = refl
+runtime_has_none _ _ _ _ _ _ _ = refl
 
 mod _ (source : Source) (ids : List StaticId) (hints : Hints)
     (complete : is_complete source ids (places hints) ≡ true) {bytes : List ℕ}
     (linked : IsLinked hints
-      (runtime_or_nothing source ids (places hints) hints.sizes.locals)
+      (runtime_or_nothing source ids (places hints) hints.sizes.locals (first_local hints))
       (define source ids (places hints))
       bytes) where
   abbrev object : Object
@@ -80,7 +80,7 @@ mod _ (source : Source) (ids : List StaticId) (hints : Hints)
         let named =
           one_passes (λ (it : Definition). names_local (symbol_of it)) _ in_runtime
             (ap names_local is) in
-        absurd (cc only (runtime_has_none _ _ _ _ _, named))
+        absurd (cc only (runtime_has_none _ _ _ _ _ _ _, named))
     | inr own ↦
         Statics.local_fits source.declarations id it is
           (defines_local own.item own.offset id (sym own.has_symbol ∙ is) it.contents

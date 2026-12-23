@@ -6,7 +6,7 @@
 
 -- A loaded executable's memory is as the theorem about threads wants it.
 
-from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Prim.Native.Nat use min, suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
 from Rattle.link.specs.Internal.Elf use load_address
 from Rattle.link.specs.Internal.Sections use in_pages
 from Rattle.link.specs.Link use locals_footprint
@@ -179,7 +179,8 @@ mod _ (mapped : Mapped) where
         stack_limit = stack_limit;
         stack_room = no_pages;
       };
-      region_size = λ asked. in_pages (cond (eqb asked 0) source.config.stack_size asked) + locals_size;
+      region_size = λ asked.
+          in_pages (cond (eqb asked 0) source.config.stack_size (min asked (2 ^ 48))) + locals_size;
       least_region_size = locals_size + reserved_stack source.program + 16;
       locals_size = locals_size;
       locals_align = offset (Symbols.Marker LocalsAlign);

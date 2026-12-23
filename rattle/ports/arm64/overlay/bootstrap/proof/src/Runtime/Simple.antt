@@ -145,10 +145,10 @@ mod _ {abi : Abi arm_chip} {build : Build (processor_of arm_chip abi)} (for_linu
       → At (text build) overflow_code pc
       → Here build (Serves build (ends_process overflowed)) pc s
   unfolding overflow_code
-  overflows at = serves build for_linux (word_fetched _ omega at) refl
+  overflows at _ = serves build.host for_linux.is_linux (word_fetched _ omega at) refl refl
 
   pub panics : {pc : ℕ} {s : Core}
       → At (text build) panic_code pc
       → Here build (Serves build (ends_process panicked)) pc s
   unfolding panic_code
-  panics at = serves build for_linux (word_fetched _ omega at) refl
+  panics at _ = serves build.host for_linux.is_linux (word_fetched _ omega at) refl refl

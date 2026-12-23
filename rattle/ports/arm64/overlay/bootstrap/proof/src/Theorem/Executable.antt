@@ -16,7 +16,7 @@ from RattleLanguage.Target use aarch64
 from RattleLanguage.Types use scalar
 from RattleMini.Linker.Directory use Hints, places
 from RattleMini.Program use
-    define, is_complete, main_callee, program_of, runtime_or_nothing, usual_config
+    define, first_local, is_complete, main_callee, program_of, runtime_or_nothing, usual_config
 from RattleMini.Source use Source
 from RattleMiniProof.Link.Claim use IsLinked
 use RattleMiniProof.Theorem.Locals
@@ -37,7 +37,7 @@ mod _ (source : Source) (ids : List StaticId) where
       → is_complete source ids (places hints) ≡ true
       → source.declarations.target ≡ aarch64
       → IsLinked hints
-          (runtime_or_nothing source ids (places hints) hints.sizes.locals)
+          (runtime_or_nothing source ids (places hints) hints.sizes.locals (first_local hints))
           (define source ids (places hints))
           bytes
       → IsExecutableOf (declaring given no_instances) bytes

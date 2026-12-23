@@ -11,4 +11,7 @@ pub mod Simple
 pub mod Mapping
 pub mod Calls
 pub mod Report
+pub mod Waiting
+pub mod Spawning
+pub mod Beginning
 pub mod Routines

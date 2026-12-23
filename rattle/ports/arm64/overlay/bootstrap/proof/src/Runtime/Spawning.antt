@@ -1,0 +1,564 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- New for ARM64, and in part follows Rattle's code and proofs for x86-64.
+
+-- What the routine that starts a thread does in the thread that calls it.
+
+from Prim.Native.Nat use min, suc, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Arm64.Decoding use or_else, pick
+use Rattle.assembler.specs.Arm64.Instructions as A64
+from Rattle.assembler.specs.Arm64.Instructions use add_imm, lsl, lsr, movz, sub_imm, three
+from Rattle.assembler.specs.Arm64.Machine use Around, Core
+from Rattle.assembler.specs.Arm64.Processor use arm_chip
+from Rattle.assembler.specs.Running use Abi, processor_of
+from Rattle.assembler.specs.Words use load, wrap
+from Rattle.link.specs.Internal.Sections use in_pages
+from Rattle.linux.specs.Kernel use own_service
+from RattleFunction.Processor use Image
+from RattleFunction.Proofs.Blocks use by_test
+from RattleIntegers.Integer use negsuc, pos, ℤ
+from RattleLanguage.Bytes use Range, range
+from RattleLanguage.Options use is_some
+from RattleMini.Arm64.Code use ahead_if_zero, emit
+from RattleMini.Arm64.Words use put
+from RattleMini.Code use size_of
+from RattleMini.Runtime use
+    ask, child_code, clone_code, cut_size, find_size, give_back, parent_code, reserve, round_size,
+    spawn_code
+from RattleMiniProof.Arm64.Accesses use acquires
+from RattleMiniProof.Arm64.Jumps use jumps_if_zero
+from RattleMiniProof.Arm64.Leaves use put_runs
+from RattleMiniProof.Arm64.Running use From, Goal, assume_words, run, same_place
+from RattleMiniProof.Host use HasWord
+from RattleMiniProof.Machine.Placed use At, first_of, past, past-join, rest_of
+from RattleMiniProof.Runtime.Mapping use
+    HasSlots, asks_for_pages, makes_room, refusal_at, tested, tested_keeps, tests_answer
+from RattleMiniProof.Runtime.Running use
+    Here, IsForLinux, Keeps, SameBytes, Serves, Within, answers, asking, asks, asking_at, gets,
+    gets_from_image, goes_back, goes_here, running, text
+from RattleMiniProof.Runtime.Simple use Returning, still
+from RattleMiniProof.Runtime.Values use sign_of
+from RattleMiniProof.Starting.Texts use word_is_read
+from RattleThreads.Build use ArePages, Build
+from RattleThreads.Kernel use maps, starts_thread, unmaps
+from RattleThreads.Stubs use Condition, OnResult, Releases, Requests, RunsWithin
+from native.Bool use eqb, ltb
+from std.Bool use Bool, false, not, true, ◌&&◌
+from std.List use [], ◌∷◌
+from std.Option use some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- What starting a thread needs to know of the executable. `first` is where its thread locals are.
+pub record HasRegions {abi : Abi arm_chip} (build : Build (processor_of arm_chip abi))
+    (slots region locals first : ℕ) : Type 0 where
+  pub has_slots : HasSlots build slots region
+  pub is_size :
+      (asked : ℕ) → 0 < asked → build.region_size asked ≡ in_pages (min asked (2 ^ 48)) + locals
+  pub is_least : build.least_region_size ≡ locals + reserve + 16
+  pub has_locals : (build.locals_size ≡ locals) × (build.locals_align ≡ 65536)
+  pub are_aligned : (locals % 65536 ≡ 0) × locals < 2 ^ 47
+  pub has_first : (build.thread_pointer_offset ≡ 2 ^ 64 - first) × first < 2 ^ 48
+
+-- ## The region's size
+
+rounded : (stack locals : ℕ)
+    → stack ≤ 2 ^ 48
+    → (locals % 65536 ≡ 0) × locals < 2 ^ 47
+    → wrap (wrap (wrap (stack + wrap (0x1_0000 + locals)) / 2 ^ 16) * 2 ^ 16)
+      ≡ in_pages stack + locals
+rounded _ _ is_low are_aligned = omega only (is_low, are_aligned)
+
+-- What finding the size keeps.
+abbrev is_spared : (r : ℕ) → Bool
+is_spared r = not (eqb r 2) && (not (eqb r 10) && not (eqb r 13))
+
+record HasSize (size : ℕ) (s t : Core) : Type 0 where
+  has_size : t.register 13 ≡ size
+  others : (r : ℕ) → is_spared r ≡ true → t.register r ≡ s.register r
+  bytes : (address : ℕ) → t.bytes address ≡ s.bytes address
+
+mod _ {around : Around} {goal : Goal around} where
+  cuts_size : {pc : ℕ} {s : Core}
+      → At around.text cut_size pc
+      → ((t : Core)
+          → t.register 2 ≡ min (s.register 2) (2 ^ 48)
+          → ((r : ℕ) → is_spared r ≡ true → t.register r ≡ s.register r)
+          → t.bytes ≡ s.bytes
+          → From goal (past cut_size pc) t)
+      → From goal pc s
+  unfolding cut_size
+  cuts_size {pc} {s} at then = assume_words λ words.
+      let c2 = rest_of at in
+      let c3 = rest_of c2 in
+      run (movz 10 48 0) (first_of at) refl refl (
+        run (three lsr 10 2 10) (first_of c2) refl refl (
+          jumps_if_zero 10 _ (first_of c3)
+            (λ is_low. same_place (ends pc) (
+              then _ (omega only (is_low, words 2))
+                (λ r is_other. let n10 : eqb r 10 ≡ false = grind_qf only is_other in rw n10 refl)
+                refl))
+            λ is_high. run (movz 2 1 3) (rest_of c3) refl refl (
+              same_place (ends pc) (
+                then _ (omega only (is_high, words 2))
+                  (λ r is_other.
+                    let n2 : eqb r 2 ≡ false = grind_qf only is_other in
+                    let n10 : eqb r 10 ≡ false = grind_qf only is_other in rw (n2, n10) refl)
+                  refl))))
+    where
+      ends : (from : ℕ)
+          → past cut_size from
+            ≡ past (emit (movz 2 1 3)) (
+                past
+                  (ahead_if_zero 10 (size_of (emit (movz 2 1 3))))
+                  (past (emit (three lsr 10 2 10)) (past (emit (movz 10 48 0)) from)))
+      ends from =
+          past-join (emit (movz 10 48 0)) _ from
+          ∙ past-join (emit (three lsr 10 2 10)) _ _
+          ∙ past-join (ahead_if_zero 10 (size_of (emit (movz 2 1 3)))) (emit (movz 2 1 3)) _
+
+  rounds_size : (locals : ℕ) {pc : ℕ} {s : Core}
+      → (locals % 65536 ≡ 0) × locals < 2 ^ 47
+      → At around.text (round_size locals) pc
+      → ((t : Core)
+          → HasSize (in_pages (min (s.register 2) (2 ^ 48)) + locals) s t
+          → From goal (past (round_size locals) pc) t)
+      → From goal pc s
+  unfolding round_size
+  rounds_size locals {pc} {s} are_aligned at then = cuts_size (first_of at) λ t is_cut kept same.
+      let c2 = rest_of at in
+      let c3 = rest_of c2 in
+      let c4 = rest_of c3 in
+      let c5 = rest_of c4 in
+      put_runs goal 13 (0x1_0000 + locals) (first_of c2) λ u has.
+        let m = min (s.register 2) (2 ^ 48) in
+        let is_stack : u.register 2 ≡ m = has.others 2 refl ∙ is_cut in
+        run (three A64.add 13 2 13) (first_of c3) refl refl (
+          run (movz 10 16 0) (first_of c4) refl refl (
+            run (three lsr 13 13 10) (first_of c5) refl refl (
+              run (three lsl 13 13 10) (rest_of c5) refl refl (
+                same_place (ends pc) (
+                  then _ (record {
+                    has_size = rw (is_stack, has.has) (rounded m locals grind_qf are_aligned);
+                    others = λ r is_other.
+                        let n10 : eqb r 10 ≡ false = grind_qf only is_other in
+                        let n13 : eqb r 13 ≡ false = grind_qf only is_other in
+                        rw (n10, n13) (has.others r n13 ∙ kept r is_other);
+                    bytes =
+                        λ address. has.bytes address ∙ ap (λ (bytes : ℕ → ℕ). bytes address) same;
+                  }))))))
+    where
+      ends : (from : ℕ)
+          → past (round_size locals) from
+            ≡ past (emit (three lsl 13 13 10)) (
+                past (emit (three lsr 13 13 10)) (
+                  past (emit (movz 10 16 0)) (
+                    past
+                      (emit (three A64.add 13 2 13))
+                      (past (put 13 (0x1_0000 + locals)) (past cut_size from)))))
+      ends from =
+          past-join cut_size _ from
+          ∙ past-join (put 13 (0x1_0000 + locals)) _ _
+          ∙ past-join (emit (three A64.add 13 2 13)) _ _
+          ∙ past-join (emit (movz 10 16 0)) _ _
+          ∙ past-join (emit (three lsr 13 13 10)) (emit (three lsl 13 13 10)) _
+
+  finds_size : (region locals size : ℕ) {pc : ℕ} {s : Core}
+      → region < 2 ^ 64
+      → (locals % 65536 ≡ 0) × locals < 2 ^ 47
+      → (s.register 2 ≡ 0 → size ≡ region)
+      → (0 < s.register 2 → size ≡ in_pages (min (s.register 2) (2 ^ 48)) + locals)
+      → At around.text (find_size region locals) pc
+      → ((t : Core) → HasSize size s t → From goal (past (find_size region locals) pc) t)
+      → From goal pc s
+  unfolding find_size
+  finds_size region locals size {pc} {s} is_word are_aligned if_usual if_own at then =
+      let c2 = rest_of at in
+      put_runs goal 13 region (first_of at) λ t has.
+        let kept : t.register 2 ≡ s.register 2 = has.others 2 refl in
+        jumps_if_zero 2 _ (first_of c2)
+          (λ is_usual. same_place (ends pc) (
+            then t (record {
+              has_size = has.has ∙ omega only is_word ∙ sym (if_usual (sym kept ∙ is_usual));
+              others = λ r is_other. has.others r (grind_qf only is_other);
+              bytes = has.bytes;
+            })))
+          λ is_own. rounds_size locals are_aligned (rest_of c2) λ u rounded. same_place (ends pc) (
+            then u (record {
+              has_size =
+                  rounded.has_size
+                  ∙ ap (λ n. in_pages (min n (2 ^ 48)) + locals) kept
+                  ∙ sym (if_own (omega only (is_own, kept)));
+              others =
+                  λ r is_other. rounded.others r is_other ∙ has.others r (grind_qf only is_other);
+              bytes = λ address. rounded.bytes address ∙ has.bytes address;
+            }))
+    where
+      ends : (from : ℕ)
+          → past (find_size region locals) from
+            ≡ past
+                (round_size locals)
+                (past (ahead_if_zero 2 (size_of (round_size locals))) (past (put 13 region) from))
+      ends from =
+          past-join (put 13 region) _ from
+          ∙ past-join (ahead_if_zero 2 (size_of (round_size locals))) (round_size locals) _
+
+-- ## The thread that calls the routine
+
+-- What it keeps over the system calls.
+pub record HasParts (code argument size : ℕ) (s : Core) : Type 0 where
+  pub has_code : s.register 11 ≡ code
+  pub has_argument : s.register 12 ≡ argument
+  pub has_size : s.register 13 ≡ size
+
+-- ## A word of the image
+
+mod _ {image : Image} {address n : ℕ} (has : HasWord image address n) where
+  word_is_there : (a : ℕ) → address ≤ a → a < address + 8 → is_some (image.bytes a) ≡ true
+  word_is_there a above below =
+      let is_at : address + (a - address) ≡ a = omega only above in
+      subst (λ (at : ℕ). is_some (image.bytes at) ≡ true) is_at
+        (ap is_some (has.each (a - address) (omega only (above, below))))
+
+  loads_word : {bytes : ℕ → ℕ}
+      → ((a m : ℕ) → image.bytes a ≡ some m → bytes a ≡ m)
+      → load 8 address bytes ≡ n
+  loads_word {bytes} holds =
+      let is_first : address + 8 * 0 ≡ address = omega in
+      subst (λ (at : ℕ). load 8 at bytes ≡ n) is_first
+        (word_is_read bytes [ n ] address 0
+          (λ i inside. holds (address + i) _ (has.each i inside), tt) omega has.is_word)
+
+mod _ {abi : Abi arm_chip} {build : Build (processor_of arm_chip abi)}
+    (for_linux : IsForLinux build) {slots region locals first : ℕ}
+    (regions : HasRegions build slots region locals first) {scratch : ℕ → Bool} (start : Core)
+    (is_whole : start.register 30 % 4 ≡ 0) {No Yes : Condition build}
+    (no : Returning build No start λ word. word ≡ 0)
+    (yes : Returning build Yes start λ word. word ≡ 1)
+    (Child : (address size : ℕ) → Condition build) where
+  abbrev Refused : Condition build
+  Refused =
+      Releases build scratch 0 (Releases build scratch 1 (RunsWithin build scratch (λ _. false) No))
+
+  abbrev GivesBack : Range → Condition build
+  GivesBack new =
+      Requests build scratch (unmaps new)
+        λ cpu. (result : ℤ) → OnResult build scratch result Refused cpu
+
+  abbrev HasCloned : (address size : ℕ) → Condition build
+  HasCloned address size cpu =
+      ((number : ℕ)
+        → OnResult build scratch (pos (suc number)) (RunsWithin build scratch (λ _. false) Yes) cpu)
+      × ((error : ℕ) → OnResult build scratch (negsuc error) (GivesBack (range address size)) cpu)
+      × Child address size cpu
+
+  abbrev Starts : (address size : ℕ) → Condition build
+  Starts address size = Requests build scratch starts_thread (HasCloned address size)
+
+  abbrev pub Maps : (size : ℕ) → Condition build
+  Maps size cpu =
+      ((error : ℕ) → OnResult build scratch (negsuc error) Refused cpu)
+      × ((address : ℕ)
+          → ArePages build (range address size)
+          → OnResult build scratch (pos address) (Starts address size) cpu)
+
+  gives_back : {readable writable : ℕ → Bool} {bytes : ℕ → ℕ} {pc : ℕ} {s : Core} (address size : ℕ)
+      → At (text build) (give_back slots region) pc
+      → Keeps build start s
+      → s.register 13 ≡ size
+      → s.register 14 ≡ address
+      → ArePages build (range address size)
+      → SameBytes build bytes s.bytes
+      → From
+          (running build readable writable (
+            Within build scratch bytes λ cpu.
+              Serves build (unmaps (range address size)) cpu
+              × ((result : ℤ) → OnResult build scratch result Refused cpu)))
+          pc s
+  unfolding give_back own_service or_else pick
+  gives_back {s = s} address size at keeps has_size has_start are_pages same =
+      let c2 = rest_of at in
+      let c3 = rest_of c2 in
+      let c4 = rest_of c3 in
+      let is_place : (s.register 14 + 0) % 2 ^ 64 ≡ address = omega only (has_start, are_pages.2) in
+      let is_length : (s.register 13 + 0) % 2 ^ 64 ≡ size = omega only (has_size, are_pages.2) in
+      let some_size : ltb 0 size ≡ true = grind_qf only (are_pages.3, regions.is_least) in
+      run (add_imm 0 14 0) (first_of at) refl refl (
+        run (add_imm 1 13 0) (first_of c2) refl refl (
+          asks build 215 for_linux (first_of c3)
+            (rw (is_place, is_length, are_pages.0, some_size) refl) same
+            λ registers shows result.
+              answers build 215 for_linux (first_of c3)
+                (λ u answered. goes_here build (
+                  makes_room for_linux regions.has_slots start u (first_of c4) (rest_of c4) is_whole
+                    (λ r is_high.
+                      let n0 : eqb r 0 ≡ false = grind_qf only is_high in
+                      let n1 : eqb r 1 ≡ false = grind_qf only is_high in
+                      let n8 : eqb r 8 ≡ false = grind_qf only is_high in
+                      answered.keeps r (grind_qf only is_high) ∙ rw (n0, n1, n8) (keeps r is_high))
+                    no))
+                registers shows))
+
+  -- `x0` has the region's address here.
+  clones :
+      {readable writable : ℕ → Bool} {bytes : ℕ → ℕ} {pc after : ℕ} {s : Core}
+      (code argument address size : ℕ)
+      → At (text build) (clone_code locals) pc
+      → (past (clone_code locals) pc ≡ after)
+      → At (text build) (ahead_if_zero 0 (size_of (parent_code slots region))) after
+      → At
+          (text build)
+          (parent_code slots region)
+          (past (ahead_if_zero 0 (size_of (parent_code slots region))) after)
+      → Keeps build start s
+      → HasParts code argument size s
+      → s.register 0 ≡ address
+      → ArePages build (range address size)
+      → ((u : Core) (own : ℕ)
+          → At (text build) (ask 220) own × (past (ask 220) own ≡ after)
+          → HasParts code argument size u
+          → (u.register 1 ≡ address + size - locals) × (u.register 14 ≡ address)
+          → Here build (Child address size) (asking_at 220 own) u)
+      → SameBytes build bytes s.bytes
+      → From
+          (running build readable writable (
+            Within build scratch bytes
+              λ cpu. Serves build starts_thread cpu × HasCloned address size cpu))
+          pc s
+  unfolding clone_code parent_code own_service or_else pick
+  clones {readable} {writable} {pc = pc} {after} {s} code argument address size at ends test parent
+        keeps parts has_start are_pages child same =
+      let c2 = rest_of at in
+      let c3 = rest_of c2 in
+      let c4 = rest_of c3 in
+      let c5 = rest_of c4 in
+      let own = rest_of c5 in
+      let goal = running build readable writable _ in
+      run (add_imm 14 0 0) (first_of at) refl refl (
+        put_runs goal 10 locals (first_of c2) λ t is_locals.
+          run (three A64.add 1 14 13) (first_of c3) refl refl (
+            run (three A64.sub 1 1 10) (first_of c4) refl refl (
+              put_runs goal 0 0x5_0F00 (first_of c5) λ u is_flags.
+                let stack = address + size - locals in
+                let is_large : locals + 65536 ≤ address + size =
+                  omega only (are_pages, regions.is_least) in
+                let has_stack : u.register 1 ≡ stack =
+                  is_flags.others 1 refl
+                  ∙ omega only (is_locals.has, is_locals.others 13 refl, is_locals.others 14 refl,
+                      parts.has_size, has_start, are_pages, is_large, regions.are_aligned) in
+                let is_positive : ltb 0 stack ≡ true = grind_qf only is_large in
+                let is_place : u.register 14 ≡ address =
+                  is_flags.others 14 refl
+                  ∙ is_locals.others 14 refl
+                  ∙ omega only (has_start, are_pages.2) in
+                let kept : HasParts code argument size u = record {
+                  has_code = is_flags.others 11 refl ∙ is_locals.others 11 refl ∙ parts.has_code;
+                  has_argument =
+                      is_flags.others 12 refl ∙ is_locals.others 12 refl ∙ parts.has_argument;
+                  has_size = is_flags.others 13 refl ∙ is_locals.others 13 refl ∙ parts.has_size;
+                } in
+                let still_keeps : Keeps build start (asking 220 u) = λ r is_high.
+                  let n0 : eqb r 0 ≡ false = grind_qf only is_high in
+                  let n1 : eqb r 1 ≡ false = grind_qf only is_high in
+                  let n8 : eqb r 8 ≡ false = grind_qf only is_high in
+                  let n10 : eqb r 10 ≡ false = grind_qf only is_high in
+                  let n14 : eqb r 14 ≡ false = grind_qf only is_high in
+                  rw n8 (
+                    is_flags.others r n0
+                    ∙ rw n1 (is_locals.others r n10 ∙ rw n14 (keeps r is_high))) in
+                let is_after = sym ends ∙ own_ends pc in
+                asks build 220 for_linux own (rw (is_flags.has, has_stack, is_positive) refl)
+                  (λ address. is_flags.bytes address ∙ is_locals.bytes address ∙ same address)
+                  λ registers shows.
+                    (λ number.
+                        answers build 220 for_linux own
+                          (λ v answered. gets build λ _ words _ _.
+                            same_place is_after
+                              let is_number =
+                                  sign_of (v.register 0) (words 0) (pos (suc number))
+                                    answered.has_result in
+                                jumps_if_zero 0 _ test
+                                  (λ is_zero. absurd (omega only (is_zero, is_number)))
+                                  λ _.
+                                    tests_answer v (first_of parent)
+                                      (λ failed. absurd (omega only (failed, is_number)))
+                                      λ _.
+                                        let last = rest_of parent in
+                                        let now : Keeps build start (tested v) =
+                                          tested_keeps build start v λ r is_high.
+                                            answered.keeps r (grind_qf only is_high)
+                                            ∙ still_keeps r is_high in
+                                        run (movz 0 1 0) (first_of last) refl refl (
+                                          assume_words λ all_words.
+                                            let done =
+                                              still start (tested v) 0 (1 * 2 ^ (16 * 0)) refl
+                                                now in
+                                            goes_back build {start = start} (rest_of last) is_whole
+                                              done (λ _. refl) (yes _ done all_words refl)))
+                          registers shows,
+                      λ error.
+                        answers build 220 for_linux own
+                          (λ v answered. gets build λ _ words _ _.
+                            same_place is_after
+                              let is_error : 2 ^ 63 ≤ v.register 0 =
+                                  sign_of (v.register 0) (words 0) (negsuc error)
+                                    answered.has_result in
+                                jumps_if_zero 0 _ test
+                                  (λ is_zero. absurd (omega only (is_zero, is_error)))
+                                  λ _.
+                                    tests_answer v (first_of parent)
+                                      (λ _.
+                                        gives_back address size (refusal_at (first_of parent)).0
+                                          (tested_keeps build start v λ r is_high.
+                                            answered.keeps r (grind_qf only is_high)
+                                            ∙ still_keeps r is_high)
+                                          (answered.keeps 13 refl ∙ kept.has_size)
+                                          (answered.keeps 14 refl ∙ is_place) are_pages λ _. refl)
+                                      λ succeeds. absurd (omega only (succeeds, is_error)))
+                          registers shows,
+                      child (asking 220 u) _ (own, sym is_after)
+                        (record {
+                          has_code = kept.has_code;
+                          has_argument = kept.has_argument;
+                          has_size = kept.has_size;
+                        })
+                        (has_stack, is_place) registers shows))))
+    where
+      own_ends : (from : ℕ)
+          → past (clone_code locals) from
+            ≡ past (ask 220) (
+                past (put 0 0x5_0F00) (
+                  past (emit (three A64.sub 1 1 10)) (
+                    past
+                      (emit (three A64.add 1 14 13))
+                      (past (put 10 locals) (past (emit (add_imm 14 0 0)) from)))))
+      own_ends from =
+          past-join (emit (add_imm 14 0 0)) _ from
+          ∙ past-join (put 10 locals) _ _
+          ∙ past-join (emit (three A64.add 1 14 13)) _ _
+          ∙ past-join (emit (three A64.sub 1 1 10)) _ _
+          ∙ past-join (put 0 0x5_0F00) (ask 220) _
+
+  -- The new thread is at `after` too, but with `x0` = 0.
+  abbrev pub HasChild : (code argument size : ℕ) → Type 0
+  HasChild code argument size =
+      (address : ℕ) (u : Core) (own after : ℕ)
+      → ArePages build (range address size)
+      → At (text build) (ask 220) own × (past (ask 220) own ≡ after)
+      → At (text build) (ahead_if_zero 0 (size_of (parent_code slots region))) after
+      → At (text build) (child_code first) (
+          past (ahead_if_zero 0 (size_of (parent_code slots region))) after
+          + size_of (parent_code slots region))
+      → HasParts code argument size u
+      → (u.register 1 ≡ address + size - locals) × (u.register 14 ≡ address)
+      → Here build (Child address size) (asking_at 220 own) u
+
+  size_fits : (asked : ℕ) → (0 < build.region_size asked) × (build.region_size asked < 2 ^ 64)
+  size_fits asked =
+      by_test (eqb asked 0)
+        (λ is_usual.
+          let is_zero : asked ≡ 0 = grind_qf only is_usual in
+          rw is_zero (omega only (regions.has_slots.is_size, regions.has_slots.fits)))
+        λ is_own.
+          let is_size = regions.is_size asked (grind_qf only is_own) in
+          omega only (is_size, regions.are_aligned)
+
+  pub runs_spawn : {pc : ℕ} (descriptor code asked : ℕ)
+      → At (text build) (spawn_code slots region locals first) pc
+      → start.register 0 ≡ descriptor + 8
+      → descriptor % 8 ≡ 0
+      → HasWord build.host.image descriptor code
+      → start.register 2 ≡ asked
+      → HasChild code (start.register 1) (build.region_size asked)
+      → Here build
+          (Requests build scratch (maps (build.region_size asked)) (Maps (build.region_size asked)))
+          pc start
+  unfolding spawn_code
+  runs_spawn {pc} descriptor code asked at has_entry is_aligned has_code has_asked child =
+      let size = build.region_size asked in
+      let c1 = rest_of at in
+      let c2 = rest_of c1 in
+      let c3 = rest_of c2 in
+      let c4 = rest_of c3 in
+      let c5 = rest_of c4 in
+      let c6 = rest_of c5 in
+      let c7 = rest_of c6 in
+      let c8 = rest_of c7 in
+      let c9 = rest_of c8 in
+      gets_from_image build λ has_image readable _ may. assume_words λ words.
+        let (some_size, fits_size) : 0 < size × size < 2 ^ 64 = size_fits asked in
+        let there : (start.register 0 + (2 ^ 64 - 8)) % 2 ^ 64 ≡ descriptor =
+          omega only (has_entry, words 0) in
+        run (sub_imm 11 0 8) (first_of at) refl refl (
+          acquires 11 11 descriptor there is_aligned
+            (λ a above below. may a (word_is_there has_code a above below)) (first_of c1)
+          (run (add_imm 12 1 0) (first_of c2) refl refl (
+            finds_size region locals size (omega only regions.has_slots.fits) regions.are_aligned
+              (λ is_zero.
+                ap build.region_size (sym has_asked ∙ is_zero) ∙ regions.has_slots.is_size)
+              (λ is_some.
+                regions.is_size asked (omega only (is_some, has_asked))
+                ∙ ap (λ n. in_pages (min n (2 ^ 48)) + locals) (sym has_asked))
+              (first_of c3)
+              λ t has. run (add_imm 0 13 0) (first_of c4) refl refl (
+                asks_for_pages for_linux regions.has_slots size
+                  (omega only (has.has_size, some_size, fits_size)) (first_of c5)
+                  (λ address. has.bytes address)
+                  λ u own (own_at, ends) is_number kept registers shows.
+                    let is_code : t.register 11 ≡ code =
+                      has.others 11 refl
+                      ∙ omega only (loads_word has_code has_image.1, has_code.is_word) in
+                    let is_argument : t.register 12 ≡ start.register 1 =
+                      has.others 12 refl ∙ omega only (words 1) in
+                    let u_keeps : Keeps build start u = λ r is_high.
+                      let n0 : eqb r 0 ≡ false = grind_qf only is_high in
+                      let n11 : eqb r 11 ≡ false = grind_qf only is_high in
+                      let n12 : eqb r 12 ≡ false = grind_qf only is_high in
+                      kept r (grind_qf only is_high)
+                      ∙ rw n0 (has.others r (grind_qf only is_high) ∙ rw (n11, n12) refl) in
+                    (λ error.
+                        answers build 222 for_linux own_at
+                          (λ v answered. goes_here build λ bytes same may_read may_write.
+                            assume_words λ now.
+                              same_place ends
+                                let is_error : 2 ^ 63 ≤ v.register 0 =
+                                    sign_of (v.register 0) (now 0) (negsuc error)
+                                      (rw is_number at answered.has_result) in
+                                  let keeps : Keeps build start v = λ r is_high.
+                                    answered.keeps r (grind_qf only is_high) ∙ u_keeps r is_high in
+                                  tests_answer v (first_of c6)
+                                    (λ _.
+                                      let refusal = (refusal_at (first_of c6)).0 in
+                                      makes_room for_linux regions.has_slots start (tested v)
+                                        (first_of refusal) (rest_of refusal) is_whole
+                                        (tested_keeps build start v keeps) no bytes same may_read
+                                        may_write)
+                                    λ succeeds. absurd (omega only (succeeds, is_error)))
+                          registers shows,
+                      λ address are_pages.
+                        answers build 222 for_linux own_at
+                          (λ v answered. gets build λ _ now _ _.
+                            same_place ends
+                              let is_address =
+                                  sign_of (v.register 0) (now 0) (pos address)
+                                    (rw is_number at answered.has_result) in
+                                let keeps : Keeps build start v = λ r is_high.
+                                  answered.keeps r (grind_qf only is_high) ∙ u_keeps r is_high in
+                                tests_answer v (first_of c6)
+                                  (λ failed. absurd (omega only (failed, is_address)))
+                                  λ _.
+                                    clones code (start.register 1) address size (first_of c7) refl
+                                      (first_of c8) (first_of c9) (tested_keeps build start v keeps)
+                                      (record {
+                                        has_code = answered.keeps 11 refl ∙ kept 11 refl ∙ is_code;
+                                        has_argument =
+                                            answered.keeps 12 refl ∙ kept 12 refl ∙ is_argument;
+                                        has_size =
+                                            answered.keeps 13 refl ∙ kept 13 refl ∙ has.has_size;
+                                      })
+                                      is_address.0 are_pages
+                                      (λ w own is_own parts places.
+                                        child address w own _ are_pages is_own (first_of c8)
+                                          (rest_of c9) parts places)
+                                      λ _. refl)
+                          registers shows)))))

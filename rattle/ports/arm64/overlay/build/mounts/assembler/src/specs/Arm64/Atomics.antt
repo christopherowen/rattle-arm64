@@ -8,7 +8,7 @@
 -- Trusted, with `Instructions.antt` and `Machine.antt`: these encodings, and what each does. All but
 -- `ldar` need the extension FEAT_LSE, which ARMv8.1 and later have. Each has acquire and release
 -- semantics, where it reads and where it writes. That isn't as strong as a locked instruction of
--- x86-64, but only other threads could tell, and this backend starts none.
+-- x86-64, but only other threads could tell. This says what one thread sees.
 
 from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌^◌
 from Rattle.assembler.specs.Arm64.Instructions use Size, bits16, bits32, bits64, bits8, is_general

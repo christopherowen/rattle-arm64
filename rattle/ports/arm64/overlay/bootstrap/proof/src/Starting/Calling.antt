@@ -46,7 +46,7 @@ from std.Option use some
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
 -- Instructions are only run at whole words.
-assume_whole : {around : Around} {goal : Goal around} {pc : ℕ} {s : Core}
+pub assume_whole : {around : Around} {goal : Goal around} {pc : ℕ} {s : Core}
     → (pc % 4 ≡ 0 → From goal pc s)
     → From goal pc s
 assume_whole rest = record { reaches = λ words bytes whole. (rest whole).reaches words bytes whole }

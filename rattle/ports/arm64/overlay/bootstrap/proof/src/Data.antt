@@ -1,8 +1,7 @@
 -- Copyright 2026 Anthropic PBC
 -- SPDX-License-Identifier: Apache-2.0
 --
--- Changed for ARM64 from Rattle's `bootstrap/proof/src/Data.antt`: the linker fills in the pointers, and
--- no thread looks for its function.
+-- Changed for ARM64 from Rattle's `bootstrap/proof/src/Data.antt`: the linker fills in the pointers.
 
 -- Statics, tables, descriptors and thread locals hold what they should.
 

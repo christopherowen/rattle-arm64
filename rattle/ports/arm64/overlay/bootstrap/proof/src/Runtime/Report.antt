@@ -38,7 +38,7 @@ from std.Path use refl, ◌∙◌, ◌≡◌
 
 -- The routine may use the 16 bytes below its stack pointer.
 pub record HasFrame (scratch : ℕ → Bool) (start : Core) : Type 0 where
-  pub is_low : (16 ≤ start.register 31) × (start.register 31 < 2 ^ 48)
+  pub is_low : (16 < start.register 31) × (start.register 31 < 2 ^ 48)
   pub is_aligned : start.register 31 % 16 ≡ 0
   pub is_scratch : (address : ℕ)
       → start.register 31 ≤ address + 16
@@ -54,11 +54,14 @@ list_is_scratch frame address inside =
 
 -- ## The code
 
-untouched : {scratch : ℕ → Bool} {start : Core}
+-- Two words in those 16 bytes change nothing else.
+pub untouched : {scratch : ℕ → Bool} {start : Core}
     → HasFrame scratch start
+    → (first second : ℕ)
     → (address : ℕ) → scratch address ≡ false
-    → with_report_list start address ≡ start.bytes address
-untouched {scratch} {start} frame address is_other =
+    → stored 8 (start.register 31 - 8) second (stored 8 (start.register 31 - 16) first start.bytes) address
+      ≡ start.bytes address
+untouched {scratch} {start} frame first second address is_other =
     let top = start.register 31 in
     by_test (leb top (address + 16) && ltb address top)
       (λ inside.
@@ -68,8 +71,8 @@ untouched {scratch} {start} frame address is_other =
       λ outside.
         let bounds = frame.is_low in
         let is_out : (address < top - 16) ⊎ (top ≤ address) = grind_qf only (outside, bounds) in
-        (stored_writes 8 (top - 8) (start.register 1) _).keeps address (omega only (is_out, bounds))
-        ∙ (stored_writes 8 (top - 16) (start.register 0) start.bytes).keeps address
+        (stored_writes 8 (top - 8) second _).keeps address (omega only (is_out, bounds))
+        ∙ (stored_writes 8 (top - 16) first start.bytes).keeps address
             (omega only (is_out, bounds))
 
 mod _ {abi : Abi arm_chip} {build : Build (processor_of arm_chip abi)} (for_linux : IsForLinux build)
@@ -140,7 +143,7 @@ mod _ {abi : Abi arm_chip} {build : Build (processor_of arm_chip abi)} (for_linu
                             (asks_by_list build.host.image _ (report_words s) {it = ("pwritev2", 287, 33)}
                               (by_list (false, with_flags)) refl refl
                               (are_passed _ (refl, omega only bounds, refl, refl, refl, refl)) refl).0
-                            (untouched frame)
+                            (untouched frame (s.register 0) (s.register 1))
                             λ registers shows. (λ _ _. refl, tt,
                               λ result is_i64.
                                 answers_and_returns for_linux (λ word. from_bits i64 word ≡ result)

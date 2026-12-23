@@ -73,7 +73,7 @@ from RattleMini.Code use ◌++◌
 from RattleMini.Item use Item, function_item, routine_item, static_item
 from RattleMini.Linker.Directory use Hints, offset_of, places
 from RattleMini.Program use
-    define, is_among, is_complete, main_callee, program_of, runtime_or_nothing, usual_config
+    define, first_local, is_among, is_complete, main_callee, program_of, runtime_or_nothing, usual_config
 from RattleMini.Runtime use
     call_main, claim_stack, coded, find_inputs, ignore_action, ignore_pipes, runtime_definitions,
     start_code
@@ -171,7 +171,7 @@ mod _ (source : Source) (ids : List StaticId) (hints : Hints)
     (complete : is_complete source ids (places hints) ≡ true)
     (is_for_arm64 : source.declarations.target ≡ aarch64) {bytes : List ℕ}
     (linked : IsLinked hints
-      (runtime_or_nothing source ids (places hints) hints.sizes.locals)
+      (runtime_or_nothing source ids (places hints) hints.sizes.locals (first_local hints))
       (define source ids (places hints))
       bytes)
     (process : ProcessImage) (loaded : Loading.IsLoaded bytes process) (stack_limit : ℕ)
@@ -198,7 +198,7 @@ mod _ (source : Source) (ids : List StaticId) (hints : Hints)
       Backed.mapped source ids hints complete is_for_arm64 linked process begun program
         offsets
 
-  abbrev the_runtime : HasRuntime source ids (places hints) hints.sizes.locals
+  abbrev the_runtime : HasRuntime source ids (places hints) hints.sizes.locals (first_local hints)
   the_runtime = Built.the_runtime source ids hints complete linked
 
   abbrev symbol : Routine → Option Symbol

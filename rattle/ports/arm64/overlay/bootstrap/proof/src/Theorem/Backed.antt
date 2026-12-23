@@ -20,7 +20,7 @@ from Rattle.linux.specs.Kernel use linux_for
 from Rattle.linux.specs.Lemmas.Operands use IsListed, is_indirect, which_row
 from Rattle.object.specs.Object use Definition, symbol_of
 from Rattle.object.types use
-    LocalsEnd, LocalsStart, MapPages, Overflow, Panic, RemapPages, Settings, Spawn, SystemCall,
+    FirstLocal, LocalsAlign, LocalsEnd, LocalsStart, MapPages, Overflow, Panic, RemapPages, Settings, Spawn, SystemCall,
     UnmapPages, Wait, Wake, contents-Contents as Kinds, symbol-Marker as Marker,
     symbol-Runtime as Runtime, symbol-Symbol as Symbol
 from Rattle.runtime_theory.specs.Lemmas.Memory.Items use
@@ -49,31 +49,34 @@ from RattleLanguage.Value use Callee
 from RattleLinux.Proofs use by_list, rows
 from RattleLinux.SystemCalls use linux_calls, same_name
 from RattleMini.Arm64.Code use ahead_if_zero, emit, image_start
+from RattleMini.Arm64.Words use put, put_part
 from RattleMini.Code use Code, before, bytes_of, given, is_valid, nothing, parts_of, ◌++◌
 from RattleMini.Control use function_code
 from RattleMini.Item use
-    Item, Places, function_item, routine_item, static_item
+    Item, Places, descriptor_item, function_item, routine_item, static_item
 from RattleMini.Linker.Directory use Hints, compare_symbols, offset_of, places, same_symbol
 from RattleMini.Linker.Slots use first_named
 from RattleMini.Program use
-    define, is_among, is_complete, main_callee, program_of, runtime_or_nothing, usual_config
+    define, first_local, is_among, is_complete, main_callee, program_of, runtime_or_nothing, usual_config
 from RattleMini.Runtime use
-    ask, back, call_code, call_named, coded, coded_calls, exit_code, map_code, move_flags,
-    narrow_from, numbered_calls, overflow_code, report_code,
-    panic_code, region_for, remap_code, runtime_definitions, unmap_code
+    ask, back, call_code, call_named, coded, coded_calls, exit_code, find_time, map_code, move_flags,
+    narrow_from, need_time, numbered_calls, overflow_code, report_code, panic_code, region_for,
+    remap_code, reserve, runtime_definitions, sleep_code, spawn_code, store_time, unmap_code, wait_code, wake_code,
+    yield_code
 from RattleMini.Source use Source
 from RattleMini.Symbols use symbol_at, symbol_for
 from RattleMiniProof.Data.Given use IsGiven
 use RattleMiniProof.Data.Statics
 from RattleMiniProof.Data.Tables use has_tables
 from RattleMiniProof.Functions use simulates
-from RattleMiniProof.Host use Host, IsAt, is_code, item_for, mini_abi, runner_of
+from RattleMiniProof.Host use HasWord, Host, IsAt, is_code, item_for, mini_abi, runner_of
 from RattleMiniProof.Link.Claim use IsLinked
 from RattleMiniProof.Link.Directory use same_symbol-eq, same_symbol_of_eq
 from RattleMiniProof.Machine.Placed use At
 use RattleMiniProof.Theorem.Built
 from RattleMiniProof.Link.Program use at_marker
 from RattleMiniProof.Runtime.Mapping use HasSlots
+from RattleMiniProof.Runtime.Spawning use HasRegions
 from RattleMiniProof.Runtime.Routines use
     HasRoutine, IsBuilt, id_of, is_apart, runtime_has_stubs
 from RattleMiniProof.Theorem.Built use symbol_in
@@ -84,7 +87,7 @@ from native.Bool use eqb
 from std.Bool use Bool, beq, false, true
 from std.List use List, [], ◌∷◌
 from std.Logic use inl, inr
-from std.Option use Option, none, some, some-injective
+from std.Option use Option, some, some-injective
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
 first_has_symbol : (symbol : Symbol) (all : List Definition) {it : Definition}
@@ -120,6 +123,14 @@ exit_is_valid = refl
 report_is_valid : is_valid report_code ≡ true
 unfolding report_code is_valid ◌++◌ parts_of emit given before ask back
 report_is_valid = refl
+
+wait_is_valid : is_valid wait_code ≡ true
+unfolding wait_code need_time find_time store_time sleep_code yield_code put put_part nothing is_valid ◌++◌ parts_of ahead_if_zero emit given before ask back
+wait_is_valid = refl
+
+wake_is_valid : is_valid wake_code ≡ true
+unfolding wake_code is_valid ◌++◌ parts_of emit given before ask back
+wake_is_valid = refl
 
 calls_are_valid : all (λ (it : String × ℕ × ℕ). is_valid (call_code it.1 it.2)) numbered_calls ≡ true
 unfolding call_code is_valid ◌++◌ parts_of ask emit given before back narrow_from nothing move_flags
@@ -198,7 +209,7 @@ mod _ (source : Source) (ids : List StaticId) (hints : Hints)
     (complete : is_complete source ids (places hints) ≡ true)
     (is_for_arm64 : source.declarations.target ≡ aarch64) {bytes : List ℕ}
     (linked : IsLinked hints
-      (runtime_or_nothing source ids (places hints) hints.sizes.locals)
+      (runtime_or_nothing source ids (places hints) hints.sizes.locals (first_local hints))
       (define source ids (places hints))
       bytes)
     (process : ProcessImage) (begun : HasStart process)
@@ -207,7 +218,7 @@ mod _ (source : Source) (ids : List StaticId) (hints : Hints)
   abbrev pub mapped : Mapped
   mapped = Built.mapped source ids hints complete linked process begun program offsets
 
-  abbrev pub the_runtime : HasRuntime source ids (places hints) hints.sizes.locals
+  abbrev pub the_runtime : HasRuntime source ids (places hints) hints.sizes.locals (first_local hints)
   the_runtime = Built.the_runtime source ids hints complete linked
 
   abbrev pub is_given : IsGiven mapped (program_of source ids) (places hints) (is_among ids)
@@ -261,29 +272,19 @@ mod _ (source : Source) (ids : List StaticId) (hints : Hints)
         ∙ ap (λ at. load_address + at)
           (ap program.offset (sym (some-injective _ _ is_it)) ∙ (is_there item offset is_offset).0))
 
-  -- ## Code is at whole words
-
-  is_shared : (item : Item) (offset : ℕ)
-      → is_code item ≡ true
-      → (id : ℕ) → symbol_at item offset ≡ Symbol.ThreadLocal id → ⊥
-  is_shared (function_item _) _ _ _ never = cc only never
-  is_shared (routine_item _) _ _ _ never = cc only never
-  is_shared (Item.descriptor_item _) _ never _ _ = absurd (cc only never)
-  is_shared (Item.table_item _) _ never _ _ = absurd (cc only never)
-  is_shared (static_item _) _ never _ _ = absurd (cc only never)
-  is_shared (Item.local_item _) _ never _ _ = absurd (cc only never)
+  -- ## What isn't a thread local starts a slot of 16 bytes
 
   is_whole : (item : Item) (offset : ℕ) {it : Definition}
       → places hints item ≡ some offset
-      → is_code item ≡ true
+      → ((id : ℕ) → symbol_at item offset ≡ Symbol.ThreadLocal id → ⊥)
       → symbol_of it ≡ symbol_at item offset
       → IsIn (items mapped) it
       → offset % 16 ≡ 0
-  is_whole item offset {it} found code has_symbol is_item =
+  is_whole item offset {it} found is_shared has_symbol is_item =
       let is_start : start_of_item program.offset it ≡ offset =
         ap program.offset has_symbol ∙ (is_there item offset found).0 in
       elim (has_item mapped is_item).starts_a_slot [
-        | inl (id, is_local) ↦ absurd (is_shared item offset code id (sym has_symbol ∙ is_local))
+        | inl (id, is_local) ↦ absurd (is_shared id (sym has_symbol ∙ is_local))
         | inr slot ↦ rw is_start at slot
       ]
 
@@ -291,15 +292,17 @@ mod _ (source : Source) (ids : List StaticId) (hints : Hints)
       → is_code item ≡ true
       → IsAt load_address (places hints) item address
       → address % 4 ≡ 0
-  code_is_whole (function_item callee) address code (offset, found, is_at) =
+  code_is_whole (function_item callee) address _ (offset, found, is_at) =
       let it =
         Built.defines source ids hints complete linked process begun program offsets
           (function_item callee) offset found refl in
-      omega only (is_at, is_whole _ offset found code it.has_symbol it.is_item)
-  code_is_whole (routine_item name) address code (offset, found, is_at) =
+      omega only (is_at,
+        is_whole _ offset found (λ _ never. cc only never) it.has_symbol it.is_item)
+  code_is_whole (routine_item name) address _ (offset, found, is_at) =
       let (it, is_first, is_item) = linked.defines_runtime (routine_item name) offset found refl in
       omega only (is_at,
-        is_whole _ offset found code (first_has_symbol _ (runtime_here tt) is_first) is_item)
+        is_whole _ offset found (λ _ never. cc only never)
+          (first_has_symbol _ (runtime_here tt) is_first) is_item)
   code_is_whole (Item.descriptor_item _) _ never _ = absurd (cc only never)
   code_is_whole (Item.table_item _) _ never _ = absurd (cc only never)
   code_is_whole (static_item _) _ never _ = absurd (cc only never)
@@ -394,6 +397,38 @@ mod _ (source : Source) (ids : List StaticId) (hints : Hints)
     unfolding runtime_definitions same_symbol compare_symbols
     remaps = is_routine Routine.remap_pages RemapPages remap_code refl remap_is_valid refl
 
+    waits : HasRoutine (places hints) build Routine.wait wait_code
+    unfolding runtime_definitions same_symbol compare_symbols
+    waits = is_routine Routine.wait Wait wait_code refl wait_is_valid refl
+
+    wakes : HasRoutine (places hints) build Routine.wake wake_code
+    unfolding runtime_definitions same_symbol compare_symbols
+    wakes = is_routine Routine.wake Wake wake_code refl wake_is_valid refl
+
+    spawns : HasRoutine (places hints) build Routine.spawn
+        (spawn_code (load_address + the_runtime.slots)
+          (region_for usual_config.stack_size hints.sizes.locals) (in_pages hints.sizes.locals)
+          (first_local hints))
+    unfolding runtime_definitions same_symbol compare_symbols
+    spawns = is_routine Routine.spawn Spawn _ refl the_runtime.are_valid.2 refl
+
+    descriptors : (callee : Callee) (address : ℕ)
+        → IsAt image_start (places hints) (descriptor_item callee) address
+        → (code : ℕ) × HasWord image address code
+          × (image.entry (function callee (scalar Ty.unit) 1) ≡ some code)
+          × (code % 4 ≡ 0) × (address % 8 ≡ 0)
+    descriptors callee address found =
+        let tables = has_tables mapped is_given symbol in
+        let (code, there, has_word) = tables.descriptor callee address found in
+        (code, has_word, has_entry (function callee (scalar Ty.unit) 1) _ code refl there,
+          code_is_whole (function_item callee) code refl there,
+          let (own, is_own, at_own) = found in
+          let it =
+            Built.defines source ids hints complete linked process begun program offsets
+              (descriptor_item callee) own is_own refl in
+          omega only (at_own,
+            is_whole _ own is_own (λ _ never. cc only never) it.has_symbol it.is_item))
+
     has_call : (name : String) (address : ℕ)
         → is_apart name ≡ true
         → image.entry (Routine.system_call name) ≡ some address
@@ -440,33 +475,6 @@ mod _ (source : Source) (ids : List StaticId) (hints : Hints)
                   there _ address (offset, placed, is_at) call.is_valid
                     (is_made ∙ ap some call.is_it))
 
-    has_no : (routine : Routine) (name : Runtime)
-        → item_for routine ≡ some (routine_item name)
-        → first_named (Symbol.Runtime name) (Built.runtime_made source ids hints complete linked)
-          ≡ none
-        → image.entry routine ≡ none
-    has_no routine name is_item is_none =
-        by_result (image.entry routine) refl
-      where
-        by_result : (found : Option ℕ) → image.entry routine ≡ found → image.entry routine ≡ none
-        by_result none same = same
-        by_result (some address) same =
-            let (offset, placed, _) = finds routine (routine_item name) address is_item same in
-            let (it, is_first, _) = linked.defines_runtime (routine_item name) offset placed refl in
-            absurd (cc only (
-              sym is_none
-              ∙ ap (first_named (Symbol.Runtime name)) (sym the_runtime.is_made)
-              ∙ is_first))
-
-    never_starts :
-        (image.entry Routine.spawn ≡ none)
-        × (image.entry Routine.wait ≡ none)
-        × (image.entry Routine.wake ≡ none)
-    unfolding runtime_definitions same_symbol compare_symbols
-    never_starts =
-        (has_no Routine.spawn Spawn refl refl, has_no Routine.wait Wait refl refl,
-          has_no Routine.wake Wake refl refl)
-
     pub same_locals : locals_size mapped ≡ in_pages hints.sizes.locals
     same_locals =
         omega only (offsets (Symbol.Marker LocalsStart) refl, offsets (Symbol.Marker LocalsEnd) refl,
@@ -485,6 +493,29 @@ mod _ (source : Source) (ids : List StaticId) (hints : Hints)
             fits = omega only few_locals;
           }
 
+      has_regions : HasRegions build (load_address + the_runtime.slots)
+          (region_for usual_config.stack_size hints.sizes.locals) (in_pages hints.sizes.locals)
+          (first_local hints)
+      has_regions =
+          let bounds = program.has_bounds in
+          let marker = Symbol.Marker FirstLocal in
+          let is_first : address_of mapped marker ≡ first_local hints =
+            ap (λ at. load_address + at) (offsets marker refl ∙ at_marker hints FirstLocal) in
+          record {
+            has_slots = has_slots;
+            is_size = λ asked is_some.
+                let is_own : eqb asked 0 ≡ false = grind_qf only is_some in
+                rw (is_own, same_locals) refl;
+            is_least = ap (λ size. size + reserve + 16) same_locals;
+            has_locals =
+                (same_locals,
+                  offsets (Symbol.Marker LocalsAlign) refl ∙ at_marker hints LocalsAlign);
+            are_aligned = omega only few_locals;
+            has_first =
+                (ap (λ at. 2 ^ 64 - at) is_first,
+                  omega only (is_first, bounds.in_user_space, bounds.last marker refl));
+          }
+
       pub is_built : IsBuilt (places hints) build
       is_built = record {
         for_linux = record { is_linux = refl };
@@ -492,14 +523,19 @@ mod _ (source : Source) (ids : List StaticId) (hints : Hints)
         has_calls = ap (λ it. it.system_calls) same_program;
         slots = _;
         region = _;
-        has_slots = has_slots;
+        locals = _;
+        first = _;
+        regions = has_regions;
         overflow = overflows;
         panic = panics;
         maps = maps;
         unmaps = unmaps;
         remaps = remaps;
+        waits = waits;
+        wakes = wakes;
         calls = has_call;
-        has_no_threads = never_starts;
+        spawns = spawns;
+        descriptors = descriptors;
       }
 
       -- ## What the theorem of all threads asks
