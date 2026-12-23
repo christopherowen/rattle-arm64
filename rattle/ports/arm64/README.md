@@ -116,7 +116,10 @@ A mistake in one of these could make the theorem say less than it seems to.
   header files of Linux 6.8 for both processors. In it:
   - `arm_calls` pairs ARM64's 50 numbers with x86-64's, from Linux 6.8's `include/uapi/asm-generic/unistd.h`. The call
     then does what Rattle's own table says, so each pair also claims that the two processors agree on its arguments,
-    structures and results;
+    structures and results. `tests/compare_headers.py` compares the names, constants and structures in the headers that
+    it lists. In those of Linux 6.8 and 6.12, what these calls use differs only in the four flags below. The headers
+    don't have the order of the arguments, but in Linux 6.8's source both numbers of a pair lead to one function, except
+    for `fadvise64`, whose two functions do the same;
   - `moved_flags` and `as_usual` change the four flags of `openat` that have other bits, from
     `arch/arm64/include/uapi/asm/fcntl.h`;
   - `asked_by` reads lists and headers of buffers with Rattle's `Listed.list_service`, which takes `struct iovec` and
@@ -205,6 +208,12 @@ mkdir /tmp/programs && ANTT=$(command -v antt) tests/run_programs.sh /tmp/rattle
 ```
 
 These need an ARM64 machine, or `aarch64-linux-gnu-gcc` and `qemu-aarch64`.
+
+```bash
+tests/compare_headers.py
+```
+
+This compares the headers of Linux for both processors, and runs nothing. It needs gcc for both, and `pahole`.
 
 ## How to compile a program
 
