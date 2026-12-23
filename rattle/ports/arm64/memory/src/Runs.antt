@@ -1,0 +1,80 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the instructions of an execution do on Rattle's store buffers, and which plain accesses the theorem allows.
+
+from ArmMemory.Arm use
+    Before, Effect, Execution, Instruction, IsBefore, Meets, Writes, casal_fails, dmb_ish, ldapr,
+    ldar, ldr, number, patch_of, stlr, str, swaps, thread_of, write
+from Prim.Native.Nat use ℕ, ◌<◌
+from RattleThreads.Buffers use
+    Action, Buffered, CanAct, Store, after_action, assigned, loads, locks, no_patch, patched, stores
+from std.Bool use Bool, false, true
+from std.List use List, [], ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Path use ◌≡◌
+
+abbrev pub action_of : Instruction → Action
+action_of (ldr old) = loads (patch_of old)
+action_of (ldapr old) = loads (patch_of old)
+action_of (ldar old) = loads (patch_of old)
+action_of (str new) = stores (record { patch = patch_of new; is_unordered = false })
+action_of (stlr new) = stores (record { patch = patch_of new; is_unordered = false })
+action_of (swaps old new) = locks (patch_of old) (patch_of new)
+action_of (casal_fails old) = locks (patch_of old) (patch_of old)
+action_of dmb_ish = locks no_patch no_patch
+
+abbrev pub is_plain : Instruction → Bool
+is_plain (ldr _) = true
+is_plain (str _) = true
+is_plain _ = false
+
+mod _ (x : Execution) where
+  -- The program, or the kernel, has `m` before `n`.
+  abbrev pub MustFollow : (m n : ℕ) → Type 0
+  MustFollow m n =
+      ((x.thread m ≡ x.thread n) × m < n)
+      ⊎ ((x.does m ≡ dmb_ish) × (x.does n ≡ dmb_ish) × (x.kernel_orders m n ≡ true))
+
+  -- A run of the store buffers in which each thread does its instructions as its program has them. `is_done` says
+  -- which ones it has done. A store lands as in `flushes` of `RattleThreads.Machine`.
+  pub data Run : (is_done : ℕ → Bool) → Buffered → Type 0 where
+    begins : Run (λ _. false) (record { ram = x.start; buffers = λ _. [] })
+    acts : {is_done : ℕ → Bool} {now : Buffered} (n : ℕ)
+        → Run is_done now
+        → n < x.count
+        → is_done n ≡ false
+        → ((m : ℕ) → m < x.count → MustFollow m n → is_done m ≡ true)
+        → CanAct now (x.thread n) (action_of (x.does n))
+        → Run (assigned is_done n true) (after_action now (x.thread n) (action_of (x.does n)))
+    lands : {is_done : ℕ → Bool} {now : Buffered} (id : ℕ) (oldest : Store) (rest : List Store)
+        → Run is_done now
+        → now.buffers id ≡ oldest ∷ rest
+        → Run is_done
+            (record { ram = patched oldest.patch now.ram; buffers = assigned now.buffers id rest })
+
+  -- All instructions are done, all stores have landed, and memory is what the execution leaves.
+  pub record IsEnd (is_done : ℕ → Bool) (now : Buffered) : Type 0 where
+    pub all_done : (n : ℕ) → n < x.count → is_done n ≡ true
+    pub all_landed : (id : ℕ) → now.buffers id ≡ []
+    pub has_last : (n address value : ℕ)
+        → Writes x n address value
+        → ((w : ℕ) → ¬ IsBefore x address (write n) w)
+        → now.ram address ≡ value
+    pub has_others : (address : ℕ)
+        → ((n value : ℕ) → ¬ Writes x n address value)
+        → now.ram address ≡ x.start address
+
+  -- An ordered access or a fence comes between the two.
+  abbrev pub AreApart : (a b : Effect) → Type 0
+  AreApart a b = (e : Effect) × (is_plain (x.does (number e)) ≡ false) × Before x a e × Before x e b
+
+  -- Where a plain access of one thread meets an access of another, they are apart. So a plain access may be to
+  -- memory of its thread alone, to memory that nobody writes, or to memory that was handed over.
+  abbrev pub IsSettled : Type 0
+  IsSettled =
+      (a b : Effect)
+      → ¬ (thread_of x a ≡ thread_of x b)
+      → Meets x a b
+      → (is_plain (x.does (number a)) ≡ true) ⊎ (is_plain (x.does (number b)) ≡ true)
+      → AreApart a b

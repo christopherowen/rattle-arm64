@@ -1,0 +1,183 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A number for each effect that grows along Arm's order, and that no two instructions share.
+
+from ArmMemory.Arm use
+    Before, Directly, Effect, Execution, Exists, at_once, fence, number, read, through, write
+from ArmMemory.Proofs.Decisions use dec_either, dec_step
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌<◌, ◌≤◌
+from native.Decide use dec_lt, map_dec, ℕ_discrete
+from native.Nat use mul-le-mul_right, suc-mul
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Logic.Dec use and
+from std.Path use refl, subst, sym, ◌≡◌
+
+unfoldable pub Among : {A : Type 0} → A → List A → Type 0
+Among it [] = ⊥
+Among it (first ∷ rest) = (it ≡ first) ⊎ Among it rest
+
+pub effects : (count : ℕ) → List Effect
+effects zero = []
+effects (suc n) = read n ∷ write n ∷ fence n ∷ effects n
+
+pub all_effects : (count : ℕ) (e : Effect) → number e < count → Among e (effects count)
+unfolding Among effects
+all_effects zero e h = absurd omega
+all_effects (suc n) e h = elim (dec_lt (number e) n) [
+  | yes below ↦ inr (inr (inr (all_effects n e below)))
+  | no f ↦ last e (omega (h, f))
+]
+  where
+    last : (e : Effect) → number e ≡ n → Among e (effects (suc n))
+    last (read m) p = inl (rw p refl)
+    last (write m) p = inr (inl (rw p refl))
+    last (fence m) p = inr (inr (inl (rw p refl)))
+
+pub lexicographic : {a b c i j : ℕ} → a < b → i < c → a * c + i < b * c + j
+lexicographic {a} {b} {c} h k = omega (mul-le-mul_right c h, suc-mul a c, k)
+
+pub same_rest : (a b : ℕ) {c i j : ℕ} → i < c → j < c → a * c + i ≡ b * c + j → i ≡ j
+same_rest a b {c} {i} {j} h k e = elim (ℕ_discrete a b) [
+  | yes same ↦ omega (subst (λ it. it * c + i ≡ b * c + j) same e)
+  | no f ↦ elim (dec_lt a b) [
+    | yes less ↦ absurd (omega (lexicographic {j = j} less h, e))
+    | no g ↦ absurd (omega (lexicographic {a = b} {b = a} {j = i} (omega (f, g)) k, e))
+  ]
+]
+
+mod _ (x : Execution) where
+  pub join : {a b c : Effect} → Before x a b → Before x b c → Before x a c
+  join (at_once h _ it) rest = through h it rest
+  join (through h it more) rest = through h it (join more rest)
+
+  -- A way whose stops on the way are among these effects, each used once: Warshall's algorithm.
+  Reaches : List Effect → (a b : Effect) → Type 0
+  Reaches [] a b = Exists x a × Exists x b × Directly x a b
+  Reaches (stop ∷ stops) a b = Reaches stops a b ⊎ (Reaches stops a stop × Reaches stops stop b)
+
+  dec_reaches : (stops : List Effect) (a b : Effect) → Dec (Reaches stops a b)
+  unfolding Reaches
+  dec_reaches [] a b = dec_step x a b
+  dec_reaches (stop ∷ stops) a b =
+      dec_either (dec_reaches stops a b) (and (dec_reaches stops a stop) (dec_reaches stops stop b))
+
+  joined : (stops : List Effect) {a b : Effect} (via : Effect)
+      → Among via stops
+      → Reaches stops a via
+      → Reaches stops via b
+      → Reaches stops a b
+  unfolding Among Reaches
+  joined [] via is_among _ _ = absurd is_among
+  joined (stop ∷ stops) {a} {b} via (inl e) to from =
+      inr (first (subst (λ it. Reaches (stop ∷ stops) a it) e to),
+        last (subst (λ it. Reaches (stop ∷ stops) it b) e from))
+    where
+      first : Reaches (stop ∷ stops) a stop → Reaches stops a stop
+      first (inl it) = it
+      first (inr it) = it.0
+
+      last : Reaches (stop ∷ stops) stop b → Reaches stops stop b
+      last (inl it) = it
+      last (inr it) = it.1
+  joined (stop ∷ stops) via (inr is_among) (inl to) (inl from) =
+      inl (joined stops via is_among to from)
+  joined (stop ∷ stops) via (inr is_among) (inl to) (inr from) =
+      inr (joined stops via is_among to from.0, from.1)
+  joined (stop ∷ stops) via (inr is_among) (inr to) (inl from) =
+      inr (to.0, joined stops via is_among to.1 from)
+  joined (stop ∷ stops) via (inr is_among) (inr to) (inr from) = inr (to.0, from.1)
+
+  at_once_too : (stops : List Effect) {a b : Effect}
+      → Exists x a × Exists x b × Directly x a b
+      → Reaches stops a b
+  unfolding Reaches
+  at_once_too [] it = it
+  at_once_too (_ ∷ stops) it = inl (at_once_too stops it)
+
+  pub starts : {a b : Effect} → Before x a b → Exists x a
+  starts (at_once h _ _) = h
+  starts (through h _ _) = h
+
+  reaches : {a b : Effect} → Before x a b → Reaches (effects x.count) a b
+  reaches (at_once h k it) = at_once_too (effects x.count) (h, k, it)
+  reaches (through {b} h it more) =
+      let next = starts more in
+      joined (effects x.count) b (all_effects x.count b next.0)
+        (at_once_too (effects x.count) (h, next, it)) (reaches more)
+
+  is_before : (stops : List Effect) {a b : Effect} → Reaches stops a b → Before x a b
+  unfolding Reaches
+  is_before [] (h, k, it) = at_once h k it
+  is_before (_ ∷ stops) (inl it) = is_before stops it
+  is_before (_ ∷ stops) (inr it) = join (is_before stops it.0) (is_before stops it.1)
+
+  dec_before : (a b : Effect) → Dec (Before x a b)
+  dec_before a b = map_dec (is_before (effects x.count)) reaches (dec_reaches (effects x.count) a b)
+
+  one_if : {A : Type 0} → Dec A → ℕ
+  one_if (yes _) = 1
+  one_if (no _) = 0
+
+  one_of : {A : Type 0} (d : Dec A) → A → one_if d ≡ 1
+  unfolding one_if
+  one_of (yes _) _ = refl
+  one_of (no f) a = absurd (f a)
+
+  none_of : {A : Type 0} (d : Dec A) → ¬ A → one_if d ≡ 0
+  unfolding one_if
+  none_of (yes a) f = absurd (f a)
+  none_of (no _) _ = refl
+
+  -- How many of these come before `e`.
+  count_before : List Effect → (e : Effect) → ℕ
+  count_before [] e = 0
+  count_before (first ∷ rest) e = one_if (dec_before first e) + count_before rest e
+
+  grows :
+      ((e : Effect) → ¬ Before x e e)
+      → (among : List Effect) {a b : Effect} → Before x a b
+      → (count_before among a ≤ count_before among b)
+        × (Among a among → count_before among a < count_before among b)
+  unfolding Among count_before one_if
+  grows external [] it = (omega, λ is_among. absurd is_among)
+  grows external (first ∷ rest) {a} {b} it =
+      let more = grows external rest it in
+      (omega (is_kept, more.0),
+        λ is_among. elim is_among [
+          | inl e ↦
+              omega
+                (none_of (dec_before first a)
+                    λ loop. external a (subst (λ it. Before x it a) (sym e) loop),
+                  one_of (dec_before first b) (subst (λ start. Before x start b) e it), more.0)
+          | inr later ↦ omega (is_kept, more.1 later)
+        ])
+    where
+      is_kept : one_if (dec_before first a) ≤ one_if (dec_before first b)
+      is_kept = elim (dec_before first a) as (λ d. one_if d ≤ one_if (dec_before first b)) [
+        | yes before ↦ omega (one_of (dec_before first b) (join before it))
+        | no _ ↦ omega
+      ]
+
+  pub rank : Effect → ℕ
+  rank e = suc (count_before (effects x.count) e) * x.count + number e
+
+  pub rank_grows : ((e : Effect) → ¬ Before x e e) → {a b : Effect} → Before x a b → rank a < rank b
+  unfolding rank
+  rank_grows external {a} {b} it =
+      lexicographic
+        (omega ((grows external (effects x.count) it).1 (all_effects x.count a (starts it).0)))
+        (starts it).0
+
+  pub rank_differs : {a b : Effect}
+      → number a < x.count
+      → number b < x.count
+      → rank a ≡ rank b
+      → number a ≡ number b
+  unfolding rank
+  rank_differs h k e = same_rest _ _ h k e
+
+  pub rank_is_positive : {e : Effect} → number e < x.count → 0 < rank e
+  unfolding rank
+  rank_is_positive {e} h = omega (suc-mul (count_before (effects x.count) e) x.count, h)

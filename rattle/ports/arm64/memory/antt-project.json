@@ -1,0 +1,14 @@
+{
+  "name": "ArmMemory",
+  "mounts": {
+    "RattleMemory": "../../../logic/semantics/memory",
+    "RattleThreads": "../../../compiler/backend/refinement/threads",
+    "native": "../../../../antt/lib/native",
+    "std": "../../../../antt/lib"
+  },
+  "native-extensions": [
+    "nat",
+    "char",
+    "string"
+  ]
+}
