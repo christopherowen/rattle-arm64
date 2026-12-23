@@ -15,7 +15,7 @@ from Rattle.object.specs.Types.Contents use Contents
 from Rattle.object.types use LocalsEnd, LocalsStart, contents-Contents as Kinds, symbol-Symbol as Symbol,
     symbol-Symbol as Symbols
 from Rattle.runtime_theory.specs.Lemmas.Memory.Items use
-    Mapped, Owns, address_of, image_of, in_an_item, is_fixed, is_in_item, is_outside_locals, is_per_thread, is_present,
+    Mapped, Owns, address_of, image_of, in_an_item, inputs_range, strings_are_above, is_fixed, is_in_item, is_outside_locals, is_per_thread, is_present,
     item_has, items, locals_range, may_be_written, may_change, not_in_other_item, text_range, which_item
 from Rattle.runtime_theory.specs.Lemmas.Memory.Lists use holds_of_one, length-replicate
 from RattleFunction.Processor use Routine
@@ -67,9 +67,14 @@ mod _ (mapped : Mapped) where
       by_test (in_range (locals_range mapped) address)
         (λ inside. (local_has address inside).1.is_readable)
         λ outside.
-          let (_, owns, _) =
-            which_item mapped (λ _. true) address (grind_qf only (present, outside)) in
-          (item_has mapped owns).is_readable
+          by_test (in_range (inputs_range mapped) address)
+            (λ is_input. mapped.start.has_inputs.are_readable address (grind_qf only is_input)
+              (grind_qf only (is_input, strings_are_above mapped)))
+            λ is_no_input.
+              let (_, owns, _) =
+                which_item mapped (λ _. true) address
+                  (grind_qf only (present, outside, is_no_input)) in
+              (item_has mapped owns).is_readable
 
   pub written_is_writable : (address : ℕ)
       → may_be_written mapped address ≡ true

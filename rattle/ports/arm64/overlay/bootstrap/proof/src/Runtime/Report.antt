@@ -1,0 +1,148 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- Changed for ARM64 from Rattle's `compiler/backend/runtime/theory/lemmas/Report.antt`.
+
+-- The routine for a report builds a list of one buffer below its stack, and passes that to Linux.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Arm64.Instructions use movz, sub_imm
+from Rattle.assembler.specs.Arm64.Machine use Core
+from Rattle.assembler.specs.Arm64.Processor use arm_chip
+from Rattle.assembler.specs.Lemmas.Bytes use stored_writes
+from Rattle.assembler.specs.Running use Abi, processor_of
+from Rattle.assembler.specs.Words use stored
+from Rattle.linux.specs.Lemmas.Reports use find_report, report_list, report_words, with_report_list
+from Rattle.linux.specs.Lemmas.Transfers use ArePassed, asks_by_list
+from RattleFunction.Proofs.Blocks use by_test
+from RattleIntegers.Integer use ℤ
+from RattleLanguage.Syntax use i64
+from RattleLanguage.Value use fits, from_bits
+from RattleLinux.Proofs use by_list
+from RattleLinux.Vectored use with_flags
+from RattleMini.Runtime use report_code
+from RattleMiniProof.Arm64.Accesses use IsBase, stores_under
+from RattleMiniProof.Arm64.Running use run
+from RattleMiniProof.Machine.Placed use At, first_of, rest_of
+from RattleMiniProof.Runtime.Running use
+    Here, IsForLinux, asks_within, gets_with_scratch, text
+from RattleMiniProof.Runtime.Simple use Returning, answers_and_returns
+from RattleThreads.Build use Build
+from RattleThreads.Kernel use finds_transfer, in_ranges
+from RattleThreads.Stubs use Condition, HasBuilt, OnResult, Requests, RunsWithin
+from native.Bool use leb, ltb
+from std.Bool use Bool, false, true, ◌&&◌
+from std.List use [], ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Path use refl, ◌∙◌, ◌≡◌
+
+-- The routine may use the 16 bytes below its stack pointer.
+pub record HasFrame (scratch : ℕ → Bool) (start : Core) : Type 0 where
+  pub is_low : (16 ≤ start.register 31) × (start.register 31 < 2 ^ 48)
+  pub is_aligned : start.register 31 % 16 ≡ 0
+  pub is_scratch : (address : ℕ)
+      → start.register 31 ≤ address + 16
+      → address < start.register 31
+      → scratch address ≡ true
+
+pub list_is_scratch : {scratch : ℕ → Bool} {start : Core}
+    → HasFrame scratch start
+    → (address : ℕ) → in_ranges [ report_list start ] address ≡ true
+    → scratch address ≡ true
+list_is_scratch frame address inside =
+    frame.is_scratch address (grind_qf only inside) (grind_qf only (inside, frame.is_low.0))
+
+-- ## The code
+
+untouched : {scratch : ℕ → Bool} {start : Core}
+    → HasFrame scratch start
+    → (address : ℕ) → scratch address ≡ false
+    → with_report_list start address ≡ start.bytes address
+untouched {scratch} {start} frame address is_other =
+    let top = start.register 31 in
+    by_test (leb top (address + 16) && ltb address top)
+      (λ inside.
+        let never : scratch address ≡ true =
+          frame.is_scratch address (grind_qf only inside) (grind_qf only inside) in
+        absurd (cc only (never, is_other)))
+      λ outside.
+        let bounds = frame.is_low in
+        let is_out : (address < top - 16) ⊎ (top ≤ address) = grind_qf only (outside, bounds) in
+        (stored_writes 8 (top - 8) (start.register 1) _).keeps address (omega only (is_out, bounds))
+        ∙ (stored_writes 8 (top - 16) (start.register 0) start.bytes).keeps address
+            (omega only (is_out, bounds))
+
+mod _ {abi : Abi arm_chip} {build : Build (processor_of arm_chip abi)} (for_linux : IsForLinux build)
+    {scratch : ℕ → Bool} {s : Core} (frame : HasFrame scratch s) where
+  are_passed : (register : ℕ → ℕ)
+      → (register 0 ≡ 2) × (register 1 ≡ s.register 31 - 16) × (register 2 ≡ 1)
+        × (register 3 ≡ 2 ^ 64 - 1) × (register 4 ≡ 0) × (register 5 ≡ 0)
+      → ArePassed build.host.image register (report_words s) ("pwritev2", 287, 33)
+  are_passed _ has = elim [
+    | zero ↦ λ _. has.0
+    | suc zero ↦ λ _. has.1
+    | suc (suc zero) ↦ λ _. has.2
+    | suc (suc (suc zero)) ↦ λ _. has.3
+    | suc (suc (suc (suc zero))) ↦ λ _. has.4
+    | suc (suc (suc (suc (suc zero)))) ↦ λ _. has.5
+    | suc (suc (suc (suc (suc (suc _))))) ↦ λ never. absurd (omega only never)
+  ]
+
+  pub runs_report : {Answer : ℤ → Condition build} {pc : ℕ}
+      → At (text build) report_code pc
+      → s.register 30 % 4 ≡ 0
+      → ((result : ℤ)
+          → fits i64 result ≡ true
+          → Returning build (Answer result) s
+              λ word. from_bits i64 word ≡ result)
+      → Here build
+          (Requests build scratch (finds_transfer (find_report s))
+            λ cpu.
+              HasBuilt [ report_list s ] (with_report_list s) cpu.bytes
+              × Unit {0}
+              × ((result : ℤ)
+                  → fits i64 result ≡ true
+                  → OnResult build scratch result
+                      (RunsWithin build scratch (λ _. false) (Answer result))
+                      cpu))
+          pc s
+  unfolding report_code
+  runs_report at is_whole done = gets_with_scratch build λ words readable writable may.
+      let top = s.register 31 in
+      let bounds = frame.is_low in
+      let base : IsBase 31 s = grind_qf only frame.is_aligned in
+      let own = λ (address : ℕ) (above : top ≤ address + 16) (below : address < top).
+        may address (frame.is_scratch address above below) in
+      let b = rest_of at in
+      let c = rest_of b in
+      let d = rest_of c in
+      let e = rest_of d in
+      let f = rest_of e in
+      let g = rest_of f in
+      let h = rest_of g in
+      let last = rest_of h in
+      stores_under 0 31 16 (top - 16) (s.register 0) refl base (omega only bounds) omega
+        (λ address above below. own address (omega only (above, bounds)) (omega only (below, bounds)))
+        (first_of at) (
+          stores_under 1 31 8 (top - 8) (s.register 1) refl base (omega only bounds) omega
+            (λ address above below.
+              own address (omega only (above, bounds)) (omega only (below, bounds)))
+            (first_of b) (
+              run (sub_imm 1 31 16) (first_of c) refl refl (
+                run (movz 0 2 0) (first_of d) refl refl (
+                  run (movz 2 1 0) (first_of e) refl refl (
+                    run (movz 4 0 0) (first_of f) refl refl (
+                      run (sub_imm 3 4 1) (first_of g) refl refl (
+                        run (movz 5 0 0) (first_of h) refl refl (
+                          asks_within build 287 for_linux (first_of last)
+                            (asks_by_list build.host.image _ (report_words s) {it = ("pwritev2", 287, 33)}
+                              (by_list (false, with_flags)) refl refl
+                              (are_passed _ (refl, omega only bounds, refl, refl, refl, refl)) refl)
+                            (untouched frame)
+                            λ registers shows. (λ _ _. refl, tt,
+                              λ result is_i64.
+                                answers_and_returns for_linux (λ word. from_bits i64 word ≡ result)
+                                  s 287 last is_whole
+                                  (λ r is_high. grind_qf only is_high)
+                                  (λ _ answered. answered.has_result) (done result is_i64) registers
+                                  shows)))))))))

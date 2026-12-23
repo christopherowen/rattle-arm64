@@ -1,0 +1,293 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- New for ARM64, and in part follows Rattle's code and proofs for x86-64.
+
+-- What is known of the strings and of the lists of their addresses, as Linux leaves them in memory.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Lemmas.Bytes use load-lt
+from Rattle.assembler.specs.Words use load
+from Rattle.linux.specs.Inputs use HoldsEach, addresses_from
+from Rattle.x64_refinement.specs.Lemmas.Values use low_part_of_bytes, word_bytes-load
+from RattleFunction.Proofs.Blocks use by_test
+from RattleLanguage.Options use all
+from RattleLinuxInputs.Inputs use Inputs, are_possible, input_bytes, is_string, terminated
+from native.Bool use ltb
+from native.List use get_or, length
+from std.Bool use Bool, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## Numbers in memory
+
+pub parts_hold : (size : ℕ) (ram : ℕ → ℕ) (early late : List ℕ) (start : ℕ)
+    → HoldsEach size ram (early ++ late) start
+    → HoldsEach size ram early start × HoldsEach size ram late (start + size * length early)
+parts_hold size ram [] late start holds =
+    let same : start ≡ start + size * 0 = grind_qf in
+    (tt, subst (HoldsEach size ram late) same holds)
+parts_hold size ram (first ∷ early) late start (one, others) =
+    let (ours, more) = parts_hold size ram early late (start + size) others in
+    let same : start + size + size * length early ≡ start + size * suc (length early) = grind_qf in
+    ((one, ours), subst (HoldsEach size ram late) same more)
+
+pub number_holds : (size : ℕ) (ram : ℕ → ℕ) (numbers : List ℕ) (start index : ℕ)
+    → HoldsEach size ram numbers start
+    → index < length numbers
+    → (i : ℕ) → i < size
+    → ram (start + size * index + i) ≡ get_or numbers index 0 / 256 ^ i % 256
+number_holds _ _ [] _ _ _ never _ _ = absurd (omega only never)
+number_holds size ram (_ ∷ _) start zero (one, _) _ i inside =
+    let same : start + size * 0 + i ≡ start + i = grind_qf in
+    ap ram same ∙ one i inside
+number_holds size ram (_ ∷ rest) start (suc index) (_, others) early i inside =
+    let same : start + size * suc index + i ≡ start + size + size * index + i = grind_qf in
+    ap ram same
+    ∙ number_holds size ram rest (start + size) index others (omega only early) i inside
+
+pub word_is_read : (ram : ℕ → ℕ) (numbers : List ℕ) (start index : ℕ)
+    → HoldsEach 8 ram numbers start
+    → index < length numbers
+    → get_or numbers index 0 < 2 ^ 64
+    → load 8 (start + 8 * index) ram ≡ get_or numbers index 0
+word_is_read ram numbers start index holds early is_word =
+    let word = get_or numbers index 0 in
+    let read = load 8 (start + 8 * index) ram in
+    let same : read % 256 ^ 8 ≡ word % 256 ^ 8 =
+      low_part_of_bytes 8 read word λ i inside.
+        word_bytes-load 8 (start + 8 * index) i ram inside
+        ∙ ap (λ n. n % 256) (number_holds 8 ram numbers start index holds early i inside)
+        ∙ omega in
+    omega only (same, is_word, load-lt 8 (start + 8 * index) ram)
+
+-- ## Strings
+
+-- From here, no byte is zero before the last.
+pub record EndsAt (ram : ℕ → ℕ) (start finish : ℕ) : Type 0 where
+  pub count : ℕ
+  pub is_end : start + count + 1 ≡ finish
+  pub some_there : (i : ℕ) → i < count → ¬ (ram (start + i) ≡ 0)
+  pub none_after : ram (start + count) ≡ 0
+
+byte_is_some : (string : List ℕ) (i : ℕ)
+    → is_string string ≡ true
+    → i < length string
+    → (0 < get_or string i 0) × (get_or string i 0 < 256)
+byte_is_some [] _ _ never = absurd (omega only never)
+byte_is_some (_ ∷ _) zero passes _ = grind_qf only passes
+byte_is_some (_ ∷ rest) (suc i) passes early =
+    byte_is_some rest i (grind_qf only passes) (omega only early)
+
+string_ends : (ram : ℕ → ℕ) (string more : List ℕ) (start : ℕ)
+    → is_string string ≡ true
+    → HoldsEach 1 ram (string ++ 0 ∷ more) start
+    → EndsAt ram start (start + length string + 1)
+string_ends ram string more start passes holds =
+    let (ours, others) = parts_hold 1 ram string (0 ∷ more) start holds in
+    record {
+      count = length string;
+      is_end = refl;
+      some_there = λ i inside never.
+          let (is_some, is_byte) = byte_is_some string i passes inside in
+          let place : start + 1 * i + 0 ≡ start + i = omega in
+          let found = number_holds 1 ram string start i ours inside 0 omega in
+          omega only (is_some, is_byte, sym never ∙ ap ram (sym place) ∙ found);
+      none_after =
+          let place : start + 1 * length string + 0 ≡ start + length string = omega in
+          ap ram (sym place) ∙ others.0 0 omega;
+    }
+
+-- ## Lists of addresses
+
+pub address_count : (start : ℕ) (texts : List (List ℕ))
+    → length (addresses_from start texts) ≡ length texts + 1
+address_count _ [] = refl
+address_count start (first ∷ rest) = omega only (address_count (start + length first + 1) rest)
+
+pub length_append : (a b : List ℕ) → length (a ++ b) ≡ length a + length b
+length_append [] _ = omega
+length_append (_ ∷ rest) b = omega only (length_append rest b)
+
+-- Every string's address is within the strings.
+pub address_is_some : (start : ℕ) (texts : List (List ℕ)) (index : ℕ)
+    → index < length texts
+    → (start ≤ get_or (addresses_from start texts) index 0)
+      × (get_or (addresses_from start texts) index 0 < start + length (terminated texts))
+address_is_some _ [] _ never = absurd (omega only never)
+address_is_some start (first ∷ rest) zero _ =
+    omega only (length_append first (0 ∷ terminated rest))
+address_is_some start (first ∷ rest) (suc index) early =
+    omega only (length_append first (0 ∷ terminated rest),
+      address_is_some (start + length first + 1) rest index (omega only early))
+
+pub null_is_last : (start : ℕ) (texts : List (List ℕ))
+    → get_or (addresses_from start texts) (length texts) 0 ≡ 0
+null_is_last _ [] = refl
+null_is_last start (first ∷ rest) = null_is_last (start + length first + 1) rest
+
+-- The last string ends where they all do.
+pub last_ends : (ram : ℕ → ℕ) (texts : List (List ℕ)) (start index : ℕ)
+    → length texts ≡ suc index
+    → all is_string texts ≡ true
+    → HoldsEach 1 ram (terminated texts) start
+    → EndsAt ram (get_or (addresses_from start texts) index 0) (start + length (terminated texts))
+last_ends _ [] _ _ never _ _ = absurd (omega only never)
+last_ends ram (only ∷ []) start zero _ passes holds =
+    let same : start + length only + 1 ≡ start + length (only ++ 0 ∷ []) =
+      omega only (length_append only (0 ∷ [])) in
+    subst (EndsAt ram start) same (string_ends ram only [] start (grind_qf only passes) holds)
+last_ends _ (_ ∷ _ ∷ _) _ zero never _ _ = absurd (omega only never)
+last_ends _ (_ ∷ []) _ (suc _) never _ _ = absurd (omega only never)
+last_ends ram (first ∷ second ∷ rest) start (suc index) has_count passes holds =
+    let later = second ∷ rest in
+    let (_, others) = parts_hold 1 ram first (0 ∷ terminated later) start holds in
+    let place : start + 1 * length first + 1 ≡ start + length first + 1 = omega in
+    let same : start + length first + 1 + length (terminated later)
+        ≡ start + length (first ++ 0 ∷ terminated later) =
+      omega only (length_append first (0 ∷ terminated later)) in
+    subst (EndsAt ram (get_or (addresses_from (start + length first + 1) later) index 0)) same
+      (last_ends ram later (start + length first + 1) index (omega only has_count)
+        (grind_qf only passes) (subst (HoldsEach 1 ram (terminated later)) place others.1))
+
+-- ## The program's
+
+all_of_parts : {A : Type 0} (test : A → Bool) (a b : List A)
+    → all test (a ++ b) ≡ true
+    → (all test a ≡ true) × (all test b ≡ true)
+all_of_parts _ [] _ passes = (refl, passes)
+all_of_parts test (first ∷ rest) b passes =
+    let (is_one, more) : (test first ≡ true) × (all test (rest ++ b) ≡ true) =
+      grind_qf only passes in
+    let (ours, others) = all_of_parts test rest b more in
+    (rw (is_one, ours) refl, others)
+
+-- What the start code finds, from what Linux leaves.
+pub record HasLists (ram : ℕ → ℕ) (sp strings : ℕ) (inputs : Inputs) : Type 0 where
+  pub arguments : ℕ
+  pub variables : ℕ
+  -- The first of the strings of the environment, and the end of them all.
+  pub middle : ℕ
+  pub finish : ℕ
+  pub argument_count : length inputs.arguments ≡ suc arguments
+  pub variable_count : length inputs.environment ≡ variables
+  pub is_middle : middle ≡ strings + length (terminated inputs.arguments)
+  pub is_finish : finish ≡ strings + length (input_bytes inputs)
+  pub has_count : load 8 sp ram ≡ suc arguments
+  pub first_argument : load 8 (sp + 8) ram ≡ strings
+  pub last_argument : ℕ
+  pub has_last_argument : load 8 (sp + 8 + 8 * arguments) ram ≡ last_argument
+  pub last_argument_ends : EndsAt ram last_argument middle
+  -- The addresses in `envp`, and a null.
+  pub variable : ℕ → ℕ
+  pub has_variable : (i : ℕ) → i ≤ variables
+      → load 8 (sp + 8 + 8 * (suc arguments + 1) + 8 * i) ram ≡ variable i
+  pub is_some : (i : ℕ) → i < variables → 0 < variable i
+  pub is_null : variable variables ≡ 0
+  pub last_variable_ends : (i : ℕ) → variables ≡ suc i → EndsAt ram (variable i) finish
+  pub is_empty : variables ≡ 0 → middle ≡ finish
+  -- Every string is among the strings.
+  pub argument_is_inside : strings ≤ last_argument
+  pub variables_are_inside : (i : ℕ) → i < variables → strings ≤ variable i
+
+pub finds_lists : (ram : ℕ → ℕ) (sp strings : ℕ) (inputs : Inputs)
+    → are_possible inputs ≡ true
+    → 0 < length inputs.arguments
+    → HoldsEach 8 ram [ length inputs.arguments ] sp
+    → HoldsEach 8 ram
+        (addresses_from strings inputs.arguments
+          ++ addresses_from (strings + length (terminated inputs.arguments)) inputs.environment)
+        (sp + 8)
+    → HoldsEach 1 ram (input_bytes inputs) strings
+    → 0 < strings
+    → (strings + length (input_bytes inputs) + 65536 ≤ 2 ^ 48)
+      × (length inputs.arguments < 2 ^ 48)
+    → HasLists ram sp strings inputs
+finds_lists ram sp strings inputs possible has_name holds_count hold_lists hold_strings is_above is_low =
+    let own = inputs.arguments in
+    let others = inputs.environment in
+    let middle = strings + length (terminated own) in
+    let count = length own - 1 in
+    let variables = length others in
+    let is_count : length own ≡ suc count = omega only has_name in
+    let (are_own, are_others) : (all is_string own ≡ true) × (all is_string others ≡ true) =
+      all_of_parts is_string own others (grind_qf only possible) in
+    let (own_list, other_list) =
+      parts_hold 8 ram (addresses_from strings own) (addresses_from middle others) (sp + 8)
+        hold_lists in
+    let (own_strings, other_strings) =
+      parts_hold 1 ram (terminated own) (terminated others) strings hold_strings in
+    let whole = length_append (terminated own) (terminated others) in
+    let is_last = address_is_some strings own count (omega only is_count) in
+    let is_first = address_is_some strings own 0 has_name in
+    let variable = λ (i : ℕ). get_or (addresses_from middle others) i 0 in
+    let null = null_is_last middle others in
+    let is_variable : (i : ℕ) → i ≤ variables → variable i < 2 ^ 64 = λ i inside.
+      by_place {variable = variable} i (by_order i variables inside) null
+        (λ early. address_is_some middle others i early) (omega only (whole, is_low)) in
+    let place : sp + 8 + 8 * length (addresses_from strings own) ≡ sp + 8 + 8 * (suc count + 1) =
+      omega only (address_count strings own, is_count) in
+    let same_middle : strings + 1 * length (terminated own) ≡ middle = omega in
+    record {
+      arguments = count;
+      variables = variables;
+      middle = middle;
+      finish = strings + length (input_bytes inputs);
+      argument_count = is_count;
+      variable_count = refl;
+      is_middle = refl;
+      is_finish = refl;
+      has_count =
+          let same : sp + 8 * 0 ≡ sp = omega in
+          ap (λ at. load 8 at ram) (sym same)
+          ∙ word_is_read ram [ length own ] sp 0 holds_count omega (omega only is_low)
+          ∙ is_count;
+      first_argument =
+          let same : sp + 8 + 8 * 0 ≡ sp + 8 = omega in
+          ap (λ at. load 8 at ram) (sym same)
+          ∙ word_is_read ram (addresses_from strings own) (sp + 8) 0 own_list
+              (omega only (address_count strings own)) (omega only (is_first, whole, is_low))
+          ∙ starts_first strings own has_name;
+      last_argument = get_or (addresses_from strings own) count 0;
+      has_last_argument =
+          word_is_read ram (addresses_from strings own) (sp + 8) count own_list
+            (omega only (address_count strings own, is_count)) (omega only (is_last, whole, is_low));
+      last_argument_ends = last_ends ram own strings count is_count are_own own_strings;
+      variable = variable;
+      has_variable = λ i inside.
+          word_is_read ram (addresses_from middle others) (sp + 8 + 8 * (suc count + 1)) i
+            (subst (HoldsEach 8 ram (addresses_from middle others)) place other_list)
+            (omega only (address_count middle others, inside)) (is_variable i inside);
+      is_some = λ i early. omega only (address_is_some middle others i early, is_above);
+      is_null = null;
+      last_variable_ends = λ i is.
+          subst (EndsAt ram (variable i)) (omega only whole)
+            (last_ends ram others middle i is are_others
+              (subst (HoldsEach 1 ram (terminated others)) same_middle other_strings));
+      is_empty = λ none. omega only (whole, nothing_in others none);
+      argument_is_inside = is_last.0;
+      variables_are_inside = λ i early. omega only (address_is_some middle others i early);
+    }
+  where
+    nothing_in : (texts : List (List ℕ)) → length texts ≡ 0 → length (terminated texts) ≡ 0
+    nothing_in [] _ = refl
+    nothing_in (_ ∷ _) never = absurd (omega only never)
+
+    starts_first : (start : ℕ) (texts : List (List ℕ)) → 0 < length texts
+        → get_or (addresses_from start texts) 0 0 ≡ start
+    starts_first _ [] never = absurd (omega only never)
+    starts_first _ (_ ∷ _) _ = refl
+
+    by_order : (i n : ℕ) → i ≤ n → (i < n) ⊎ (i ≡ n)
+    by_order i n inside = by_test (ltb i n) (λ is. inl (grind_qf only is))
+        λ is_not. inr (grind_qf only (is_not, inside))
+
+    by_place : {n finish low : ℕ} {variable : ℕ → ℕ} (i : ℕ)
+        → (i < n) ⊎ (i ≡ n)
+        → variable n ≡ 0
+        → (i < n → (low ≤ variable i) × (variable i < finish))
+        → finish < 2 ^ 64
+        → variable i < 2 ^ 64
+    by_place i (inl early) _ inside is_low = omega only (inside early, is_low)
+    by_place {variable = variable} i (inr is) null _ _ = omega only (ap variable is, null)

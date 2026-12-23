@@ -1,0 +1,58 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Prints its arguments, and then the value of the variable `ANSWER` if there is one.
+//!
+//! The status is that value's length, or else the number of arguments. The claim says so.
+
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+#![never_panics]
+
+ghost { from Rattle.std.specs.System.Io use Own };
+ghost { from Rattle.greets.specs use UsesOnlyOutput };
+
+use std::env;
+use std::io;
+
+const OUTPUT: u32 = 1;
+
+/// A write may take only some of the bytes. After one that fails, it leaves the rest out.
+fn say(mut text: &[u8])
+    requires io { UsesOnlyOutput io.old }
+    always io { Own UsesOnlyOutput io.log }
+    ensures io { UsesOnlyOutput io.new }
+{
+    while text.len() > 0 {
+        let Ok(count) = io::write(OUTPUT, text) else {
+            return
+        };
+        text = text.split_at(count).1;
+    }
+}
+
+fn say_all(mut left: env::Args)
+    requires io { UsesOnlyOutput io.old }
+    always io { Own UsesOnlyOutput io.log }
+    ensures io { UsesOnlyOutput io.new }
+{
+    while let Some(string) = left.next_bytes() {
+        say(string);
+        say(b"\n");
+    }
+}
+
+fn main() -> u8
+    always io { Own UsesOnlyOutput io.log }
+    ensures io { specs.Answers this-call.inputs result }
+{
+    say_all(env::args());
+    let answer = match env::var_bytes(b"ANSWER") {
+        Some(value) => {
+            say(value);
+            say(b"\n");
+            value.len()
+        }
+        None => env::args().len(),
+    };
+    (answer % 256) as u8
+}

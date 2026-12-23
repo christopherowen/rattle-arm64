@@ -1,0 +1,24 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What `greets` claims, for every list of arguments and every environment: its status is the length of the
+-- variable `ANSWER`, or the number of arguments if there is no such variable, modulo 256. Its system calls
+-- only write to the standard output. It uses no memory that it doesn't have, and it never panics.
+
+from Rattle.greets.specs use Answers, UsesOnlyOutput
+from Rattle.std.specs.Lemmas.Claims use AlwaysOfCalls, EndsOfCalls
+from RattleGenerated.Logic.Special use Both
+from RattleGuarantees.Guarantee use Claim
+from RattleLinuxInputs.Inputs use Inputs
+from std.Bool use false, true
+from std.Option use none
+
+abbrev pub claim : Inputs → Claim {0, 0}
+claim inputs = record {
+  always = AlwaysOfCalls UsesOnlyOutput;
+  ensures = EndsOfCalls UsesOnlyOutput λ status _.
+      Both {0, _, _} (Unit {0}) (Answers inputs status);
+  may_panic = false;
+  total = none;
+  detaches = true;
+  limit = none;
+}

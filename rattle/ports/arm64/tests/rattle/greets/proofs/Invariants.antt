@@ -1,0 +1,12 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+from RattleGenerated.Prelude use ThisTarget
+mod invariants {𝓁} ⦃this_target : ThisTarget⦄ where
+use Rattle.greets.crate.given {𝓁} as given
+from Rattle.greets.specs use UsesOnlyOutput
+
+abbrev pub say : given.say-given {0}
+say = record { loop-text = λ now. UsesOnlyOutput now.io.now }
+
+abbrev pub say_all : given.say_all-given {0}
+say_all = record { loop-left = λ now. UsesOnlyOutput now.io.now }

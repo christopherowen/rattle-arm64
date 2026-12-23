@@ -1,0 +1,16 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Picks its status from a table by the number of arguments. With too many, it panics and says why.
+
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+
+use std::env;
+
+fn main() -> u8
+    ensures { specs.Picks this-call.inputs.arguments result }
+{
+    let table = [10_u8, 20, 30];
+    let index = env::args().len();
+    table[index]
+}

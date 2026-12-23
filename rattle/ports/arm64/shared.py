@@ -39,19 +39,6 @@ def header(text, source, note):
     return text.replace(top, f"{top}--\n-- Changed for ARM64 from Rattle's `{source}`: {note}\n", 1)
 
 
-INPUTS = """
--- The program with the statics that give it no arguments and no environment.
-abbrev pub with_input_statics : Index Static → Index Static
-with_input_statics own = go (input_statics nothing)
-  where
-    go : List Static → Index Static
-    go [] = own
-    go (it ∷ rest) = insert it.id it (go rest)
-
-abbrev pub with_inputs : Indices → Indices
-with_inputs it = record it { statics = with_input_statics it.statics }
-"""
-
 
 def main():
     rattle, out = map(pathlib.Path, sys.argv[1:])
@@ -84,29 +71,18 @@ def main():
     CLAIMS = "compiler/backend/refinement/linux/specs/Lemmas"
     write(f"{CLAIMS}/Traces.antt", f"{LINUX}/Traces.antt", "nothing but this note.")
 
-    # Programs get no arguments or environment yet, so a claim has no inputs.
     def index(text):
         text = without(text, "Rattle.link.specs.Loading")
         for old, new in (
-            ("use MeetsClaim\n", "use MeetsClaim, nothing, with_nothing\n"), ("x86_64", "aarch64"),
-            ("use FunctionId, StaticId\n", "use FunctionId, Static, StaticId\n"),
-            ("use Inputs, linux_loader\n", "use Inputs, input_statics, linux_loader\n"),
-            ("ids ≡ (all_code crates).statics\n", "ids ≡ (all_code crates).statics ++ input_statics nothing\n"),
-            ("≡ link aarch64 limits linux_calls crates\n", "≡ with_nothing (link aarch64 limits linux_calls crates)\n"),
-            ("record (link aarch64 limits linux_calls crates) {", "record (with_nothing (link aarch64 limits linux_calls crates)) {"),
-            ("MeetsClaim usual_config (link aarch64 limits linux_calls crates) main claim\n",
-             "MeetsClaim usual_config (with_nothing (link aarch64 limits linux_calls crates)) main\n          (claim nothing)\n"),
+            ("x86_64", "aarch64"),
             ("(file_of (file_from pieces))", "(file_from pieces)"),
             ("(Inputs → Claim {0, 0}) → Type 0\n", "(Inputs → Claim {0, 0}) → Type 1\n"),
-            ("use List, [], ◌∷◌\n", "use List, [], ◌++◌, ◌∷◌\n"),
-            ("\nmod _ (limits : CompilationConfig) (crates", INPUTS + "\nmod _ (limits : CompilationConfig) (crates"),
         ):
             assert old in text, old
             text = text.replace(old, new)
         return text
 
-    write("bootstrap/proof/src/Index.antt", "bootstrap/proof/src/Index.antt",
-          "its target, and the program sees no arguments or environment.", index)
+    write("bootstrap/proof/src/Index.antt", "bootstrap/proof/src/Index.antt", "its target.", index)
 
     # What a run of MIR means for a claim. The process's own part is `Claim.antt`.
     def meaning(text):

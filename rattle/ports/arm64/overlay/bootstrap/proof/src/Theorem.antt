@@ -12,7 +12,7 @@ pub mod Backed
 pub mod Started
 pub mod Executable
 from Prim.Native.Nat use suc, zero, ℕ, ◌<◌
-from Rattle.linux.specs.Claim use MeetsClaim, nothing, with_nothing
+from Rattle.linux.specs.Claim use MeetsClaim
 from Rattle.linux.specs.Executable use IsCompiledFrom
 from Rattle.linux.specs.Lemmas.Claim use executable_meets_claim
 from RattleDenotation.Program use Program
@@ -106,12 +106,10 @@ mod _ (source : Source) (ids : List StaticId) (hints : Hints) where
   pub pieces_meet_claim {κ μ} :
       (limits : CompilationConfig) (crates : List CrateCode) (claim : Inputs → Claim {κ, μ})
       (pieces : List (List ℕ))
-      → program_of source ids ≡ with_nothing (link aarch64 limits linux_calls crates)
+      → program_of source ids ≡ link aarch64 limits linux_calls crates
       → IsVerified aarch64 limits linux_calls linux_loader crates source.main claim
       → AreComputed pieces
-      → MeetsClaim usual_config
-          (with_nothing (link aarch64 limits linux_calls crates))
-          source.main (claim nothing)
+      → MeetsClaim usual_config (link aarch64 limits linux_calls crates) source.main claim
           (file_from pieces)
   pieces_meet_claim limits crates claim pieces same verified computed =
       executable_meets_claim verified (file_from pieces) (

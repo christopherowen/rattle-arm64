@@ -13,7 +13,7 @@ from Rattle.object.specs.Object use Definition, symbol_of
 from Rattle.object.specs.Types.Contents use Contents
 from Rattle.object.types use contents-Contents as Kinds, symbol-Symbol as Symbol
 from Rattle.runtime_theory.specs.Lemmas.Memory.Items use
-    Mapped, address_of, image_of, local_has_offset
+    Mapped, address_of, image_of, is_on_stack, local_has_offset, static_at, static_in_image
 from Rattle.runtime_theory.specs.Lemmas.Memory.Locals use FitsRoom
 from Rattle.runtime_theory.specs.Lemmas.Memory.Statics use IsEmitted, each_weaken
 from RattleBehavior.Locals use layout_of_local, room_for_local
@@ -179,7 +179,8 @@ mod _ (mapped : Mapped) {program : Program} {places : Places} {is_listed : Stati
         → IsAt load_address places (static_item id) address
         → (image_of mapped symbol_for).static_address id ≡ address
     static_address id _ (offset, found, is_at) =
-        omega only (is_at, (given.is_there (static_item id) offset found).0)
+        static_in_image mapped id (given.is_own_static id offset found)
+        ∙ omega only (is_at, (given.is_there (static_item id) offset found).0)
 
     pub local_offset : (id : StaticId) (address : ℕ) (it : Layout)
         → IsAt load_address places (local_item id) address
@@ -202,7 +203,7 @@ mod _ (mapped : Mapped) {program : Program} {places : Places} {is_listed : Stati
 
   abbrev pub placement : Placement program.declarations.target
   placement = record {
-    of_static = λ id. address_of mapped (Symbol.Static id);
+    of_static = static_at mapped;
     of_nans = λ _. 0;
     of_function = λ _ callee. choice_at (address_in mapped places (descriptor_item callee) + 8);
     of_table = λ _ witness. choice_at (address_in mapped places (table_item witness));
@@ -245,7 +246,9 @@ mod _ (mapped : Mapped) {program : Program} {places : Places} {is_listed : Stati
         let (position, is_position) =
           found_in (position_of id program.statics) (given.are_listed id listed) in
         let (offset, found, _) = is_at_address mapped places (static_item id) placed in
-        (position, is_position, is_addressed mapped places given (static_item id) offset found,
+        (position, is_position,
+          static_in_image mapped id (given.is_own_static id offset found)
+          ∙ is_addressed mapped places given (static_item id) offset found,
           λ _ _ are_real.
             (refl, are_real position (position_is_inside id program.statics position is_position)));
   }
@@ -255,9 +258,10 @@ mod _ (mapped : Mapped) {program : Program} {places : Places} {is_listed : Stati
           (static_item item.id)
           0
           (bind (static_datum program.declarations is_listed places item) (contents_of places))
+        × (is_on_stack item.id ≡ false)
       → IsEmitted mapped program placement Described item
   unfolding static_datum
-  is_emitted item defines =
+  is_emitted item (defines, is_own) =
       let declarations = program.declarations in
       let (datum, is_datum, has_contents) =
         bind_found (static_datum declarations is_listed places item) _ defines.has_contents in
@@ -297,6 +301,7 @@ mod _ (mapped : Mapped) {program : Program} {places : Places} {is_listed : Stati
         it = defines.it;
         is_item = defines.is_item;
         has_symbol = defines.has_symbol;
+        is_in_image = is_own;
         has_shape = (holds.size ∙ represents.size, holds.align ∙ sym align, holds.may_hold);
         encodes = λ memory i are_real inside.
             subst⁻¹ (Encodes Described memory (represents.bytes i))

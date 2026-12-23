@@ -99,7 +99,6 @@ from Prim.Native.Nat use ℕ
 from RattleLanguage.Limits use CompilationConfig
 from RattleMini.Index use source_of
 from RattleMini.Source use Source
-from RattleMiniProof.Index use with_inputs
 
 abbrev pub limits : CompilationConfig
 limits = record { max_type_depth = $(number max_type_depth) }
@@ -108,10 +107,9 @@ abbrev pub main : ℕ
 main = $(number '\)\)')
 
 abbrev pub value : Source
-value = source_of limits (with_inputs indices) main
+value = source_of limits indices main
 END
 ! grep -qvxE '[0-9]+' statics || { echo "error: a static has no id" >&2; exit 1; }
-printf "%s\n" 2000 2002 2001 >> statics  # the statics that give it no inputs
 source "$root/bootstrap/modules.sh"
 list $(< statics) | imports=$root/bootstrap/imports define Statics 'List ℕ'
 echo 'use Build.Result' > src/All.antt

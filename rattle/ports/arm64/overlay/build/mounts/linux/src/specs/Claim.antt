@@ -12,6 +12,7 @@ from Rattle.assembler.specs.Running use Abi, processor_of
 from Rattle.base.specs.Text use Bytes
 from Rattle.link.specs.Loading use IsExecutable, IsLoaded, ProcessImage
 from Rattle.linux.specs.Executable use IsFirst, IsHostOf, config_at
+from Rattle.linux.specs.Inputs use HasInputs
 from RattleBehavior.Behavior use
     Explains, HangingCalls, Snapshot, Source, StartsIn, crashed, exited, panicked, running
 from RattleBehavior.Budget use RuntimeConfig
@@ -22,25 +23,17 @@ from RattleFunction.Processor use Processor
 from RattleGuarantees.Calls use calls_of, count
 from RattleGuarantees.Guarantee use Assumptions, Claim, main_call
 from RattleGuarantees.Limit use RequestsOnly
-from RattleGuarantees.Verified use with_statics
 from RattleLanguage.Syntax use FunctionId, user_abort
 from RattleLinux.SystemCalls use linux_calls
-from RattleLinuxInputs.Inputs use Inputs, input_statics
+from RattleLinuxInputs.Inputs use Inputs
 from RattleMachine.Fairness use Run
 from RattleMemory.Memory use ThreadId
 from RattleThreads.Machine use Host, Label, Process
 from RattleThreads.Runs use FairRun, IsSound, ProcessSteps
 from std.Bool use Bool, false, true
-from std.List use List, []
+from std.List use List
 from std.Option use Option, none, some
 from std.Path use ◌≡◌
-
--- The program sees no arguments and no environment, whatever the process gets.
-abbrev pub nothing : Inputs
-nothing = record { arguments = []; environment = [] }
-
-abbrev pub with_nothing : Program → Program
-with_nothing = with_statics (input_statics nothing)
 
 abbrev pub snapshot : {processor : Processor} → Process processor → Snapshot
 snapshot now = record {
@@ -101,21 +94,22 @@ MayShow source seen = ∥ (
     × Explains source run time seen) ∥₁
 
 pub record MeetsClaim {κ μ} (defaults : RuntimeConfig) (program : Program) (main : FunctionId)
-    (claim : Claim {κ, μ}) (bytes : Bytes) : Type (1 ⊔ κ ⊔ μ) where
+    (claim : Inputs → Claim {κ, μ}) (bytes : Bytes) : Type (1 ⊔ κ ⊔ μ) where
   -- Linux loads it.
   pub is_executable : IsExecutable bytes
   pub locals_size : ℕ
   pub locals_need_it : LocalsNeed program.declarations locals_size
   -- Its stack, heap and threads may run out, and then it stops. Otherwise it does as `main` says.
-  pub runs : (process : ProcessImage) (stack_limit : ℕ)
+  pub runs : (process : ProcessImage) (stack_limit : ℕ) (inputs : Inputs)
       → IsLoaded bytes process
+      → HasInputs process inputs
       → (abi : Abi arm_chip) × (host : Host (processor_of arm_chip abi))
         × IsHostOf process stack_limit host
         × ((first : Process (processor_of arm_chip abi))
             → IsFirst process first
-            → RunsWell claim host first
+            → RunsWell (claim inputs) host first
               × ((labels : List Label) (now : Process (processor_of arm_chip abi))
                   → ProcessSteps host first labels now
                   → now.ended ≡ none
-                  → MayShow (source_of (config_at locals_size defaults) program main)
+                  → MayShow (source_of (config_at inputs locals_size defaults) program main)
                       (snapshot now)))

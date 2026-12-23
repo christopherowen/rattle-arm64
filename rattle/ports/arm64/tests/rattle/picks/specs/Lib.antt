@@ -1,0 +1,11 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What `picks` answers.
+
+from Prim.Native.Nat use ℕ
+from native.List use get_or, length
+from std.List use List, [], ◌∷◌
+from std.Path use ◌≡◌
+
+abbrev pub Picks : (arguments : List (List ℕ)) → (status : ℕ) → Type 0
+Picks arguments status = status ≡ get_or [ 10, 20, 30 ] (length arguments) 0

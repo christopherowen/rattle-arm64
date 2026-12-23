@@ -17,13 +17,14 @@ from RattleLanguage.Options use all, bind, is_some
 from RattleLanguage.Proofs.Options use bind_found, only_if_found
 from RattleLanguage.Syntax use Function, Static, StaticId, Ty, u8
 from RattleLanguage.Types use Concrete, scalar
+from RattleLinuxInputs.Inputs use input_bounds_id
 from RattleMachine.Statics use position_of
 from RattleMini.Code use Code, is_valid
 from RattleMini.Control use compiled, or_stub
 from RattleMini.Item use Item, Places, function_item, routine_item, static_item
 from RattleMini.Program use
     Ids, address_of, are_distinct, as_contents, code_for, define, has_id, has_static, ids_around, if_distinct,
-    is_among, is_complete, is_like_main, main_callee, may_keep, no_ids, runtime, runtime_or_nothing,
+    is_among, is_an_input, is_complete, is_like_main, main_callee, may_keep, no_ids, runtime, runtime_or_nothing,
     statics_with, tree_of, usual_config, with_id
 from RattleMini.Runtime use map_code, region_for, runtime_definitions, start_code
 from RattleMini.Source use Source
@@ -78,6 +79,7 @@ mod _ (source : Source) (all_ids : List StaticId) (known : Places) where
     pub has_id : item.id ≡ id
     pub offset : ℕ
     pub is_placed : known (static_item id) ≡ some offset
+    pub is_own : is_an_input id ≡ false
 
   kept :
       (id : StaticId) → has_static source all_ids known id ≡ true → (item : Static) × IsKept id item
@@ -86,7 +88,7 @@ mod _ (source : Source) (all_ids : List StaticId) (known : Places) where
       by_found : (found : Option Static)
           → source.statics id ≡ found
           → (elim found as (λ _. Bool) [
-            | some it ↦ eqb it.id id && is_some (known (static_item id))
+            | some it ↦ not (is_an_input id) && (eqb it.id id && is_some (known (static_item id)))
             | none ↦ false
           ])
             ≡ true
@@ -99,6 +101,7 @@ mod _ (source : Source) (all_ids : List StaticId) (known : Places) where
               has_id = grind_qf only passes;
               offset = offset;
               is_placed = is_placed;
+              is_own = grind_qf only passes;
             })
       by_found none _ never = absurd (cc only never)
 
@@ -142,6 +145,21 @@ mod _ (source : Source) (all_ids : List StaticId) (known : Places) where
             further (grind_qf only (among, is_not, it.has_id, has_with id first (tree_of rest)))) in
           rw (is_not, there)
 
+  listed_is_own : (ids : List StaticId)
+      → AllKept ids
+      → (id : StaticId) → is_among ids id ≡ true
+      → is_an_input id ≡ false
+  listed_is_own [] _ _ never = absurd (cc only never)
+  listed_is_own (first ∷ rest) passes id among =
+      let (_, it, _, later) = unrolled first rest passes in
+      by_test (eqb id first)
+        (λ same.
+          let is : id ≡ first = grind_qf only same in
+          rw is it.is_own)
+        λ differs.
+          listed_is_own rest later id
+            (grind_qf only (among, differs, has_with id first (tree_of rest)))
+
   differ : (id : StaticId) (ids : List StaticId)
       → AllKept ids
       → is_among ids id ≡ false
@@ -180,18 +198,22 @@ mod _ (source : Source) (all_ids : List StaticId) (known : Places) where
     pub main : ℕ
     pub slots : ℕ
     pub action : ℕ
+    pub bounds : ℕ
     pub has_main : known (function_item (main_callee source)) ≡ some main
     pub has_slots : known (routine_item Settings) ≡ some slots
     pub has_action : known (routine_item IgnoreAction) ≡ some action
+    pub has_bounds : known (static_item input_bounds_id) ≡ some bounds
     pub are_valid :
-        (is_valid (start_code (load_address + action) (load_address + main)) ≡ true)
+        (is_valid
+              (start_code (load_address + bounds) (load_address + action) (load_address + main))
+            ≡ true)
         × (is_valid
               (map_code (load_address + slots) (region_for usual_config.stack_size locals))
             ≡ true)
     pub is_made :
         runtime_or_nothing source all_ids known locals tt
-        ≡ runtime_definitions (load_address + action) (load_address + slots) (load_address + main)
-            (region_for usual_config.stack_size locals)
+        ≡ runtime_definitions (load_address + bounds) (load_address + action) (load_address + slots)
+            (load_address + main) (region_for usual_config.stack_size locals)
 
   pub has_runtime : (locals : ℕ)
       → is_some (runtime source all_ids known locals) ≡ true
@@ -204,23 +226,29 @@ mod _ (source : Source) (all_ids : List StaticId) (known : Places) where
         bind_found (address_of source all_ids known (routine_item Settings)) _ a in
       let (_, is_action, c) =
         bind_found (address_of source all_ids known (routine_item IgnoreAction)) _ b in
+      let (_, are_bounds, d) =
+        bind_found (address_of source all_ids known (static_item input_bounds_id)) _ c in
       let (main, has_main, same_main) =
         bind_found (known (function_item (main_callee source))) _ is_main in
       let (slots, has_slots, same_slots) = bind_found (known (routine_item Settings)) _ are_slots in
       let (action, has_action, same_action) =
         bind_found (known (routine_item IgnoreAction)) _ is_action in
+      let (bounds, has_bounds, same_bounds) =
+        bind_found (known (static_item input_bounds_id)) _ are_bounds in
       let (valid, same) =
         only_if_found _ _ (
           rw (← some-injective _ _ same_main, ← some-injective _ _ same_slots,
-              ← some-injective _ _ same_action)
-            at c) in
+              ← some-injective _ _ same_action, ← some-injective _ _ same_bounds)
+            at d) in
       record {
         main = main;
         slots = slots;
         action = action;
+        bounds = bounds;
         has_main = has_main;
         has_slots = has_slots;
         has_action = has_action;
+        has_bounds = has_bounds;
         are_valid = (grind_qf only valid, grind_qf only valid);
         is_made =
             ap {B = List Definition}
@@ -252,6 +280,11 @@ mod _ (source : Source) (all_ids : List StaticId) (known : Places) where
         → is_among all_ids id ≡ true
         → is_some (position_of id (statics_with source all_ids)) ≡ true
     statics_are_listed = listed all_ids rest_passes.1
+
+    pub listed_statics_are_own : (id : StaticId)
+        → is_among all_ids id ≡ true
+        → is_an_input id ≡ false
+    listed_statics_are_own = listed_is_own all_ids rest_passes.1
 
     pub statics_are_distinct : AreDistinct (statics_with source all_ids)
     statics_are_distinct = distinct all_ids rest_passes.1 rest_passes.2
