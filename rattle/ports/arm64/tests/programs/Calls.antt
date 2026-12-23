@@ -1,0 +1,63 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A program that makes the system calls that it is told to, as MIR written by hand.
+-- `tests/compare_calls.py` tells it.
+
+from Build.Small use plain, with_main, word
+from Prim.Native.Nat use ℕ, ◌+◌
+from Prim.Native.String use String
+from RattleLanguage.Syntax use
+    Arms, Body, Operand, Place, Statement, Ty, arm, assign, binary, bool, cond, constant, copy,
+    deref, eq, further, i32, int, intrinsic, isize, load, loop, map_pages, otherwise, raw_pointer,
+    return, skip, store, switch, system_call, u8, usize, ◌⨾◌
+from RattleMini.Runtime use numbered_calls
+from RattleMini.Source use Source
+from std.List use List, [], ◌∷◌
+from std.Option use some
+
+abbrev pub page : Operand
+page = constant usize 4096
+
+-- What is there in the page that local 1 points to.
+abbrev pub held : (index : ℕ) → Ty → Place
+held index type = further (deref (copy 1) type) (constant usize index)
+
+abbrev pub transfer : (name : String) (descriptor : ℕ) → Statement
+transfer name descriptor =
+    assign 0 (intrinsic (system_call name) [ constant (int i32) descriptor, copy 1, page ])
+
+-- One arm for each call, by its place in the list.
+abbrev pub each_call : (index : ℕ) → List (String × ℕ × ℕ) → Arms
+each_call _ [] = otherwise skip
+each_call index (it ∷ rest) =
+    arm [ index ]
+      (assign 0 (intrinsic (system_call it.0) [ copy 4, copy 5, copy 6, copy 7, copy 8, copy 9 ])
+        ⨾ skip)
+      (each_call (index + 1) rest)
+
+abbrev pub load_words : List ℕ → Body → Body
+load_words [] rest = rest
+load_words (index ∷ more) rest = assign (3 + index) (load (held index word)) ⨾ load_words more rest
+
+-- It prints a page that begins with the page's own address. Then each page that it reads begins with
+-- a call's place in `numbered_calls` and six words for the registers. The page goes back after the
+-- call, with the result in front.
+abbrev pub any_call : Source
+any_call = record (with_main skip) {
+  functions = λ _. some (
+      plain [] [ isize, raw_pointer, bool, word, word, word, word, word, word, word ] (int u8) (
+        assign 1 (intrinsic map_pages [ page ])
+        ⨾ store (held 0 raw_pointer) (copy 1)
+        ⨾ transfer "write" 1
+        ⨾ loop (
+            transfer "read" 0
+            ⨾ assign 2 (binary eq isize (copy 0) (constant isize 4096))
+            ⨾ cond (copy 2) skip (return (constant (int u8) 0) ⨾ skip)
+            ⨾ load_words [ 0, 1, 2, 3, 4, 5, 6 ] (
+                switch (copy 3) (each_call 0 numbered_calls)
+                ⨾ store (held 0 isize) (copy 0)
+                ⨾ transfer "write" 1
+                ⨾ skip))
+        ⨾ skip));
+}

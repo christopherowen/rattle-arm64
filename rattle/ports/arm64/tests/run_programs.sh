@@ -8,19 +8,20 @@
 # A new folder in WORK gets each program's files. The executable is its `program`.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd) tree=$(realpath "$1") work=$(realpath "$2"); shift 2
-# The last three need Linux itself: QEMU lays out the arguments, 8.2 has no `pwritev2` for a panic's message, and
-# on x86-64 it has no pages near 2^48.
-if [ "$(uname -m)" = aarch64 ]; then run=() native=(reports inputs last_pages); else run=(qemu-aarch64) native=(); fi
+# The last four need Linux itself: QEMU lays out the arguments, 8.2 has no ptrace and no `pwritev2` for a panic's message,
+# and on x86-64 it has no pages near 2^48.
+if [ "$(uname -m)" = aarch64 ]; then run=() native=(reports inputs any_call last_pages); else run=(qemu-aarch64) native=(); fi
 [ $# -gt 0 ] || set -- all_parts overflows panics copies atomics descriptors "${native[@]}"
 
 build() {
   local folder=$work/$1 module=Small
   [ "$1" != descriptors ] || module=Descriptors
+  [ "$1" != any_call ] || module=Calls
   mkdir -p "$folder/src"; rm -f "$folder/program"
   sed "s|\"\.\./\.\./|\"$tree/|; s|\"name\": \"RattleMiniProof\",|\"name\": \"Build\",|; s|\"mounts\": {|\"mounts\": { \"RattleMiniProof\": \"$tree/bootstrap/proof\",|" \
     "$tree/bootstrap/proof/antt-project.json" > "$folder/antt-project.json"
   cp "$here"/programs/* "$folder/src"
-  printf 'pub mod %s\n' Small Descriptors Whole > "$folder/src/Lib.antt"
+  printf 'pub mod %s\n' Small Descriptors Calls Whole > "$folder/src/Lib.antt"
   printf 'from Build.%s use %s\nfrom RattleMini.Source use Source\nabbrev pub value : Source\nvalue = %s\n' "$module" "$1" "$1" > "$folder/src/Whole.antt"
   (cd "$folder" && "$ANTT" check src/Whole.antt) > "$folder/check" 2>&1 ||
     { echo "$1: isn't well formed"; grep -v 'warning:\|note:' "$folder/check" | cut -c1-500 | head -20; return 1; }
@@ -53,6 +54,7 @@ for name; do
     reports) (run=(errors_of); check reports 132 hello < /dev/null) ;;
     last_pages) check last_pages 48 '' < /dev/null ;;
     inputs) "$here/check_inputs.py" "$work/inputs/program" ;;
+    any_call) "$here/compare_calls.py" "$work/any_call" "$tree" ;;
   esac || failed=1
 done 2>&1
 exit $failed
