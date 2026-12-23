@@ -6,8 +6,8 @@
 -- What Linux does for a process on ARM64 that handles no signal, and has pages of 64 KiB and
 -- addresses of 48 bits.
 --
--- Trusted: it says which service a thread asks for, by its next instruction, the two beside it, and
--- its registers.
+-- Trusted: it says which service a thread asks for, by its next instruction, the ones that it does
+-- before and after it, and its registers.
 -- `RattleThreads.Machine` says what each service does, for any processor. Where nothing is claimed
 -- there is no service, so the proofs show that a program never gets there.
 --
@@ -192,11 +192,11 @@ is_word _ none = false
 is_word word (some found) = eqb found word
 
 -- `svc` orders no memory, and some calls return without any barrier of Linux's own. So a call has a
--- service only between two of the thread's. A thread could still jump past the first. The proofs of the
--- routines and of the start code run it.
-abbrev pub is_fenced : (before next after : Option ℕ) → Bool
-is_fenced before next after =
-    not (is_word svc_word next) || (is_word dmb_word before && is_word dmb_word after)
+-- service only between two of the thread's: one that it did last, and one that it does next, if the call
+-- returns.
+abbrev pub is_fenced : (last : ℕ) (next after : Option ℕ) → Bool
+is_fenced last next after =
+    not (is_word svc_word next) || (eqb last dmb_word && is_word dmb_word after)
 
 -- A call answers in `x0`. If it waits with a time, and the process is stopped and goes on, `x8` can have
 -- another number then (`setup_restart_syscall` in Linux 6.8's `arch/arm64/kernel/signal.c`). Linux keeps
@@ -226,7 +226,7 @@ called_at image registers =
     let word_at = fetched (code_text image) 4 in
     let at = counter_in registers in
     bind (service_of image (word_at at) (register_in registers))
-      (only_if (is_fenced (word_at (at - 4)) (word_at at) (word_at (at + 4))))
+      (only_if (is_fenced registers.last (word_at at) (word_at (at + 4))))
 
 abbrev pub linux_for : (abi : Abi arm_chip) → Image → Kernel (processor_of arm_chip abi)
 linux_for _ image = record {

@@ -9,7 +9,8 @@
 from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
 from Rattle.assembler.specs.Arm64.Decoding use or_else, pick
 use Rattle.assembler.specs.Arm64.Instructions as A64
-from Rattle.assembler.specs.Arm64.Instructions use Instruction, add_imm, dmb, movz, svc, three
+from Rattle.assembler.specs.Arm64.Instructions use
+    Instruction, add_imm, dmb, encode, movz, svc, three
 from Rattle.assembler.specs.Arm64.Machine use Core, execute, may_run, next
 from Rattle.assembler.specs.Arm64.Processor use
     Registers, arm_chip, around, core_in, counter_in, register_in
@@ -37,7 +38,7 @@ from RattleMiniProof.Host use Describes, mini_abi
 from RattleMiniProof.Machine.Placed use At, first_of, past, rest_of
 from RattleMiniProof.Runtime.Running use
     IsForLinux, answered_at, asking_at, asks, ends_asking, fenced, gets, has_resumed, is_answered,
-    is_between, is_code, running, serves, stops, text
+    is_between, is_code, running, serves, stops, text, was_last
 from RattleMiniProof.Runtime.Spawning use HasParts, HasRegions
 from RattleMiniProof.Runtime.Values use write_pointer
 from RattleMiniProof.Starting.Calling use assume_whole
@@ -68,6 +69,7 @@ mod _ {abi : Abi arm_chip} {build : Build (processor_of arm_chip abi)}
             × (next i pc t ≡ pc + 4))
       → ((after : Registers) (bytes : ℕ → ℕ)
           → Shows arm_chip after (past (emit i) pc) (execute i pc (record s { bytes = bytes }))
+          → after.last ≡ encode i
           → Leaves build after)
       → Leaves build registers
   leaves_by {registers} {pc} {s} i at shows runs then =
@@ -88,7 +90,9 @@ mod _ {abi : Abi arm_chip} {build : Build (processor_of arm_chip abi)}
           (is_not_run build.host.image (record { registers = registers; bytes = s.bytes })
             (plain is_fixed λ _. false) (steps s.bytes).0))
         (λ bytes _. (steps bytes).0)
-        λ bytes after _ went. then after.registers bytes ((steps bytes).1 after went).0
+        λ bytes after _ went.
+          then after.registers bytes ((steps bytes).1 after went).0
+            (was_last build.host.image i at shows went.4)
 
   -- `exit`, once the thread has no stack.
   leaves : {registers : Registers} {pc : ℕ} {s : Core}
@@ -98,11 +102,12 @@ mod _ {abi : Abi arm_chip} {build : Build (processor_of arm_chip abi)}
   unfolding ask own_service or_else pick
   leaves {s = s} at shows =
       leaves_by (movz 8 93 0) (first_of at) shows (λ _. (refl, refl))
-        λ _ _ first.
+        λ _ _ first _.
           leaves_by dmb (first_of (rest_of at)) first (λ _. (refl, refl))
-            λ last _ second.
+            λ last _ second is_last.
               let (_, _, is_word) = emitted svc (first_of (rest_of (rest_of at))) in
-              has_left (serves build.host for_linux.is_linux is_word (is_between 93 at) refl second)
+              has_left
+                (serves build.host for_linux.is_linux is_word (rw is_last (is_between 93 at)) refl second)
 
   -- After its function has returned.
   unmaps_own : (region : Region) (last : Cpu Registers) {pc : ℕ}
@@ -135,7 +140,7 @@ mod _ {abi : Abi arm_chip} {build : Build (processor_of arm_chip abi)}
                     is_answered 215 (λ _. 0) (first_of c3) shows
                       (has_resumed build for_linux resumes) in
                   leaves_by dmb (rest_of (rest_of (rest_of (first_of c3)))) shown (λ _. (refl, refl))
-                    λ last _ still.
+                    λ last _ still _.
                       leaves (subst (At (text build) (ask 93)) (ends_asking 215 _) (rest_of c3))
                         still)))
         last.registers (record { is_at = is_at; register = refl; flags = refl })

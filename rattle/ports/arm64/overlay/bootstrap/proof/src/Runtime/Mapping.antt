@@ -250,7 +250,7 @@ mod _ {abi : Abi arm_chip} {build : Build (processor_of arm_chip abi)} (for_linu
                     ap (λ (n : ℕ). n % 8) shown
                       ∙ omega only (is_slot, there, has_slots.are_aligned)),
                   λ after went.
-                    let (i, is_next, its) = went in
+                    let (i, is_next, its, _) = went in
                     let is_it : i ≡ take_slot =
                       same_atomic i take_slot is_next.fits refl (
                         same_some (sym is_next.is_word ∙ is_here)) in

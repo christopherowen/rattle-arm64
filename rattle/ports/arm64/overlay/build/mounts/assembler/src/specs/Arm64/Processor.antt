@@ -23,6 +23,7 @@ pub record Registers : Type 0 where
   pub general : (r : ℕ) → ℕ  -- by the numbers that `Core` has
   pub flags : Flags
   pub place : ℕ  -- of the next instruction, in words
+  pub last : ℕ  -- the word of the instruction that the thread did last. No processor has this register
 
 abbrev pub register_in : Registers → (r : ℕ) → ℕ
 register_in it r = it.general r % 2 ^ 64
@@ -79,9 +80,11 @@ Step image (plain readable writable) before after =
     × (step (around image readable writable) (counter_in before.registers) (core_in before)
         ≡ some (next, t))
     × Is after next t
+    × IsWord image after.registers.last before.registers
 Step image (atomic _) before after =
     (i : Atomic) × IsNext image i before.registers
     × Is after (counter_in before.registers + 4) (performed i (core_in before))
+    × IsWord image after.registers.last before.registers
 
 abbrev pub arm_chip : Chip
 arm_chip = record {

@@ -154,7 +154,7 @@ arm_follows = record {
         ∙ same_step {image = image} has readable writable pc s (after, t) goes in
       ((after, t, same, is_whole),
         λ _ went.
-          let (to, end, gives, is_next) = went in
+          let (to, end, gives, is_next, _) = went in
           let is_same : (to, end) ≡ (after, t) = same_some (sym gives ∙ same) in
           let its = is_next in
           (record {
@@ -171,7 +171,7 @@ arm_follows = record {
           is_access ∙ ap (λ (register : ℕ → ℕ). access_by i register) (sym shows.register),
           ap (λ (register : ℕ → ℕ). register i.rn % byte_count i.size) shows.register ∙ is_aligned),
         λ _ went.
-          let (j, is_next, its) = went in
+          let (j, is_next, its, _) = went in
           let same : j ≡ i =
             same_atomic j i is_next.fits fits (same_some (sym is_next.is_word ∙ word)) in
           let gives : performed j (core_in (record { registers = registers; bytes = s.bytes }))

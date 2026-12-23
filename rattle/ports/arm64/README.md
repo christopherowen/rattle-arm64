@@ -47,7 +47,7 @@ look at it for another thread's wait. ARM64's memory will need that ("Threads").
 | The start code: from the first instruction to `main`, with its stack claimed, and the arguments and environment where `std::env` reads them | `overlay/bootstrap/proof/src/{Starting,Data/Given.antt,Theorem/Started.antt}` |
 | The theorem about whole programs, with ARM64's pages | Rattle's own `compiler/backend/refinement/threads` |
 
-The seven libraries that `merge.sh` changes have 314 files with 4,786 declarations, and Rattle's library
+The seven libraries that `merge.sh` changes have 314 files with 4,788 declarations, and Rattle's library
 about whole programs has 131 files with 2,575. Many of them are Rattle's own, which `merge.sh` and
 `shared.py` change only in their numbers, target or imports, in a few lines about where a function's frame
 has its locals, and for `pieces_never_clash`; 172 files are in `overlay/`. All of them were checked from nothing,
@@ -225,9 +225,9 @@ about each function keeps them out of storage that MIR hasn't written since then
   tests a pointer first, and goes byte by byte if it has to.
 - The machine wants an empty buffer when a thread starts another, sleeps, wakes or unmaps, but `svc` is no fence, and some
   calls of Linux 6.8 return without one. So a `dmb ish` goes before each `svc`. One goes after it too, or a later `ldapr`
-  could pass what Linux reads and writes for the caller. In `Kernel.antt` a call without the two has no service, so the
-  theorem shows that they are there. That a thread also runs the first, and doesn't jump past it, is in the proofs of the
-  routines and of the start code, and `plain_accesses.py` looks for such jumps.
+  could pass what Linux reads and writes for the caller. In `Kernel.antt` a call has a service only if the thread did the
+  first `dmb ish` right before it, and the second comes next. So the theorem shows that a thread runs the first before
+  each call, and the second if the call returns.
 - A `casal` that fails lets a later `str` pass the `ldr` of its expected value, which no store buffer does. So a `cbz`
   on that value goes right before it, to the next instruction. herd7 shows both, but `tests/litmus` doesn't have these
   programs. The theorem doesn't show this, but `plain_accesses.py` does.

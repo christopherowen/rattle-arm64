@@ -7,16 +7,16 @@
 -- instruction of a routine writes only below the stack pointer.
 
 from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌
-from Rattle.assembler.specs.Arm64.Instructions use dmb, movz, ret, svc
+from Rattle.assembler.specs.Arm64.Instructions use Instruction, dmb, encode, movz, ret, svc
 from Rattle.assembler.specs.Arm64.Machine use Core, fetched, set_register
 from Rattle.assembler.specs.Arm64.Processor use
-    Registers, arm_chip, around, code_text, core_in, register_in
+    IsWord, MayRun, Registers, Step, arm_chip, around, code_text, core_in, register_in
 from Rattle.assembler.specs.Follows use HasText, Shows
 from Rattle.assembler.specs.Lemmas.Chip use arm_follows
 from Rattle.assembler.specs.Running use Abi, processor_of
 from Rattle.linux.specs.Kernel use
-    Resumed, is_fenced, linux_for, may_change, service_of, svc_word, usual_answer
-from RattleFunction.Processor use Image, plain
+    Resumed, dmb_word, is_fenced, linux_for, may_change, service_of, svc_word, usual_answer
+from RattleFunction.Processor use Cpu, Image, plain
 from RattleIntegers.Integer use ℤ
 from RattleLanguage.Bytes use in_range
 from RattleLanguage.Options use is_some, only_if
@@ -25,7 +25,8 @@ from RattleLanguage.Value use from_bits
 from RattleMini.Arm64.Code use emit
 from RattleMini.Code use size_of, ◌++◌
 from RattleMini.Runtime use ask, back
-from RattleMiniProof.Arm64.Running use AreWords, From, Goal, emitted, run, same_place, step_to
+from RattleMiniProof.Arm64.Running use
+    AreWords, From, Goal, emitted, run, same_place, step_to, steps_to
 from RattleMiniProof.Machine.Placed use At, first_of, past, past-join, rest_of
 from RattleThreads.Build use Build
 from RattleThreads.Kernel use Kernel, Service
@@ -34,7 +35,7 @@ from RattleThreads.Stubs use
     Condition, HasImage, OnResult, RunsTo, RunsWithin, has_run, knows_image, runs_one
 from native.Bool use leb, ltb
 from std.Bool use Bool, cond, false, true, ◌&&◌
-from std.Option use Option, none, some
+from std.Option use Option, none, some, some-injective
 from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
 
 -- The image's own code is in the image.
@@ -86,18 +87,48 @@ ends_asking number pc =
 
 pub is_between : {text : (address : ℕ) → Option ℕ} (number : ℕ) {pc : ℕ}
     → At text (ask number) pc
-    → let word_at = fetched text 4 in
-      let at = asking_at number pc in
-      is_fenced (word_at (at - 4)) (some svc_word) (word_at (at + 4)) ≡ true
+    → is_fenced dmb_word (some svc_word) (fetched text 4 (asking_at number pc + 4)) ≡ true
 unfolding ask
 is_between number {pc} at =
     let own = rest_of at in
-    let (_, size, before) = emitted dmb (first_of own) in
     let (_, next, _) = emitted svc (first_of (rest_of own)) in
     let (_, _, after) = emitted dmb (rest_of (rest_of own)) in
-    let is_first : asking_at number pc - 4 ≡ past (emit (movz 8 number 0)) pc = omega only size in
     let is_last : asking_at number pc + 4 ≡ answered_at number pc = omega only next in
-    rw (is_first, is_last, before, after) refl
+    rw (is_last, after) refl
+
+-- Once a thread has done an instruction, its registers show which.
+pub was_last : (image : Image) {before : Registers} {last pc : ℕ} {s : Core} (i : Instruction)
+    → At (code_text image) (emit i) pc
+    → Shows arm_chip before pc s
+    → IsWord image last before
+    → last ≡ encode i
+was_last image i at shows is_word =
+    some-injective _ _
+      (sym is_word ∙ ap (fetched (code_text image) 4) shows.is_at ∙ (emitted i at).2)
+
+-- A thread can do a `dmb`, whatever it may touch.
+pub fences : (image : Image) (readable writable : ℕ → Bool) {registers : Registers} {pc : ℕ}
+    {s : Core}
+    → At (code_text image) (emit dmb) pc
+    → Shows arm_chip registers pc s
+    → let start : Cpu Registers = record { registers = registers; bytes = s.bytes } in
+      MayRun image (plain readable writable) start
+      × ((next : Cpu Registers)
+          → Step image (plain readable writable) start next
+          → Shows arm_chip next.registers (past (emit dmb) pc) s
+            × (next.bytes ≡ s.bytes)
+            × (next.registers.last ≡ dmb_word))
+fences image readable writable {registers} {pc} {s} at shows =
+    let (_, size, _) = emitted dmb at in
+    let is_whole : pc % 4 ≡ 0 =
+      subst (λ (n : ℕ). n % 4 ≡ 0) shows.is_at (arm_follows.is_whole registers) in
+    let (may, went) =
+      arm_follows.steps image (code_text image) readable writable registers pc (past (emit dmb) pc) s s
+        (is_code image) shows (steps_to dmb at refl (omega only size) is_whole)
+        (omega only (is_whole, size)) in
+    (may, λ next steps.
+      let (shown, same) = went next steps in
+      (shown, same, was_last image dmb at shows steps.4))
 
 -- Its memory may be new.
 pub is_answered : {text : (address : ℕ) → Option ℕ} {before after : Registers} {result : ℤ} {pc : ℕ}
@@ -127,7 +158,7 @@ pub serves : {abi : Abi arm_chip} (host : Host (processor_of arm_chip abi)) {wor
     → host.kernel ≡ linux_for abi host.image
     → let word_at = fetched (code_text host.image) 4 in
       word_at pc ≡ some word
-      → is_fenced (word_at (pc - 4)) (some word) (word_at (pc + 4)) ≡ true
+      → is_fenced registers.last (some word) (word_at (pc + 4)) ≡ true
       → service_of host.image (some word) s.register ≡ some service
       → Shows arm_chip registers pc s
       → host.kernel.service_at registers ≡ some service
@@ -271,15 +302,24 @@ mod _ {abi : Abi arm_chip} (build : Build (processor_of arm_chip abi)) where
           (running readable writable (
             Within scratch bytes λ cpu. Serves service cpu × Done cpu))
           pc s
-  unfolding ask
+  unfolding ask running
   asks_within {pc} {s} number for_linux at found same done =
       let own = rest_of at in
       let (_, _, is_word) = emitted svc (first_of (rest_of own)) in
-      run (movz 8 number 0) (first_of at) refl refl (
-        run dmb (first_of own) refl refl (
-          stops_within same λ registers shows.
-            (serves build.host for_linux.is_linux is_word (is_between number at) found shows,
-              done registers shows)))
+      run (movz 8 number 0) (first_of at) refl refl (record {
+        reaches = λ _ _ _ registers shows.
+            let (may, went) = fences build.host.image _ _ (first_of own) shows in
+            runs_one may λ next steps.
+              let (shown, bytes, is_last) = went next steps in
+              subst
+                (λ bytes. RunsTo build _ _ (record { registers = next.registers; bytes = bytes }))
+                (sym bytes)
+                (has_run
+                  (same,
+                    (serves build.host for_linux.is_linux is_word
+                      (rw is_last (is_between number at)) found shown,
+                      done next.registers shown)));
+      })
 
   pub asks : {scratch readable writable : ℕ → Bool} {bytes : ℕ → ℕ} {Done : Condition build}
       {pc : ℕ} {s : Core} {service : Service} (number : ℕ)

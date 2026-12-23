@@ -35,7 +35,8 @@ from RattleMiniProof.Arm64.Running use
     From, Goal, assume_bytes, emitted, run, same_place, word_fetched
 from RattleMiniProof.Machine.Placed use At, first_of, past, past-join, rest_of
 from RattleMiniProof.Runtime.Running use
-    Answered, answered_at, asking, asking_at, ends_asking, is_answered, is_between, is_code, serves
+    Answered, answered_at, asking, asking_at, ends_asking, fences, is_answered, is_between, is_code,
+    serves
 from RattleMiniProof.Runtime.Values use sign_of
 from RattleThreads.Kernel use Kernel, Service, claims_stack, ends_process, sets_up
 from RattleThreads.Machine use Host, stack_above, with_bytes
@@ -147,14 +148,21 @@ mod _ {abi : Abi arm_chip} (host : Host (processor_of arm_chip abi)) where
             → Prepares host Then given (record { registers = registers; bytes = s.bytes }))
         → Ready Then given pc s
     unfolding ask
-    asks {pc = pc} {s = s} number at found then =
+    asks {Then} {given} number at found then =
         let own = rest_of at in
         let (_, _, is_word) = emitted svc (first_of (rest_of own)) in
         run (movz 8 number 0) (first_of at) refl refl (
-          run dmb (first_of own) refl refl (
-            at_last λ registers shows.
-              then registers shows
-                (serves host for_linux.is_linux is_word (is_between number at) found shows)))
+          at_last λ registers shows.
+            let (may, went) = fences host.image _ _ (first_of own) shows in
+            prepares_more may λ next steps.
+              let (shown, bytes, is_last) = went next steps in
+              subst
+                (λ bytes.
+                  Prepares host Then given (record { registers = next.registers; bytes = bytes }))
+                (sym bytes)
+                (then next.registers shown
+                  (serves host for_linux.is_linux is_word (rw is_last (is_between number at)) found
+                    shown)))
 
     -- Where the thread is once Linux has answered. Its memory may be new.
     answered : {before after : Registers} {result : ℤ} {pc : ℕ} {s : Core} (number : ℕ)
