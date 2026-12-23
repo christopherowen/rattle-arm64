@@ -15,6 +15,25 @@ You need Python 3 and herd7 (`opam install herdtools7`; version 7.59 was used) o
 JOBS=6 ./compare.py      # at most 1,000 programs of each larger set, chosen with seed 1
 ```
 
+`run_on_arm.py` runs the 73 programs on a real processor instead, with litmus7, which herdtools7 has too. It needs
+Linux, gcc, and 4 processors of ARMv8.3 or later.
+
+```bash
+./run_on_arm.py          # each program 10 million times, some 5 minutes
+```
+
+On an Apple M5 Max, in a virtual machine with Linux 6.8, each program ran 100 million times:
+
+- None of the 57 results that `expected.txt` forbids showed.
+- With plain `ldr` and `str`, 8 of the 9 results that it allows showed, from 87,233 times (WRC) to 9,049,373 (SB). LB's
+  never did, so the other tests of LB say nothing here. MP's also showed with only one side ordered.
+- Allowed but never seen: SB, R and `SB+own` with `ldapr` and `stlr`, and SB and R with a `casal` that fails after a
+  plain `str`. So these tests can't tell `ldapr` from `ldar` on this processor, or show that stage 2 needs a `dmb ish`
+  after such a `casal`. Another processor may differ.
+
+In 2 million more runs of each, every result was one that herd7 allows. With only stage 1's instructions, every result
+was also one that store buffers give.
+
 `litmus.py` has the programs. Run alone, it writes `tests/` again.
 
 A test's name has the shape, the load, the store, and what is in between: `SB+ldapr+stlr+casal_fails` stores with
