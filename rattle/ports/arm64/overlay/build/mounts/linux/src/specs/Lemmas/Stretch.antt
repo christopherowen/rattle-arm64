@@ -1,0 +1,223 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- New for ARM64.
+
+-- What a thread does between two calls: it follows `walk`, and each of its stores waits for what `ArmMemory.Needs`
+-- asks.
+--
+-- It starts anywhere, with what its registers, its memory and its way come from. So the next stretch can start where a
+-- call ends. What Linux answered is part of the program, as `ArmMemory.Program` has it, and rests on no load here.
+
+use ArmMemory.Arm as Arm
+from ArmMemory.Arm use Execution, IsAllowed
+from ArmMemory.Needs use Use, Uses, for_value, for_way
+from ArmMemory.Program use Becomes, Request, history
+from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.assembler.specs.Arm64.Processor use Registers
+from Rattle.linux.specs.Effects use Does, Flow, Sources, all_of, sources_after, waited_for
+from Rattle.linux.specs.Lemmas.Following use
+    IsBelow, asking_step, asks_for, has_steered, is_walked, number_of, registers_below
+from Rattle.linux.specs.Lemmas.Taken use is_turn
+from Rattle.linux.specs.Lemmas.Turn use Turn, compared, flow_at, own_of
+from Rattle.linux.specs.Lemmas.Waiting use
+    IsTracked, IsUsed, Place, WaitsFor, others_tracked, silent_tracked, still_tracked,
+    waits_for_all, way
+from Rattle.linux.specs.Lemmas.Walk use
+    End, Goes, HasSteered, Thread, asks, begins, others, shows, used_at, walk, works
+from RattleFunction.Processor use Cpu, Image
+from RattleLists.Cases use either_true
+from RattleMemory.Memory use ThreadId
+from native.Decide use ℕ_discrete
+from std.Bool use true, ◌||◌
+from std.List use List, [], append-nil, ◌++◌
+from std.Logic use inl, inr
+from std.Option use some
+from std.Path use ap, subst, sym, ◌∙◌, ◌≡◌
+
+mod _ {image : Image} {x : Execution} {id : ThreadId} {first : ℕ} {start : Registers}
+    {sources : Sources} where
+  -- One of its instructions that other threads can see, and how it came there.
+  pub record IsShown (n limit : ℕ) : Type 0 where
+    pub count : ℕ
+    pub is_within : count < limit
+    pub before : Cpu Registers
+    pub after : Cpu Registers
+    pub flow : Flow
+    pub was : Sources
+    pub went : Goes image x id first start sources n count before.registers was
+    pub does : Does image before after flow (some (x.does n))
+    pub waits : (m : ℕ) → waited_for n flow (some (x.does n)) was m ≡ true → x.needs n m ≡ true
+    pub steered : HasSteered image before.registers was
+    pub own : x.thread n ≡ id
+
+  pub longer : {n limit later : ℕ} → limit ≤ later → IsShown n limit → IsShown n later
+  longer h it = record {
+    count = it.count;
+    is_within = omega (it.is_within, h);
+    before = it.before;
+    after = it.after;
+    flow = it.flow;
+    was = it.was;
+    went = it.went;
+    does = it.does;
+    waits = it.waits;
+    steered = it.steered;
+    own = it.own;
+  }
+
+  -- As `shows` has it.
+  abbrev newest :
+      {n count limit : ℕ} {before after : Cpu Registers} {flow : Flow} {was : Sources}
+      {it : Arm.Instruction}
+      → count < limit
+      → Goes image x id first start sources n count before.registers was
+      → Does image before after flow (some it)
+      → x.thread n ≡ id
+      → x.does n ≡ it
+      → ((m : ℕ) → waited_for n flow (some it) was m ≡ true → x.needs n m ≡ true)
+      → HasSteered image before.registers was
+      → IsShown n limit
+  newest {count = count} {before = before} {after = after} {flow = flow} {was = was} h went does own
+        is_it waits steered =
+      record {
+        count = count;
+        is_within = h;
+        before = before;
+        after = after;
+        flow = flow;
+        was = was;
+        went = went;
+        does = rw is_it does;
+        waits = rw is_it waits;
+        steered = steered;
+        own = own;
+      }
+
+  pub is_shown : {limit count : ℕ} {now : Registers} {was : Sources}
+      → Goes image x id first start sources limit count now was
+      → (n : ℕ) → first ≤ n
+      → n < limit
+      → x.thread n ≡ id
+      → IsShown n count
+  is_shown begins n h k _ = absurd (omega (h, k))
+  is_shown (others {n = last} went other) n h k own = elim (ℕ_discrete n last) [
+    | yes same ↦ absurd (other (subst (λ n. x.thread n ≡ id) same own))
+    | no differ ↦ is_shown went n h (omega (k, differ)) own
+  ]
+  is_shown (works went _) n h k own = longer omega (is_shown went n h k own)
+  is_shown (shows {n = last} {count = count} went does own_too is_it waits steered) n h k own =
+      elim (ℕ_discrete n last) [
+        | yes same ↦
+            subst (λ n. IsShown n (suc count)) (sym same)
+              (newest omega went does own_too is_it waits steered)
+        | no differ ↦ longer omega (is_shown went n h (omega (k, differ)) own)
+      ]
+
+  -- `walk` starts at the same place, and with no more sources.
+  mod _ (from : Thread) (same_start : from.own ≡ own_of start)
+      (is_below : IsBelow x id from.sources sources) (fuel : ℕ) where
+    abbrev pub end_of : List Arm.Instruction → End
+    end_of done = walk image fuel from (number_of x id first) done
+
+    -- It is about to do what the thread does next.
+    pub record IsAbout (n : ℕ) (flow : Flow) (was : Sources) : Type 0 where
+      pub done : List Arm.Instruction
+      pub is_done : history x id n ≡ history x id first ++ done
+      pub turn : Turn
+      pub request : Request
+      pub thread : Thread
+      pub is_end : end_of done ≡ asks turn request thread
+      pub becomes : Arm.is_one_access (x.does n) ≡ true → Becomes request (x.does n)
+      pub goes_by : (m : ℕ)
+          → x.thread m ≡ id
+          → used_at (end_of done) for_way (number_of x id m) ≡ true
+          → (was.way m || all_of was.register flow.steers m) ≡ true
+      pub stores_from : (m : ℕ)
+          → x.thread m ≡ id
+          → used_at (end_of done) for_value (number_of x id m) ≡ true
+          → all_of was.register flow.stored m ≡ true
+
+    pub is_about : {n : ℕ} (shown : IsShown n fuel) → IsAbout n shown.flow shown.was
+    is_about {n} shown =
+        let it = is_walked from same_start is_below shown.went in
+        let turn = is_turn shown.does in
+        let its = asks_for _ (x.does n) turn.is_asked in
+        let (count, rest) : ℕ × ℕ = (shown.count, fuel - suc shown.count) in
+        let same : fuel ≡ count + suc rest = omega shown.is_within in
+        let is_end : end_of it.done ≡ asks turn.turn its.request it.thread =
+          ap (λ fuel. walk image fuel from (number_of x id first) it.done) same
+          ∙ ap (walk image (count + suc rest) from (number_of x id first))
+              (sym (append-nil it.done))
+          ∙ it.walks (suc rest) []
+          ∙ asking_step {fuel = rest} {now = it.thread} {n = number_of x id n}
+              (rw it.same_own turn.is_next) (rw it.same_own its.is_it) in
+        let below = λ (m : ℕ) (own : x.thread m ≡ id) (at : Place). it.are_below at m own in
+        let theirs = shown.was.register in
+        record {
+          done = it.done;
+          is_done = it.is_done;
+          turn = turn.turn;
+          request = its.request;
+          thread = it.thread;
+          is_end = is_end;
+          becomes = its.becomes;
+          goes_by = λ m own used. elim (either_true _ _ (rw is_end at used)) [
+            | inl it ↦ let is_it = below m own way it in grind_qf only is_it
+            | inr it ↦ elim (either_true _ _ it) [
+              | inl it ↦
+                  let is_it = registers_below (below m own) (flow_at turn.turn).steers it in
+                  let its : all_of theirs shown.flow.steers m ≡ true = rw turn.has_flow is_it in
+                  grind_qf only its
+              | inr it ↦
+                  let is_it =
+                    has_steered {was = shown.was} turn.turn turn.is_next shown.steered m
+                      (registers_below (below m own) (compared turn.turn) it) in
+                  grind_qf only is_it
+            ]
+          ];
+          stores_from = λ m own used.
+              rw turn.has_flow
+                (registers_below (below m own) (flow_at turn.turn).stored (rw is_end at used));
+        }
+
+    mod _ (allowed : IsAllowed x) (uses : Uses)
+        -- `uses` says of a list what the walk through it does.
+        (is_used : (n : ℕ) (shown : IsShown n fuel) (why : Use) (k : ℕ)
+          → uses id (history x id n) why k ≡ true
+          → used_at (end_of (is_about shown).done) why k ≡ true) where
+      its_uses : {n : ℕ} (shown : IsShown n fuel) → IsUsed x allowed uses id n shown.flow shown.was
+      its_uses {n} shown =
+          let it = is_about shown in
+          record {
+            by_way = λ m own _ used. it.goes_by m own (is_used _ shown for_way _ used);
+            by_value = λ m own _ used. it.stores_from m own (is_used _ shown for_value _ used);
+          }
+
+      pub stays_tracked : {n count : ℕ} {now : Registers} {was : Sources}
+          → IsTracked x allowed uses id first sources
+          → Goes image x id first start sources n count now was
+          → count ≤ fuel
+          → n ≤ x.count
+          → IsTracked x allowed uses id n was
+      stays_tracked tracked begins _ _ = tracked
+      stays_tracked tracked (others went other) h k =
+          others_tracked x allowed uses id (stays_tracked tracked went h omega) other
+      stays_tracked tracked (works {flow = flow} went does) h k =
+          silent_tracked x allowed uses id flow (stays_tracked tracked went omega k)
+      stays_tracked tracked
+            (shows {n = n} {flow = flow} {was = was} went does own is_it waits steered) h k =
+          let shown : IsShown n fuel = newest h went does own is_it waits steered in
+          subst (λ i. IsTracked x allowed uses id (suc n) (sources_after n flow (some i) was)) is_it
+            (still_tracked x allowed uses id own omega (stays_tracked tracked went omega omega)
+              (its_uses shown))
+
+      pub waits_enough : {n : ℕ}
+          → IsTracked x allowed uses id first sources
+          → IsShown n fuel
+          → n < x.count
+          → WaitsFor x allowed uses id n
+      waits_enough {n} tracked shown h =
+          waits_for_all x allowed uses id shown.own h
+            (stays_tracked tracked shown.went (omega shown.is_within) (omega h)) (its_uses shown)
+            shown.waits

@@ -129,10 +129,11 @@ This is a theorem about accesses to memory, and not yet about programs.
 - **That no two threads clash.** The port proves it for a program whose MIR is safe, in all states of its machine until
   the program ends (`pieces_never_clash`). `NeverClash` here is about a `Program`, so it still has to be shown from
   that.
-- **That a program's `needs` are what Arm says.** `HasNeeds` and `IsEnough` have to be shown for real instructions, with
-  their registers and flags. They can't be left out. Take two threads that each load with `ldr`, and store to the
-  other's place only if they got 1. No store buffer ever gives 1. Without `needs` ARM64 would: each store would be the
-  reason for the other.
+- **That a program's `needs` are what Arm says, across a system call.** For real instructions, with their registers and
+  flags, the port proves `HasNeeds` and `IsEnough` for threads that make no calls (`Lemmas/Settled.antt`, beside
+  `Parallel.antt`), if what each `casal` compares with has steered its thread before. Its parts hold between two calls
+  too. The two can't be left out. Take two threads that each load with `ldr`, and store to the other's place only if
+  they got 1. No store buffer ever gives 1. Without `needs` ARM64 would: each store would be the reason for the other.
 - Runs that never end.
 
 ## How it was checked

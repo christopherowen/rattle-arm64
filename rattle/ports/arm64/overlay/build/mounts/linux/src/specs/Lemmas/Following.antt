@@ -1,0 +1,299 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- New for ARM64.
+
+-- What a thread did in an execution is what `walk` finds from the same start.
+
+use ArmMemory.Arm as Arm
+from ArmMemory.Arm use Execution, is_one_access, written_by
+from ArmMemory.Program use Becomes, Request, history
+from ArmMemory.Proofs.Histories use is_longer, other_step, own_step
+from ArmMemory.Runs use is_plain
+from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌<◌
+from Rattle.assembler.specs.Arm64.Atomics use Sharing, casal, ldaddal, ldar, swpal
+from Rattle.assembler.specs.Arm64.Processor use Registers, counter_in
+from Rattle.linux.specs.Effects use Flow, Loads, Sources, all_of, loaded, read_places, sources_after
+from Rattle.linux.specs.Lemmas.Taken use is_turn
+from Rattle.linux.specs.Lemmas.Turn use
+    IsAsked, Own, Turn, asked, compared, flow_at, is_next_of, ordinary, own_of, sharing, turn_at
+from Rattle.linux.specs.Lemmas.Waiting use Place, memory, register, sources_of, way
+from Rattle.linux.specs.Lemmas.Walk use
+    Goes, HasSteered, Thread, asks, begins, followed, moved, others, shows, stops, tires, walk,
+    works
+from RattleFunction.Processor use Image
+from RattleLanguage.Options use any, is_some
+from RattleLists.Cases use either_true
+from RattleMemory.Memory use ThreadId
+from native.Bool use eqb, eqb-eq-true_iff
+from native.List use length, length-append
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Logic use inl, inr
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## One step
+
+mod _ {image : Image} {fuel : ℕ} {now : Thread} {n : ℕ} {turn : Turn}
+    (is_next : turn_at image now.own.counter ≡ some turn) where
+  pub silent_step : (done : List Arm.Instruction)
+      → asked turn now.own ≡ none
+      → walk image (suc fuel) now n done ≡ walk image fuel (moved n turn none now) n done
+  unfolding walk
+  silent_step done is_asked = rw (is_next, is_asked) refl
+
+  pub visible_step : (it : Arm.Instruction) (rest : List Arm.Instruction) {r : Request}
+      → asked turn now.own ≡ some r
+      → walk image (suc fuel) now n (it ∷ rest)
+        ≡ walk image fuel (moved n turn (some it) now) (suc n) rest
+  unfolding walk
+  visible_step it rest is_asked = rw (is_next, is_asked) refl
+
+  pub asking_step :
+      {r : Request} → asked turn now.own ≡ some r → walk image (suc fuel) now n [] ≡ asks turn r now
+  unfolding walk
+  asking_step is_asked = rw (is_next, is_asked) refl
+
+pub tired_step : (image : Image) (now : Thread) (n : ℕ) (done : List Arm.Instruction)
+    → walk image 0 now n done ≡ tires
+unfolding walk
+tired_step _ _ _ _ = refl
+
+pub stopping_step : {image : Image} {now : Thread} (fuel n : ℕ) (done : List Arm.Instruction)
+    → turn_at image now.own.counter ≡ none
+    → walk image (suc fuel) now n done ≡ stops now n done
+unfolding walk
+stopping_step fuel n done is_none = rw is_none refl
+
+-- ## What each load is behind
+
+or_below : {a b c d : Bool}
+    → (a ≡ true → c ≡ true)
+    → (b ≡ true → d ≡ true)
+    → (a || b) ≡ true
+    → (c || d) ≡ true
+or_below {a} {b} {c} {d} first second it = elim (either_true a b it) [
+  | inl it ↦ let its = first it in grind_qf only its
+  | inr it ↦ let its = second it in grind_qf only its
+]
+
+all_below : (mine theirs : ℕ → Loads) {k m : ℕ}
+    → ((r : ℕ) → mine r k ≡ true → theirs r m ≡ true)
+    → (places : List ℕ) → all_of mine places k ≡ true
+    → all_of theirs places m ≡ true
+all_below _ _ below [] never = never
+all_below mine theirs below (r ∷ rest) it = or_below (below r) (all_below mine theirs below rest) it
+
+if_below : (test : Bool) {one other one' other' : Loads} {k m : ℕ}
+    → (one k ≡ true → one' m ≡ true)
+    → (other k ≡ true → other' m ≡ true)
+    → cond test one other k ≡ true
+    → cond test one' other' m ≡ true
+if_below true first _ = first
+if_below false _ second = second
+
+and_below :
+    (test : Bool) {b d : Bool} → (b ≡ true → d ≡ true) → (test && b) ≡ true → (test && d) ≡ true
+and_below true second it = second it
+and_below false _ never = never
+
+-- A load is the `m`-th instruction of the execution, and the `k`-th of its thread.
+mod _ {mine theirs : Sources} {k m : ℕ}
+    (below : (at : Place) → sources_of mine at k ≡ true → sources_of theirs at m ≡ true) where
+  pub registers_below : (places : List ℕ)
+      → all_of mine.register places k ≡ true
+      → all_of theirs.register places m ≡ true
+  registers_below = all_below mine.register theirs.register λ r. below (register r)
+
+  loaded_below : (l n : ℕ) (flow : Flow) (it : Option Arm.Instruction)
+      → (is_some it ≡ true → eqb k l ≡ true → eqb m n ≡ true)
+      → loaded l flow it mine k ≡ true
+      → loaded n flow it theirs m ≡ true
+  loaded_below l n flow none _ never = never
+  loaded_below l n flow (some i) same it =
+      or_below (same refl)
+        (all_below mine.memory theirs.memory (λ address. below (memory address)) (read_places i)) it
+
+  -- The walk also counts what a `casal` compares with, but that has steered the thread by then.
+  next_below : (l n : ℕ) (turn : Turn) (it : Option Arm.Instruction)
+      → (is_some it ≡ true → eqb k l ≡ true → eqb m n ≡ true)
+      → (all_of theirs.register (compared turn) m ≡ true → theirs.way m ≡ true)
+      → (at : Place) → sources_of (followed l turn it mine) at k ≡ true
+      → sources_of (sources_after n (flow_at turn) it theirs) at m ≡ true
+  next_below l n turn it same steered (register r) =
+      let flow = flow_at turn in
+      if_below (any (eqb r) flow.given)
+        {one = λ m. all_of mine.register flow.taken m || loaded l flow it mine m}
+        {other = mine.register r}
+        {one' = λ m. all_of theirs.register flow.taken m || loaded n flow it theirs m}
+        {other' = theirs.register r}
+        (or_below (registers_below flow.taken) (loaded_below l n flow it same)) (below (register r))
+  next_below l n turn it same steered (memory address) =
+      let flow = flow_at turn in
+      if_below (elim it [ none ↦ false | some i ↦ is_some (written_by i address) ])
+        {one = all_of mine.register flow.stored} {other = mine.memory address}
+        {one' = all_of theirs.register flow.stored} {other' = theirs.memory address}
+        (registers_below flow.stored) (below (memory address))
+  next_below l n turn it same steered way = λ both. elim (either_true _ _ both) [
+    | inl it_went ↦
+        let flow = flow_at turn in
+        or_below (or_below (below way) (registers_below flow.steers))
+          (and_below (elim it [ none ↦ false | some i ↦ not (is_plain i) ])
+            (loaded_below l n flow it same))
+          it_went
+    | inr compares ↦
+        let its = steered (registers_below (compared turn) compares) in grind_qf only its
+  ]
+
+-- ## A stretch
+
+mod _ (x : Execution) (id : ThreadId) where
+  abbrev pub number_of : (m : ℕ) → ℕ  -- among those of its thread
+  number_of m = length (history x id m)
+
+  abbrev pub IsBelow : (mine theirs : Sources) → Type 0
+  IsBelow mine theirs =
+      (at : Place) (m : ℕ)
+      → x.thread m ≡ id
+      → sources_of mine at (number_of m) ≡ true
+      → sources_of theirs at m ≡ true
+
+-- Whether it is the same load doesn't rest on which numbers they have.
+same_load : (x : Execution) (id : ThreadId) (m n : ℕ)
+    → x.thread m ≡ id
+    → x.thread n ≡ id
+    → eqb (number_of x id m) (number_of x id n) ≡ true
+    → eqb m n ≡ true
+same_load x id m n own own_too equal =
+    let same = (eqb-eq-true_iff _ _).0 equal in
+    let not_before : ¬ (m < n) = λ h. absurd (omega (is_longer x id own h, same)) in
+    let not_after : ¬ (n < m) = λ h. absurd (omega (is_longer x id own_too h, same)) in
+    (eqb-eq-true_iff m n).1 (omega (not_before, not_after))
+
+compares_nothing : (turn : Turn) (own : Own) → asked turn own ≡ none → compared turn ≡ []
+compares_nothing (ordinary _) _ _ = refl
+compares_nothing (sharing _) _ never = absurd (cc only never)
+
+pub has_steered : {image : Image} {registers : Registers} {was : Sources} (turn : Turn)
+    → turn_at image (counter_in registers) ≡ some turn
+    → HasSteered image registers was
+    → (m : ℕ) → all_of was.register (compared turn) m ≡ true
+    → was.way m ≡ true
+has_steered (ordinary _) _ _ _ never = absurd (cc only never)
+has_steered {image} {registers} {was} (sharing i) is_next steered m it = by_sharing i.does refl it
+  where
+    by_sharing : (does : Sharing)
+        → i.does ≡ does
+        → all_of was.register (compared (sharing (record i { does = does }))) m ≡ true
+        → was.way m ≡ true
+    by_sharing casal is_casal it =
+        steered i (is_next_of i is_next) is_casal m (elim (either_true (was.register i.rs m) _ it) [
+          | inl it ↦ it
+          | inr never ↦ absurd (cc only never)
+        ])
+    by_sharing ldar _ never = absurd (cc only never)
+    by_sharing swpal _ never = absurd (cc only never)
+    by_sharing ldaddal _ never = absurd (cc only never)
+
+asks_nothing : (r : Option Request) → IsAsked r none → r ≡ none
+asks_nothing none _ = refl
+asks_nothing (some _) never = absurd never
+
+pub record Asks (r : Option Request) (it : Arm.Instruction) : Type 0 where
+  pub request : Request
+  pub is_it : r ≡ some request
+  pub becomes : is_one_access it ≡ true → Becomes request it
+
+pub asks_for : (r : Option Request) (it : Arm.Instruction) → IsAsked r (some it) → Asks r it
+asks_for none _ never = absurd never
+asks_for (some r) _ becomes = record { request = r; is_it = refl; becomes = becomes }
+
+mod _ {image : Image} {x : Execution} {id : ThreadId} {first : ℕ} {start : Registers}
+    {sources : Sources} (from : Thread) (same_start : from.own ≡ own_of start)
+    (is_below : IsBelow x id from.sources sources) where
+  -- `walk` has come as far as the thread.
+  pub record IsWalked (n count : ℕ) (now : Registers) (was : Sources) : Type 0 where
+    pub done : List Arm.Instruction
+    pub is_done : history x id n ≡ history x id first ++ done
+    pub thread : Thread
+    pub same_own : thread.own ≡ own_of now
+    pub are_below : IsBelow x id thread.sources was
+    pub walks : (fuel : ℕ) (rest : List Arm.Instruction)
+        → walk image (count + fuel) from (number_of x id first) (done ++ rest)
+          ≡ walk image fuel thread (number_of x id n) rest
+
+  pub is_walked : {n count : ℕ} {now : Registers} {was : Sources}
+      → Goes image x id first start sources n count now was
+      → IsWalked n count now was
+  is_walked begins = record {
+    done = [];
+    is_done = sym (append-nil (history x id first));
+    thread = from;
+    same_own = same_start;
+    are_below = is_below;
+    walks = λ fuel _. let same : 0 + fuel ≡ fuel = omega in rw same refl;
+  }
+  is_walked (others {n = n} went other) =
+      let it = is_walked went in
+      let same = other_step x id n other in
+      record {
+        done = it.done;
+        is_done = same ∙ it.is_done;
+        thread = it.thread;
+        same_own = it.same_own;
+        are_below = it.are_below;
+        walks = λ fuel rest. rw same (it.walks fuel rest);
+      }
+  is_walked (works {n = n} {count = count} {before = before} {was = was} went does) =
+      let it = is_walked went in
+      let turn = is_turn does in
+      let is_next : turn_at image it.thread.own.counter ≡ some turn.turn =
+        rw it.same_own turn.is_next in
+      let is_nothing = asks_nothing _ turn.is_asked in
+      record {
+        done = it.done;
+        is_done = it.is_done;
+        thread = moved (number_of x id n) turn.turn none it.thread;
+        same_own = rw it.same_own (sym turn.is_after);
+        are_below = λ at m own h. rw turn.has_flow (
+            next_below (λ at. it.are_below at m own) (number_of x id n) n turn.turn none
+              (λ never. absurd (cc only never))
+              (λ compares.
+                let never : all_of was.register [] m ≡ true =
+                  subst (λ places. all_of was.register places m ≡ true)
+                    (compares_nothing turn.turn _ is_nothing) compares in
+                absurd (cc only never))
+              at h);
+        walks = λ fuel rest.
+            let same : suc count + fuel ≡ count + suc fuel = omega in
+            rw same (it.walks (suc fuel) rest)
+            ∙ silent_step {now = it.thread} is_next rest (rw it.same_own is_nothing);
+      }
+  is_walked
+        (shows {n = n} {count = count} {before = before} {was = was} {it = i} went does own is_it
+          waits steered) =
+      let it = is_walked went in
+      let turn = is_turn does in
+      let is_next : turn_at image it.thread.own.counter ≡ some turn.turn =
+        rw it.same_own turn.is_next in
+      let asks = asks_for _ i turn.is_asked in
+      let longer = own_step x id n own ∙ rw is_it refl in
+      let next : number_of x id (suc n) ≡ suc (number_of x id n) =
+        ap length longer ∙ length-append (history x id n) [ i ] ∙ omega in
+      record {
+        done = it.done ++ [ i ];
+        is_done = longer ∙ rw it.is_done (append_assoc (history x id first) it.done [ i ]);
+        thread = moved (number_of x id n) turn.turn (some i) it.thread;
+        same_own = rw it.same_own (sym turn.is_after);
+        are_below = λ at m own_too h. rw turn.has_flow (
+            next_below (λ at. it.are_below at m own_too) (number_of x id n) n turn.turn (some i)
+              (λ _. same_load x id m n own_too own)
+              (has_steered {was = was} turn.turn turn.is_next steered m) at h);
+        walks = λ fuel rest.
+            let same : suc count + fuel ≡ count + suc fuel = omega in
+            rw (same, append_assoc it.done [ i ] rest) (it.walks (suc fuel) (i ∷ rest))
+            ∙ visible_step {fuel = fuel} {now = it.thread} {n = number_of x id n} is_next i rest
+                {r = asks.request} (rw it.same_own asks.is_it)
+            ∙ rw next refl;
+      }

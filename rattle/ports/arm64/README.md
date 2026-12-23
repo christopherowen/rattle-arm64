@@ -48,10 +48,10 @@ look at it for another thread's wait. ARM64's memory will need that ("Threads").
 | The start code: from the first instruction to `main`, with its stack claimed, and the arguments and environment where `std::env` reads them | `overlay/bootstrap/proof/src/{Starting,Data/Given.antt,Theorem/Started.antt}` |
 | The theorem about whole programs, with ARM64's pages | Rattle's own `compiler/backend/refinement/threads` |
 
-The seven libraries that `merge.sh` changes have 325 files with 5,147 declarations, and Rattle's library
+The seven libraries that `merge.sh` changes have 336 files with 5,389 declarations, and Rattle's library
 about whole programs has 131 files with 2,575. Many of them are Rattle's own, which `merge.sh` and
 `shared.py` change only in their numbers, target or imports, in a few lines about where a function's frame
-has its locals, and for `pieces_never_clash`; 183 files are in `overlay/`. All of them were checked from nothing,
+has its locals, and for `pieces_never_clash`; 194 files are in `overlay/`. All of them were checked from nothing,
 without AnTT's cache.
 
 The system calls are those of Rattle's standard library that mean the same on both processors:
@@ -342,8 +342,12 @@ about each function keeps them out of storage that MIR hasn't written since then
   that;
 - the step from there to `RattleThreads.Machine`. For it, `ldr` and `str` have to be kept from what other threads use in
   each execution that ARM64 allows, and not only on store buffers. `is_settled` in that folder is a part of this: each
-  execution has a run there, if no two threads clash on store buffers and Arm orders what each store needs. Neither is
-  shown yet for Rattle's programs. "A process on ARM64" says what the executions of one are.
+  execution has a run there, if no two threads clash on store buffers and Arm orders what each store needs. The first
+  isn't shown yet for Rattle's programs. The second is, from `Effects.antt`, for what a thread does between two system
+  calls (`Lemmas/Stretch.antt`), under three conditions. What each `casal` compares with has steered the thread before.
+  Where it starts, its sources have all that counts (`IsTracked`), as after a call (`fenced_tracked`). And the program's
+  `uses` name no load that the walk through its instructions doesn't (`is_used`). `Lemmas/Settled.antt` puts that into
+  `is_settled` for threads that make no system calls. "A process on ARM64" says what the executions of a program are.
 
 A `casal` that fails needs no fence after it in stage 1. It changes nothing, but it still reads with acquire, and such a
 read waits for an older `stlr`: SB and R are forbidden with it. After a plain `str` they are allowed. Stage 2 needs no

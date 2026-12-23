@@ -1,0 +1,156 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- New for ARM64.
+
+-- A word as a list of bytes, and as what is in memory.
+
+from ArmMemory.Arm use are_bytes
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Lemmas.Bytes use low_bytes-suc
+from Rattle.assembler.specs.Words use load as number_at, stored
+from Rattle.linux.specs.Lemmas.Words use length_of_bytes_in
+from RattleLists.Cases use both_true
+from RattleThreads.Kernel use bytes_in
+from native.Bool use eqb, ltb, ltb-eq-true_iff
+from native.List use get_or, length
+from std.Bool use true
+from std.List use List, [], ◌∷◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- The low bytes of a word, the lowest first.
+unfoldable pub word_bytes : (count word : ℕ) → List ℕ
+word_bytes zero _ = []
+word_bytes (suc count) word = word % 256 ∷ word_bytes count (word / 256)
+
+-- Memory with these bytes from `start` on.
+unfoldable pub found : (start : ℕ) (bytes : List ℕ) (address : ℕ) → ℕ
+found start bytes address = get_or bytes (address - start) 0
+
+pub word_length : (count word : ℕ) → length (word_bytes count word) ≡ count
+unfolding word_bytes
+word_length zero _ = refl
+word_length (suc count) word = ap suc (word_length count (word / 256))
+
+pub word_has_bytes : (count word : ℕ) → are_bytes (word_bytes count word) ≡ true
+unfolding word_bytes
+word_has_bytes zero _ = refl
+word_has_bytes (suc count) word =
+    let low : ltb (word % 256) 256 ≡ true = grind in
+    let rest = word_has_bytes count (word / 256) in grind_qf only (low, rest)
+
+same_bytes_in : (one other : ℕ → ℕ) (start size : ℕ)
+    → ((address : ℕ) → start ≤ address → address < start + size → one address ≡ other address)
+    → bytes_in one start size ≡ bytes_in other start size
+same_bytes_in one other _ zero _ = refl
+same_bytes_in one other start (suc size) same =
+    rw (same start omega omega,
+        same_bytes_in one other (suc start) size λ a low high. same a omega omega)
+      refl
+
+-- What is loaded from there is these bytes again.
+finds_again :
+    (start : ℕ) (bytes : List ℕ) → bytes_in (found start bytes) start (length bytes) ≡ bytes
+unfolding found
+finds_again start [] = refl
+finds_again start (first ∷ rest) =
+    let here : start - start ≡ 0 = omega in
+    let later : bytes_in (found start (first ∷ rest)) (suc start) (length rest)
+        ≡ bytes_in (found (suc start) rest) (suc start) (length rest) =
+      same_bytes_in _ _ (suc start) (length rest)
+        λ a low _. let next : a - start ≡ suc (a - suc start) = omega in rw next refl in
+    rw (here, later, finds_again (suc start) rest) refl
+
+next_place : (start : ℕ) → suc start ≡ start + 1
+next_place start = omega
+
+-- What is stored is the bytes of the word.
+pub finds_stored : (count start word : ℕ) (bytes : ℕ → ℕ)
+    → bytes_in (stored count start word bytes) start count ≡ word_bytes count word
+unfolding word_bytes stored
+finds_stored zero _ _ _ = refl
+finds_stored (suc count) start word bytes =
+    let later : bytes_in (stored (suc count) start word bytes) (suc start) count
+        ≡ bytes_in (stored count (start + 1) (word / 256) bytes) (suc start) count =
+      same_bytes_in _ _ (suc start) count λ a low _. grind in
+    let rest : bytes_in (stored count (start + 1) (word / 256) bytes) (suc start) count
+        ≡ word_bytes count (word / 256) =
+      subst
+        (λ from.
+          bytes_in (stored count (start + 1) (word / 256) bytes) from count
+          ≡ word_bytes count (word / 256))
+        (sym (next_place start)) (finds_stored count (start + 1) (word / 256) bytes) in
+    let here : eqb start start ≡ true = grind in rw (here, later, rest) refl
+
+-- ## As a number
+
+number_of : List ℕ → ℕ
+number_of [] = 0
+number_of (first ∷ rest) = first % 256 + 256 * number_of rest
+
+is_number : (count start : ℕ) (bytes : ℕ → ℕ)
+    → number_at count start bytes ≡ number_of (bytes_in bytes start count)
+unfolding number_at number_of
+is_number zero _ _ = refl
+is_number (suc count) start bytes = rw (next_place start, is_number count (start + 1) bytes) refl
+
+number_of_word : (count word : ℕ) → number_of (word_bytes count word) ≡ word % 256 ^ count
+unfolding number_of word_bytes
+number_of_word zero word = omega
+number_of_word (suc count) word =
+    grind_qf only (number_of_word count (word / 256), low_bytes-suc count word)
+
+is_word :
+    (bytes : List ℕ) → are_bytes bytes ≡ true → word_bytes (length bytes) (number_of bytes) ≡ bytes
+unfolding number_of word_bytes
+is_word [] _ = refl
+is_word (first ∷ rest) are =
+    let (small, are_rest) = both_true (ltb first 256) _ are in
+    let its_low : (first % 256 + 256 * number_of rest) % 256 ≡ first =
+      omega ((ltb-eq-true_iff first 256).0 small) in
+    let its_high : (first % 256 + 256 * number_of rest) / 256 ≡ number_of rest = omega in
+    rw (its_low, its_high, is_word rest are_rest) refl
+
+mod _ (count start : ℕ) (bytes : ℕ → ℕ) where
+  their_length : length (bytes_in bytes start count) ≡ count
+  their_length = length_of_bytes_in bytes start count
+
+  -- A load finds the same in what it read.
+  pub loads_found :
+      number_at count start (found start (bytes_in bytes start count)) ≡ number_at count start bytes
+  loads_found =
+      let again : bytes_in (found start (bytes_in bytes start count)) start count
+          ≡ bytes_in bytes start count =
+        subst
+          (λ size.
+            bytes_in (found start (bytes_in bytes start count)) start size
+            ≡ bytes_in bytes start count)
+          their_length (finds_again start (bytes_in bytes start count)) in
+      is_number count start (found start (bytes_in bytes start count))
+      ∙ ap number_of again
+      ∙ sym (is_number count start bytes)
+
+  pub is_its_number : (word : ℕ)
+      → bytes_in bytes start count ≡ word_bytes count word
+      → number_at count start bytes ≡ word % 256 ^ count
+  is_its_number word same =
+      is_number count start bytes ∙ ap number_of same ∙ number_of_word count word
+
+  mod _ (are : are_bytes (bytes_in bytes start count) ≡ true) where
+    pub puts_back : word_bytes count (number_at count start bytes) ≡ bytes_in bytes start count
+    puts_back =
+        ap (word_bytes count) (is_number count start bytes)
+        ∙ subst
+            (λ size.
+              word_bytes size (number_of (bytes_in bytes start count)) ≡ bytes_in bytes start count)
+            their_length (is_word (bytes_in bytes start count) are)
+
+    pub are_its_bytes : (word : ℕ)
+        → number_at count start bytes ≡ word % 256 ^ count
+        → bytes_in bytes start count ≡ word_bytes count word
+    are_its_bytes word same =
+        sym puts_back
+        ∙ ap (word_bytes count) (same ∙ sym (number_of_word count word))
+        ∙ subst
+            (λ size. word_bytes size (number_of (word_bytes count word)) ≡ word_bytes count word)
+            (word_length count word) (is_word (word_bytes count word) (word_has_bytes count word))

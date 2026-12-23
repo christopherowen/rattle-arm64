@@ -1,0 +1,95 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- New for ARM64.
+
+-- A thread stores what it loaded, loads it again, and stores that. The last store needs both loads, and not the one
+-- that nothing comes from.
+
+use ArmMemory.Arm as Arm
+from ArmMemory.Arm use Span
+from ArmMemory.Needs use for_value
+from ArmMemory.Program use Request, stores
+from Prim.Native.Nat use ℕ, ◌%◌
+from Rattle.assembler.specs.Arm64.Decoding use decode
+from Rattle.assembler.specs.Arm64.Instructions use Instruction, bits64, encode, load, store
+from Rattle.assembler.specs.Arm64.Machine use fetched, is_call
+from Rattle.assembler.specs.Arm64.Processor use code_text
+from Rattle.linux.specs.Effects use no_sources
+from Rattle.linux.specs.Lemmas.Following use asking_step, visible_step
+from Rattle.linux.specs.Lemmas.Small use at, decoding, image_of, these
+from Rattle.linux.specs.Lemmas.Taken use ordinary_next
+from Rattle.linux.specs.Lemmas.Turn use ordinary, own_of, turn_at, word_at
+from Rattle.linux.specs.Lemmas.Walk use End, Thread, asks, moved, used_at, walk
+from RattleFunction.Processor use Image
+from std.Bool use false, true
+from std.List use List, [], map, ◌∷◌
+from std.Option use some
+from std.Path use refl, ◌∙◌, ◌≡◌
+
+abbrev code : List Instruction
+code = [ load bits64 1 0 0, store bits64 1 2 0, load bits64 3 2 0, load bits64 5 0 0,
+    store bits64 3 4 0 ]
+
+abbrev image : Image
+image = image_of (map encode code)
+
+-- `x0`, `x2` and `x4` are places in its page.
+abbrev start : Thread
+start = record {
+  own = own_of (at 0 0 (these [ 131072, 0, 131080, 0, 131088 ]));
+  sources = no_sources;
+}
+
+zeros : (start : ℕ) → Span
+zeros start = record { start = start; bytes = [ 0, 0, 0, 0, 0, 0, 0, 0 ] }
+
+abbrev done : List Arm.Instruction
+done = [ Arm.ldr (zeros 131072), Arm.str (zeros 131080), Arm.ldr (zeros 131080),
+    Arm.ldr (zeros 131072) ]
+
+end : End
+end = walk image 5 start 0 done
+
+is_there : (counter : ℕ) (i : Instruction)
+    → counter % 4 ≡ 0
+    → fetched (code_text image) 4 counter ≡ some (encode i)
+    → decode (encode i) ≡ some i
+    → is_call i ≡ false
+    → turn_at image counter ≡ some (ordinary i)
+is_there counter i whole is_word = ordinary_next image counter (encode i) i whole is_word
+
+-- Where it is, and what it has, before each of them.
+after : (n : ℕ) → Instruction → Arm.Instruction → Thread → Thread
+after n i it = moved n (ordinary i) (some it)
+
+second : Thread
+second = after 0 (load bits64 1 0 0) (Arm.ldr (zeros 131072)) start
+
+third : Thread
+third = after 1 (store bits64 1 2 0) (Arm.str (zeros 131080)) second
+
+fourth : Thread
+fourth = after 2 (load bits64 3 2 0) (Arm.ldr (zeros 131080)) third
+
+last : Thread
+last = after 3 (load bits64 5 0 0) (Arm.ldr (zeros 131072)) fourth
+
+abbrev stores_it : Request
+stores_it = stores (word_at 131088 8 (last.own.register 3))
+
+goes_there : end ≡ asks (ordinary (store bits64 3 4 0)) stores_it last
+unfolding end image_of fetched decoding second third fourth last after zeros turn_at at these
+goes_there =
+    visible_step {now = start} (is_there 65536 (load bits64 1 0 0) refl refl refl refl) _ _ refl
+    ∙ visible_step {now = second} (is_there 65540 (store bits64 1 2 0) refl refl refl refl) _ _ refl
+    ∙ visible_step {now = third} (is_there 65544 (load bits64 3 2 0) refl refl refl refl) _ _ refl
+    ∙ visible_step {now = fourth} (is_there 65548 (load bits64 5 0 0) refl refl refl refl) _ _ refl
+    ∙ asking_step {now = last} (is_there 65552 (store bits64 3 4 0) refl refl refl refl) refl
+
+needs_both :
+    (used_at end for_value 2 ≡ true)
+    × (used_at end for_value 0 ≡ true)
+    × (used_at end for_value 3 ≡ false)
+unfolding second third fourth last after zeros
+needs_both = rw goes_there (refl, refl, refl)

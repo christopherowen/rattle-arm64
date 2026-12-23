@@ -1,0 +1,89 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- New for ARM64.
+
+-- Where threads make no calls and never clash, their plain accesses are settled, if memory holds bytes at first and
+-- what each `casal` compares with has steered its thread before. The other premises of `is_settled` hold for ARM64's
+-- instructions, by `Effects.antt`.
+
+from ArmMemory.Arm use Execution, IsAllowed
+from ArmMemory.Needs use HasNeeds
+from ArmMemory.Program use Follows, NeverClash, history
+from ArmMemory.Runs use IsSettled
+from ArmMemory.Settled use is_settled
+from Prim.Native.Nat use ℕ, ◌<◌, ◌≤◌
+from Rattle.assembler.specs.Arm64.Processor use Registers
+from Rattle.linux.specs.Effects use Sources, no_sources
+from Rattle.linux.specs.Lemmas.Enough use end_at, is_enough, program, uses
+from Rattle.linux.specs.Lemmas.Following use IsBelow
+from Rattle.linux.specs.Lemmas.Stretch use IsShown, is_about, is_shown, longer, waits_enough
+from Rattle.linux.specs.Lemmas.Turn use own_of
+from Rattle.linux.specs.Lemmas.Waiting use WaitsFor, memory, register, starts_tracked, way
+from Rattle.linux.specs.Lemmas.Walk use Goes, Thread, used_at
+from RattleFunction.Processor use Image
+from RattleMemory.Memory use ThreadId
+from std.Bool use true
+from std.Path use refl, subst, ◌≡◌
+
+-- Each thread goes through all of `x`. What it starts with comes from no load.
+pub record AreThreads (image : Image) (x : Execution) : Type 0 where
+  pub start : ThreadId → Registers
+  pub count : ThreadId → ℕ
+  pub now : ThreadId → Registers
+  pub was : ThreadId → Sources
+  pub goes :
+      (id : ThreadId) → Goes image x id 0 (start id) no_sources x.count (count id) (now id) (was id)
+
+mod _ {image : Image} {x : Execution} (threads : AreThreads image x) (fuel : ThreadId → ℕ)
+    (is_long : (id : ThreadId) → threads.count id ≤ fuel id) (allowed : IsAllowed x) where
+  abbrev pub begins_as : ThreadId → Thread
+  begins_as id = record { own = own_of (threads.start id); sources = no_sources }
+
+  -- Each of its instructions, with the walk that leads there.
+  abbrev Shown : (n : ℕ) → Type 0
+  Shown n =
+      let id = x.thread n in
+      IsShown {image = image} {x = x} {id = id} {first = 0} {start = threads.start id}
+        {sources = no_sources} n (fuel id)
+
+  shown : {n : ℕ} → n < x.count → Shown n
+  shown {n} h = longer (is_long (x.thread n)) (is_shown (threads.goes (x.thread n)) n omega h refl)
+
+  starts_below : (id : ThreadId) → IsBelow x id no_sources no_sources
+  starts_below id (register _) m _ it = it
+  starts_below id (memory _) m _ it = it
+  starts_below id way m _ it = it
+
+  pub follows : Follows (program image begins_as fuel) x
+  unfolding history
+  follows n h =
+      let id = x.thread n in
+      let it = is_about (begins_as id) refl (starts_below id) (fuel id) (shown h) in
+      (it.request, rw (it.is_done, it.is_end) refl, it.becomes (allowed.has_accesses n h))
+
+  waits_there :
+      {n : ℕ} → n < x.count → WaitsFor x allowed (uses image begins_as fuel) (x.thread n) n
+  unfolding history
+  waits_there {n} h =
+      let id = x.thread n in
+      waits_enough (begins_as id) refl (starts_below id) (fuel id) allowed
+        (uses image begins_as fuel)
+        (λ _ shown why k used.
+          subst (λ done. used_at (end_at image begins_as fuel id done) why k ≡ true)
+            (is_about (begins_as id) refl (starts_below id) (fuel id) shown).is_done used)
+        (starts_tracked x allowed (uses image begins_as fuel) id) (shown h) h
+
+  pub has_needs : HasNeeds (uses image begins_as fuel) x
+  has_needs = record {
+    waits = λ why n m new _ h k needs. (waits_there k.0).waits why m h k needs;
+    waits_after = λ n l w m new _ h k same less is_ordered from needs.
+        (waits_there k.0).waits_after l w m h k same less is_ordered from needs;
+  }
+
+  pub are_settled :
+      NeverClash (program image begins_as fuel) x
+      → ((address : ℕ) → x.start address < 256)
+      → IsSettled x
+  are_settled never small =
+      is_settled x (is_enough image begins_as fuel) has_needs never small follows allowed

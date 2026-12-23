@@ -6,9 +6,13 @@
 -- What a system call's registers stand for.
 pub mod Accepted
 pub mod Alone
+pub mod Bytes
 pub mod Claim
+pub mod Close
 pub mod Complete
 pub mod Covered
+pub mod Enough
+pub mod Following
 pub mod Found
 pub mod InOrder
 pub mod Kernel
@@ -16,12 +20,19 @@ pub mod Listed
 pub mod Meaning
 pub mod Messages
 pub mod Refused
+pub mod Reloaded
 pub mod Reports
 pub mod Operands
+pub mod Settled
 pub mod Small
+pub mod Stretch
 pub mod SystemCalls
+pub mod Taken
 pub mod Traces
 pub mod Transfers
+pub mod Turn
 pub mod Turns
 pub mod Vectored
+pub mod Waiting
+pub mod Walk
 pub mod Words

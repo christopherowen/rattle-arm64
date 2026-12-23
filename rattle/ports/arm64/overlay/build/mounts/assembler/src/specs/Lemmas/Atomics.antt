@@ -3,13 +3,20 @@
 --
 -- New for ARM64, and in part follows Rattle's code and proofs for x86-64.
 
--- No two atomic instructions have the same encoding.
+-- No two atomic instructions have the same encoding, and none has that of an ordinary one.
 
-from Prim.Native.Nat use ℕ, ◌%◌, ◌/◌, ◌<◌
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
 from Rattle.assembler.specs.Arm64.Atomics use
     Atomic, Sharing, casal, encode_atomic, fits_atomic, ldaddal, ldar, sharing_mid, sharing_top,
     size_code, swpal
-from Rattle.assembler.specs.Arm64.Instructions use Size, bits16, bits32, bits64, bits8
+from Rattle.assembler.specs.Arm64.Instructions use
+    Arithmetic, Condition, Instruction, Size, Three, Two, add, add_imm, bits16, bits32, bits64,
+    bits8, call, call_to, cbnz, cbz, cmp, code_of, cset, dmb, encode, eq, fadd, fcmp, fcvt,
+    fcvt_mid, fields, fits, float, float_mid, float_top, fmov_from, fmov_to, jump, jump_if, jump_to,
+    ldapr, load, load_under, movk, movz, msub, opposite_of, rbit, ret, stlr, store, store_top,
+    store_under, sub_imm, svc, three, three_mid, three_top, two, two_mid, two_top
+from Rattle.assembler.specs.Instructions use Double, Precision, Single
+from Rattle.assembler.specs.Words use other_precision
 from native.Bool use eqb
 from std.Bool use false, true
 from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
@@ -63,7 +70,7 @@ registers_fit i = by_sharing i.does i.rs i.rt i.rn
     by_sharing ldaddal _ _ _ fits = grind_qf only fits
     by_sharing casal _ _ _ fits = grind_qf only fits
 
-unfoldable decoded : (w : ℕ) → Atomic
+pub decoded : (w : ℕ) → Atomic
 decoded w = record {
   does = sharing_with (w / 0x200000 % 512) (w / 0x400 % 64);
   size = size_with (w / 0x40000000);
@@ -85,7 +92,7 @@ mod _ (i : Atomic) (fits : fits_atomic i ≡ true) where
       code_fits bits32 = omega
       code_fits bits64 = omega
 
-  decodes : decoded (encode_atomic i) ≡ i
+  pub decodes : decoded (encode_atomic i) ≡ i
   unfolding decoded
   decodes =
       let bounds : ((i.rs < 32) × (i.rt < 31) × (i.rn < 31))
@@ -97,7 +104,8 @@ mod _ (i : Atomic) (fits : fits_atomic i ≡ true) where
       let is_rs : w / 0x10000 % 32 ≡ i.rs = omega only bounds in
       let is_rn : w / 0x20 % 32 ≡ i.rn = omega only bounds in
       let is_rt : w % 32 ≡ i.rt = omega only bounds in
-      rw (has_top, is_size, is_mid, is_rs, is_rn, is_rt, finds_sharing i.does, finds_size i.size) refl
+      rw (has_top, is_size, is_mid, is_rs, is_rn, is_rt, finds_sharing i.does, finds_size i.size)
+        refl
 
 pub same_atomic : (i j : Atomic)
     → fits_atomic i ≡ true
@@ -105,3 +113,142 @@ pub same_atomic : (i j : Atomic)
     → encode_atomic i ≡ encode_atomic j
     → i ≡ j
 same_atomic i j one two' same = sym (decodes i one) ∙ ap decoded same ∙ decodes j two'
+
+-- ## None is an ordinary instruction
+
+-- Bits 21 to 29 tell them apart.
+abbrev IsOther : (top : ℕ) → Type 0
+IsOther top = ¬ (top % 512 ≡ 0x46) × ¬ (top % 512 ≡ 0x47) × ¬ (top % 512 ≡ 0x1C7)
+
+three_other : (op : Three) → IsOther (three_top op) × three_mid op < 64
+three_other add = ((omega, omega, omega), omega)
+three_other _ = ((omega, omega, omega), omega)
+
+two_other : (op : Two) → IsOther (two_top op) × two_mid op < 64
+two_other rbit = ((omega, omega, omega), omega)
+two_other _ = ((omega, omega, omega), omega)
+
+condition_fits : (c : Condition) → (code_of c < 16) × (opposite_of c < 15)
+condition_fits eq = (omega, omega)
+condition_fits _ = (omega, omega)
+
+float_other : (p : Precision) → IsOther (float_top p)
+float_other Single = (omega, omega, omega)
+float_other Double = (omega, omega, omega)
+
+float_fits : (op : Arithmetic) → float_mid op < 64
+float_fits fadd = omega
+float_fits _ = omega
+
+size_other : (size : Size)
+    → IsOther (store_top size)
+      × IsOther (store_top size + 2)
+      × IsOther (store_top size - 3)
+      × IsOther (store_top size - 0x184)
+size_other bits8 =
+    ((omega, omega, omega), (omega, omega, omega), (omega, omega, omega), (omega, omega, omega))
+size_other _ =
+    ((omega, omega, omega), (omega, omega, omega), (omega, omega, omega), (omega, omega, omega))
+
+-- What is below bit 21 doesn't matter.
+by_top : (word top : ℕ)
+    → IsOther top
+    → (0x200000 * top ≤ word) × (word < 0x200000 * top + 0x200000)
+    → IsOther (word / 0x200000)
+by_top word top other small = let same : word / 0x200000 ≡ top = omega small in rw same other
+
+by_fields : (top rm mid rn rd : ℕ)
+    → IsOther top
+    → (rm < 32) × (mid < 64) × (rn < 32) × (rd < 32)
+    → IsOther (fields top rm mid rn rd / 0x200000)
+by_fields top rm mid rn rd other small = by_top (fields top rm mid rn rd) top other (omega small)
+
+is_other : (i : Instruction) → fits i ≡ true → IsOther (encode i / 0x200000)
+is_other (three op rd rn rm) right =
+    let (other, small) = three_other op in
+    by_fields (three_top op) rm (three_mid op) rn rd other (grind_qf only (small, right))
+is_other (two op rd rn) right =
+    let (other, small) = two_other op in
+    by_fields (two_top op) 0 (two_mid op) rn rd other (grind_qf only (small, right))
+is_other (msub rd rn rm ra) right =
+    by_fields 0x4D8 rm (32 + ra) rn rd (omega, omega, omega) (grind_qf only right)
+is_other (cmp rn rm) right = by_fields 0x758 rm 0 rn 31 (omega, omega, omega) (grind_qf only right)
+is_other (cset c rd) right =
+    let small : 4 * opposite_of c + 1 < 64 = omega (condition_fits c) in
+    by_fields 0x4D4 31 (4 * opposite_of c + 1) 31 rd (omega, omega, omega)
+      (grind_qf only (small, right))
+is_other (movz rd imm place) right =
+    let small : (rd < 31) × (imm < 0x10000) × (place < 4) = grind_qf only right in
+    by_top _ (4 * 0x1A5 + place) (omega, omega, omega) (omega small)
+is_other (movk rd imm place) right =
+    let small : (rd < 31) × (imm < 0x10000) × (place < 4) = grind_qf only right in
+    by_top _ (4 * 0x1E5 + place) (omega, omega, omega) (omega small)
+is_other (add_imm rd rn imm) right =
+    let small : (rd < 32) × (rn < 32) × (imm < 2048) = grind_qf only right in
+    by_top _ 0x488 (omega, omega, omega) (omega small)
+is_other (sub_imm rd rn imm) right =
+    let small : (rd < 32) × (rn < 32) × (imm < 2048) = grind_qf only right in
+    by_top _ 0x688 (omega, omega, omega) (omega small)
+is_other (load size rt rn units) right =
+    let small : (rt < 31) × (rn < 32) × (units < 2048) = grind_qf only right in
+    by_top _ (store_top size + 2) (size_other size).1 (omega small)
+is_other (store size rt rn units) right =
+    let small : (rt < 31) × (rn < 32) × (units < 2048) = grind_qf only right in
+    by_top _ (store_top size) (size_other size).0 (omega small)
+is_other (load_under rt rn under) right =
+    let small : (rt < 31) × (rn < 32) × (0 < under) = grind_qf only right in
+    by_top _ 0x7C2 (omega, omega, omega) (omega small)
+is_other (store_under rt rn under) right =
+    let small : (rt < 31) × (rn < 32) × (0 < under) = grind_qf only right in
+    by_top _ 0x7C0 (omega, omega, omega) (omega small)
+is_other (ldapr size rt rn) right =
+    by_fields (store_top size - 3) 31 48 rn rt (size_other size).2 (grind_qf only right)
+is_other (stlr size rt rn) right =
+    by_fields (store_top size - 0x184) 31 63 rn rt (size_other size).3 (grind_qf only right)
+is_other (jump words) right =
+    let small : words < 0x4000000 = grind_qf only right in (omega, omega, omega)
+is_other (call words) right =
+    let small : words < 0x4000000 = grind_qf only right in (omega, omega, omega)
+is_other (jump_if c words) right =
+    let small : words < 0x80000 = grind_qf only right in
+    let code : code_of c < 16 = (condition_fits c).0 in (omega, omega, omega)
+is_other (cbz rt words) right =
+    let small : (rt < 31) × (words < 0x80000) = grind_qf only right in (omega, omega, omega)
+is_other (cbnz rt words) right =
+    let small : (rt < 31) × (words < 0x80000) = grind_qf only right in (omega, omega, omega)
+is_other (jump_to rn) right = by_fields 0x6B0 31 0 rn 0 (omega, omega, omega) (grind_qf only right)
+is_other (call_to rn) right = by_fields 0x6B1 31 0 rn 0 (omega, omega, omega) (grind_qf only right)
+is_other (ret rn) right = by_fields 0x6B2 31 0 rn 0 (omega, omega, omega) (grind_qf only right)
+is_other dmb _ = (omega, omega, omega)
+is_other svc _ = (omega, omega, omega)
+is_other (float op p vd vn vm) right =
+    let small = float_fits op in
+    by_fields (float_top p) vm (float_mid op) vn vd (float_other p) (grind_qf only (small, right))
+is_other (fcmp p vn vm) right =
+    by_fields (float_top p) vm 8 vn 0 (float_other p) (grind_qf only right)
+is_other (fcvt Single vd vn) right =
+    by_fields (float_top (other_precision Single)) 2 (fcvt_mid Single) vn vd (omega, omega, omega)
+      (grind_qf only right)
+is_other (fcvt Double vd vn) right =
+    by_fields (float_top (other_precision Double)) 2 (fcvt_mid Double) vn vd (omega, omega, omega)
+      (grind_qf only right)
+is_other (fmov_to vd rn) right =
+    by_fields 0x4F3 7 0 rn vd (omega, omega, omega) (grind_qf only right)
+is_other (fmov_from rd vn) right =
+    by_fields 0x4F3 6 0 vn rd (omega, omega, omega) (grind_qf only right)
+
+pub is_no_atomic : (i : Instruction) (a : Atomic)
+    → fits i ≡ true
+    → fits_atomic a ≡ true
+    → ¬ (encode_atomic a ≡ encode i)
+is_no_atomic i a right right_too same = by_sharing a.does refl
+  where
+    is_top : (does : Sharing) → a.does ≡ does → encode i / 0x200000 % 512 ≡ sharing_top does
+    is_top does is_it =
+        ap (λ word. word / 0x200000 % 512) (sym same) ∙ has_top a right_too ∙ ap sharing_top is_it
+
+    by_sharing : (does : Sharing) → a.does ≡ does → ⊥
+    by_sharing ldar is_it = (is_other i right).0 (is_top ldar is_it)
+    by_sharing casal is_it = (is_other i right).1 (is_top casal is_it)
+    by_sharing swpal is_it = (is_other i right).2 (is_top swpal is_it)
+    by_sharing ldaddal is_it = (is_other i right).2 (is_top ldaddal is_it)
