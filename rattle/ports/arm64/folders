@@ -35,3 +35,4 @@ logic/sep
 logic/specs
 logic/statements
 logic/triples
+logic/types

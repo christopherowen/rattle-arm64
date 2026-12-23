@@ -1,0 +1,26 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What `picks` claims, for every list of arguments and every environment: if it exits, its status is the one
+-- that its table has for the number of arguments. It may panic instead, and
+-- its only system calls are for the message. It uses no memory that it doesn't have.
+
+from Rattle.picks.specs use Picks
+from RattleGenerated.Prelude use Lift
+from RattleGuarantees.Calls use is_of_report
+from RattleGuarantees.Guarantee use Claim
+from RattleLanguage.Options use without
+from RattleLinuxInputs.Inputs use Inputs
+from std.Bool use false, true
+from std.List use []
+from std.Option use none
+from std.Path use ◌≡◌
+
+abbrev pub claim : Inputs → Claim {0, 0}
+claim inputs = record {
+  always = λ events. Lift {0, 0} ([] ≡ without is_of_report events);
+  ensures = λ status _. Picks inputs.arguments status;
+  may_panic = true;
+  total = none;
+  detaches = true;
+  limit = none;
+}

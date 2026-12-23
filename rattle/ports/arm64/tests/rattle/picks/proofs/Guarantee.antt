@@ -1,0 +1,33 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the verdict claims. This fails if `main` loses a mark or a clause.
+
+from RattleGenerated.Prelude use ThisTarget
+mod Guarantee {𝓁} ⦃this_target : ThisTarget⦄ where
+from Rattle.picks.contracts use main-guarantee
+from Rattle.picks.specs use Picks
+from RattleGenerated.Prelude use Lift
+from RattleGuarantees.Calls use is_of_report
+from RattleGuarantees.Guarantee use Claim
+from RattleLanguage.Options use without
+from RattleLinuxInputs.Inputs use Inputs
+from RattleStatements.Io.Started use in_a_claim
+from std.Bool use false, true
+from std.List use []
+from std.Option use none
+from std.Path use ◌≡◌
+
+abbrev claims : Inputs → Claim {0, 0}
+claims inputs = record {
+  always = λ events. Lift {0, 0} ([] ≡ without is_of_report events);
+  ensures = λ status _. Picks inputs.arguments status;
+  may_panic = true;
+  total = none;
+  detaches = true;
+  limit = none;
+}
+
+pub its_claim : (inputs : Inputs) → main-guarantee {𝓁} inputs ≡ claims inputs
+its_claim inputs =
+    let (words, variables) = in_a_claim inputs in
+    λ i. claims (record { arguments = words i; environment = variables i })

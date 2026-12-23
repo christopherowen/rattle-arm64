@@ -1,0 +1,213 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Asks Linux for files and sockets as the engine's storage and control path do.
+//!
+//! The status says which step failed. If none did, it is 0, and the output is `calls: ok`. Nothing here
+//! can panic, so the program needs none of what prints a panic's message.
+
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+
+use std::fs::{self, OpenOptions};
+use std::io::{self, IoSlice, IoSliceMut, Read, Seek, SeekFrom, Write};
+use std::os::linux;
+use std::os::unix::fs::FileExt;
+
+const HERE: u32 = 0xffff_ff9c; // AT_FDCWD
+const O_RDWR: u32 = 0o2;
+const O_CREAT: u32 = 0o100;
+const O_NOCTTY: u32 = 0o400;
+// These have other values on ARM64, which the runtime's routine for `openat` sees to.
+const O_DIRECTORY: u32 = 0o20_0000;
+const O_NOFOLLOW: u32 = 0o40_0000;
+
+const SOCK_STREAM: u32 = 1;
+const SOCK_CLOEXEC: u32 = 0o200_0000;
+
+const TRY_AGAIN: isize = -11;
+const NOT_A_DIRECTORY: isize = -20;
+const IS_A_LINK: isize = -40;
+
+#[never_panics]
+fn descriptor(from: isize) -> u32 {
+    u32::try_from(from).unwrap_or(u32::MAX)
+}
+
+/// Whether it closes. Nothing else uses the descriptor.
+#[never_panics]
+fn closes(file: u32) -> bool {
+    unsafe { linux::close(file) == 0 }
+}
+
+/// A list of buffers goes to the file and comes back, at offsets and at the cursor.
+#[never_panics]
+fn files() -> io::Result<u8> {
+    let path = "calls.tmp";
+    let mut file = OpenOptions::new().read(true).write(true).create(true).truncate(true).open(path)?;
+    if file.write_vectored(&[IoSlice::new(b"tensor "), IoSlice::new(b""), IoSlice::new(b"bytes")])? != 12 {
+        return Ok(10);
+    }
+    file.write_all_at(b"T", 0)?;
+    file.sync_data()?;
+    file.sync_all()?;
+    if file.seek(SeekFrom::End(0))? != 12 {
+        return Ok(11);
+    }
+
+    let mut whole = [0; 12];
+    file.read_exact_at(&mut whole, 0)?;
+    if &whole != b"Tensor bytes" {
+        return Ok(12);
+    }
+
+    let mut again = OpenOptions::new().read(true).open(path)?;
+    let (mut front, mut back) = ([0; 7], [0; 9]);
+    let count = again.read_vectored(&mut [IoSliceMut::new(&mut front), IoSliceMut::new(&mut back)])?;
+    if count != 12 || &front != b"Tensor " || &back != b"bytes\0\0\0\0" {
+        return Ok(13);
+    }
+    if again.read(&mut front)? != 0 {
+        return Ok(14);
+    }
+    fs::remove_file(path)?;
+    Ok(if OpenOptions::new().read(true).open(path).is_err() { 0 } else { 15 })
+}
+
+/// A file is no folder, and a link isn't followed.
+#[never_panics]
+fn folders() -> u8 {
+    let name = b"folders.tmp\0";
+    let file = linux::openat(HERE, name, O_RDWR | O_CREAT | O_NOCTTY, 0o600);
+    if file < 0 {
+        return 20;
+    }
+    let file = descriptor(file);
+    let block = [b'd'; 8192];
+    if linux::fallocate(file, 0, 0, 8192) != 0 || linux::pwrite64(file, &block, 4096) != 8192 {
+        return 21;
+    }
+    if linux::ftruncate(file, 5000) != 0 || linux::lseek(file, 0, 2) != 5000 {
+        return 22;
+    }
+    if linux::fdatasync(file) != 0 || !closes(file) {
+        return 23;
+    }
+    if linux::openat(HERE, name, O_RDWR | O_NOCTTY | O_DIRECTORY, 0) != NOT_A_DIRECTORY {
+        return 24;
+    }
+    let plain = linux::openat(HERE, name, O_RDWR | O_NOCTTY | O_NOFOLLOW, 0);
+    if plain < 0 || !closes(descriptor(plain)) {
+        return 25;
+    }
+    let folder = linux::openat(HERE, b".\0", O_NOCTTY | O_DIRECTORY, 0);
+    if folder < 0 || !closes(descriptor(folder)) {
+        return 26;
+    }
+    if linux::openat(HERE, b"/dev/stdin\0", O_NOCTTY | O_NOFOLLOW, 0) != IS_A_LINK {
+        return 27;
+    }
+    if linux::unlinkat(HERE, name, 0) != 0 { 28 } else { 0 }
+}
+
+/// An address on 127.0.0.1 as Linux's `sockaddr_in`, with the port's two bytes. 2 is `AF_INET`.
+#[never_panics]
+fn local(high: u8, low: u8) -> [u8; 16] {
+    [2, 0, high, low, 127, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0]
+}
+
+/// A header and a body go through a connection on 127.0.0.1 in one message.
+///
+/// `std::net` does the same with the same calls, but its code for addresses may panic, and what prints a
+/// panic's message isn't there yet on ARM64.
+#[never_panics]
+fn sockets() -> u8 {
+    let listener = linux::socket(2, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if listener < 0 {
+        return 30;
+    }
+    let listener = descriptor(listener);
+    if linux::bind(listener, Some(&local(0, 0)), 16) != 0 || linux::listen(listener, 4) != 0 {
+        return 31;
+    }
+    let (mut address, mut size) = ([0; 128], [128, 0, 0, 0]);
+    if linux::getsockname(listener, &mut address, &mut size) != 0 || &size != &[16, 0, 0, 0] {
+        return 32;
+    }
+    let [_, _, high, low, ..] = address;
+
+    let client = linux::socket(2, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if client < 0 {
+        return 33;
+    }
+    let client = descriptor(client);
+    if linux::connect(client, Some(&local(high, low)), 16) != 0 {
+        return 34;
+    }
+    let (mut peer, mut size) = ([0; 128], [128, 0, 0, 0]);
+    let server = linux::accept4(listener, &mut peer, &mut size, SOCK_CLOEXEC);
+    if server < 0 || &size != &[16, 0, 0, 0] {
+        return 35;
+    }
+    let server = descriptor(server);
+    let [_, _, _, _, a, b, c, d, ..] = peer;
+    if &[a, b, c, d] != &[127, 0, 0, 1] {
+        return 36;
+    }
+
+    // `IPPROTO_TCP` and `TCP_NODELAY`.
+    let (mut value, mut size) = ([0; 128], [128, 0, 0, 0]);
+    if linux::setsockopt_nodelay(client, 6, 1, Some(&[1, 0, 0, 0]), 4) != 0
+        || linux::getsockopt_nodelay(client, 6, 1, &mut value, &mut size) != 0
+    {
+        return 37;
+    }
+    let [is_set, ..] = value;
+    if is_set != 1 {
+        return 38;
+    }
+
+    let parts = [IoSlice::new(b"head"), IoSlice::new(b"and body")];
+    let Ok(12) = io::send_message(client, &parts, b"", 0) else {
+        return 39;
+    };
+    let (mut front, mut back) = ([0; 4], [0; 8]);
+    let mut buffers = [IoSliceMut::new(&mut front), IoSliceMut::new(&mut back)];
+    let Ok(message) = io::receive_message(server, &mut buffers, &mut [], 0) else {
+        return 40;
+    };
+    if message.count != 12 || &front != b"head" || &back != b"and body" {
+        return 41;
+    }
+
+    // `SOL_SOCKET` and `SO_RCVTIMEO`: no seconds, and 20,000 microseconds.
+    let limit = [0, 0, 0, 0, 0, 0, 0, 0, 0x20, 0x4e, 0, 0, 0, 0, 0, 0];
+    if linux::setsockopt_rcvtimeo(server, 1, 20, Some(&limit), 16) != 0
+        || linux::read(server, &mut front) != TRY_AGAIN
+    {
+        return 42;
+    }
+    if linux::write(server, b"done") != 4 || linux::shutdown(server, 1) != 0 {
+        return 43;
+    }
+    if linux::read(client, &mut front) != 4 || &front != b"done" || linux::read(client, &mut back) != 0 {
+        return 44;
+    }
+    if closes(server) && closes(client) && closes(listener) { 0 } else { 45 }
+}
+
+#[never_panics]
+fn main() -> u8 {
+    let status = files().unwrap_or(1);
+    if status != 0 {
+        return status;
+    }
+    let status = folders();
+    if status != 0 {
+        return status;
+    }
+    let status = sockets();
+    if status != 0 {
+        return status;
+    }
+    if io::write(1, b"calls: ok\n").is_ok() { 0 } else { 4 }
+}

@@ -10,14 +10,14 @@
 -- `RattleThreads.Machine` says what each service does, for any processor. Where nothing is claimed
 -- there is no service, so the proofs show that a program never gets there.
 
-from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌, ◌^◌
-from Prim.Native.String use String
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
 from Rattle.assembler.specs.Arm64.Decoding use or_else, pick
 from Rattle.assembler.specs.Arm64.Machine use fetched
 from Rattle.assembler.specs.Arm64.Processor use
     Registers, arm_chip, code_text, counter_in, register_in
 from Rattle.assembler.specs.Running use Abi, processor_of
-from Rattle.linux.specs.Lemmas.Operands use service_for
+from Rattle.linux.specs.Lemmas.Listed use list_service
+from Rattle.linux.specs.Lemmas.Operands use service_by
 from RattleBehavior.Behavior use exited, overflowed, panicked
 from RattleFunction.Processor use Image
 from RattleIntegers.Integer use ℤ
@@ -25,8 +25,7 @@ from RattleLanguage.Bytes use range
 from RattleLanguage.Options use bind, find
 from RattleLanguage.Syntax use i64
 from RattleLanguage.Value use from_bits
-from RattleLinux.Proofs use Row, rows
-from RattleLinux.SystemCalls use same_name
+from RattleLinux.Proofs use Indirect, indirect_calls, indirect_row
 from RattleThreads.Kernel use
     Kernel, Service, claims_stack, ends_process, maps, reads_size, sets_up, stack_limit, unmaps
 from native.Bool use eqb, ltb
@@ -37,21 +36,53 @@ from std.Path use ◌≡◌
 
 -- ## Calls that transfer data
 
--- ARM64's number for a call, and the call's name in Rattle's table. Only calls are here whose
--- arguments, structures, flags and results are the same on both processors. `open`, for one, isn't:
--- its flags have other values on ARM64.
-abbrev pub arm_calls : List (ℕ × String)
-arm_calls = [ (57, "close"), (62, "lseek"), (63, "read"), (64, "write"), (67, "pread64"),
-    (68, "pwrite64"), (73, "ppoll"), (82, "fsync"), (83, "fdatasync"), (113, "clock_gettime"),
-    (278, "getrandom") ]
+-- ARM64's number for a call, and x86-64's, by which Rattle's table has it. The first are those of
+-- Linux 6.8's `include/uapi/asm-generic/unistd.h`, which ARM64 uses.
+--
+-- A call is here only if its arguments, structures, flags and results are the same on both
+-- processors, but for the flags of `openat`. So these aren't here:
+-- * `epoll_ctl` and `epoll_pwait`: only x86-64 packs `struct epoll_event` (`linux/eventpoll.h`);
+-- * `fstat` and `newfstatat`: `struct stat` has another layout (`asm-generic/stat.h`);
+-- * `fcntl`, which can give the flags of `open`, and `pipe2`, which takes one of them.
+abbrev pub arm_calls : List (ℕ × ℕ)
+arm_calls = [ (19, 290), (23, 32), (24, 292), (29, 16), (34, 258), (35, 263), (46, 77), (47, 285),
+    (56, 257), (57, 3), (61, 217), (62, 8), (63, 0), (64, 1), (65, 19), (66, 20), (67, 17),
+    (68, 18), (69, 295), (70, 296), (73, 271), (82, 74), (83, 75), (84, 277), (101, 35), (113, 228),
+    (115, 230), (172, 39), (198, 41), (199, 53), (200, 49), (201, 50), (203, 42), (204, 51),
+    (205, 52), (206, 44), (207, 45), (208, 54), (209, 55), (210, 48), (211, 46), (212, 47),
+    (213, 187), (223, 221), (242, 288), (276, 316), (278, 318), (286, 327), (287, 328), (291, 332) ]
 
-abbrev pub row_named : String → Option Row
-row_named name = find (λ (it : Row). same_name it.name name) rows
+abbrev pub usual_number : (number : ℕ) → Option ℕ
+usual_number number = bind (find (λ (it : ℕ × ℕ). eqb it.0 number) arm_calls) λ it. some it.1
 
-abbrev pub transfer_in : (number : ℕ) (word : ℕ → ℕ) → Option Service
-transfer_in number word =
-    bind (find (λ (it : ℕ × String). eqb it.0 number) arm_calls)
-      λ it. bind (row_named it.1) λ row. service_for row word
+-- Four flags of `open` have other bits on ARM64 (`arch/arm64/include/uapi/asm/fcntl.h`):
+--
+--     bit             14           15           16         17
+--     ARM64           O_DIRECTORY  O_NOFOLLOW   O_DIRECT   O_LARGEFILE
+--     x86-64          O_DIRECT     O_LARGEFILE  O_DIRECTORY  O_NOFOLLOW
+--
+-- So bits 14 and 15 change places with bits 16 and 17, in both directions.
+abbrev pub moved_flags : ℕ → ℕ
+moved_flags n =
+    n % 2 ^ 14 + n / 2 ^ 16 % 4 * 2 ^ 14 + n / 2 ^ 14 % 4 * 2 ^ 16 + n / 2 ^ 18 * 2 ^ 18
+
+-- A call's arguments, as x86-64 would have them.
+abbrev pub as_usual : (number : ℕ) (word : ℕ → ℕ) (index : ℕ) → ℕ
+as_usual number word index =
+    cond (eqb number 56 && eqb index 2) (moved_flags (word index)) (word index)
+
+-- What the call with x86-64's number asks for: by its row in Rattle's table, or, if it finds its
+-- buffers in memory, by the list or header there. `struct iovec` (`linux/uio.h`) and
+-- `struct user_msghdr` (`linux/socket.h`) are the same on both.
+abbrev pub asked_by : (number : ℕ) (word : ℕ → ℕ) → Option Service
+asked_by number word =
+    elim (find (λ (it : Indirect). eqb (indirect_row it).number number) indirect_calls) [
+      | some it ↦ list_service it word
+      | none ↦ service_by number word
+    ]
+
+unfoldable pub transfer_in : (number : ℕ) (word : ℕ → ℕ) → Option Service
+transfer_in number word = bind (usual_number number) λ usual. asked_by usual (as_usual number word)
 
 -- ## Calls that start and stop the process, and those for memory
 

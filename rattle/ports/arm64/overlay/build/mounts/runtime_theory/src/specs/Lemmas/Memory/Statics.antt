@@ -14,7 +14,8 @@ from Rattle.object.specs.Object use Definition, symbol_of
 from Rattle.object.specs.Types.Contents use Contents
 from Rattle.object.types use contents-Contents as Kinds, symbol-Symbol as Symbols
 from Rattle.runtime_theory.specs.Lemmas.Memory.Items use
-    Mapped, address_of, has_item, item_is_inside, items, place_of, same_or_apart
+    Mapped, has_item, is_on_stack, item_is_inside, items, place_of, same_or_apart, static_at,
+    static_in_image
 from Rattle.runtime_theory.specs.Lemmas.Memory.Lists use IsIn
 from RattleDenotation.Context use Context, type_layout
 from RattleDenotation.Program use Program
@@ -122,6 +123,7 @@ mod _ (mapped : Mapped) (program : Program) (placement : Placement program.decla
     pub it : Definition
     pub is_item : IsIn (items mapped) it
     pub has_symbol : symbol_of it ≡ Symbols.Static item.id
+    pub is_in_image : is_on_stack item.id ≡ false
     pub has_shape :
         (size_of it.contents ≡ layout.size)
         × (align_of it.contents ≡ layout.align)
@@ -149,7 +151,7 @@ mod _ (mapped : Mapped) (program : Program) (placement : Placement program.decla
     pub differs : Each (λ (other : Static). ¬ (item.id ≡ other.id)) rest
 
   mod _
-      (is_placed : (id : StaticId) → placement.of_static id ≡ address_of mapped (Symbols.Static id))
+      (is_placed : (id : StaticId) → placement.of_static id ≡ static_at mapped id)
       (is_for_arm64 : program.declarations.target ≡ aarch64) where
     mod _ (contents : Static → Context → Layout → Option Bytes) (fill : Bytes → Bytes)
         (has_contents : (item : Static) (emitted : IsEmitted item)
@@ -162,7 +164,8 @@ mod _ (mapped : Mapped) (program : Program) (placement : Placement program.decla
       adds_static item emitted rest memory earlier =
           let addresses = place_of mapped emitted.it in
           let is_at : placement.of_static item.id ≡ addresses.start =
-            is_placed item.id ∙ rw emitted.has_symbol in
+            is_placed item.id ∙ static_in_image mapped item.id emitted.is_in_image
+            ∙ rw emitted.has_symbol in
           let is_context : Path Context
               (record {
                 declarations = program.declarations;

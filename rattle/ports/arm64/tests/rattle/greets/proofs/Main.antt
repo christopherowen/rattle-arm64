@@ -1,0 +1,34 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+from RattleGenerated.Prelude use ThisTarget
+mod Main {𝓁} ⦃this_target : ThisTarget⦄ where
+from Rattle.greets.crate.needs {𝓁} use
+    say-loop-text-preserved-goal, say-returns-else-write-goal, say-write-count-always-goal
+from Rattle.greets.specs use UsesOnlyOutput
+from Rattle.std.specs.Lemmas.Io use all_and_one_more, is_a_write
+from Rattle.std.specs.System.Io use Exchange, Writes, is_transfer
+from RattleGenerated.Prelude use ℕ
+from RattleLanguage.Options use all
+from RattleStatements.Proofs.OwnCalls use own_steps
+from std.List use List
+from std.Path use ap, sym, ◌∙◌
+
+one_more_write : {before after : List Exchange} {bytes : List ℕ}
+    → UsesOnlyOutput before
+    → Writes 1 bytes before after
+    → UsesOnlyOutput after
+one_more_write {before} earlier it =
+    ap (all (is_transfer "write" 1)) (sym it.is_next)
+    ∙ all_and_one_more (is_transfer "write" 1) before it.call (is_a_write it)
+    ∙ earlier
+
+pub say-write-count-always : say-write-count-always-goal
+say-write-count-always known = own_steps λ _. one_more_write known.loop-text.invariant
+
+pub say-returns-else-write : say-returns-else-write-goal
+say-returns-else-write known =
+    record { plain = tt; io = one_more_write known.loop-text.invariant known.write-count.ensures.io.0 }
+
+pub say-loop-text-preserved : say-loop-text-preserved-goal
+say-loop-text-preserved known =
+    one_more_write known.loop-text.invariant known.write-count.ensures.io.0

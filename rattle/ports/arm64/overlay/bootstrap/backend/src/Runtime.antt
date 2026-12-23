@@ -11,7 +11,7 @@ from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌/◌
 from Prim.Native.String use String
 from Rattle.assembler.specs.Arm64.Atomics use Atomic, swpal
 from Rattle.assembler.specs.Arm64.Instructions use
-    add_imm, cmp, cset, eq, lsr, movz, ret, sub_imm, svc, three, two, uxtw
+    add_imm, cmp, cset, eq, load, lsr, movz, msub, ret, store, sub_imm, svc, three, two, uxtw
 use Rattle.assembler.specs.Arm64.Instructions as A64
 from Rattle.base.specs.Item use item_id
 from Rattle.link.specs.Internal.Sections use in_pages
@@ -19,7 +19,7 @@ from Rattle.object.specs.Object use Definition
 from Rattle.object.types use
     IgnoreAction, MapPages, Overflow, Panic, RemapPages, Settings, Start, SystemCall, UnmapPages,
     contents-Contents as Kinds, symbol-Runtime as Runtime, symbol-Symbol as Symbol
-from RattleMini.Arm64.Code use ahead_if_zero, emit, emit_atomic
+from RattleMini.Arm64.Code use ahead_if_zero, emit, emit_atomic, until_zero
 from RattleMini.Arm64.Words use put
 from RattleMini.Code use Code, bytes_of, nothing, piece, size_of, ◌++◌
 from RattleLanguage.Options use find
@@ -71,21 +71,79 @@ narrow_from index (suc count) bits =
 
 -- A call's name, its number on ARM64, and the bits of the arguments that are a `u32`.
 abbrev pub numbered_calls : List (String × ℕ × ℕ)
-numbered_calls = [ ("close", 57, 1), ("lseek", 62, 5), ("read", 63, 1), ("write", 64, 1),
-    ("pread64", 67, 1), ("pwrite64", 68, 1), ("ppoll", 73, 2), ("fsync", 82, 1),
-    ("fdatasync", 83, 1), ("clock_gettime", 113, 1), ("getrandom", 278, 4) ]
+numbered_calls = [ ("read", 63, 1), ("write", 64, 1), ("openat", 56, 13), ("lseek", 62, 5),
+    ("pread64", 67, 1), ("pwrite64", 68, 1), ("close", 57, 1), ("dup", 23, 1), ("dup3", 24, 7),
+    ("statx", 291, 13), ("getdents64", 61, 5), ("renameat2", 276, 21), ("unlinkat", 35, 5),
+    ("mkdirat", 34, 5), ("ftruncate", 46, 1), ("fallocate", 47, 3), ("fsync", 82, 1),
+    ("fdatasync", 83, 1), ("sync_file_range", 84, 9), ("fadvise64", 223, 9), ("readahead", 213, 1),
+    ("eventfd2", 19, 3), ("listen", 201, 3), ("shutdown", 210, 3), ("bind", 200, 5),
+    ("connect", 203, 5), ("socket", 198, 7), ("socketpair", 199, 7), ("accept4_no_address", 242, 9),
+    ("accept4", 242, 9), ("recvfrom_no_address", 207, 9), ("recvfrom", 207, 9), ("sendto", 206, 41),
+    ("getsockname", 204, 1), ("getpeername", 205, 1), ("getrandom", 278, 4),
+    ("clock_gettime", 113, 1), ("getpid", 172, 0), ("ioctl_fionread", 29, 3),
+    ("ioctl_tiocoutq", 29, 3), ("ioctl_fionbio", 29, 3), ("setsockopt_reuseaddr", 208, 23),
+    ("setsockopt_reuseport", 208, 23), ("setsockopt_keepalive", 208, 23),
+    ("setsockopt_rcvtimeo", 208, 23), ("setsockopt_sndtimeo", 208, 23),
+    ("setsockopt_nodelay", 208, 23), ("setsockopt_sndbuf", 208, 23), ("setsockopt_rcvbuf", 208, 23),
+    ("setsockopt_keepidle", 208, 23), ("setsockopt_keepintvl", 208, 23),
+    ("setsockopt_keepcnt", 208, 23), ("setsockopt_quickack", 208, 23),
+    ("setsockopt_user_timeout", 208, 23), ("setsockopt_linger", 208, 23),
+    ("setsockopt_ipv6_v6only", 208, 23), ("setsockopt_ip_ttl", 208, 23),
+    ("getsockopt_error", 209, 7), ("getsockopt_type", 209, 7), ("getsockopt_nodelay", 209, 7),
+    ("getsockopt_sndbuf", 209, 7), ("getsockopt_rcvbuf", 209, 7), ("getsockopt_rcvtimeo", 209, 7),
+    ("getsockopt_sndtimeo", 209, 7), ("getsockopt_tcp_info", 209, 7), ("getsockopt_ip_ttl", 209, 7),
+    ("nanosleep", 101, 0), ("clock_nanosleep", 115, 3), ("ppoll", 73, 2), ("readv", 65, 1),
+    ("writev", 66, 1), ("preadv", 69, 1), ("pwritev", 70, 1), ("preadv2", 286, 33),
+    ("pwritev2", 287, 33), ("recvmsg", 212, 5), ("sendmsg", 211, 5) ]
+
+-- `openat` has four flags in other places on ARM64: bits 14 and 15 change places with bits 16 and
+-- 17. With `a`, `b` and `c` for `x2` without its lowest 14, 16 and 18 bits, that adds
+-- `(a - 5 * b + 4 * c) * 0xC000`.
+unfoldable pub move_flags : Code
+move_flags =
+    emit (movz 9 2 0)
+    ++ (emit (movz 10 14 0)
+        ++ (emit (three lsr 11 2 10)
+            ++ (emit (three lsr 12 11 9)
+                ++ (emit (three lsr 13 12 9)
+                    ++ (emit (movz 10 5 0)
+                        ++ (emit (msub 11 12 10 11)
+                            ++ (emit (three A64.lsl 13 13 9)
+                                ++ (emit (three A64.add 11 11 13)
+                                    ++ (emit (movz 10 0xC000 0)
+                                        ++ (emit (three A64.mul 11 11 10)
+                                            ++ emit (three A64.add 2 2 11)))))))))))
+
+abbrev pub moves_flags : (number : ℕ) → Code
+moves_flags number = elim (eqb number 56) [ true ↦ move_flags | false ↦ nothing ]
 
 unfoldable pub call_code : (number bits : ℕ) → Code
-call_code number bits = narrow_from 0 6 bits ++ (ask number ++ back)
+call_code number bits = narrow_from 0 6 bits ++ (moves_flags number ++ (ask number ++ back))
+
+-- The number of `pwritev2`. With these options, which are reserved, it is the call `report`.
+abbrev pub report_number : ℕ
+report_number = 287
+
+-- A panic's message goes to descriptor 2, as a list of one buffer. That list is below the stack.
+unfoldable pub report_code : Code
+report_code =
+    emit (A64.store_under 0 31 16)
+    ++ (emit (A64.store_under 1 31 8)
+        ++ (emit (A64.sub_imm 1 31 16)
+            ++ (emit (movz 0 2 0)
+                ++ (emit (movz 2 1 0)
+                    ++ (emit (movz 4 0 0)
+                        ++ (emit (A64.sub_imm 3 4 1)
+                            ++ (emit (movz 5 0 0) ++ (ask report_number ++ back))))))))
 
 -- A program that names any other call gets no routine for it.
 abbrev pub call_named : String → Option Code
 call_named name =
-    cond (same_name name "exit_group") (some exit_code)
+    cond (same_name name "exit_group") (some exit_code) (cond (same_name name "report") (some report_code)
       (elim (find (λ (it : String × ℕ × ℕ). same_name it.0 name) numbered_calls) [
         | none ↦ none
         | some it ↦ some (call_code it.1 it.2)
-      ])
+      ]))
 
 -- It never moves pages, so the caller copies them.
 unfoldable pub remap_code : Code
@@ -134,6 +192,52 @@ map_code slots region =
     ++ (emit (movz 16 63 0)
         ++ (emit (three lsr 17 0 16)
             ++ (ahead_if_zero 17 (size_of (make_room slots region)) ++ (make_room slots region ++ back))))
+
+-- ## The arguments and the environment
+
+-- Finds the end of the string that `x7` points to: the address after its zero.
+unfoldable pub past_text : Code
+past_text =
+    emit (movz 8 1 0) ++ until_zero 8 (emit (load A64.bits8 8 7 0) ++ emit (add_imm 7 7 1))
+
+-- Linux leaves `argc` where the stack pointer points, then `argv` and a null, then `envp` and a null.
+-- This leaves `argv` in `x1`, `envp` in `x4`, the first string in `x0`, and the last argument in `x7`,
+-- which is also where `x5` points.
+unfoldable pub find_lists : Code
+find_lists =
+    emit (load A64.bits64 4 A64.sp 0)
+    ++ (emit (add_imm 1 A64.sp 8)
+        ++ (emit (three A64.add 4 4 4)
+            ++ (emit (three A64.add 4 4 4)
+                ++ (emit (three A64.add 4 4 4)
+                    ++ (emit (three A64.add 4 4 1)
+                        ++ (emit (sub_imm 5 4 8)
+                            ++ (emit (add_imm 4 4 8)
+                                ++ (emit (load A64.bits64 0 1 0) ++ emit (load A64.bits64 7 5 0)))))))))
+
+-- Goes through `envp` with `x5`, which ends after its null. The last pointer before that is in `x7`.
+unfoldable pub pass_list : Code
+pass_list =
+    emit (load A64.bits64 7 5 0)
+    ++ (emit (load A64.bits64 3 4 0)
+        ++ (emit (add_imm 5 4 8)
+            ++ until_zero 3
+                (emit (add_imm 7 3 0) ++ (emit (load A64.bits64 3 5 0) ++ emit (add_imm 5 5 8)))))
+
+-- `bounds` are the 48 bytes of the static that points to the arguments and to the environment.
+unfoldable pub record_bounds : (bounds : ℕ) → Code
+record_bounds bounds =
+    put 6 bounds
+    ++ (emit (store A64.bits64 0 6 0)
+        ++ (emit (store A64.bits64 2 6 1)
+            ++ (emit (store A64.bits64 7 6 2)
+                ++ (emit (store A64.bits64 1 6 3)
+                    ++ (emit (store A64.bits64 4 6 4) ++ emit (store A64.bits64 5 6 5))))))
+
+unfoldable pub find_inputs : (bounds : ℕ) → Code
+find_inputs bounds =
+    find_lists
+    ++ (past_text ++ (emit (add_imm 2 7 0) ++ (pass_list ++ (past_text ++ record_bounds bounds))))
 
 -- ## Starting
 
@@ -186,9 +290,9 @@ unfoldable pub call_main : (main : ℕ) → Code
 call_main main =
     need_zero ++ (set_limits ++ (put 16 main ++ (emit (A64.call_to 16) ++ exit_code)))
 
-unfoldable pub start_code : (action main : ℕ) → Code
-start_code action main =
-    claim_stack ++ (ignore_pipes action ++ call_main main)
+unfoldable pub start_code : (bounds action main : ℕ) → Code
+start_code bounds action main =
+    find_inputs bounds ++ (claim_stack ++ (ignore_pipes action ++ call_main main))
 
 -- ## What the linker lays out
 
@@ -204,19 +308,28 @@ coded_calls (first ∷ rest) =
     coded (SystemCall (item_id [ codes first.0 ])) (bytes_of (call_code first.1 first.2))
     ∷ coded_calls rest
 
+-- The static that points to the arguments and to the environment. The start code fills it in.
+abbrev pub input_bounds : Definition
+input_bounds = record {
+  declaration = record { symbol = Symbol.Static 2001; name = []; interface = [] };
+  contents = Kinds.Zeroed 48 8;
+}
+
 -- The addresses are those in memory. `slots` are the 16 bytes of `Settings`.
-unfoldable pub runtime_definitions : (action slots main region : ℕ) → List Definition
-runtime_definitions action slots main region =
+unfoldable pub runtime_definitions : (bounds action slots main region : ℕ) → List Definition
+runtime_definitions bounds action slots main region =
     record {
       declaration = record { symbol = Symbol.Runtime Settings; name = []; interface = [] };
       contents = Kinds.Zeroed 16 8;
     }
     ∷ coded IgnoreAction ignore_action
-    ∷ coded Start (bytes_of (start_code action main))
+    ∷ coded Start (bytes_of (start_code bounds action main))
+    ∷ input_bounds
     ∷ coded Overflow (bytes_of overflow_code)
     ∷ coded Panic (bytes_of panic_code)
     ∷ coded MapPages (bytes_of (map_code slots region))
     ∷ coded UnmapPages (bytes_of unmap_code)
     ∷ coded RemapPages (bytes_of remap_code)
     ∷ coded (SystemCall (item_id [ codes "exit_group" ])) (bytes_of exit_code)
+    ∷ coded (SystemCall (item_id [ codes "report" ])) (bytes_of report_code)
     ∷ coded_calls numbered_calls

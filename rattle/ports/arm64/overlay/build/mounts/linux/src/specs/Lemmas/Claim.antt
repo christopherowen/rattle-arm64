@@ -11,7 +11,7 @@ from Rattle.assembler.specs.Arm64.Processor use arm_chip
 from Rattle.assembler.specs.Running use Abi, processor_of
 from Rattle.base.specs.Text use Bytes
 from Rattle.linux.specs.Claim use
-    KeepsClaim, MayShow, MeetsClaim, RunsWell, ShowsOnly, nothing, snapshot, source_of, with_nothing
+    KeepsClaim, MayShow, MeetsClaim, RunsWell, ShowsOnly, snapshot, source_of
 from Rattle.linux.specs.Executable use IsCompiledFrom, IsFirst, config_at
 from Rattle.linux.specs.Lemmas.Meaning use from_mir, is_safe, keeps_claim, must_halt, shows_only
 use RattleBehavior.Behavior as Given
@@ -298,30 +298,30 @@ pub correct_meets_claim {κ μ} :
     {config : RuntimeConfig} {program : Program} {main : FunctionId}
     {claim : Inputs → Claim {κ, μ}}
     → IsCorrectForAllInputs linux_loader program main claim
-    → (bytes : Bytes) → IsCompiledFrom config (with_nothing program) main bytes
-    → MeetsClaim config (with_nothing program) main (claim nothing) bytes
+    → (bytes : Bytes) → IsCompiledFrom config program main bytes
+    → MeetsClaim config program main claim bytes
 correct_meets_claim {config} {program} {main} {claim} is_correct bytes compiled = record {
   is_executable = compiled.is_executable.is_executable;
   locals_size = compiled.is_executable.locals_size;
   locals_need_it = compiled.is_executable.has_locals;
-  runs = λ process stack_limit loaded.
-      let whole = with_nothing program in
-      let given = config_at compiled.is_executable.locals_size config in
+  runs = λ process stack_limit inputs loaded has_inputs.
+      let given = config_at inputs compiled.is_executable.locals_size config in
       let correct : (first : State)
-          → StartsIn (source_of given whole main) first
-          → IsCorrect whole main (claim nothing) =
+          → StartsIn (source_of given program main) first
+          → IsCorrect (as_loaded given program) main (claim inputs) =
         λ first begins.
-          is_correct.given nothing (record { is_given = refl; starts = (first, begins) }) in
+          is_correct.given inputs (
+            record { is_given = has_inputs.are_possible; starts = (first, begins) }) in
       let (abi, host, is_host, follows) =
-        compiled.is_executable.follows process stack_limit loaded in
+        compiled.is_executable.follows process stack_limit inputs loaded has_inputs in
       (abi, host, is_host, λ first is_first.
           let own =
             follows first is_first
-              (was_safe (source_of given whole main) (is_safe given whole main correct)) in
+              (was_safe (source_of given program main) (is_safe given program main correct)) in
           let running = is_first.is_new.is_running in
-          (runs_well given whole main compiled.is_for_linux.1 correct running own,
+          (runs_well given program main compiled.is_for_linux.1 correct running own,
             λ labels now steps alive.
-              may_show given whole main compiled.is_for_linux.1 correct running own labels now steps
+              may_show given program main compiled.is_for_linux.1 correct running own labels now steps
                 (looks_so now none alive alive)));
 }
 
@@ -330,6 +330,6 @@ pub executable_meets_claim {κ μ} :
     {main : FunctionId} {claim : Inputs → Claim {κ, μ}}
     → IsVerified aarch64 limits linux_calls linux_loader crates main claim
     → (bytes : Bytes)
-    → IsCompiledFrom config (with_nothing (link aarch64 limits linux_calls crates)) main bytes
-    → MeetsClaim config (with_nothing (link aarch64 limits linux_calls crates)) main (claim nothing) bytes
+    → IsCompiledFrom config (link aarch64 limits linux_calls crates) main bytes
+    → MeetsClaim config (link aarch64 limits linux_calls crates) main claim bytes
 executable_meets_claim verified = correct_meets_claim verified.correct

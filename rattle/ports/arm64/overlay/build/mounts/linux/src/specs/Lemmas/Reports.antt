@@ -1,0 +1,150 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- Changed for ARM64 from Rattle's `compiler/backend/runtime/theory/lemmas/Report.antt`.
+
+-- Linux finds a panic's message in the list that the routine for a report builds below its stack.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Arm64.Machine use Core
+from Rattle.assembler.specs.Lemmas.Bytes use low_bytes-suc, stored_writes
+from Rattle.assembler.specs.Words use stored
+from Rattle.linux.specs.Lemmas.Listed use find_vectored, word_from
+from Rattle.linux.specs.Lemmas.SystemCalls use AreHeld, one_more_shared
+from Rattle.linux.specs.Lemmas.Vectored use bind_found
+from RattleCallTable.Linux.External.Signature use Param
+from RattleDenotation.Platform use Footprint
+from RattleIntegers.Integer use pos
+from RattleLanguage.Bytes use Bytes, Range, range
+from RattleLanguage.Syntax use u64
+from RattleLanguage.Value use Pointer, Value, int, ptr
+from RattleLemmas.Digits use of_digits
+from RattleLinux.SystemCalls use report
+from RattleLinux.Translation use Kind, add_operands, add_or_skip, kind_of, no_load, room_size, wide
+from RattleLinux.Vectored use with_flags
+from RattleMemory.Memory use Memory
+from RattleThreads.Kernel use Transfer, bytes_in
+from RattleThreads.Stubs use AllShared, HasBuilt, transfer_of, with_built
+from native.Bool use eqb, leb, ltb
+from native.List use get_or
+from std.Bool use Bool, false, true, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Logic use inl
+from std.Option use Option, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, subst⁻¹, ◌∙◌, ◌≡◌
+
+abbrev pub report_list : Core → Range
+report_list start = range (start.register 31 - 16) 16
+
+abbrev pub with_report_list : Core → (address : ℕ) → ℕ
+with_report_list start =
+    stored 8 (start.register 31 - 8) (start.register 1)
+      (stored 8 (start.register 31 - 16) (start.register 0) start.bytes)
+
+-- The arguments of `pwritev2`.
+abbrev pub report_words : Core → (index : ℕ) → ℕ
+report_words start index = get_or [ 2, start.register 31 - 16, 1, 2 ^ 64 - 1, 0, 0 ] index 0
+
+abbrev pub find_report : Core → (bytes : ℕ → ℕ) → Option Transfer
+find_report start = find_vectored (false, with_flags) (report_words start)
+
+-- ## What Linux finds
+
+spells_word : (count start word : ℕ) (old new : ℕ → ℕ)
+    → ((address : ℕ)
+        → start ≤ address
+        → address < start + count
+        → new address ≡ stored count start word old address)
+    → of_digits 256 (bytes_in new start count) ≡ word % 256 ^ count
+unfolding stored
+spells_word zero _ _ _ _ _ = omega
+spells_word (suc count) start word old new same =
+    let low : new start ≡ word % 256 = grind_qf only (same start omega omega) in
+    omega only (low, low_bytes-suc count word,
+      spells_word count (suc start) (word / 256) old new λ address above below.
+        grind_qf only (above, same address (omega only above) (omega only below)))
+
+has_list : (start : Core) (bytes : ℕ → ℕ)
+    → 16 ≤ start.register 31 × start.register 0 < 2 ^ 64 × start.register 1 < 2 ^ 64
+    → HasBuilt [ report_list start ] (with_report_list start) bytes
+    → (word_from bytes (start.register 31 - 16) ≡ start.register 0)
+      × (word_from bytes (start.register 31 - 16 + 8) ≡ start.register 1)
+unfolding word_from
+has_list start bytes bounds same =
+    let top = start.register 31 in
+    let middle = stored 8 (top - 16) (start.register 0) start.bytes in
+    let is_next : top - 16 + 8 ≡ top - 8 = omega only bounds in
+    let text =
+      spells_word 8 (top - 16) (start.register 0) start.bytes bytes λ address above below.
+        same address (grind_qf only (above, below))
+        ∙ (stored_writes 8 (top - 8) (start.register 1) middle).keeps address
+            (inl (omega only (below, bounds))) in
+    let size =
+      spells_word 8 (top - 8) (start.register 1) middle bytes
+        λ address above below. same address (grind_qf only (above, below, bounds.0)) in
+    (text ∙ omega only bounds, (λ i. word_from bytes (is_next i)) ∙ size ∙ omega only bounds)
+
+abbrev text_footprint : Pointer → (size : ℕ) → Footprint
+text_footprint text size = record {
+  arguments = [ size ];
+  sent = [ record { start = text; size = size * 1 } ];
+  filled = [];
+}
+
+abbrev text_kind : Kind
+text_kind = kind_of room_size (Param.inCounted 1)
+
+abbrev no_footprint : Footprint
+no_footprint = record { arguments = []; sent = []; filled = [] }
+
+has_size : (first : Value) (rest : List Value) (before after : Footprint)
+    → add_operands (first ∷ rest) 2 [ wide ] rest before ≡ some after
+    → (size : ℕ) × (rest ≡ [ int u64 (pos size) ])
+has_size _ [ int u64 (pos size) ] _ _ _ = (size, refl)
+has_size _ _ _ _ never = absurd (grind_qf only never)
+
+mod _ (start : Core) (memory : Memory) (header list : Bytes) (footprint : Footprint)
+    (is_high : 16 ≤ start.register 31) (text_small : start.register 0 < 2 ^ 64)
+    (size_small : start.register 1 < 2 ^ 64) where
+  abbrev FindsReport : Footprint → Type 0
+  FindsReport it =
+      (AllShared memory it.sent × AllShared memory it.filled)
+      × ((bytes : ℕ → ℕ)
+          → HasBuilt [ report_list start ] (with_report_list start) bytes
+          → find_report start bytes
+            ≡ some (with_built [ report_list start ] (no_load, no_load) (transfer_of "report" it)))
+
+  abbrev IsReportNamed : List Value → Type 0
+  IsReportNamed operands =
+      AreHeld operands memory start.register
+      → report.footprint header list operands ≡ some footprint
+      → FindsReport footprint
+
+  text_is_named : (text : Pointer) (size : ℕ) (test : Bool)
+      → ltb 0 (size * 1) || eqb text.address 1 ≡ test
+      → IsReportNamed [ ptr text, int u64 (pos size) ]
+  text_is_named _ _ false fails _ found = absurd (none-ne-some footprint (rw fails at found))
+  text_is_named text size true passes holds found =
+      let (is_text, is_shared) = holds 0 (ptr text) omega refl in
+      let is_size = holds 1 (int u64 (pos size)) omega refl in
+      let times_one : size * 1 ≡ size = omega only in
+      let may_list : ltb 0 size || leb text.address 1 ≡ true = grind_qf only passes in
+      subst FindsReport (some-injective (text_footprint text size) footprint (rw passes at found))
+        ((one_more_shared memory _ [] is_shared λ _ _ never. cc only never,
+            λ _ _ never. cc only never),
+          λ bytes same.
+            let has = has_list start bytes (is_high, text_small, size_small) same in
+            rw (has.0 ∙ is_text, has.1 ∙ is_size, may_list, times_one))
+
+  pub report_is_named : (operands : List Value) → IsReportNamed operands
+  report_is_named (ptr text ∷ rest) holds found =
+      let (whole, is_whole, _) =
+        bind_found
+          (add_operands (ptr text ∷ rest) 2 [ text_kind, wide ] (ptr text ∷ rest) no_footprint) _
+          found in
+      let (before, _, later) =
+        bind_found (add_or_skip (ptr text ∷ rest) text_kind (ptr text) no_footprint) _ is_whole in
+      let (size, is_last) = has_size (ptr text) rest before whole later in
+      subst⁻¹ (λ it. IsReportNamed (ptr text ∷ it)) is_last (text_is_named text size _ refl) holds
+        found
+  report_is_named _ _ never = absurd (none-ne-some footprint never)

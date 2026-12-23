@@ -47,8 +47,12 @@ mod _ (source : Source) (ids : List StaticId) where
         is_executable = linked.is_executable;
         locals_size = size;
         has_locals = has_size;
-        follows = λ process stack_limit loaded.
-            (_, Started.host source ids hints complete is_for_arm64 linked process loaded stack_limit,
-              Started.is_host source ids hints complete is_for_arm64 linked process loaded stack_limit,
-              Started.follows source ids hints complete is_for_arm64 linked process loaded stack_limit);
+        follows = λ process stack_limit inputs loaded has_inputs.
+            (_,
+              Started.host source ids hints complete is_for_arm64 linked process loaded stack_limit inputs
+                has_inputs,
+              Started.is_host source ids hints complete is_for_arm64 linked process loaded stack_limit
+                inputs has_inputs,
+              Started.follows source ids hints complete is_for_arm64 linked process loaded stack_limit
+                inputs has_inputs);
       }

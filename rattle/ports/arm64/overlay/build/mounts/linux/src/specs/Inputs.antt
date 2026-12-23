@@ -1,0 +1,56 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- New for ARM64, and in part follows Rattle's `Settings.antt` and `Lemmas/Environment.antt` for x86-64.
+
+-- Where Linux leaves a program's arguments and environment. This file is trusted.
+--
+-- `create_elf_tables` in Linux's `fs/binfmt_elf.c` writes `argc` where the stack pointer points, and
+-- above it `argv`, a null, `envp` and a null, in words of 8 bytes. `copy_strings` in `fs/exec.c` has put
+-- the strings above those, each with a zero after it, with no gap and in the same order. Since Linux
+-- 5.18, `execve` gives a program at least one argument.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.link.specs.Loading use ProcessImage
+from RattleLinuxInputs.Inputs use Inputs, are_possible, input_bytes, terminated
+from native.List use length
+from std.Bool use true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use ◌≡◌
+
+-- Numbers of `size` bytes each lie from `start`, with their low bytes first.
+abbrev pub HoldsEach : (size : ℕ) (ram : ℕ → ℕ) (numbers : List ℕ) (start : ℕ) → Type 0
+HoldsEach _ _ [] _ = Unit
+HoldsEach size ram (first ∷ rest) start =
+    ((i : ℕ) → i < size → ram (start + i) ≡ first / 256 ^ i % 256)
+    × HoldsEach size ram rest (start + size)
+
+-- The address of each string, and then a null. The first string is at `start`.
+abbrev pub addresses_from : (start : ℕ) → List (List ℕ) → List ℕ
+addresses_from _ [] = [ 0 ]
+addresses_from start (first ∷ rest) = start ∷ addresses_from (start + length first + 1) rest
+
+pub record HasInputs (process : ProcessImage) (inputs : Inputs) : Type 0 where
+  -- Strings of bytes that aren't zero.
+  pub are_possible : are_possible inputs ≡ true
+  pub has_name : 0 < length inputs.arguments
+  pub strings : ℕ
+  pub has_count : HoldsEach 8 process.bytes [ length inputs.arguments ] process.stack_pointer
+  pub has_lists :
+      HoldsEach 8 process.bytes
+        (addresses_from strings inputs.arguments
+          ++ addresses_from (strings + length (terminated inputs.arguments)) inputs.environment)
+        (process.stack_pointer + 8)
+  pub has_strings : HoldsEach 1 process.bytes (input_bytes inputs) strings
+  pub are_above :
+      process.stack_pointer + 8
+        + 8 * (length inputs.arguments + 1 + (length inputs.environment + 1))
+      ≤ strings
+  -- Linux moves the stack down from 2^48 by a random number of pages, of up to 1 GiB in all. This
+  -- leaves out a start with less than 64 KiB above the strings, as when that is turned off.
+  pub are_low : strings + length (input_bytes inputs) + 65536 ≤ 2 ^ 48
+  -- All of it is in the stack's one mapping.
+  pub are_readable : (address : ℕ)
+      → process.stack_pointer ≤ address
+      → address < strings + length (input_bytes inputs)
+      → process.may_read address ≡ true

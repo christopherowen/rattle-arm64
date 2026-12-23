@@ -1,0 +1,85 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- Changed for ARM64 from Rattle's `compiler/backend/runtime/theory/lemmas/Bounds.antt`: its imports, and the statement of what Linux leaves has `HoldsEach`.
+
+-- The six pointers that the start code records for the program's inputs.
+
+from Prim.Native.Nat use suc, ℕ, ◌*◌, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.assembler.specs.Lemmas.Bytes use stored_writes
+from Rattle.assembler.specs.Words use stored
+from Rattle.linux.specs.Inputs use HoldsEach
+from Rattle.x64_refinement.specs.Convention use word_bytes
+from Rattle.x64_refinement.specs.Lemmas.Values use word_bytes-stored
+from RattleLanguage.Bytes use in_range, range
+from native.List use length
+from std.Bool use false, true
+from std.List use List, [], ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Path use refl, ◌∙◌, ◌≡◌
+
+-- Memory that has the same bytes there holds the same numbers.
+pub holds_same : (size : ℕ) (old new : ℕ → ℕ) (numbers : List ℕ) (start : ℕ)
+    → ((address : ℕ)
+        → start ≤ address
+        → address < start + size * length numbers
+        → new address ≡ old address)
+    → HoldsEach size old numbers start
+    → HoldsEach size new numbers start
+holds_same _ _ _ [] _ _ _ = tt
+holds_same size old new (_ ∷ rest) start same (first, later) =
+    (λ i inside.
+        same (start + i) (omega only) (is_inside i inside) ∙ first i inside,
+      holds_same size old new rest (start + size)
+        (λ address above below.
+          same address (omega only above) (is_later address below))
+        later)
+  where
+    is_inside : (i : ℕ) → i < size → start + i < start + size * suc (length rest)
+    is_inside i inside = grind_qf only inside
+    is_later : (address : ℕ)
+        → address < start + size + size * length rest
+        → address < start + size * suc (length rest)
+    is_later address below = grind_qf only below
+
+abbrev pub with_words : (words : List ℕ) (at : ℕ) (bytes : ℕ → ℕ) → ℕ → ℕ
+with_words [] _ bytes = bytes
+with_words (first ∷ rest) at bytes = with_words rest (at + 8) (stored 8 at first bytes)
+
+beside_words : (words : List ℕ) (at : ℕ) (bytes : ℕ → ℕ) (address : ℕ)
+    → (address < at) ⊎ (at + 8 * length words ≤ address)
+    → with_words words at bytes address ≡ bytes address
+beside_words [] _ _ _ _ = refl
+beside_words (first ∷ rest) at bytes address outside =
+    beside_words rest (at + 8) (stored 8 at first bytes) address (omega only outside)
+    ∙ (stored_writes 8 at first bytes).keeps address (omega only outside)
+
+holds_words : (words : List ℕ) (at : ℕ) (bytes ram : ℕ → ℕ)
+    → ((address : ℕ)
+        → (at ≤ address) × (address < at + 8 * length words)
+        → ram address ≡ with_words words at bytes address)
+    → HoldsEach 8 ram words at
+holds_words [] _ _ _ _ = tt
+holds_words (first ∷ rest) at bytes ram same =
+    (λ i inside.
+        same (at + i) (omega only inside)
+        ∙ beside_words rest (at + 8) (stored 8 at first bytes) (at + i) (omega only inside)
+        ∙ word_bytes-stored 8 at first i bytes inside,
+      holds_words rest (at + 8) (stored 8 at first bytes) ram
+        λ address inside. same address (omega only inside))
+
+mod _ (at : ℕ) (words : List ℕ) (has_size : length words ≡ 6) (bytes : ℕ → ℕ) where
+  pub beside_bounds : (address : ℕ)
+      → in_range (range at 48) address ≡ false
+      → with_words words at bytes address ≡ bytes address
+  beside_bounds address outside =
+      beside_words words at bytes address (grind_qf only (outside, has_size))
+
+  pub holds_bounds : (ram : ℕ → ℕ)
+      → ((address : ℕ)
+          → in_range (range at 48) address ≡ true
+          → ram address ≡ with_words words at bytes address)
+      → HoldsEach 8 ram words at
+  holds_bounds ram same =
+      holds_words words at bytes ram λ address inside.
+        same address (grind_qf only (inside, has_size))

@@ -1,0 +1,20 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the verdict claims. This fails if `main` loses a mark or a clause.
+
+from RattleGenerated.Prelude use ThisTarget
+mod Guarantee {𝓁} ⦃this_target : ThisTarget⦄ where
+from Rattle.calls.contracts use main-guarantee
+from std.Bool use false, true
+from std.Option use none
+from std.Path use refl, ◌≡◌
+
+pub its_claim : main-guarantee {𝓁} ≡ λ _. record {
+  always = λ _. Unit;
+  ensures = λ _ _. Unit;
+  may_panic = false;
+  total = none;
+  detaches = true;
+  limit = none;
+}
+its_claim = refl

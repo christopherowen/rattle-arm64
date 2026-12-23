@@ -7,11 +7,13 @@
 
 from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌/◌
 from Prim.Native.String use String, slice, ◌++◌
+from Rattle.base.specs.Item use item_id
 from Rattle.object.specs.Contents use align_of, size_of as contents_size
 from Rattle.object.specs.Object use Definition, symbol_of
 from Rattle.object.types use
     contents-Contents as Kinds, symbol-Runtime as Runtime, symbol-Symbol as Symbol
 from RattleIeee.Float use Format, binary32, binary64
+from RattleLanguage.Options use any
 from RattleLanguage.Syntax use
     IntTy, Ty, bool, float, i128, i16, i32, i64, i8, int, maybe_nan, non_null, raw_pointer, u128,
     u16, u32, u64, u8
@@ -19,6 +21,7 @@ from RattleLanguage.Types use
     Concrete, GenericArgs, a_const, array_of, instance_of, maybe_uninit_of, next_arg, no_args,
     scalar, simd_of, to_args, witness_of
 from RattleLanguage.Value use Callee
+from RattleLemmas.Text use codes
 from RattleMini.Chunks use Datum, contents_of, needs_in, total
 from RattleMini.Code use Code, is_valid, mentions_before, size_of
 from RattleMini.Control use compiled
@@ -28,13 +31,13 @@ from RattleMini.Item use
 from RattleMini.Linker.Directory use Entry, hash
 from RattleMini.Linker.Slots use is_from_runtime, item_named
 from RattleMini.Program use anywhere
-from RattleMini.Runtime use runtime_definitions
+from RattleMini.Runtime use numbered_calls, runtime_definitions
 from RattleMini.Source use Source
 from RattleMini.Statements.Calls use stub
-from native.Bool use ltb
+from native.Bool use eqb, ltb
 from native.List use length
-from std.Bool use false, true
-from std.List use List, [], ◌∷◌
+from std.Bool use Bool, false, not, true
+from std.List use List, [], map, ◌∷◌
 from std.Option use Option, bind, none, some
 
 -- ---- An item as the text of a term
@@ -127,14 +130,6 @@ item_text (routine_item it) = "routine_item " ++ routine_text it
 
 -- ---- Lines
 
--- The runtime has every routine, and the static with the program's arguments.
-needs : List Item → String
-needs [] = ""
-needs (first ∷ rest) = elim (is_from_runtime first) [
-  | true ↦ needs rest
-  | false ↦ "needs " ++ (item_text first ++ (";" ++ needs rest))
-]
-
 words : List String → String
 words [] = ";"
 words (first ∷ rest) = first ++ (" " ++ words rest)
@@ -143,6 +138,29 @@ line : (kind : String) (size align pointers : ℕ) → Item → String
 line kind size align pointers item =
     words
       [ kind, decimal (hash item), decimal size, decimal align, decimal pointers, item_text item ]
+
+-- The runtime has the static with the program's arguments, and each routine but these.
+has_no_routine : Item → Bool
+has_no_routine (routine_item (Runtime.SystemCall id)) =
+    not
+      (any (eqb id)
+        (item_id [ codes "exit_group" ]
+          ∷ item_id [ codes "report" ]
+          ∷ map (λ (it : String × ℕ × ℕ). item_id [ codes it.0 ]) numbered_calls))
+has_no_routine (routine_item Runtime.Spawn) = true
+has_no_routine (routine_item Runtime.Wait) = true
+has_no_routine (routine_item Runtime.Wake) = true
+has_no_routine _ = false
+
+needs : List Item → String
+needs [] = ""
+needs (first ∷ rest) = elim (is_from_runtime first) [
+  | true ↦ elim (has_no_routine first) [
+    | true ↦ line "missing" 0 1 0 first ++ needs rest
+    | false ↦ needs rest
+  ]
+  | false ↦ "needs " ++ (item_text first ++ (";" ++ needs rest))
+]
 
 of_datum : Item → Option Datum → String
 of_datum item none = line "missing" 0 1 0 item
@@ -195,7 +213,7 @@ of_definitions (first ∷ rest) =
 
 -- `put` leaves out the parts of an address that are 0, and none of these are.
 pub survey_runtime : List String
-survey_runtime = of_definitions (runtime_definitions 0x41_0010 0x41_0010 0x41_0010 0x1_0000)
+survey_runtime = of_definitions (runtime_definitions 0x41_0010 0x41_0010 0x41_0010 0x41_0010 0x1_0000)
 
 pub first_need : Source → List String
 first_need source = [ needs [ function_item (callee source.main no_args) ] ]

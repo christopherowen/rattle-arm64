@@ -8,60 +8,63 @@
 from Prim.Native.Nat use ℕ, ◌%◌, ◌/◌, ◌<◌, ◌^◌
 from Prim.Native.String use String
 from Rattle.assembler.specs.Arm64.Decoding use or_else, pick
-from Rattle.linux.specs.Kernel use arm_calls, own_service, row_named, service_of, svc_word, transfer_in
+from Rattle.linux.specs.Kernel use
+    as_usual, asked_by, own_service, service_of, svc_word, transfer_in, usual_number
+from Rattle.linux.specs.Lemmas.Listed use find_indirect, has_known_flags, list_service
 from Rattle.linux.specs.Lemmas.Operands use
-    counts_in, find_transfer, for_rows, itself, may_ask, service_for
+    by_its_row, counts_in, find_transfer, for_rows, itself, may_ask, service_for
 from Rattle.linux.specs.Lemmas.SystemCalls use is_cleared
 from RattleCallTable.Std.List use ◌∈◌
 from RattleFunction.Processor use Image
 from RattleLanguage.Options use bind, find, only_if
 from RattleLinux.Proofs use
-    Indirect, Row, by_attribute, by_header, by_list, indirect_row, kinds_of, rows
-from RattleLinux.Row use narrow_bits
+    Indirect, Row, by_attribute, by_header, by_list, indirect_calls, indirect_row, kinds_of, rows
 from RattleLinux.SystemCalls use same_name
 from RattleLinux.Vectored use at_cursor, at_offset, with_flags
 from RattleThreads.Kernel use Service, finds_transfer
 from native.Bool use eqb, ltb
 from native.List use get_or
 from std.Bool use Bool, cond, false, true, ◌&&◌
-from std.List use List, [], map, ◌∷◌
-from std.Option use Option, none, some
-from std.Path use ap, refl, ◌∙◌, ◌≡◌
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
 -- A call's name, its number on ARM64, and the bits of the arguments that are a `u32`.
 abbrev pub Numbered : Type 0
 Numbered = String × ℕ × ℕ
 
 abbrev pub numbered_calls : List Numbered
-numbered_calls = [ ("close", 57, 1), ("lseek", 62, 5), ("read", 63, 1), ("write", 64, 1),
-    ("pread64", 67, 1), ("pwrite64", 68, 1), ("ppoll", 73, 2), ("fsync", 82, 1),
-    ("fdatasync", 83, 1), ("clock_gettime", 113, 1), ("getrandom", 278, 4) ]
-
--- They are the kernel's calls.
-pub are_the_calls :
-    map (λ (it : ℕ × String). bind (row_named it.1) λ row. some (it.1, it.0, narrow_bits row.params))
-      arm_calls
-    ≡ map (λ (it : Numbered). some it) numbered_calls
-are_the_calls = refl
+numbered_calls = [ ("read", 63, 1), ("write", 64, 1), ("openat", 56, 13), ("lseek", 62, 5),
+    ("pread64", 67, 1), ("pwrite64", 68, 1), ("close", 57, 1), ("dup", 23, 1), ("dup3", 24, 7),
+    ("statx", 291, 13), ("getdents64", 61, 5), ("renameat2", 276, 21), ("unlinkat", 35, 5),
+    ("mkdirat", 34, 5), ("ftruncate", 46, 1), ("fallocate", 47, 3), ("fsync", 82, 1),
+    ("fdatasync", 83, 1), ("sync_file_range", 84, 9), ("fadvise64", 223, 9), ("readahead", 213, 1),
+    ("eventfd2", 19, 3), ("listen", 201, 3), ("shutdown", 210, 3), ("bind", 200, 5),
+    ("connect", 203, 5), ("socket", 198, 7), ("socketpair", 199, 7), ("accept4_no_address", 242, 9),
+    ("accept4", 242, 9), ("recvfrom_no_address", 207, 9), ("recvfrom", 207, 9), ("sendto", 206, 41),
+    ("getsockname", 204, 1), ("getpeername", 205, 1), ("getrandom", 278, 4),
+    ("clock_gettime", 113, 1), ("getpid", 172, 0), ("ioctl_fionread", 29, 3),
+    ("ioctl_tiocoutq", 29, 3), ("ioctl_fionbio", 29, 3), ("setsockopt_reuseaddr", 208, 23),
+    ("setsockopt_reuseport", 208, 23), ("setsockopt_keepalive", 208, 23),
+    ("setsockopt_rcvtimeo", 208, 23), ("setsockopt_sndtimeo", 208, 23),
+    ("setsockopt_nodelay", 208, 23), ("setsockopt_sndbuf", 208, 23), ("setsockopt_rcvbuf", 208, 23),
+    ("setsockopt_keepidle", 208, 23), ("setsockopt_keepintvl", 208, 23),
+    ("setsockopt_keepcnt", 208, 23), ("setsockopt_quickack", 208, 23),
+    ("setsockopt_user_timeout", 208, 23), ("setsockopt_linger", 208, 23),
+    ("setsockopt_ipv6_v6only", 208, 23), ("setsockopt_ip_ttl", 208, 23),
+    ("getsockopt_error", 209, 7), ("getsockopt_type", 209, 7), ("getsockopt_nodelay", 209, 7),
+    ("getsockopt_sndbuf", 209, 7), ("getsockopt_rcvbuf", 209, 7), ("getsockopt_rcvtimeo", 209, 7),
+    ("getsockopt_sndtimeo", 209, 7), ("getsockopt_tcp_info", 209, 7), ("getsockopt_ip_ttl", 209, 7),
+    ("nanosleep", 101, 0), ("clock_nanosleep", 115, 3), ("ppoll", 73, 2), ("readv", 65, 1),
+    ("writev", 66, 1), ("preadv", 69, 1), ("pwritev", 70, 1), ("preadv2", 286, 33),
+    ("pwritev2", 287, 33), ("recvmsg", 212, 5), ("sendmsg", 211, 5) ]
 
 abbrev pub call_numbered : String → Option Numbered
 call_numbered name = find (λ (it : Numbered). same_name it.0 name) numbered_calls
 
 abbrev pub IsRow : Row → Type 0
 IsRow row = row ∈ rows
-
--- A call with a list or a header of buffers has no routine yet.
-pub no_indirect_call : (it : Indirect) → call_numbered (indirect_row it).name ≡ none
-no_indirect_call (by_list (false, at_cursor)) = refl
-no_indirect_call (by_list (true, at_cursor)) = refl
-no_indirect_call (by_list (false, at_offset)) = refl
-no_indirect_call (by_list (true, at_offset)) = refl
-no_indirect_call (by_list (false, with_flags)) = refl
-no_indirect_call (by_list (true, with_flags)) = refl
-no_indirect_call (by_header false) = refl
-no_indirect_call (by_header true) = refl
-no_indirect_call (by_attribute false) = refl
-no_indirect_call (by_attribute true) = refl
 
 abbrev pub narrowed : (bits : ℕ) (word : ℕ → ℕ) (index : ℕ) → ℕ
 narrowed bits word index = cond (eqb (bits / 2 ^ index % 2) 1) (word index % 2 ^ 32) (word index)
@@ -88,35 +91,139 @@ small_number {row} {it} member found =
         (λ (own : Row). if_numbered (call_numbered own.name) λ _. some true) refl in
     grind_qf only (rw found at same)
 
+pub small_list_number : (call : Indirect) {it : Numbered}
+    → call_numbered (indirect_row call).name ≡ some it
+    → it.1 < 0x10000
+small_list_number call {it} found =
+    let test = λ (it : Option Numbered). if_numbered it λ it. some (ltb it.1 0x10000) in
+    let is_small : test (call_numbered (indirect_row call).name) ≡ some true
+          ⊎ call_numbered (indirect_row call).name ≡ none =
+      each call in
+    elim is_small [
+      | inl small ↦ grind_qf only (rw found at small)
+      | inr never ↦ absurd (none-ne-some it (sym never ∙ found))
+    ]
+  where
+    each : (call : Indirect)
+        → (if_numbered (call_numbered (indirect_row call).name) (λ it. some (ltb it.1 0x10000))
+            ≡ some true)
+          ⊎ (call_numbered (indirect_row call).name ≡ none)
+    each (by_list (false, at_cursor)) = inl refl
+    each (by_list (true, at_cursor)) = inl refl
+    each (by_list (false, at_offset)) = inl refl
+    each (by_list (true, at_offset)) = inl refl
+    each (by_list (false, with_flags)) = inl refl
+    each (by_list (true, with_flags)) = inl refl
+    each (by_header false) = inl refl
+    each (by_header true) = inl refl
+    each (by_attribute false) = inr refl
+    each (by_attribute true) = inr refl
+
+-- ## The rows
+
+abbrev has_list : (number : ℕ) → Option Indirect
+has_list number = find (λ (it : Indirect). eqb (indirect_row it).number number) indirect_calls
+
 mod _ (image : Image) (register word : ℕ → ℕ) where
+  -- What the kernel sees in `x0` to `x5` is what counts of the arguments.
+  abbrev pub ArePassed : Numbered → Type 0
+  ArePassed it = (i : ℕ) → i < 6 → as_usual it.1 register i ≡ narrowed it.2 word i
+
   pub asks_to_transfer : {row : Row} {it : Numbered}
       → row ∈ rows
       → call_numbered row.name ≡ some it
       → register 8 ≡ it.1
-      → ((i : ℕ) → i < 6 → register i ≡ narrowed it.2 word i)
+      → ArePassed it
       → may_ask row (counts_in (kinds_of row) word) ≡ true
       → service_of image (some svc_word) register
         ≡ some (finds_transfer (find_transfer itself row (counts_in (kinds_of row) word)))
-  unfolding own_service or_else pick
+  unfolding own_service or_else pick transfer_in
   asks_to_transfer {row} {it} member found is_number are_words may =
-      let first =
+      let service = finds_transfer (find_transfer itself row (counts_in (kinds_of row) word)) in
+      let own = as_usual it.1 register in
+      let is_other =
         for_rows member
           (λ (own : Row).
-            if_numbered (call_numbered own.name)
-              λ it. or_else (own_service image it.1 register) (transfer_in it.1 register))
-          (λ (own : Row). if_numbered (call_numbered own.name) λ _. service_for own (six register))
-          refl in
-      let second =
+            if_numbered (call_numbered own.name) λ it. or_else (own_service image it.1 register) (some service))
+          (λ (own : Row). if_numbered (call_numbered own.name) λ _. some service) refl in
+      let is_usual =
+        for_rows member
+          (λ (own : Row). if_numbered (call_numbered own.name) λ it. usual_number it.1)
+          (λ (own : Row). if_numbered (call_numbered own.name) λ _. some own.number) refl in
+      let is_direct = for_rows member (λ (own : Row). has_list own.number) (λ _. none) refl in
+      let by_six = for_rows member (λ (row : Row). service_for row own) (λ (row : Row). service_for row (six own)) refl in
+      let by_width =
         for_rows member
           (λ (own : Row).
             if_numbered (call_numbered own.name) λ it. service_for own (six (narrowed it.2 word)))
           (λ (own : Row).
             if_numbered (call_numbered own.name) λ _. service_for own (counts_in (kinds_of own) word))
           refl in
+      let is_asked : service_for row own ≡ some service =
+        by_six
+        ∙ ap (service_for row) (same_six own (narrowed it.2 word) are_words)
+        ∙ (rw found at by_width)
+        ∙ λ i. only_if (is_cleared word member i && may i) service in
+      let by_table : asked_by row.number own ≡ some service =
+        rw is_direct (by_its_row own service member is_asked) in
+      let transfers : transfer_in it.1 register ≡ some service =
+        rw (rw found at is_usual) by_table in
       rw is_number (
-        (rw found at first)
-        ∙ ap (service_for row) (same_six register (narrowed it.2 word) are_words)
-        ∙ (rw found at second)
-        ∙ λ i.
-        only_if (is_cleared word member i && may i)
-          (finds_transfer (find_transfer itself row (counts_in (kinds_of row) word))))
+        ap (or_else (own_service image it.1 register)) transfers ∙ (rw found at is_other))
+
+  is_low : (i : ℕ) → ltb (word i % 2 ^ 32) (2 ^ 32) ≡ true
+  is_low _ = grind_qf
+
+  stays_low : (i : ℕ) → word i % 2 ^ 32 % 2 ^ 32 ≡ word i % 2 ^ 32
+  stays_low _ = omega
+
+  -- With these arguments, the kernel does what the call asks for.
+  abbrev Lists : Indirect → Numbered → Type 0
+  Lists call it =
+      (own : ℕ → ℕ)
+      → six own ≡ six (narrowed it.2 word)
+      → or_else (own_service image it.1 register)
+          (bind (usual_number it.1) λ usual. asked_by usual own)
+        ≡ some (finds_transfer (find_indirect call word))
+
+  lists : (call : Indirect) {it : Numbered}
+      → has_known_flags call word ≡ true
+      → call_numbered (indirect_row call).name ≡ some it
+      → Lists call it
+  unfolding own_service or_else pick
+  lists (by_list (true, at_cursor)) {it} _ found = subst (Lists (by_list (true, at_cursor))) (some-injective _ it found) λ _ same.
+      ap (list_service (by_list (true, at_cursor))) same ∙ rw (is_low 0, stays_low 0)
+  lists (by_list (false, at_cursor)) {it} _ found = subst (Lists (by_list (false, at_cursor))) (some-injective _ it found) λ _ same.
+      ap (list_service (by_list (false, at_cursor))) same ∙ rw (is_low 0, stays_low 0)
+  lists (by_list (true, at_offset)) {it} _ found = subst (Lists (by_list (true, at_offset))) (some-injective _ it found) λ _ same.
+      ap (list_service (by_list (true, at_offset))) same ∙ rw (is_low 0, stays_low 0)
+  lists (by_list (false, at_offset)) {it} _ found = subst (Lists (by_list (false, at_offset))) (some-injective _ it found) λ _ same.
+      ap (list_service (by_list (false, at_offset))) same ∙ rw (is_low 0, stays_low 0)
+  lists (by_list (true, with_flags)) {it} _ found = subst (Lists (by_list (true, with_flags))) (some-injective _ it found) λ _ same.
+      ap (list_service (by_list (true, with_flags))) same
+      ∙ rw (is_low 0, stays_low 0, is_low 5, stays_low 5)
+  lists (by_list (false, with_flags)) {it} known found =
+      subst (Lists (by_list (false, with_flags))) (some-injective _ it found) λ _ same.
+        ap (list_service (by_list (false, with_flags))) same
+        ∙ rw (is_low 0, stays_low 0, is_low 5, stays_low 5, known)
+  lists (by_header true) {it} known found = subst (Lists (by_header true)) (some-injective _ it found) λ _ same.
+      ap (list_service (by_header true)) same
+      ∙ rw (is_low 0, stays_low 0, is_low 2, stays_low 2, known)
+  lists (by_header false) {it} known found = subst (Lists (by_header false)) (some-injective _ it found) λ _ same.
+      ap (list_service (by_header false)) same
+      ∙ rw (is_low 0, stays_low 0, is_low 2, stays_low 2, known)
+  lists (by_attribute true) {it} _ never = absurd (none-ne-some it never)
+  lists (by_attribute false) {it} _ never = absurd (none-ne-some it never)
+
+  -- The same for a call that finds its buffers in memory.
+  pub asks_by_list : {it : Numbered} (call : Indirect)
+      → call_numbered (indirect_row call).name ≡ some it
+      → register 8 ≡ it.1
+      → ArePassed it
+      → has_known_flags call word ≡ true
+      → service_of image (some svc_word) register
+        ≡ some (finds_transfer (find_indirect call word))
+  unfolding transfer_in
+  asks_by_list {it} call found is_number are_words known =
+      let own = as_usual it.1 register in
+      rw is_number (lists call known found own (same_six own (narrowed it.2 word) are_words))

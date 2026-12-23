@@ -1,0 +1,26 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+from Rattle.calls.crate.needs use folders-needs
+from std.Path use refl
+
+pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
+
+mod Guarantee
+
+-- The names end in a zero, and the flags are known ones.
+pub folders {𝓁} : folders-needs {𝓁}
+folders = record {
+  openat-file-requires-clause-string_2 = λ _. refl;
+  openat-file-requires-clause-may_pass = λ _. refl;
+  openat-requires-clause-string_2 = λ _. refl;
+  openat-requires-clause-may_pass = λ _. refl;
+  openat-plain-requires-clause-string_2 = λ _. refl;
+  openat-plain-requires-clause-may_pass = λ _. refl;
+  openat-folder-requires-clause-string_2 = λ _. refl;
+  openat-folder-requires-clause-may_pass = λ _. refl;
+  openat-2-requires-clause-string_2 = λ _. refl;
+  openat-2-requires-clause-may_pass = λ _. refl;
+  unlinkat-requires-clause-string_2 = λ _. refl;
+}

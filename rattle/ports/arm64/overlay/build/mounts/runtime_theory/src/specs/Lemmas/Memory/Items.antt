@@ -2,17 +2,18 @@
 -- SPDX-License-Identifier: Apache-2.0
 --
 -- Changed for ARM64 from Rattle's `compiler/backend/runtime/theory/lemmas/Memory/Items.antt`: the
--- executable has fixed addresses, its pointers are filled in, and it takes no arguments.
+-- executable has fixed addresses, and its pointers are filled in.
 
 -- The image of a loaded executable, and what is true of each item in it.
 
-from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
 from Rattle.assembler.specs.Loaded use Linked
 from Rattle.link.specs.Internal.Elf use load_address
 from Rattle.link.specs.Link use CanLink, definitions_of
 from Rattle.link.specs.Loading use HasByte, HasBytes, ProcessImage
 from Rattle.link.specs.Memory use HasItem, HasProgram, initial_bytes, rights_of
 from Rattle.link.specs.Placement use IsInRange
+from Rattle.linux.specs.Inputs use HasInputs
 from Rattle.object.specs.Contents use size_of
 from Rattle.object.specs.Object use Definition, Object, symbol_of
 from Rattle.object.specs.Types.Contents use Contents
@@ -27,6 +28,8 @@ from RattleLanguage.Bytes use Range, end_of, in_range, range
 from RattleLanguage.Options use any, bind, only_if
 from RattleLanguage.Syntax use StaticId
 from RattleLemmas.Lists use get_or_zero
+from RattleLinuxInputs.Inputs use
+    Inputs, input_bounds_id, input_bytes, input_bytes_id, input_pointers_id
 from native.Bool use eqb
 from native.List use get_or, length, replicate
 from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
@@ -58,18 +61,36 @@ get_or_zero-get_or [] _ = refl
 get_or_zero-get_or (_ ∷ _) zero = refl
 get_or_zero-get_or (_ ∷ rest) (suc i) = get_or_zero-get_or rest i
 
+-- What is known of a process before it starts, besides the executable that it is of.
+pub record HasStart (process : ProcessImage) : Type 0 where
+  pub are_bytes : (address : ℕ) → process.bytes address < 256
+  pub is_high : 2 ^ 47 ≤ process.stack_pointer
+  pub is_aligned : process.stack_pointer % 16 ≡ 0
+  pub inputs : Inputs
+  pub has_inputs : HasInputs process inputs
+
 pub record Mapped : Type 0 where
   pub objects : List Object
   pub process : ProcessImage
   pub program : HasProgram objects process
   pub can_link : CanLink objects
-  pub are_bytes : (address : ℕ) → process.bytes address < 256
+  pub start : HasStart process
   -- Two words, each of which names a region that waits for a thread, or is 0.
   pub settings : Definition
   pub has_settings :
       IsIn (definitions_of objects) settings
       × (symbol_of settings ≡ Symbols.Runtime Settings)
       × (settings.contents ≡ Kinds.Zeroed 16 8)
+  -- The static that points to the arguments and to the environment.
+  pub input_bounds : Definition
+  pub has_input_bounds :
+      IsIn (definitions_of objects) input_bounds
+      × (symbol_of input_bounds ≡ Symbols.Static input_bounds_id)
+      × (input_bounds.contents ≡ Kinds.Zeroed 48 8)
+
+-- The other two statics with the inputs lie where Linux left them, and aren't in the executable.
+abbrev pub is_on_stack : StaticId → Bool
+is_on_stack id = eqb id input_bytes_id || eqb id input_pointers_id
 
 mod _ (mapped : Mapped) where
   abbrev pub items : List Definition
@@ -93,6 +114,34 @@ mod _ (mapped : Mapped) where
   abbrev pub slots_range : Range
   slots_range = range (address_of (Symbols.Runtime Settings)) 16
 
+  abbrev pub bounds_range : Range
+  bounds_range = range (address_of (Symbols.Static input_bounds_id)) 48
+
+  -- The strings, and the lists of their addresses.
+  abbrev pub strings_start : ℕ
+  strings_start = mapped.start.has_inputs.strings
+
+  abbrev pub lists_start : ℕ
+  lists_start = mapped.process.stack_pointer + 8
+
+  abbrev pub text : List ℕ
+  text = input_bytes mapped.start.inputs
+
+  -- What Linux left on the stack, up to the end of the strings.
+  abbrev pub inputs_range : Range
+  inputs_range =
+      let start = mapped.process.stack_pointer in range start (strings_start + length text - start)
+
+  abbrev pub static_at : StaticId → ℕ
+  static_at id =
+      cond (eqb id input_bytes_id) strings_start
+        (cond (eqb id input_pointers_id) lists_start (address_of (Symbols.Static id)))
+
+  pub static_in_image : (id : StaticId)
+      → is_on_stack id ≡ false
+      → static_at id ≡ address_of (Symbols.Static id)
+  static_in_image _ is_not = grind_qf only is_not
+
   abbrev pub image_end : ℕ
   image_end = address_of (Symbols.Marker LocalsEnd)
 
@@ -101,7 +150,8 @@ mod _ (mapped : Mapped) where
       any (λ (it : Definition). test it.contents && in_range (place_of it) address) items
 
   abbrev pub is_present : (address : ℕ) → Bool
-  is_present address = in_an_item (λ _. true) address || in_range locals_range address
+  is_present address =
+      in_an_item (λ _. true) address || (in_range locals_range address || in_range inputs_range address)
 
   abbrev pub may_be_written : (address : ℕ) → Bool
   may_be_written address = in_an_item may_change address || in_range locals_range address
@@ -112,7 +162,7 @@ mod _ (mapped : Mapped) where
     bytes = λ address. only_if (in_an_item is_fixed address) (mapped.process.bytes address);
     code = text_range;
     entry = λ routine. bind (symbol_for routine) λ symbol. some (address_of symbol);
-    static_address = λ id. address_of (Symbols.Static id);
+    static_address = static_at;
     thread_local_offset = λ id size align.
         only_if (any (λ (it : Definition). is_local id size align (symbol_of it) it.contents) items)
           (address_of (Symbols.ThreadLocal id));
@@ -264,6 +314,26 @@ mod _ (mapped : Mapped) where
         is_item = is_item;
         is_inside = grind_qf only (inside, ap address_of has_symbol, ap size_of has_contents);
       }
+
+  pub owns_bounds : (address : ℕ)
+      → in_range bounds_range address ≡ true
+      → Owns mapped.input_bounds address
+  owns_bounds _ inside =
+      let (is_item, has_symbol, has_contents) = mapped.has_input_bounds in
+      record {
+        is_item = is_item;
+        is_inside = grind_qf only (inside, ap address_of has_symbol, ap size_of has_contents);
+      }
+
+  -- The executable is far below the stack.
+  pub image_is_below : image_end + 65536 ≤ mapped.process.stack_pointer
+  image_is_below =
+      omega only (mapped.program.is_small, mapped.start.is_high, mapped.program.has_bounds.in_user_space)
+
+  pub strings_are_above : (mapped.process.stack_pointer < strings_start)
+      × (strings_start + length text + 65536 ≤ 2 ^ 48)
+  strings_are_above =
+      let it = mapped.start.has_inputs in omega only (it.are_above, it.are_low)
 
   pub is_outside_locals : {it : Definition} {address : ℕ}
       → Owns it address

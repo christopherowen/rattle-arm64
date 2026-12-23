@@ -5,5 +5,7 @@
 
 -- The start code does what the theorem about whole programs asks of a process before MIR runs.
 
+pub mod Texts
+pub mod Inputs
 pub mod Preparing
 pub mod Calling

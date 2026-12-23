@@ -22,8 +22,8 @@ from Rattle.object.types use
     IgnoreAction, MapPages, Overflow, Panic, RemapPages, Settings, Spawn, SystemCall, UnmapPages, Wait,
     Wake, contents-Contents as Kinds, symbol-Symbol as Symbol
 from Rattle.runtime_theory.specs.Lemmas.Memory.Items use
-    Mapped, Owns, address_of, constant_is_in_image, image_of, is_fixed, item_is_inside, items, place_of,
-    text_range
+    HasStart, Mapped, Owns, address_of, constant_is_in_image, image_of, is_fixed, is_on_stack,
+    item_is_inside, items, place_of, text_range
 from Rattle.runtime_theory.specs.Lemmas.Memory.Lists use IsIn, holds_of_one
 from RattleFunction.Processor use Routine
 from RattleLanguage.Bytes use in_range
@@ -32,7 +32,9 @@ from RattleLanguage.Proofs.Options use bind_found, only_if_found
 from RattleLanguage.Syntax use StaticId
 from RattleLanguage.Target use aarch64
 from RattleLanguage.Value use Callee
+from RattleFunction.Proofs.Blocks use by_test
 from RattleLemmas.Tests use MatchBool
+from RattleLinuxInputs.Inputs use input_bounds_id
 from RattleMini.Code use Code, bytes_of, is_valid
 from RattleMini.Control use compiled, function_code
 from RattleMini.Item use
@@ -40,9 +42,10 @@ from RattleMini.Item use
 from RattleMini.Linker.Directory use Hints, compare_symbols, offset_of, places, same_symbol
 from RattleMini.Linker.Slots use first_named, is_from_runtime, named
 from RattleMini.Program use
-    as_contents, code_for, define, is_among, is_complete, may_keep, program_of, runtime,
+    as_contents, code_for, define, is_among, is_an_input, is_complete, may_keep, program_of, runtime,
     runtime_or_nothing, usual_config
-from RattleMini.Runtime use coded, map_code, region_for, runtime_definitions, start_code
+from RattleMini.Runtime use
+    coded, input_bounds, map_code, region_for, runtime_definitions, start_code
 from RattleMini.Source use Source
 from RattleMini.Symbols use symbol_at, symbol_for
 from RattleMiniProof.Data.Given use Defines, IsGiven
@@ -50,13 +53,14 @@ from RattleMiniProof.Host use IsAt, item_for
 from RattleMiniProof.Link.Claim use IsItem, IsLinked, whole
 from RattleMiniProof.Machine.Placed use At
 from RattleMiniProof.Theorem.Checks use
-    HasRuntime, has_runtime, rest_passes, statics_are_kept, statics_are_listed
+    HasRuntime, has_runtime, listed_statics_are_own, rest_passes, statics_are_kept, statics_are_listed
 from Rattle.object.specs.Types.Contents use Contents
 from Rattle.object.types use symbol-Runtime as Runtime
 from Rattle.runtime_theory.specs.Lemmas.Memory.Statics use each_weaken
 from Rattle.runtime_theory.specs.Lemmas.Theorem.Core use HasOffsets
 from native.List use get_or, length
 from RattleLanguage.Options use is_some, only_if
+from native.Bool use eqb
 from std.Bool use false, true
 from std.List use List, [], ◌∷◌
 from std.Logic use ◌⊎◌
@@ -144,19 +148,32 @@ mod _ (source : Source) (ids : List StaticId) (hints : Hints)
 
     abbrev pub runtime_made : List Definition
     runtime_made =
-        runtime_definitions (load_address + the_runtime.action) (load_address + the_runtime.slots)
-          (load_address + the_runtime.main) (region_for usual_config.stack_size hints.sizes.locals)
+        runtime_definitions (load_address + the_runtime.bounds) (load_address + the_runtime.action)
+          (load_address + the_runtime.slots) (load_address + the_runtime.main)
+          (region_for usual_config.stack_size hints.sizes.locals)
+
+    pub defines_own : (item : Item) (offset : ℕ) {own : Definition}
+        → places hints item ≡ some offset
+        → is_from_runtime item ≡ true
+        → first_named (symbol_at item offset) runtime_made ≡ some own
+        → IsItem hints runtime_here defined own
+    defines_own item offset {own} placed is_ours is_own =
+        let (it, found, is_item) = linked.defines_runtime item offset placed is_ours in
+        let same : it ≡ own =
+          some-injective _ _ (
+            sym found ∙ ap (first_named (symbol_at item offset)) the_runtime.is_made ∙ is_own) in
+        subst (IsItem hints runtime_here defined) same is_item
 
     pub defines_routine : (name : Runtime) (offset : ℕ) {own : Definition}
         → places hints (routine_item name) ≡ some offset
         → first_named (Symbol.Runtime name) runtime_made ≡ some own
         → IsItem hints runtime_here defined own
-    defines_routine name offset {own} placed is_own =
-        let (it, found, is_item) = linked.defines_runtime (routine_item name) offset placed refl in
-        let same : it ≡ own =
-          some-injective _ _ (
-            sym found ∙ ap (first_named (Symbol.Runtime name)) the_runtime.is_made ∙ is_own) in
-        subst (IsItem hints runtime_here defined) same is_item
+    defines_routine name offset placed is_own =
+        defines_own (routine_item name) offset placed refl is_own
+
+    pub bounds_are_first : first_named (Symbol.Static input_bounds_id) runtime_made ≡ some input_bounds
+    unfolding runtime_definitions same_symbol compare_symbols
+    bounds_are_first = refl
 
     pub settings_are_first : first_named (Symbol.Runtime Settings) runtime_made
         ≡ some (record {
@@ -166,7 +183,7 @@ mod _ (source : Source) (ids : List StaticId) (hints : Hints)
     unfolding runtime_definitions same_symbol compare_symbols
     settings_are_first = refl
 
-    mod _ (process : ProcessImage) (are_bytes : (address : ℕ) → process.bytes address < 256)
+    mod _ (process : ProcessImage) (begun : HasStart process)
         (program : HasProgram [ object ] process)
         (offsets : HasOffsets (λ symbol offset. offset ≡ offset_of hints symbol) program.offset)
         where
@@ -176,13 +193,18 @@ mod _ (source : Source) (ids : List StaticId) (hints : Hints)
         process = process;
         program = program;
         can_link = linked.can_link;
-        are_bytes = are_bytes;
+        start = begun;
         settings = record {
           declaration = record { symbol = Symbol.Runtime Settings; name = []; interface = [] };
           contents = Kinds.Zeroed 16 8;
         };
         has_settings =
             (defines_routine Settings the_runtime.slots the_runtime.has_slots settings_are_first,
+              refl, refl);
+        input_bounds = input_bounds;
+        has_input_bounds =
+            (defines_own (static_item input_bounds_id) the_runtime.bounds the_runtime.has_bounds refl
+                bounds_are_first,
               refl, refl);
       }
 
@@ -225,6 +247,14 @@ mod _ (source : Source) (ids : List StaticId) (hints : Hints)
       is_given is_for_arm64 = record {
         is_for_arm64 = is_for_arm64;
         is_there = is_there;
+        is_own_static = λ id offset found.
+            by_test (eqb id input_bounds_id) (λ is. grind_qf only is) λ is_not.
+              let (_, is_defined, _) = linked.defines (static_item id) offset found is_not in
+              let (_, is_listed, _) =
+                bind_found (only_if (is_among ids id) tt) _ is_defined in
+              grind_qf only (
+                listed_statics_are_own source ids (places hints) complete id
+                  (only_if_found (is_among ids id) _ is_listed).0);
         descriptor = λ callee offset found. defines (descriptor_item callee) offset found refl;
         table = λ it offset found. defines (table_item it) offset found refl;
         tables_differ = λ a b offset first second.
@@ -234,15 +264,18 @@ mod _ (source : Source) (ids : List StaticId) (hints : Hints)
         statics =
             each_weaken _ _
               (λ item kept.
-                let it = defines (static_item item.id) kept.offset kept.is_placed refl in
-                record {
+                let it =
+                  defines (static_item item.id) kept.offset kept.is_placed
+                    (grind_qf only kept.is_own) in
+                (record {
                   it = it.it;
                   is_item = it.is_item;
                   has_symbol = it.has_symbol;
                   has_contents =
                       rw kept.is_found at
                         (bind_found (only_if (is_among ids item.id) tt) _ it.has_contents).2;
-                })
+                },
+                  grind_qf only kept.is_own))
               _ (statics_are_kept source ids (places hints) complete);
         are_listed = statics_are_listed source ids (places hints) complete;
       }

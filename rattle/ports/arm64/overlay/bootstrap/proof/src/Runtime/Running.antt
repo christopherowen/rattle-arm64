@@ -104,6 +104,17 @@ mod _ {abi : Abi arm_chip} (build : Build (processor_of arm_chip abi)) where
   abbrev pub SameBytes : (old new : ℕ → ℕ) → Type 0
   SameBytes old new = (address : ℕ) → new address ≡ old address
 
+  -- The same where scratch bytes have changed.
+  pub stops_within : {scratch readable writable : ℕ → Bool} {bytes : ℕ → ℕ} {Then : Condition build}
+      {pc : ℕ} {s : Core}
+      → ((address : ℕ) → scratch address ≡ false → s.bytes address ≡ bytes address)
+      → Here Then pc s
+      → From (running readable writable (Within scratch bytes Then)) pc s
+  unfolding running
+  stops_within same done = record {
+    reaches = λ _ _ _ registers shows. has_run (same, done registers shows);
+  }
+
   pub stops : {scratch readable writable : ℕ → Bool} {bytes : ℕ → ℕ} {Then : Condition build}
       {pc : ℕ} {s : Core}
       → SameBytes bytes s.bytes
@@ -129,6 +140,19 @@ mod _ {abi : Abi arm_chip} (build : Build (processor_of arm_chip abi)) where
   gets runs registers shows readable writable _ _ = knows_image λ has_image.
       let words = shown_words shows in
       (runs has_image words readable writable).reaches words has_image.0
+        (subst (λ (n : ℕ). n % 4 ≡ 0) shows.is_at (arm_follows.is_whole registers)) registers shows
+
+  -- The same for code that writes to scratch bytes.
+  pub gets_with_scratch : {scratch also : ℕ → Bool} {Then : Condition build} {pc : ℕ} {s : Core}
+      → (AreWords s
+          → (readable writable : ℕ → Bool)
+          → ((address : ℕ) → scratch address ≡ true → writable address ≡ true)
+          → From (running readable writable (Within scratch s.bytes Then)) pc s)
+      → Here (RunsWithin build scratch also Then) pc s
+  unfolding running
+  gets_with_scratch runs registers shows readable writable may _ = knows_image λ has_image.
+      let words = shown_words shows in
+      (runs words readable writable may).reaches words has_image.0
         (subst (λ (n : ℕ). n % 4 ≡ 0) shows.is_at (arm_follows.is_whole registers)) registers shows
 
   -- ## Asking
@@ -165,6 +189,24 @@ mod _ {abi : Abi arm_chip} (build : Build (processor_of arm_chip abi)) where
       let (_, _, is_word) = emitted svc (rest_of at) in
       run (movz 8 number 0) (first_of at) refl refl (
         stops same λ registers shows.
+          (serves for_linux is_word found registers shows, done registers shows))
+
+  pub asks_within : {scratch readable writable : ℕ → Bool} {bytes : ℕ → ℕ} {Done : Condition build}
+      {pc : ℕ} {s : Core} {service : Service} (number : ℕ)
+      → IsForLinux
+      → At text (ask number) pc
+      → service_of build.host.image (some svc_word) (asking number s).register ≡ some service
+      → ((address : ℕ) → scratch address ≡ false → s.bytes address ≡ bytes address)
+      → Here Done (past (emit (movz 8 number 0)) pc) (asking number s)
+      → From
+          (running readable writable (
+            Within scratch bytes λ cpu. Serves service cpu × Done cpu))
+          pc s
+  unfolding ask
+  asks_within {pc} {s} number for_linux at found same done =
+      let (_, _, is_word) = emitted svc (rest_of at) in
+      run (movz 8 number 0) (first_of at) refl refl (
+        stops_within same λ registers shows.
           (serves for_linux is_word found registers shows, done registers shows))
 
   pub answers : {scratch : ℕ → Bool} {result : ℤ} {Done : Condition build} {pc : ℕ} {s : Core}

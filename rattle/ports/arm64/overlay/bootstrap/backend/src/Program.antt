@@ -107,6 +107,10 @@ mod _ (source : Source) where
   abbrev pub main_callee : Callee
   main_callee = record { id = source.main; generic_args = [] }
 
+-- These statics have the arguments and the environment, and no program has them as its own.
+abbrev pub is_an_input : StaticId → Bool
+is_an_input id = eqb id 2000 || (eqb id 2001 || eqb id 2002)
+
 -- `ids` lists the program's statics.
 mod _ (source : Source) (ids : List StaticId) where
   abbrev pub program_of : Program
@@ -134,7 +138,7 @@ mod _ (source : Source) (ids : List StaticId) where
 
     abbrev pub has_static : StaticId → Bool
     has_static id = elim (source.statics id) [
-      | some it ↦ eqb it.id id && is_some (known (static_item id))
+      | some it ↦ not (is_an_input id) && (eqb it.id id && is_some (known (static_item id)))
       | none ↦ false
     ]
 
@@ -148,9 +152,10 @@ mod _ (source : Source) (ids : List StaticId) where
         bind (address_of (function_item (main_callee source)))
           λ main. bind (address_of (routine_item Settings))
             λ slots. bind (address_of (routine_item IgnoreAction))
-              λ action.
-                only_if (is_valid (start_code action main) && is_valid (map_code slots region))
-                  (runtime_definitions action slots main region)
+              λ action. bind (address_of (static_item 2001))
+                λ bounds.
+                  only_if (is_valid (start_code bounds action main) && is_valid (map_code slots region))
+                    (runtime_definitions bounds action slots main region)
 
     abbrev pub runtime_or_nothing : (locals : ℕ) → Unit {0} → List Definition
     runtime_or_nothing locals _ = elim (runtime locals) [ some it ↦ it | none ↦ [] ]

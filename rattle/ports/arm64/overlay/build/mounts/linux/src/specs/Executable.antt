@@ -5,13 +5,15 @@
 
 -- What it is for a file to be an executable of a program: on ARM64 Linux, it does only what the
 -- program's MIR allows. This file is trusted, and rests on the A64 instructions that `Machine.antt`
--- describes, on Linux's calls in `Kernel.antt`, and on how it loads a file in `Loading.antt`.
+-- describes, on Linux's calls in `Kernel.antt`, on how it loads a file in `Loading.antt`, and on where
+-- it leaves the arguments and the environment in `Inputs.antt`.
 
 from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌-◌
 from Rattle.assembler.specs.Arm64.Processor use Registers, arm_chip, counter_in, register_in
 from Rattle.assembler.specs.Running use Abi, processor_of
 from Rattle.base.specs.Text use Bytes
 from Rattle.link.specs.Loading use HasByte, IsExecutable, IsLoaded, ProcessImage, executable
+from Rattle.linux.specs.Inputs use HasInputs
 from Rattle.linux.specs.Kernel use linux_for
 from RattleBehavior.Budget use RuntimeConfig, bytes_for
 from RattleBehavior.Locals use LocalsNeed
@@ -25,12 +27,13 @@ from RattleLanguage.Syntax use Function, FunctionId, Ty, u8
 from RattleLanguage.Target use aarch64
 from RattleLanguage.Types use scalar
 from RattleLinux.SystemCalls use linux_calls
+from RattleLinuxInputs.Inputs use Inputs
 from RattleThreads.Machine use Host, Process, code_bytes, ready
 from RattleThreads.Runs use FollowsSource
 from RattleThreads.Start use IsNew
 from std.Bool use false, true
 from std.List use []
-from std.Option use none, some
+from std.Option use some
 from std.Path use ◌≡◌
 
 mod _ {abi : Abi arm_chip} where
@@ -70,14 +73,15 @@ mod _ {abi : Abi arm_chip} where
     pub none_leaving : (address : ℕ) → first.leaving address ≡ false
 
 -- What a thread takes besides its stack counts the thread locals. Both are in whole pages.
-abbrev pub config_at : (locals_size : ℕ) → RuntimeConfig → RuntimeConfig
-config_at locals_size config = record config {
+abbrev pub config_at : Inputs → (locals_size : ℕ) → RuntimeConfig → RuntimeConfig
+config_at inputs locals_size config = record config {
   thread_overhead = bytes_for config.thread_overhead + bytes_for locals_size;
-  inputs = none;
+  inputs = some inputs;
 }
 
-abbrev pub launched : (locals_size : ℕ) → Source → Source
-launched locals_size source = record source { config = config_at locals_size source.config }
+abbrev pub launched : Inputs → (locals_size : ℕ) → Source → Source
+launched inputs locals_size source =
+    record source { config = config_at inputs locals_size source.config }
 
 pub record IsExecutableOf (source : Source) (bytes : Bytes) : Type 1 where
   -- Linux loads it.
@@ -85,14 +89,15 @@ pub record IsExecutableOf (source : Source) (bytes : Bytes) : Type 1 where
   pub locals_size : ℕ
   pub has_locals : LocalsNeed source.program.declarations locals_size
   -- And then it only does what its source allows.
-  pub follows : (process : ProcessImage) (stack_limit : ℕ)
+  pub follows : (process : ProcessImage) (stack_limit : ℕ) (inputs : Inputs)
       → IsLoaded bytes process
+      → HasInputs process inputs
       → (abi : Abi arm_chip) × (host : Host (processor_of arm_chip abi))
         × IsHostOf process stack_limit host
         × ((first : Process (processor_of arm_chip abi))
             → IsFirst process first
-            → IsSafe (launched locals_size source)
-            → FollowsSource host (launched locals_size source) first)
+            → IsSafe (launched inputs locals_size source)
+            → FollowsSource host (launched inputs locals_size source) first)
 
 -- What the compiler proves. `program` is the whole of it, and has no instances of functions that are
 -- declared elsewhere.

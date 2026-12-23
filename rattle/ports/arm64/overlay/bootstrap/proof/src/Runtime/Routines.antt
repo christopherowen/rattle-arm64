@@ -12,13 +12,20 @@ from Rattle.assembler.specs.Arm64.Processor use Registers, arm_chip, core_in, co
 from Rattle.assembler.specs.Follows use Shows
 from Rattle.assembler.specs.Running use processor_of
 from Rattle.linux.specs.Lemmas.Kernel use is_not_run
+from Rattle.linux.specs.Lemmas.Listed use find_indirect
+from Rattle.linux.specs.Lemmas.Messages use
+    header_is_shared, indirect_is_named, never_exits, own_list_is_shared
 from Rattle.linux.specs.Lemmas.Operands use
     IsListed, counts_in, find_transfer, for_rows, is_a_row, is_indirect, is_the_exit, is_the_report,
     itself, which_row
+from Rattle.linux.specs.Lemmas.Reports use
+    find_report, report_is_named, report_list, with_report_list
 from Rattle.linux.specs.Lemmas.SystemCalls use
     AreHeld, IsExit, IsHeldAs, are_passed, at_front, is_a_transfer, is_exit, same_front,
     still_exits, which_exit
-from Rattle.linux.specs.Lemmas.Transfers use IsRow, Numbered, call_numbered, no_indirect_call
+from Rattle.linux.specs.Lemmas.Transfers use
+    IsRow, Numbered, asks_by_list, asks_to_transfer, call_numbered, small_list_number, small_number
+from Rattle.linux.specs.Lemmas.Vectored use is_shared
 from Rattle.base.specs.Item use item_id
 use Rattle.x64_refinement.specs.Convention
 from Rattle.x64_refinement.specs.Convention use
@@ -48,12 +55,13 @@ from RattleMini.Code use Code
 from RattleMini.Item use Places
 from RattleMini.Runtime use
     call_code, call_named, exit_code, map_code, numbered_calls, overflow_code, panic_code,
-    remap_code, unmap_code
+    remap_code, report_code, unmap_code
 from RattleMiniProof.Arm64.Running use AreWords
 from RattleMiniProof.Host use mini_abi
 from RattleMiniProof.Machine.Placed use At
 from RattleMiniProof.Runtime.Calls use runs_call
 from RattleMiniProof.Runtime.Mapping use HasSlots, runs_map
+from RattleMiniProof.Runtime.Report use HasFrame, list_is_scratch, runs_report
 from RattleMiniProof.Runtime.Running use Here, IsForLinux, Keeps, shown_words, text
 from RattleMiniProof.Runtime.Simple use
     Returning, overflows, panics, runs_empty_unmap, runs_exit, runs_remap, runs_unmap
@@ -90,9 +98,9 @@ id_of name = item_id [ codes name ]
 abbrev pub is_apart : String → Bool
 is_apart name =
     beq (eqb (id_of "exit_group") (id_of name)) (same_name name "exit_group")
-    && all
+    && (beq (eqb (id_of "report") (id_of name)) (same_name name "report") && all
         (λ (it : String × ℕ × ℕ). beq (eqb (id_of it.0) (id_of name)) (same_name it.0 name))
-        numbered_calls
+        numbered_calls)
 
 -- An executable with the runtime's routines. A program that starts threads, or waits, isn't linked.
 pub record IsBuilt (places : Places)
@@ -116,12 +124,6 @@ pub record IsBuilt (places : Places)
       (build.host.image.entry Routine.spawn ≡ none)
       × (build.host.image.entry Routine.wait ≡ none)
       × (build.host.image.entry Routine.wake ≡ none)
-
-is_shared : (Describes : Provenance → Type 0) (memory : Memory) (p : Pointer)
-    → IsPublic Describes memory p.provenance
-    → IsShared memory p
-is_shared _ _ (record { provenance = to_block _; .. }) is_public _ same = cc
-is_shared _ _ _ _ _ same = cc only same
 
 abbrev passings_of : List Value → List Passing
 passings_of values = (signature_by word_passing values (scalar Ty.unit)).parameters
@@ -349,6 +351,23 @@ mod _ {places : Places} {build : Build (processor_of arm_chip (mini_abi arm_chip
         (grind_qf only
           (is_low, is_there, at_front 6 operands k, rw same at (at_front 6 values k)))
 
+  -- The bytes just below the stack pointer are the routine's own.
+  has_frame : (name : String) (values : List Value)
+      → IsCalledAs (Routine.system_call name) values
+      → HasFrame (area (Routine.system_call name) values) first
+  has_frame name values (_, passed) =
+      let is_above = passed.has_result_place.is_above.1 in
+      let (is_high, is_low) = is_region.has_stack in
+      record {
+        is_low =
+            omega only
+              (passed.has_limit, passed.is_above_limit, is_above, is_high, is_low);
+        is_aligned = passed.is_aligned;
+        is_scratch = λ address above below.
+            grind_qf only
+              (above, below, passed.has_limit, passed.is_above_limit, is_above, is_high, is_low);
+      }
+
   does_exit : {operands : List Value} {footprint : Footprint}
       → IsExit operands footprint
       → IsCalledAs (Routine.system_call "exit_group") operands
@@ -383,7 +402,7 @@ mod _ {places : Places} {build : Build (processor_of arm_chip (mini_abi arm_chip
           (Routine.system_call row.name)
           values start row.name operands
           (call_of row)
-  does_row {row} operands values member found at holds (is_at, passed) =
+  does_row {row} {it = own} operands values member found at holds (is_at, passed) =
       let routine = Routine.system_call row.name in
       let word = counts_in (kinds_of row) first.register in
       (λ _ never. cc only never,
@@ -398,7 +417,10 @@ mod _ {places : Places} {build : Build (processor_of arm_chip (mini_abi arm_chip
             inr (refl, named.1.0, named.1.1, none, λ _ never. cc only never, [], λ _. 0,
               λ _ never. absurd (cc only never), find_transfer itself row word,
               λ bytes _ _ _. named.2 bytes,
-              runs_call built.for_linux member found at passed.can_return.1 named.0
+              runs_call built.for_linux {it = own} (small_number member found) at passed.can_return.1
+                (λ register is_number are_words.
+                  asks_to_transfer build.host.image register first.register member found is_number
+                    are_words named.0)
                 (λ result is_i64. gives_word (passings_of values) result is_i64)
                 start.registers shows_itself)))
 
@@ -413,6 +435,18 @@ mod _ {places : Places} {build : Build (processor_of arm_chip (mini_abi arm_chip
   is_no_exit (by_header true) = refl
   is_no_exit (by_attribute false) = refl
   is_no_exit (by_attribute true) = refl
+
+  is_no_report : (it : Indirect) → same_name (indirect_row it).name "report" ≡ false
+  is_no_report (by_list (false, at_cursor)) = refl
+  is_no_report (by_list (true, at_cursor)) = refl
+  is_no_report (by_list (false, at_offset)) = refl
+  is_no_report (by_list (true, at_offset)) = refl
+  is_no_report (by_list (false, with_flags)) = refl
+  is_no_report (by_list (true, with_flags)) = refl
+  is_no_report (by_header false) = refl
+  is_no_report (by_header true) = refl
+  is_no_report (by_attribute false) = refl
+  is_no_report (by_attribute true) = refl
 
   indirect_is_apart : (it : Indirect) → is_apart (indirect_row it).name ≡ true
   unfolding Rattle.base.specs.Item.child_id
@@ -430,9 +464,11 @@ mod _ {places : Places} {build : Build (processor_of arm_chip (mini_abi arm_chip
   -- A call has a routine only if the backend has code for its name.
   numbered_code : (name : String) (code : Code)
       → same_name name "exit_group" ≡ false
+      → same_name name "report" ≡ false
       → call_named name ≡ some code
       → (it : Numbered) × (call_numbered name ≡ some it) × (code ≡ call_code it.1 it.2)
-  numbered_code name code is_other found = by_entry (call_numbered name) refl (rw is_other at found)
+  numbered_code name code is_other is_none found =
+      by_entry (call_numbered name) refl (rw (is_other, is_none) at found)
     where
       by_entry : (it : Option Numbered)
           → call_numbered name ≡ it
@@ -453,19 +489,58 @@ mod _ {places : Places} {build : Build (processor_of arm_chip (mini_abi arm_chip
       let (code, is_code, at) = built.calls row.name _ is_known called.0 in
       let is_other : same_name row.name "exit_group" ≡ false =
         for_rows member (λ (own : Row). same_name own.name "exit_group") (λ _. false) refl in
-      let (it, found, same) = numbered_code row.name code is_other is_code in
+      let is_none : same_name row.name "report" ≡ false =
+        for_rows member (λ (own : Row). same_name own.name "report") (λ _. false) refl in
+      let (it, found, same) = numbered_code row.name code is_other is_none is_code in
       does_row operands values member found
         (subst (λ (it : Code). At (text build) it (counter_in start.registers)) same at)
         (holds_operands row.name operands values (same_six operands values passes) called) called
   does_call operands values (is_indirect it) passes called =
       let name = (indirect_row it).name in
-      let (code, is_code, _) = built.calls name _ (indirect_is_apart it) called.0 in
-      let (_, found, _) = numbered_code name code (is_no_exit it) is_code in
-      absurd (none-ne-some _ (sym (no_indirect_call it) ∙ found))
-  does_call operands values is_the_report _ called =
-      let (code, is_code, _) = built.calls "report" _ refl called.0 in
-      let (_, found, _) = numbered_code "report" code refl is_code in
-      absurd (none-ne-some _ found)
+      let held = first.register in
+      let (code, is_code, at) = built.calls name _ (indirect_is_apart it) called.0 in
+      let (own, found, same) = numbered_code name code (is_no_exit it) (is_no_report it) is_code in
+      let there = subst (λ (it : Code). At (text build) it (counter_in start.registers)) same at in
+      let holds = holds_operands name operands values (same_six operands values passes) called in
+      (header_is_shared (Described known) known.memory held it operands holds,
+        λ header has_header if_empty.
+          (own_list_is_shared (Described known) known.memory held header start.bytes it operands
+              holds has_header if_empty,
+            λ listed footprint has_list is_defined.
+              let named = λ (bytes : ℕ → ℕ).
+                indirect_is_named (Described known) known.memory held header bytes it operands
+                  listed footprint holds is_defined in
+              let (shared, has_flags, _) = named start.bytes has_header has_list in
+              inr (never_exits it, shared.0, shared.1, none, λ _ never. cc only never, [], λ _. 0,
+                λ _ never. absurd (cc only never), find_indirect it held,
+                λ bytes _ a b. (named bytes a b).2,
+                runs_call built.for_linux {it = own} (small_list_number it found) there called.1.can_return.1
+                  (λ register is_number are_words.
+                    asks_by_list build.host.image register held it found is_number are_words
+                      has_flags)
+                  (λ result is_i64. gives_word (passings_of values) result is_i64)
+                  start.registers shows_itself)))
+  does_call operands values is_the_report passes called =
+      let (own, is_own, at) = built.calls "report" _ refl called.0 in
+      let frame = has_frame "report" values called in
+      (λ _ never. cc only never,
+        λ header _ _. (λ _ never. cc only never,
+          λ listed footprint _ found.
+            let (shared, has_transfer) =
+              report_is_named first known.memory header listed footprint
+                (omega only frame.is_low) (shown_words build shows_itself 0)
+                (shown_words build shows_itself 1) operands
+                (holds_operands "report" operands values (same_six operands values passes) called)
+                found in
+            inr (refl, shared.0, shared.1, none, λ _ never. cc only never, [ report_list first ],
+              with_report_list first, λ address inside. (list_is_scratch frame address inside, refl),
+              find_report first, λ bytes same _ _ _. has_transfer bytes same,
+              runs_report built.for_linux frame
+                (subst (λ (it : Code). At (text build) it (counter_in start.registers))
+                  (sym (some-injective report_code own is_own)) at)
+                called.1.can_return.1
+                (λ result is_i64. gives_word (passings_of values) result is_i64)
+                start.registers shows_itself)))
   does_call operands values is_the_exit passes called = (λ _ never. cc only never,
       λ _ _ _. (λ _ never. cc only never,
         λ _ footprint _ found.

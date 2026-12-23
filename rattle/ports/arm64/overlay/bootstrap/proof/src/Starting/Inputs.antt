@@ -1,0 +1,530 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- New for ARM64, and in part follows Rattle's code and proofs for x86-64.
+
+-- The start code finds the program's arguments and its environment, and records where they are.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Arm64.Instructions use add_imm, movz, sub_imm, three
+use Rattle.assembler.specs.Arm64.Instructions as A64
+from Rattle.assembler.specs.Arm64.Machine use Around, Core, all_from
+from Rattle.assembler.specs.Lemmas.Bytes use load-lt
+from Rattle.assembler.specs.Words use load as read, stored, wrap
+from Rattle.runtime_theory.specs.Lemmas.Bounds use with_words
+from RattleFunction.Proofs.Blocks use by_test
+from RattleLinuxInputs.Inputs use Inputs
+from RattleMini.Arm64.Code use emit
+from RattleMini.Arm64.Words use put
+from RattleMini.Code use ◌++◌
+from RattleMini.Runtime use find_inputs, find_lists, pass_list, past_text, record_bounds
+from RattleMiniProof.Arm64.Accesses use loads, puts, stores
+from RattleMiniProof.Arm64.Loops use loops
+from RattleMiniProof.Arm64.Running use From, Goal, Runs, assume_bytes, run, same_place
+from RattleMiniProof.Machine.Meaning use AllIn
+from RattleMiniProof.Machine.Placed use At, first_of, past, past-join, rest_of
+from RattleMiniProof.Starting.Texts use EndsAt, HasLists
+from native.Bool use eqb
+from std.Bool use Bool, false, true
+from std.List use List, [], ◌∷◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+read_one : (address : ℕ) (bytes : ℕ → ℕ) → bytes address < 256
+    → wrap (read 1 address bytes) ≡ bytes address
+unfolding read
+read_one _ _ small = omega only small
+
+one_allowed : (test : ℕ → Bool) (address : ℕ) → test address ≡ true → all_from test 1 address ≡ true
+unfolding all_from
+one_allowed _ _ can = rw can refl
+
+-- Six stores in a row record six words.
+six_words : (at a b c d e f : ℕ) (bytes : ℕ → ℕ)
+    → stored 8 (at + 40) f (stored 8 (at + 32) e (stored 8 (at + 24) d (
+      stored 8 (at + 16) c (stored 8 (at + 8) b (stored 8 at a bytes)))))
+      ≡ with_words [ a, b, c, d, e, f ] at bytes
+six_words at a b c d e f bytes =
+    let second : at + 16 ≡ at + 8 + 8 = omega in
+    let third : at + 24 ≡ at + 8 + 8 + 8 = omega in
+    let fourth : at + 32 ≡ at + 8 + 8 + 8 + 8 = omega in
+    let fifth : at + 40 ≡ at + 8 + 8 + 8 + 8 + 8 = omega in
+    λ i. stored 8 (fifth i) f (stored 8 (fourth i) e (stored 8 (third i) d (
+        stored 8 (second i) c (stored 8 (at + 8) b (stored 8 at a bytes)))))
+
+mod _ {around : Around} (goal : Goal around) where
+  -- ## To the end of a string
+
+  pub record Passed (finish : ℕ) (s t : Core) : Type 0 where
+    pub is_past : t.register 7 ≡ finish
+    pub others : (r : ℕ) → eqb r 7 ≡ false → eqb r 8 ≡ false → t.register r ≡ s.register r
+    pub bytes : (address : ℕ) → t.bytes address ≡ s.bytes address
+
+  -- With this many bytes to go, its zero among them.
+  record Passing (start finish : ℕ) (s : Core) (left_over : ℕ) (t : Core) : Type 0 where
+    place : t.register 7 + left_over ≡ finish
+    is_inside : start ≤ t.register 7
+    ends : left_over ≡ 0 → t.register 8 ≡ 0
+    goes_on : t.register 8 ≡ 0 → left_over ≡ 0
+    others : (r : ℕ) → eqb r 7 ≡ false → eqb r 8 ≡ false → t.register r ≡ s.register r
+    bytes : (address : ℕ) → t.bytes address ≡ s.bytes address
+
+  pub passes_text : {from : ℕ} {s : Core} (start finish : ℕ)
+      → s.register 7 ≡ start
+      → EndsAt s.bytes start finish
+      → finish ≤ 2 ^ 48
+      → ((address : ℕ) → start ≤ address → address < finish → around.may_read address ≡ true)
+      → At around.text past_text from
+      → Runs goal past_text from s (Passed finish s)
+  unfolding past_text
+  passes_text {from} {s} start finish is_start text is_low can_read at after =
+      run (movz 8 1 0) (first_of at) refl refl (
+        loops goal 8 _ (Passing start finish s) (rest_of at)
+          (λ left_over t it is_zero. record {
+            is_past = omega only (it.place, it.goes_on is_zero);
+            others = it.others;
+            bytes = it.bytes;
+          })
+          (λ t it. it.ends refl)
+          turns
+          (text.count + 1)
+          (record {
+            place = omega only (is_start, text.is_end);
+            is_inside = omega only is_start;
+            ends = λ never. absurd (omega only never);
+            goes_on = λ never. absurd (omega only never);
+            others = λ r first second. rw second refl;
+            bytes = λ _. refl;
+          })
+          λ t it.
+            same_place (past-join (emit (movz 8 1 0)) _ from) (after t it))
+    where
+      turns : (k place : ℕ) (t : Core)
+          → Passing start finish s (suc k) t
+          → ¬ (t.register 8 ≡ 0)
+          → At around.text (emit (A64.load A64.bits8 8 7 0) ++ emit (add_imm 7 7 1)) place
+          → Runs goal (emit (A64.load A64.bits8 8 7 0) ++ emit (add_imm 7 7 1)) place t
+              (Passing start finish s k)
+      turns k place t it _ code again = assume_bytes λ are_bytes.
+          let here = t.register 7 in
+          let can = can_read here it.is_inside (omega only it.place) in
+          let same_here : wrap (here + 1 * 0) ≡ here = omega only (it.place, is_low) in
+          let found : wrap (read 1 (wrap (here + 1 * 0)) t.bytes) ≡ s.bytes here =
+            rw same_here (read_one here t.bytes (are_bytes here) ∙ it.bytes here) in
+          let index = here - start in
+          let is_index : start + index ≡ here = omega only it.is_inside in
+          run (A64.load A64.bits8 8 7 0) (first_of code) (rw same_here (one_allowed _ here can)) refl (
+            run (add_imm 7 7 1) (rest_of code) refl refl (
+              same_place (past-join (emit (A64.load A64.bits8 8 7 0)) _ place) (
+                again _ (
+                  record {
+                    place = omega only (it.place, is_low);
+                    is_inside = omega only (it.place, it.is_inside, is_low);
+                    ends = λ none_left.
+                        let is_last : start + text.count ≡ here =
+                          omega only (none_left, it.place, text.is_end) in
+                        found ∙ ap s.bytes (sym is_last) ∙ text.none_after;
+                    goes_on = λ is_zero.
+                        by_test (eqb k 0) (λ is. grind_qf only is) λ is_not.
+                          absurd (
+                            text.some_there index
+                              (grind_qf only (is_not, it.place, text.is_end, is_index))
+                              (ap s.bytes is_index ∙ sym found ∙ is_zero));
+                    others = λ r first second. rw (first, second) (it.others r first second);
+                    bytes = it.bytes;
+                  }))))
+
+  -- ## Where the lists are
+
+  mod _ {ram : ℕ → ℕ} {sp strings : ℕ} {inputs : Inputs}
+      (lists : HasLists ram sp strings inputs)
+      (is_aligned : sp % 16 ≡ 0)
+      (are_above : sp + 8 + 8 * (suc lists.arguments + 1 + (lists.variables + 1)) ≤ strings)
+      (are_low : strings ≤ lists.middle × lists.middle ≤ lists.finish × lists.finish ≤ 2 ^ 48)
+      (can_read : (address : ℕ) → sp ≤ address → address < lists.finish
+        → around.may_read address ≡ true) where
+    abbrev argv : ℕ
+    argv = sp + 8
+
+    abbrev envp : ℕ
+    envp = argv + 8 * (suc lists.arguments + 1)
+
+    words_can_be_read : (address : ℕ) → sp ≤ address → address + 8 ≤ strings
+        → AllIn around.may_read address 8
+    words_can_be_read _ above below a after before =
+        can_read a (omega only (above, after)) (omega only (below, before, are_low))
+
+    record Found (t : Core) : Type 0 where
+      first : t.register 0 ≡ strings
+      has_argv : t.register 1 ≡ argv
+      has_envp : t.register 4 ≡ envp
+      at_last : t.register 5 ≡ argv + 8 * lists.arguments
+      last : t.register 7 ≡ lists.last_argument
+      pointer : t.register 31 ≡ sp
+      bytes : (address : ℕ) → t.bytes address ≡ ram address
+
+    finds : {from : ℕ} {s : Core}
+        → s.register 31 ≡ sp
+        → s.bytes ≡ ram
+        → At around.text find_lists from
+        → Runs goal find_lists from s Found
+    unfolding find_lists
+    finds {from} {s} is_sp same at after =
+        let c2 = rest_of at in
+        let c3 = rest_of c2 in
+        let c4 = rest_of c3 in
+        let c5 = rest_of c4 in
+        let c6 = rest_of c5 in
+        let c7 = rest_of c6 in
+        let c8 = rest_of c7 in
+        let c9 = rest_of c8 in
+        let count = suc lists.arguments in
+        let is_count : read 8 sp s.bytes ≡ count = ap (read 8 sp) same ∙ lists.has_count in
+        let few : count + 8 * count < 2 ^ 50 = omega only (are_above, are_low) in
+        loads 4 A64.sp 0 sp (rw is_sp (grind_qf only is_aligned)) (omega only is_sp)
+          (omega only (are_above, are_low))
+          (words_can_be_read sp omega (omega only are_above)) (first_of at) (
+          run (add_imm 1 A64.sp 8) (first_of c2) refl refl (
+            run (three A64.add 4 4 4) (first_of c3) refl refl (
+              run (three A64.add 4 4 4) (first_of c4) refl refl (
+                run (three A64.add 4 4 4) (first_of c5) refl refl (
+                  run (three A64.add 4 4 1) (first_of c6) refl refl (
+                    run (sub_imm 5 4 8) (first_of c7) refl refl (
+                      run (add_imm 4 4 8) (first_of c8) refl refl (
+                        loads 0 1 0 argv refl (omega only (is_sp, are_above, are_low))
+                          (omega only (are_above, are_low))
+                          (words_can_be_read argv omega (omega only are_above)) (first_of c9) (
+                          loads 7 5 0 (argv + 8 * lists.arguments) refl
+                            (omega only (is_sp, is_count, few, are_above, are_low))
+                            (omega only (are_above, are_low))
+                            (words_can_be_read (argv + 8 * lists.arguments) omega
+                              (omega only are_above))
+                            (rest_of c9) (
+                            same_place (ends from) (
+                              after _ (
+                                record {
+                                  first =
+                                      ap (λ bytes. wrap (read 8 argv bytes)) same
+                                      ∙ omega only (lists.first_argument, are_low);
+                                  has_argv = omega only (is_sp, are_above, are_low);
+                                  has_envp = omega only (is_sp, is_count, few, are_above, are_low);
+                                  at_last = omega only (is_sp, is_count, few, are_above, are_low);
+                                  last =
+                                      ap (λ bytes. wrap (read 8 (argv + 8 * lists.arguments) bytes))
+                                        same
+                                      ∙ omega only (lists.has_last_argument,
+                                          lists.last_argument_ends.is_end, are_low);
+                                  pointer = is_sp;
+                                  bytes = λ address i. same i address;
+                                }))))))))))))
+      where
+        ends : (from : ℕ) → past find_lists from
+            ≡ past (emit (A64.load A64.bits64 7 5 0)) (past (emit (A64.load A64.bits64 0 1 0)) (
+              past (emit (add_imm 4 4 8)) (past (emit (sub_imm 5 4 8)) (
+                past (emit (three A64.add 4 4 1)) (past (emit (three A64.add 4 4 4)) (
+                  past (emit (three A64.add 4 4 4)) (past (emit (three A64.add 4 4 4)) (
+                    past (emit (add_imm 1 A64.sp 8)) (
+                      past (emit (A64.load A64.bits64 4 A64.sp 0)) from)))))))))
+        ends from =
+            past-join (emit (A64.load A64.bits64 4 A64.sp 0)) _ from
+            ∙ past-join (emit (add_imm 1 A64.sp 8)) _ _
+            ∙ past-join (emit (three A64.add 4 4 4)) _ _
+            ∙ past-join (emit (three A64.add 4 4 4)) _ _
+            ∙ past-join (emit (three A64.add 4 4 4)) _ _
+            ∙ past-join (emit (three A64.add 4 4 1)) _ _
+            ∙ past-join (emit (sub_imm 5 4 8)) _ _
+            ∙ past-join (emit (add_imm 4 4 8)) _ _
+            ∙ past-join (emit (A64.load A64.bits64 0 1 0)) _ _
+
+    -- ## To the end of the environment
+
+    -- The last string's address, once this many of the variables are passed.
+    abbrev last_of : (passed : ℕ) → ℕ
+    last_of zero = lists.last_argument
+    last_of (suc i) = lists.variable i
+
+    record Listing (s : Core) (left_over : ℕ) (t : Core) : Type 0 where
+      passed : ℕ
+      is_all : passed + left_over ≡ lists.variables
+      place : t.register 5 ≡ envp + 8 * (passed + 1)
+      variable : t.register 3 ≡ lists.variable passed
+      last : t.register 7 ≡ last_of passed
+      others : (r : ℕ) → eqb r 3 ≡ false → eqb r 5 ≡ false → eqb r 7 ≡ false
+          → t.register r ≡ s.register r
+      bytes : (address : ℕ) → t.bytes address ≡ ram address
+
+    -- Reading the same bytes gives the same word.
+    reads_same : (address : ℕ) (one : ℕ → ℕ) → ((a : ℕ) → one a ≡ ram a)
+        → read 8 address one ≡ read 8 address ram
+    reads_same address one same = ap (read 8 address) (λ i a. same a i)
+
+    is_word : (i : ℕ) → i ≤ lists.variables → lists.variable i < 2 ^ 64
+    is_word i inside =
+        subst (λ n. n < 2 ^ 64) (lists.has_variable i inside)
+          (omega only (load-lt 8 (sp + 8 + 8 * (suc lists.arguments + 1) + 8 * i) ram))
+
+    -- The registers once the environment's list is passed.
+    record Counted (s t : Core) : Type 0 where
+      at_end : t.register 5 ≡ envp + 8 * (lists.variables + 1)
+      last : t.register 7 ≡ last_of lists.variables
+      others : (r : ℕ) → eqb r 3 ≡ false → eqb r 5 ≡ false → eqb r 7 ≡ false
+          → t.register r ≡ s.register r
+      bytes : (address : ℕ) → t.bytes address ≡ ram address
+
+    counts : {from : ℕ} {s : Core}
+        → s.register 4 ≡ envp
+        → s.register 5 ≡ argv + 8 * lists.arguments
+        → ((address : ℕ) → s.bytes address ≡ ram address)
+        → At around.text pass_list from
+        → Runs goal pass_list from s (Counted s)
+    unfolding pass_list
+    counts {from} {s} is_envp is_last same at after =
+        let c2 = rest_of at in
+        let c3 = rest_of c2 in
+        let at_last = argv + 8 * lists.arguments in
+        let first_word : read 8 envp s.bytes ≡ lists.variable 0 =
+          let here : envp + 8 * 0 ≡ envp = omega in
+          reads_same envp s.bytes same ∙ ap (λ a. read 8 a ram) (sym here)
+          ∙ lists.has_variable 0 omega in
+        let last_word : read 8 at_last s.bytes ≡ lists.last_argument =
+          reads_same at_last s.bytes same ∙ lists.has_last_argument in
+        loads 7 5 0 at_last refl (omega only is_last) (omega only (are_above, are_low))
+          (words_can_be_read at_last omega (omega only are_above)) (first_of at) (
+          loads 3 4 0 envp refl (omega only is_envp) (omega only (are_above, are_low))
+            (words_can_be_read envp omega (omega only are_above)) (first_of c2) (
+            run (add_imm 5 4 8) (first_of c3) refl refl (
+              loops goal 3 _ (Listing s) (rest_of c3)
+                (λ left_over t it is_zero.
+                  let none_left : it.passed ≡ lists.variables = all_passed left_over t it is_zero in
+                  record {
+                    at_end = it.place ∙ ap (λ n. envp + 8 * (n + 1)) none_left;
+                    last = it.last ∙ ap last_of none_left;
+                    others = it.others;
+                    bytes = it.bytes;
+                  })
+                (λ t it.
+                  let none_left : it.passed ≡ lists.variables = omega only it.is_all in
+                  it.variable ∙ ap lists.variable none_left ∙ lists.is_null)
+                turns
+                lists.variables
+                (record {
+                  passed = 0;
+                  is_all = omega;
+                  place = omega only (is_envp, are_above, are_low);
+                  variable =
+                      ap wrap first_word ∙ omega only (is_word 0 omega);
+                  last =
+                      ap wrap last_word
+                      ∙ omega only (lists.last_argument_ends.is_end, are_low);
+                  others = λ r first second third. rw (first, second, third) refl;
+                  bytes = same;
+                })
+                λ t it.
+                  same_place
+                    (past-join (emit (A64.load A64.bits64 7 5 0)) _ from
+                      ∙ past-join (emit (A64.load A64.bits64 3 4 0)) _ _
+                      ∙ past-join (emit (add_imm 5 4 8)) _ _)
+                    (after t it))))
+      where
+        all_passed : (left_over : ℕ) (t : Core)
+            → (it : Listing s left_over t)
+            → t.register 3 ≡ 0
+            → it.passed ≡ lists.variables
+        all_passed zero _ it _ = omega only it.is_all
+        all_passed (suc _) _ it is_zero =
+            absurd (
+              omega only (lists.is_some it.passed (omega only it.is_all), it.variable, is_zero))
+
+        turns : (k place : ℕ) (t : Core)
+            → Listing s (suc k) t
+            → ¬ (t.register 3 ≡ 0)
+            → At around.text
+                (emit (add_imm 7 3 0)
+                  ++ (emit (A64.load A64.bits64 3 5 0) ++ emit (add_imm 5 5 8)))
+                place
+            → Runs goal
+                (emit (add_imm 7 3 0)
+                  ++ (emit (A64.load A64.bits64 3 5 0) ++ emit (add_imm 5 5 8)))
+                place t (Listing s k)
+        turns k place t it _ code again =
+            let c2 = rest_of code in
+            let here = envp + 8 * (it.passed + 1) in
+            let early : suc it.passed ≤ lists.variables = omega only it.is_all in
+            let fits : 8 * (it.passed + 1) ≤ 8 * lists.variables = omega only early in
+            let next_word : read 8 here t.bytes ≡ lists.variable (suc it.passed) =
+              let same_here : envp + 8 * suc it.passed ≡ here = omega in
+              reads_same here t.bytes it.bytes ∙ ap (λ a. read 8 a ram) (sym same_here)
+              ∙ lists.has_variable (suc it.passed) early in
+            run (add_imm 7 3 0) (first_of code) refl refl (
+              loads 3 5 0 here refl (omega only it.place) (omega only (fits, are_above, are_low))
+                (words_can_be_read here omega (omega only (fits, are_above))) (first_of c2) (
+                run (add_imm 5 5 8) (rest_of c2) refl refl (
+                  same_place
+                    (past-join (emit (add_imm 7 3 0)) _ place
+                      ∙ past-join (emit (A64.load A64.bits64 3 5 0)) _ _)
+                    (again _ (
+                      record {
+                        passed = suc it.passed;
+                        is_all = omega only it.is_all;
+                        place = omega only (it.place, fits, are_above, are_low);
+                        variable = ap wrap next_word ∙ omega only (is_word (suc it.passed) early);
+                        last =
+                            omega only (it.variable, is_word it.passed (omega only early));
+                        others = λ r first second third.
+                            rw (first, second, third) (it.others r first second third);
+                        bytes = it.bytes;
+                      })))))
+
+    -- ## All of it
+
+    -- What the start code records.
+    abbrev pub words : List ℕ
+    words =
+        [ strings, lists.middle, lists.finish, argv, envp, envp + 8 * (lists.variables + 1) ]
+
+    pub record Recorded (bounds : ℕ) (t : Core) : Type 0 where
+      pub pointer : t.register 31 ≡ sp
+      pub bytes : t.bytes ≡ with_words words bounds ram
+
+    last_string_ends : EndsAt ram (last_of lists.variables) lists.finish
+    last_string_ends = by_count lists.variables refl
+      where
+        by_count : (n : ℕ) → lists.variables ≡ n → EndsAt ram (last_of n) lists.finish
+        by_count zero none =
+            let same : lists.middle ≡ lists.finish = lists.is_empty none in
+            subst (EndsAt ram lists.last_argument) same lists.last_argument_ends
+        by_count (suc i) is = lists.last_variable_ends i is
+
+    last_is_inside : strings ≤ last_of lists.variables
+    last_is_inside = by_count lists.variables refl
+      where
+        by_count : (n : ℕ) → lists.variables ≡ n → strings ≤ last_of n
+        by_count zero _ = lists.argument_is_inside
+        by_count (suc i) is = lists.variables_are_inside i (omega only is)
+
+    ends_in : {one : ℕ → ℕ} {start finish : ℕ}
+        → ((a : ℕ) → one a ≡ ram a)
+        → EndsAt ram start finish
+        → EndsAt one start finish
+    ends_in {start = start} {finish = finish} same it =
+        subst (λ (bytes : ℕ → ℕ). EndsAt bytes start finish) (λ i a. sym (same a) i) it
+
+    records : {from : ℕ} {s : Core} (bounds : ℕ)
+        → 0 < bounds × bounds + 48 < 2 ^ 48
+        → ((address : ℕ) → bounds ≤ address → address < bounds + 48
+          → around.may_write address ≡ true)
+        → s.register 0 ≡ strings
+        → s.register 2 ≡ lists.middle
+        → s.register 7 ≡ lists.finish
+        → s.register 1 ≡ argv
+        → s.register 4 ≡ envp
+        → s.register 5 ≡ envp + 8 * (lists.variables + 1)
+        → s.register 31 ≡ sp
+        → ((address : ℕ) → s.bytes address ≡ ram address)
+        → At around.text (record_bounds bounds) from
+        → Runs goal (record_bounds bounds) from s (Recorded bounds)
+    unfolding record_bounds
+    records {from} {s} bounds is_low can_write h0 h2 h7 h1 h4 h5 h31 same at after =
+        let c2 = rest_of at in
+        let c3 = rest_of c2 in
+        let c4 = rest_of c3 in
+        let c5 = rest_of c4 in
+        let c6 = rest_of c5 in
+        let can : (address : ℕ) → bounds ≤ address → address + 8 ≤ bounds + 48
+            → AllIn around.may_write address 8 =
+          λ address above below a later early.
+            can_write a (omega only (above, later)) (omega only (below, early)) in
+        let at_bounds : wrap bounds ≡ bounds = omega only is_low in
+        puts 6 bounds (omega only is_low) (first_of at) (
+          stores 0 6 0 bounds strings h0 refl (omega only at_bounds) (omega only is_low)
+            (can bounds omega omega) (first_of c2) (
+            stores 2 6 1 (bounds + 8) lists.middle h2 refl (omega only at_bounds)
+              (omega only is_low) (can (bounds + 8) omega omega) (first_of c3) (
+              stores 7 6 2 (bounds + 16) lists.finish h7 refl (omega only at_bounds)
+                (omega only is_low) (can (bounds + 16) omega omega) (first_of c4) (
+                stores 1 6 3 (bounds + 24) argv h1 refl (omega only at_bounds)
+                  (omega only is_low) (can (bounds + 24) omega omega) (first_of c5) (
+                  stores 4 6 4 (bounds + 32) envp h4 refl (omega only at_bounds)
+                    (omega only is_low) (can (bounds + 32) omega omega) (first_of c6) (
+                    stores 5 6 5 (bounds + 40) (envp + 8 * (lists.variables + 1)) h5 refl
+                      (omega only at_bounds) (omega only is_low) (can (bounds + 40) omega omega)
+                      (rest_of c6) (
+                      same_place (ends from) (
+                        after _ (
+                          record {
+                            pointer = h31;
+                            bytes =
+                                six_words bounds strings lists.middle lists.finish argv envp
+                                  (envp + 8 * (lists.variables + 1)) s.bytes
+                                ∙ ap (with_words words bounds) (λ i a. same a i);
+                          })))))))))
+      where
+        ends : (from : ℕ) → past (record_bounds bounds) from
+            ≡ past (emit (A64.store A64.bits64 5 6 5)) (past (emit (A64.store A64.bits64 4 6 4)) (
+              past (emit (A64.store A64.bits64 1 6 3)) (past (emit (A64.store A64.bits64 7 6 2)) (
+                past (emit (A64.store A64.bits64 2 6 1)) (
+                  past (emit (A64.store A64.bits64 0 6 0)) (past (put 6 bounds) from))))))
+        ends from =
+            past-join (put 6 bounds) _ from
+            ∙ past-join (emit (A64.store A64.bits64 0 6 0)) _ _
+            ∙ past-join (emit (A64.store A64.bits64 2 6 1)) _ _
+            ∙ past-join (emit (A64.store A64.bits64 7 6 2)) _ _
+            ∙ past-join (emit (A64.store A64.bits64 1 6 3)) _ _
+            ∙ past-join (emit (A64.store A64.bits64 4 6 4)) _ _
+
+    pub finds_inputs : {from : ℕ} {s : Core} (bounds : ℕ)
+        → 0 < bounds × bounds + 48 < 2 ^ 48
+        → ((address : ℕ) → bounds ≤ address → address < bounds + 48
+          → around.may_write address ≡ true)
+        → s.register 31 ≡ sp
+        → s.bytes ≡ ram
+        → At around.text (find_inputs bounds) from
+        → Runs goal (find_inputs bounds) from s (Recorded bounds)
+    unfolding find_inputs
+    finds_inputs {from} {s} bounds is_low can_write is_sp same at after =
+        let c2 = rest_of at in
+        let c3 = rest_of c2 in
+        let c4 = rest_of c3 in
+        let c5 = rest_of c4 in
+        finds is_sp same (first_of at) λ t it.
+          passes_text lists.last_argument lists.middle it.last
+            (ends_in it.bytes lists.last_argument_ends) (omega only are_low)
+            (λ address above below.
+              can_read address (omega only (above, are_above, lists.argument_is_inside))
+                (omega only (below, are_low)))
+            (first_of c2)
+            λ u passed.
+              run (add_imm 2 7 0) (first_of c3) refl refl (
+                counts (passed.others 4 refl refl ∙ it.has_envp)
+                  (passed.others 5 refl refl ∙ it.at_last)
+                  (λ address. passed.bytes address ∙ it.bytes address)
+                  (first_of c4)
+                  λ v counted.
+                    passes_text (last_of lists.variables) lists.finish counted.last
+                      (ends_in counted.bytes last_string_ends) (omega only are_low)
+                      (λ address above below.
+                        can_read address (omega only (above, are_above, last_is_inside)) below)
+                      (first_of c5)
+                      λ w ended.
+                        records bounds is_low can_write
+                          (ended.others 0 refl refl ∙ counted.others 0 refl refl refl
+                            ∙ passed.others 0 refl refl ∙ it.first)
+                          (ended.others 2 refl refl ∙ counted.others 2 refl refl refl
+                            ∙ omega only (passed.is_past, are_low))
+                          ended.is_past
+                          (ended.others 1 refl refl ∙ counted.others 1 refl refl refl
+                            ∙ passed.others 1 refl refl ∙ it.has_argv)
+                          (ended.others 4 refl refl ∙ counted.others 4 refl refl refl
+                            ∙ passed.others 4 refl refl ∙ it.has_envp)
+                          (ended.others 5 refl refl ∙ counted.at_end)
+                          (ended.others 31 refl refl ∙ counted.others 31 refl refl refl
+                            ∙ passed.others 31 refl refl ∙ it.pointer)
+                          (λ address. ended.bytes address ∙ counted.bytes address)
+                          (rest_of c5)
+                          λ x done.
+                            same_place
+                              (past-join find_lists _ from
+                                ∙ past-join past_text _ _
+                                ∙ past-join (emit (add_imm 2 7 0)) _ _
+                                ∙ past-join pass_list _ _
+                                ∙ past-join past_text _ _)
+                              (after x done))

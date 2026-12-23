@@ -1,0 +1,31 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What `greets` answers.
+
+from Prim.Native.Nat use ℕ, ◌%◌
+from Rattle.std.specs.System.Env use first_value
+from Rattle.std.specs.System.Io use Exchange, is_transfer
+from RattleGenerated.Prelude use None, Some
+from RattleLanguage.Options use all
+from RattleLinuxInputs.Inputs use Inputs
+from native.List use length
+from std.Bool use true
+from std.List use List, [], ◌∷◌
+from std.Path use ◌≡◌
+
+-- `ANSWER`.
+abbrev pub name : List ℕ
+name = [ 65, 78, 83, 87, 69, 82 ]
+
+abbrev pub answer : Inputs → ℕ
+answer inputs = elim (first_value name inputs.environment) [
+  | Some value ↦ length value
+  | None ↦ length inputs.arguments
+]
+
+abbrev pub Answers : Inputs → (status : ℕ) → Type 0
+Answers inputs status = status ≡ answer inputs % 256
+
+-- Every system call writes to the standard output.
+abbrev pub UsesOnlyOutput : List Exchange → Type 0
+UsesOnlyOutput calls = all (is_transfer "write" 1) calls ≡ true

@@ -10,4 +10,5 @@ pub mod Running
 pub mod Simple
 pub mod Mapping
 pub mod Calls
+pub mod Report
 pub mod Routines
