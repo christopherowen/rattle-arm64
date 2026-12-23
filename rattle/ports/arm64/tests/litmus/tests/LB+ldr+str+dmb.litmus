@@ -1,0 +1,9 @@
+AArch64 LB+ldr+str+dmb
+{ 0:X20=x; 0:X21=y; 1:X20=x; 1:X21=y; }
+ P0           | P1           ;
+ LDR W0,[X20] | LDR W0,[X21] ;
+ DMB ISH      | DMB ISH      ;
+ MOV W5,#1    | MOV W5,#1    ;
+ STR W5,[X21] | STR W5,[X20] ;
+locations [0:X0; 1:X0; x; y;]
+exists (0:X0=1 /\ 1:X0=1)

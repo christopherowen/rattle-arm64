@@ -1,0 +1,8 @@
+AArch64 LB+ldapr+str
+{ 0:X20=x; 0:X21=y; 1:X20=x; 1:X21=y; }
+ P0             | P1             ;
+ LDAPR W0,[X20] | LDAPR W0,[X21] ;
+ MOV W3,#1      | MOV W3,#1      ;
+ STR W3,[X21]   | STR W3,[X20]   ;
+locations [0:X0; 1:X0; x; y;]
+exists (0:X0=1 /\ 1:X0=1)

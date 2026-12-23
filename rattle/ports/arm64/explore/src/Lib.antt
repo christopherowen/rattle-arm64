@@ -1,0 +1,12 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Explores all states of a small model, and proves that it has seen them all. `README.md` says how to use it.
+
+pub mod Keys
+pub mod Machines
+pub mod Model
+pub mod Ranks
+pub mod Search
+pub mod Theorems
+pub mod Threads

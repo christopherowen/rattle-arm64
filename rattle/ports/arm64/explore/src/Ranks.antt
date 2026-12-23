@@ -1,0 +1,170 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- For a model that nobody has a measure for, such as a loop that waits. The search gives each state a rank, and the
+-- check asks that every step goes to a lower one. So the model must end. If it can go in a circle, the check fails.
+
+from Explore.Keys use both
+from Explore.Model use Among, IsReachable, Model, MustEnd, goes, goes_on, is_there, stays
+from Explore.Search use
+    Found, Room, all, all_found, has, is_not_stuck, near, nothing, with_state
+from Explore.Theorems use Holds, near_holds, of_all, of_all_found, stops_only_if_final
+from Prim.Native.Nat use max, suc, zero, ℕ, ◌<◌
+from native.Bool use ltb, ltb-eq-true_iff
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr
+from std.Option use Option, none, some
+from std.Path use refl, ◌≡◌
+
+abbrev pub Ranked : Type 0 → Type 0
+Ranked State = State × ℕ
+
+mod _ {State : Type 0} (model : Model State) where
+  -- ## The search
+
+  pub data Visit : Type 0 where
+    enter : State → Visit
+    leave : State → (after : List State) → Visit
+
+  abbrev pub each_enter : List State → List Visit → List Visit
+  each_enter [] todo = todo
+  each_enter (state ∷ rest) todo = enter state ∷ each_enter rest todo
+
+  abbrev pub rank_in : State → List (Ranked State) → Option ℕ
+  rank_in _ [] = none
+  rank_in state (one ∷ rest) = cond (model.key.same state one.0) (some one.1) (rank_in state rest)
+
+  abbrev pub rank_of : (bits : ℕ) → Found (Ranked State) → State → Option ℕ
+  rank_of bits ranked state = rank_in state (near bits (model.key.code state) ranked)
+
+  abbrev pub above_all : (bits : ℕ) → Found (Ranked State) → List State → ℕ
+  above_all _ _ [] = 0
+  above_all bits ranked (state ∷ rest) =
+      max (elim (rank_of bits ranked state) [ none ↦ 0 | some rank ↦ suc rank ]) (above_all bits ranked rest)
+
+  abbrev pub ranks_from :
+      (bits looks : ℕ) (todo : List Visit) → Found State → Found (Ranked State) → Found (Ranked State)
+  ranks_from _ zero _ _ ranked = ranked
+  ranks_from _ (suc _) [] _ ranked = ranked
+  ranks_from bits (suc looks) (enter state ∷ todo) seen ranked =
+      cond (has model bits seen state) (ranks_from bits looks todo seen ranked)
+        (let after = model.next state in
+          ranks_from bits looks (each_enter after (leave state after ∷ todo))
+            (with_state bits (model.key.code state) state seen) ranked)
+  ranks_from bits (suc looks) (leave state after ∷ todo) seen ranked =
+      ranks_from bits looks todo seen
+        (with_state bits (model.key.code state) (state, above_all bits ranked after) ranked)
+
+  abbrev pub ranks : Room → Found (Ranked State)
+  ranks room = ranks_from room.bits room.looks (enter model.first ∷ []) nothing nothing
+
+  -- ## The check
+
+  abbrev pub is_below : (rank : ℕ) → Option ℕ → Bool
+  is_below _ none = false
+  is_below rank (some lower) = ltb lower rank
+
+  abbrev pub goes_down : (bits : ℕ) → Found (Ranked State) → Ranked State → Bool
+  goes_down bits ranked it = all (λ after. is_below it.1 (rank_of bits ranked after)) (model.next it.0)
+
+  abbrev pub has_first : Option ℕ → Bool
+  has_first none = false
+  has_first (some _) = true
+
+  abbrev pub is_ranked : (bits : ℕ) → Found (Ranked State) → Bool
+  is_ranked bits ranked = has_first (rank_of bits ranked model.first) && all_found (goes_down bits ranked) ranked
+
+  -- Every state passes the test, and the model must come to a state that is final.
+  abbrev pub is_explored_to_the_end : Room → (test is_final : State → Bool) → Bool
+  is_explored_to_the_end room test is_final =
+      let ranked = ranks room in
+      is_ranked room.bits ranked && all_found (λ it. test it.0 && is_not_stuck model is_final it.0) ranked
+
+  -- ## What it means
+
+  of_rank_in : (state : State) (them : List (Ranked State)) (rank : ℕ) → rank_in state them ≡ some rank
+      → Among (state, rank) them
+  of_rank_in _ [] _ never = absurd (cc only never)
+  of_rank_in state (one ∷ rest) rank found =
+      go (model.key.same state one.0) refl found (of_rank_in state rest rank)
+    where
+      some_is : {a b : ℕ} → some a ≡ some b → b ≡ a
+      some_is same = cc only same
+
+      go : (test : Bool) → model.key.same state one.0 ≡ test
+          → cond test (some one.1) (rank_in state rest) ≡ some rank
+          → (rank_in state rest ≡ some rank → Among (state, rank) rest)
+          → Among (state, rank) (one ∷ rest)
+      go true is_same is_rank _ = inl (λ i. (model.key.is_same state one.0 is_same i, some_is is_rank i))
+      go false _ later in_rest = inr (in_rest later)
+
+  of_rank_of : (bits : ℕ) (ranked : Found (Ranked State)) (state : State) (rank : ℕ)
+      → rank_of bits ranked state ≡ some rank
+      → Holds ranked (state, rank)
+  of_rank_of bits ranked state rank found =
+      near_holds bits (model.key.code state) ranked (state, rank)
+        (of_rank_in state (near bits (model.key.code state) ranked) rank found)
+
+  below_is : (rank : ℕ) (it : Option ℕ) → is_below rank it ≡ true
+      → (lower : ℕ) × (it ≡ some lower) × (lower < rank)
+  below_is _ none never = absurd (cc only never)
+  below_is rank (some lower) is_lower = (lower, refl, (ltb-eq-true_iff lower rank).0 is_lower)
+
+  goes_lower : (bits : ℕ) (ranked : Found (Ranked State)) → is_ranked bits ranked ≡ true
+      → (now after : State) (rank : ℕ) → Holds ranked (now, rank) → Among after (model.next now)
+      → (lower : ℕ) × (lower < rank) × Holds ranked (after, lower)
+  goes_lower bits ranked is_right now after rank held among =
+      let down = of_all_found (goes_down bits ranked) ranked
+            (both (has_first (rank_of bits ranked model.first)) (all_found (goes_down bits ranked) ranked) is_right).1
+            (now, rank) held in
+      let (lower, is_rank, less) = below_is rank (rank_of bits ranked after)
+            (of_all (λ it. is_below rank (rank_of bits ranked it)) (model.next now) down after among) in
+      (lower, less, of_rank_of bits ranked after lower is_rank)
+
+  first_is : (it : Option ℕ) → has_first it ≡ true → (rank : ℕ) × (it ≡ some rank)
+  first_is none never = absurd (cc only never)
+  first_is (some rank) _ = (rank, refl)
+
+  has_rank : (bits : ℕ) (ranked : Found (Ranked State)) → is_ranked bits ranked ≡ true
+      → (state : State) → IsReachable model state → (rank : ℕ) × Holds ranked (state, rank)
+  has_rank bits ranked is_right _ stays =
+      let (rank, is_rank) = first_is (rank_of bits ranked model.first)
+            (both (has_first (rank_of bits ranked model.first)) (all_found (goes_down bits ranked) ranked) is_right).0 in
+      (rank, of_rank_of bits ranked model.first rank is_rank)
+  has_rank bits ranked is_right state (goes {now} before among) =
+      let (rank, held) = has_rank bits ranked is_right now before in
+      let (lower, _, held_after) = goes_lower bits ranked is_right now state rank held among in
+      (lower, held_after)
+
+  comes_to_end : (bits : ℕ) (ranked : Found (Ranked State)) (is_final : State → Bool)
+      → is_ranked bits ranked ≡ true
+      → ((state : State) (rank : ℕ) → Holds ranked (state, rank) → is_not_stuck model is_final state ≡ true)
+      → (most : ℕ) (state : State) (rank : ℕ) → rank < most → Holds ranked (state, rank)
+      → MustEnd model is_final state
+  comes_to_end _ _ _ _ _ zero _ _ below _ = absurd omega
+  comes_to_end bits ranked is_final is_right not_stuck (suc most) state rank below held =
+      go (model.next state) refl λ after among.
+      let (lower, less, held_after) = goes_lower bits ranked is_right state after rank held among in
+      comes_to_end bits ranked is_final is_right not_stuck most after lower omega held_after
+    where
+      go : (after : List State) → model.next state ≡ after
+          → ((after : State) → Among after (model.next state) → MustEnd model is_final after)
+          → MustEnd model is_final state
+      go [] stops _ = is_there (stops_only_if_final model is_final state (not_stuck state rank held) stops)
+      go (one ∷ more) has_more they_end = goes_on (λ stops. cc only (stops, has_more)) they_end
+
+  -- At a model, a test and what counts as an end, `refl` proves the premise by running all of it.
+  pub explored_to_the_end : (room : Room) (test is_final : State → Bool)
+      → is_explored_to_the_end room test is_final ≡ true
+      → (state : State) → IsReachable model state → (test state ≡ true) × MustEnd model is_final state
+  explored_to_the_end room test is_final is_checked state reachable =
+      let (is_right, passes) = both (is_ranked room.bits (ranks room))
+            (all_found (λ it. test it.0 && is_not_stuck model is_final it.0) (ranks room)) is_checked in
+      let on = λ (it : Ranked State) (held : Holds (ranks room) it).
+            both (test it.0) (is_not_stuck model is_final it.0)
+              (of_all_found (λ it. test it.0 && is_not_stuck model is_final it.0) (ranks room) passes it held) in
+      let (rank, held) = has_rank room.bits (ranks room) is_right state reachable in
+      ((on (state, rank) held).0,
+        comes_to_end room.bits (ranks room) is_final is_right (λ state rank held. (on (state, rank) held).1) (suc rank)
+          state rank omega held)

@@ -1,0 +1,10 @@
+AArch64 SB+ldr+str+ldaddal
+{ 0:X20=x; 0:X21=y; 0:X22=z; 1:X20=x; 1:X21=y; 1:X23=w; }
+ P0                  | P1                  ;
+ MOV W1,#1           | MOV W1,#1           ;
+ STR W1,[X20]        | STR W1,[X21]        ;
+ MOV W3,#8           | MOV W3,#8           ;
+ LDADDAL W3,W2,[X22] | LDADDAL W3,W2,[X23] ;
+ LDR W4,[X21]        | LDR W4,[X20]        ;
+locations [0:X2; 0:X4; 1:X2; 1:X4; x; y; z; w;]
+exists (0:X4=0 /\ 1:X4=0)

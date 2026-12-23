@@ -1,0 +1,63 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The usual tests of a memory model, on this one. herd7 gives the same for `ldapr` and `stlr` with Arm's own model
+-- (`litmus/expected.txt`).
+
+from Explore.Model use IsReachable, Model
+from Explore.Search use Room, failure, is_explored
+from Explore.Theorems use explored, fails
+from Explore.Threads use Instruction, Machine, idle, load, running, runs, store
+from Prim.Native.Nat use ℕ
+from native.Bool use eqb
+from native.List use get_or
+from std.Bool use Bool, false, not, true, ◌&&◌
+from std.List use List, [], map, ◌∷◌
+from std.Path use refl, ◌≡◌
+
+abbrev pub room : Room
+room = record { bits = 12; looks = 1000000 }
+
+-- Whether thread `id` has done its last instruction, with these numbers in its first two registers.
+abbrev pub has_read : Machine → (id one other : ℕ) → Bool
+has_read now id one other =
+    let thread = get_or now.threads id idle in
+    eqb thread.at 2 && (eqb (get_or thread.registers 0 9) one && eqb (get_or thread.registers 1 9) other)
+
+abbrev pub shape : List (List Instruction) → Model Machine
+shape program =
+    running (record { program = program; calls_wait = true; may_wake_early = false }) (0 ∷ 0 ∷ 0 ∷ []) (map (λ _. runs) program)
+
+-- Two stores, and two loads in the other order: the second load can't miss the first store.
+abbrev pub messages : List (List Instruction)
+messages = (store 0 1 ∷ store 1 1 ∷ []) ∷ (load 0 1 ∷ load 1 0 ∷ []) ∷ []
+
+messages_checked : is_explored (shape messages) room (λ now. not (has_read now 1 1 0)) ≡ true
+messages_checked = refl
+
+pub messages_come_in_order : (now : Machine) → IsReachable (shape messages) now → not (has_read now 1 1 0) ≡ true
+messages_come_in_order = explored (shape messages) room (λ now. not (has_read now 1 1 0)) messages_checked
+
+-- Each thread stores, and then loads what the other stores: both can miss it.
+abbrev pub buffers : List (List Instruction)
+buffers = (store 0 1 ∷ load 0 1 ∷ []) ∷ (store 1 1 ∷ load 0 0 ∷ []) ∷ []
+
+abbrev pub not_both_missed : Machine → Bool
+not_both_missed now = not (has_read now 0 0 0 && has_read now 1 0 0)
+
+pub stores_can_wait : (now : Machine) × IsReachable (shape buffers) now × (not_both_missed now ≡ false)
+stores_can_wait = fails (shape buffers) not_both_missed (failure (shape buffers) room not_both_missed) refl
+
+-- Two threads store, and two others load both in different orders: they can't disagree on which came first.
+abbrev pub readers : List (List Instruction)
+readers =
+    (store 0 1 ∷ []) ∷ (store 1 1 ∷ []) ∷ (load 0 0 ∷ load 1 1 ∷ []) ∷ (load 0 1 ∷ load 1 0 ∷ []) ∷ []
+
+abbrev pub readers_agree : Machine → Bool
+readers_agree now = not (has_read now 2 1 0 && has_read now 3 1 0)
+
+readers_checked : is_explored (shape readers) room readers_agree ≡ true
+readers_checked = refl
+
+pub all_see_one_order : (now : Machine) → IsReachable (shape readers) now → readers_agree now ≡ true
+all_see_one_order = explored (shape readers) room readers_agree readers_checked

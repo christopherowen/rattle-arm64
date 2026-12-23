@@ -1,0 +1,7 @@
+AArch64 CoRR+ldapr+swpal
+{ 0:X20=x; 1:X20=x; }
+ P0                | P1             ;
+ MOV W1,#1         | LDAPR W0,[X20] ;
+ SWPAL W1,W0,[X20] | LDAPR W2,[X20] ;
+locations [0:X0; 1:X0; 1:X2; x;]
+exists (1:X0=1 /\ 1:X2=0)

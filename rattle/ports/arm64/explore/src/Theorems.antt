@@ -1,0 +1,160 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the checks mean.
+
+from Explore.Keys use both
+from Explore.Model use Among, IsReachable, Model, MustEnd, goes, goes_on, is_there, stays
+from Explore.Search use
+    Found, Room, all, all_found, any, by_bit, gets_on, has, is_complete, is_explored, is_failure, is_not_stuck,
+    is_way, near, nothing, search, these
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌/◌, ◌<◌
+from native.Bool use eqb, ltb, ltb-eq-true_iff
+from std.Bool use Bool, cond, false, true, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+either : (a b : Bool) → a || b ≡ true → (a ≡ true) ⊎ (b ≡ true)
+either true _ _ = inl refl
+either false _ is_true = inr is_true
+
+pub of_all : {A : Type 0} (test : A → Bool) (them : List A) → all test them ≡ true
+    → (it : A) → Among it them → test it ≡ true
+of_all _ [] _ _ never = absurd never
+of_all test (first ∷ rest) passes _ (inl is_first) = ap test is_first ∙ (both (test first) (all test rest) passes).0
+of_all test (first ∷ rest) passes it (inr later) =
+    of_all test rest (both (test first) (all test rest) passes).1 it later
+
+of_choice : {A : Type 0} (test : Bool) (one other : List A) (it : A) → Among it (cond test one other)
+    → Among it one ⊎ Among it other
+of_choice true _ _ _ among = inl among
+of_choice false _ _ _ among = inr among
+
+mod _ {State : Type 0} where
+  abbrev pub Holds : Found State → State → Type 0
+  Holds nothing _ = ⊥
+  Holds (these states) state = Among state states
+  Holds (by_bit clear set) state = Holds clear state ⊎ Holds set state
+
+  pub near_holds : (bits code : ℕ) (found : Found State) (state : State) → Among state (near bits code found)
+      → Holds found state
+  near_holds _ _ nothing _ never = never
+  near_holds zero _ (these _) _ among = among
+  near_holds (suc _) _ (these _) _ among = among
+  near_holds zero _ (by_bit _ _) _ never = absurd never
+  near_holds (suc bits) code (by_bit clear set) state among =
+      elim (of_choice (eqb (code % 2) 0) (near bits (code / 2) clear) (near bits (code / 2) set) state among) [
+        | inl one ↦ inl (near_holds bits (code / 2) clear state one)
+        | inr one ↦ inr (near_holds bits (code / 2) set state one)
+      ]
+
+  pub of_all_found : (test : State → Bool) (found : Found State) → all_found test found ≡ true
+      → (state : State) → Holds found state → test state ≡ true
+  of_all_found _ nothing _ _ never = absurd never
+  of_all_found test (these states) passes state among = of_all test states passes state among
+  of_all_found test (by_bit clear set) passes state (inl one) =
+      of_all_found test clear (both (all_found test clear) (all_found test set) passes).0 state one
+  of_all_found test (by_bit clear set) passes state (inr one) =
+      of_all_found test set (both (all_found test clear) (all_found test set) passes).1 state one
+
+mod _ {State : Type 0} (model : Model State) where
+  of_any : (state : State) (them : List State) → any (model.key.same state) them ≡ true → Among state them
+  of_any _ [] never = absurd (cc only never)
+  of_any state (first ∷ rest) found =
+      elim (either (model.key.same state first) (any (model.key.same state) rest) found) [
+        | inl here ↦ inl (model.key.is_same state first here)
+        | inr later ↦ inr (of_any state rest later)
+      ]
+
+  has_holds : (bits : ℕ) (found : Found State) (state : State) → has model bits found state ≡ true
+      → Holds found state
+  has_holds bits found state is_found =
+      near_holds bits (model.key.code state) found state (of_any state (near bits (model.key.code state) found) is_found)
+
+  -- ## The one theorem
+
+  -- If what was found has the first state, and each state that comes after one of its own, then it has all.
+  has_all : (bits : ℕ) (found : Found State) → is_complete model bits found ≡ true
+      → (state : State) → IsReachable model state → Holds found state
+  has_all bits found complete _ stays =
+      has_holds bits found model.first
+        (both (has model bits found model.first)
+          (all_found (λ state. all (has model bits found) (model.next state)) found) complete).0
+  has_all bits found complete state (goes {now} before among) =
+      let is_closed = (both (has model bits found model.first)
+            (all_found (λ state. all (has model bits found) (model.next state)) found) complete).1 in
+      has_holds bits found state
+        (of_all (has model bits found) (model.next now)
+          (of_all_found (λ state. all (has model bits found) (model.next state)) found is_closed now
+            (has_all bits found complete now before)) state among)
+
+  -- It doesn't matter how `found` was made. If it is complete, and all in it pass, then every reachable state passes.
+  pub all_pass : (bits : ℕ) (found : Found State) (test : State → Bool)
+      → is_complete model bits found ≡ true
+      → all_found test found ≡ true
+      → (state : State) → IsReachable model state → test state ≡ true
+  all_pass bits found test complete passes state reachable =
+      of_all_found test found passes state (has_all bits found complete state reachable)
+
+  -- The same for what `search` finds. At a model and a test, `refl` proves the premise by running all of it.
+  pub explored : (room : Room) (test : State → Bool) → is_explored model room test ≡ true
+      → (state : State) → IsReachable model state → test state ≡ true
+  explored room test passes =
+      let (complete, all_do) = both (is_complete model room.bits (search model room))
+            (all_found test (search model room)) passes in
+      all_pass room.bits (search model room) test complete all_do
+
+  -- ## Stops and ends
+
+  pub stops_only_if_final : (is_final : State → Bool) (state : State) → is_not_stuck model is_final state ≡ true
+      → model.next state ≡ [] → is_final state ≡ true
+  stops_only_if_final is_final state passes stops =
+      subst (λ them. elim them [ [] ↦ is_final state | _ ∷ _ ↦ true ] ≡ true) stops passes
+
+  -- If no state is stuck, and each step makes `left` less, then the model must come to a final state.
+  must_end : (is_final : State → Bool) (left : State → ℕ)
+      → ((state : State) → IsReachable model state → is_not_stuck model is_final state ≡ true)
+      → ((state : State) → IsReachable model state → gets_on model left state ≡ true)
+      → (most : ℕ) (state : State) → left state < most → IsReachable model state → MustEnd model is_final state
+  must_end _ _ _ _ zero _ below _ = absurd omega
+  must_end is_final left not_stuck on (suc most) state below reachable =
+      go (model.next state) refl λ after among.
+      must_end is_final left not_stuck on most after
+        (let less = (ltb-eq-true_iff (left after) (left state)).0
+              (of_all (λ it. ltb (left it) (left state)) (model.next state) (on state reachable) after among) in
+          omega) (goes reachable among)
+    where
+      go : (after : List State) → model.next state ≡ after
+          → ((after : State) → Among after (model.next state) → MustEnd model is_final after)
+          → MustEnd model is_final state
+      go [] stops _ = is_there (stops_only_if_final is_final state (not_stuck state reachable) stops)
+      go (one ∷ more) has_more they_end = goes_on (λ stops. cc only (stops, has_more)) they_end
+
+  pub ends : (is_final : State → Bool) (left : State → ℕ)
+      → ((state : State) → IsReachable model state → is_not_stuck model is_final state ≡ true)
+      → ((state : State) → IsReachable model state → gets_on model left state ≡ true)
+      → (state : State) → IsReachable model state → MustEnd model is_final state
+  ends is_final left not_stuck on state = must_end is_final left not_stuck on (suc (left state)) state omega
+
+  -- ## Failures
+
+  is_a_way : (state : State) (before : List State) → is_way model (state ∷ before) ≡ true → IsReachable model state
+  is_a_way state [] starts = subst (IsReachable model) (sym (model.key.is_same state model.first starts)) stays
+  is_a_way state (latest ∷ before) steps =
+      let (step, rest) = both (any (model.key.same state) (model.next latest)) (is_way model (latest ∷ before)) steps in
+      goes (is_a_way latest before rest) (of_any state (model.next latest) step)
+
+  -- A failure that the search finds is a reachable state that doesn't pass.
+  pub fails : (test : State → Bool) (way : Option (List State)) → is_failure model test way ≡ true
+      → (state : State) × IsReachable model state × (test state ≡ false)
+  fails _ none never = absurd (cc only never)
+  fails _ (some []) never = absurd (cc only never)
+  fails test (some (state ∷ before)) is_one =
+      let (way, bad) = both (is_way model (state ∷ before)) (elim (test state) [ true ↦ false | false ↦ true ]) is_one in
+      (state, is_a_way state before way, is_false (test state) bad)
+    where
+      is_false : (passes : Bool) → elim passes [ true ↦ false | false ↦ true ] ≡ true → passes ≡ false
+      is_false true never = absurd (cc only never)
+      is_false false _ = refl

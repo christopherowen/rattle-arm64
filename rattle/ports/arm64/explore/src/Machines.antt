@@ -1,0 +1,371 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A leader sends the same numbered commands to some workers, and each worker does them in the leader's order.
+--
+-- Two links go to each worker. Each keeps its own order, but what is sent over the fast one can come before or after
+-- what is sent over the slow one, however long that takes. A mark over the slow link says how many messages of the
+-- fast link the worker has to take before it goes on with the slow one. For the other direction, the leader asks: it
+-- sends a mark that wants an answer, and waits until every worker has answered. It also asks if too many messages of
+-- the fast link may be unread. Some commands are done together: a worker that comes to one waits for all machines.
+--
+-- A machine can stop at any moment, also in the middle of sending one command to all workers. Then nothing on its links
+-- counts any more. A machine gives up only if one that it depends on has stopped or given up. So no deadline here is
+-- too short for a link that is only slow.
+
+pub mod Broken
+pub mod Checks
+pub mod Facts
+
+from Explore.Model use Model
+from Explore.Keys use Key, bools, by_key, lists, numbers, options, pairs
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌
+from native.Bool use eqb, leb, ltb
+from native.List use get_or, length, set
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use refl, ◌≡◌
+
+-- ## What may differ from run to run
+
+pub data Kind : Type 0 where
+  fast slow together : Kind  -- `together` goes over the fast link
+
+pub record Setting : Type 0 where
+  pub commands : ℕ
+  pub workers : ℕ
+  pub window : ℕ  -- at most so many messages of the fast link are unread
+  pub kinds : List Kind  -- the leader picks one of these for each command
+  pub stops : ℕ  -- at most so many machines stop
+  -- Both are true in the real protocol. Without one of them, commands can change places.
+  pub sends_marks : Bool
+  pub asks_after_slow : Bool
+
+-- ## The state
+
+pub data Status : Type 0 where
+  works : Status
+  joins : Status  -- it does a command together with the others, and waits for them
+  is_done : Status
+  has_stopped : Status
+  gave_up : Status
+
+pub record Mark : Type 0 where
+  pub target : ℕ
+  pub wants_answer : Bool
+
+pub data Packet : Type 0 where
+  mark : Mark → Packet
+  command : ℕ → Packet
+
+pub record Worker : Type 0 where
+  pub status : Status
+  pub did : List ℕ  -- the commands that it has done, the latest first
+  pub over_fast : List (ℕ × Bool)  -- on the way to it, the oldest first, and whether it is done together
+  pub over_slow : List Packet
+  pub taken : ℕ  -- how many messages of the fast link it has taken
+  pub waits_for : Option Mark
+  pub answers : Bool  -- an answer is on the way to the leader
+
+-- What the leader does next, and with which worker.
+pub data Phase : Type 0 where
+  rests : Phase
+  asks awaits sends : Kind → (worker : ℕ) → Phase
+  gathers : Phase
+
+pub record Leader : Type 0 where
+  pub status : Status
+  pub issued : ℕ  -- how many commands it has begun to send: 0, 1, 2 and so on
+  pub phase : Phase
+  pub sent : ℕ  -- over the fast link
+  pub unread : ℕ  -- how many of those may be unread
+  pub owes : Bool  -- whether a message of the slow link may be unread
+
+pub record Cluster : Type 0 where
+  pub leader : Leader
+  pub workers : List Worker
+  pub stops : ℕ
+
+abbrev pub is_awake : Status → Bool
+is_awake works = true
+is_awake joins = true
+is_awake is_done = false
+is_awake has_stopped = false
+is_awake gave_up = false
+
+abbrev pub is_joining : Status → Bool
+is_joining joins = true
+is_joining works = false
+is_joining is_done = false
+is_joining has_stopped = false
+is_joining gave_up = false
+
+-- Whether another machine can see that this one is lost.
+abbrev pub is_lost : Status → Bool
+is_lost has_stopped = true
+is_lost gave_up = true
+is_lost works = false
+is_lost joins = false
+is_lost is_done = false
+
+abbrev pub fresh : Worker
+fresh = record {
+  status = works; did = []; over_fast = []; over_slow = []; taken = 0; waits_for = none; answers = false;
+}
+
+abbrev pub repeated : {A : Type 0} → ℕ → A → List A
+repeated zero _ = []
+repeated (suc count) it = it ∷ repeated count it
+
+abbrev pub start : Setting → Cluster
+start setting = record {
+  leader = record { status = works; issued = 0; phase = rests; sent = 0; unread = 0; owes = false };
+  workers = repeated setting.workers fresh;
+  stops = setting.stops;
+}
+
+abbrev pub if_so : {A : Type 0} → Bool → List A → List A
+if_so true them = them
+if_so false _ = []
+
+-- ## A worker's steps
+
+-- It ends with this status, and what is on the way to it no longer counts.
+abbrev pub left_with : Worker → Status → Worker
+left_with worker status = record fresh { status = status; did = worker.did }
+
+abbrev pub after_doing : Setting → Worker → (number : ℕ) → (is_together : Bool) → Worker
+after_doing setting worker number is_together =
+    let now = record worker { did = number ∷ worker.did } in
+    cond is_together (record now { status = joins })
+      (cond (eqb (length now.did) setting.commands) (left_with now is_done) now)
+
+-- After it has taken so many messages of the fast link: is the mark that it waits for reached?
+abbrev pub after_count : Worker → (taken : ℕ) → Option Mark → Worker
+after_count worker taken none = record worker { taken = taken; waits_for = none }
+after_count worker taken (some it) =
+    cond (ltb taken it.target) (record worker { taken = taken; waits_for = some it })
+      (record worker { taken = taken; waits_for = none; answers = worker.answers || it.wants_answer })
+
+abbrev pub takes_fast : Setting → Worker → List (ℕ × Bool) → List Worker
+takes_fast _ _ [] = []
+takes_fast setting worker (message ∷ rest) =
+    after_doing setting (after_count (record worker { over_fast = rest }) (suc worker.taken) worker.waits_for) message.0
+      message.1 ∷ []
+
+abbrev pub takes_slow : Setting → Worker → Option Mark → List Packet → List Worker
+takes_slow _ _ (some _) _ = []
+takes_slow _ _ none [] = []
+takes_slow _ worker none (mark it ∷ rest) =
+    after_count (record worker { over_slow = rest }) worker.taken (some it) ∷ []
+takes_slow setting worker none (command number ∷ rest) =
+    after_doing setting (record worker { over_slow = rest }) number false ∷ []
+
+abbrev pub any_lost : List Worker → Bool
+any_lost [] = false
+any_lost (worker ∷ rest) = is_lost worker.status || any_lost rest
+
+abbrev pub worker_steps : Setting → Cluster → Worker → Status → List Worker
+worker_steps setting now worker works =
+    takes_fast setting worker worker.over_fast ++ (takes_slow setting worker worker.waits_for worker.over_slow
+      ++ if_so (is_lost now.leader.status) (left_with worker gave_up ∷ []))
+worker_steps _ now worker joins =
+    if_so (is_lost now.leader.status || any_lost now.workers) (left_with worker gave_up ∷ [])
+worker_steps _ _ _ is_done = []
+worker_steps _ _ _ has_stopped = []
+worker_steps _ _ _ gave_up = []
+
+-- All steps of the workers from this one on.
+abbrev pub workers_steps : Setting → Cluster → (index : ℕ) → List Worker → List Cluster
+workers_steps _ _ _ [] = []
+workers_steps setting now index (worker ∷ rest) =
+    map (λ it. record now { workers = set now.workers index it }) (worker_steps setting now worker worker.status)
+      ++ (if_so (is_awake worker.status && ltb 0 now.stops)
+        (record now { workers = set now.workers index (left_with worker has_stopped); stops = now.stops - 1 } ∷ [])
+      ++ workers_steps setting now (suc index) rest)
+
+-- ## The leader's steps
+
+abbrev pub is_slow : Kind → Bool
+is_slow slow = true
+is_slow fast = false
+is_slow together = false
+
+abbrev pub is_joint : Kind → Bool
+is_joint together = true
+is_joint fast = false
+is_joint slow = false
+
+abbrev pub ended : Leader → Status → Leader
+ended leader status =
+    record { status = status; issued = leader.issued; phase = rests; sent = 0; unread = 0; owes = false }
+
+abbrev pub begins : Setting → Leader → Kind → Leader
+begins setting leader kind =
+    let asks_first = not (is_slow kind)
+          && ((leader.owes && setting.asks_after_slow) || leb setting.window leader.unread) in
+    record leader { issued = suc leader.issued; phase = cond asks_first (asks kind 0) (sends kind 0) }
+
+-- To a worker that doesn't take anything, it is lost.
+abbrev pub sent_to : Worker → List (ℕ × Bool) → List Packet → Worker
+sent_to worker by_fast by_slow =
+    cond (is_awake worker.status)
+      (record worker { over_fast = worker.over_fast ++ by_fast; over_slow = worker.over_slow ++ by_slow }) worker
+
+abbrev pub message_to : Setting → Leader → Kind → Worker → Worker
+message_to setting leader kind worker =
+    let number = leader.issued - 1 in
+    cond (is_slow kind)
+      (sent_to worker []
+        (if_so (ltb 0 leader.unread && setting.sends_marks)
+          (mark (record { target = leader.sent; wants_answer = false }) ∷ []) ++ (command number ∷ [])))
+      (sent_to worker ((number, is_joint kind) ∷ []) [])
+
+abbrev pub after_sending : Leader → Kind → Leader
+after_sending leader kind =
+    cond (is_slow kind) (record leader { phase = rests; owes = true })
+      (record leader {
+        phase = cond (is_joint kind) gathers rests;
+        sent = suc leader.sent;
+        unread = suc leader.unread;
+      })
+
+abbrev pub all_join : List Worker → Bool
+all_join [] = true
+all_join (worker ∷ rest) = is_joining worker.status && all_join rest
+
+abbrev pub any_asleep : List Worker → Bool
+any_asleep [] = false
+any_asleep (worker ∷ rest) = not (is_awake worker.status) || any_asleep rest
+
+abbrev pub after_joining : Setting → Worker → Worker
+after_joining setting worker =
+    cond (eqb (length worker.did) setting.commands) (left_with worker is_done) (record worker { status = works })
+
+-- What the leader does, but for stopping and giving up.
+abbrev pub leader_steps : Setting → Cluster → Leader → Phase → List Cluster
+leader_steps setting now leader rests =
+    cond (eqb leader.issued setting.commands) (record now { leader = ended leader is_done } ∷ [])
+      (map (λ kind. record now { leader = begins setting leader kind }) setting.kinds)
+leader_steps setting now leader (asks kind index) =
+    let worker = get_or now.workers index fresh in
+    let question = mark (record { target = leader.sent; wants_answer = true }) in
+    record now {
+      leader = record leader {
+        phase = cond (eqb (suc index) setting.workers) (awaits kind 0) (asks kind (suc index));
+      };
+      workers = set now.workers index (sent_to worker [] (question ∷ []));
+    } ∷ []
+leader_steps setting now leader (awaits kind index) =
+    let worker = get_or now.workers index fresh in
+    if_so worker.answers
+      (record now {
+        leader = cond (eqb (suc index) setting.workers)
+          (record leader { phase = sends kind 0; unread = 0; owes = false })
+          (record leader { phase = awaits kind (suc index) });
+        workers = set now.workers index (record worker { answers = false });
+      } ∷ [])
+leader_steps setting now leader (sends kind index) =
+    let worker = get_or now.workers index fresh in
+    record now {
+      leader = cond (eqb (suc index) setting.workers) (after_sending leader kind)
+        (record leader { phase = sends kind (suc index) });
+      workers = set now.workers index (message_to setting leader kind worker);
+    } ∷ []
+leader_steps setting now leader gathers =
+    if_so (all_join now.workers)
+      (record now {
+        leader = record leader { phase = rests; unread = 0; owes = false };
+        workers = map (after_joining setting) now.workers;
+      } ∷ [])
+
+-- Whether the worker that the leader has to do with is gone.
+abbrev pub sees_loss : Cluster → Phase → Bool
+sees_loss _ rests = false
+sees_loss now (asks _ index) = not (is_awake (get_or now.workers index fresh).status)
+sees_loss now (awaits _ index) = not (is_awake (get_or now.workers index fresh).status)
+sees_loss now (sends _ index) = not (is_awake (get_or now.workers index fresh).status)
+sees_loss now gathers = any_asleep now.workers
+
+abbrev pub next : Setting → Cluster → List Cluster
+next setting now =
+    if_so (is_awake now.leader.status)
+      (leader_steps setting now now.leader now.leader.phase
+        ++ (if_so (sees_loss now now.leader.phase) (record now { leader = ended now.leader gave_up } ∷ [])
+        ++ if_so (ltb 0 now.stops) (record now { leader = ended now.leader has_stopped; stops = now.stops - 1 } ∷ [])))
+      ++ workers_steps setting now 0 now.workers
+
+-- ## Comparing states, for the search
+
+abbrev pub statuses : Key Status
+statuses =
+    by_key (elim [ works ↦ 0 | joins ↦ 1 | is_done ↦ 2 | has_stopped ↦ 3 | gave_up ↦ 4 ])
+      (λ n. cond (eqb n 0) works (cond (eqb n 1) joins (cond (eqb n 2) is_done (cond (eqb n 3) has_stopped gave_up))))
+      (elim [ works ↦ refl | joins ↦ refl | is_done ↦ refl | has_stopped ↦ refl | gave_up ↦ refl ]) numbers
+
+abbrev pub kinds : Key Kind
+kinds =
+    by_key (elim [ fast ↦ 0 | slow ↦ 1 | together ↦ 2 ]) (λ n. cond (eqb n 0) fast (cond (eqb n 1) slow together))
+      (elim [ fast ↦ refl | slow ↦ refl | together ↦ refl ]) numbers
+
+abbrev pub marks : Key Mark
+marks = by_key (λ it. (it.target, it.wants_answer)) (λ it. record { target = it.0; wants_answer = it.1 }) (λ _. refl)
+      (pairs numbers bools)
+
+abbrev pub packets : Key Packet
+packets =
+    by_key (elim [ mark it ↦ (0, it) | command number ↦ (1, record { target = number; wants_answer = false }) ])
+      (λ it. cond (eqb it.0 0) (mark it.1) (command it.1.target))
+      (elim [ mark _ ↦ refl | command _ ↦ refl ]) (pairs numbers marks)
+
+abbrev pub phases : Key Phase
+phases =
+    by_key
+      (elim [
+        | rests ↦ (0, (fast, 0))
+        | asks kind index ↦ (1, (kind, index))
+        | awaits kind index ↦ (2, (kind, index))
+        | sends kind index ↦ (3, (kind, index))
+        | gathers ↦ (4, (fast, 0))
+      ])
+      (λ it. cond (eqb it.0 0) rests
+        (cond (eqb it.0 1) (asks it.1.0 it.1.1)
+          (cond (eqb it.0 2) (awaits it.1.0 it.1.1) (cond (eqb it.0 3) (sends it.1.0 it.1.1) gathers))))
+      (elim [ rests ↦ refl | asks _ _ ↦ refl | awaits _ _ ↦ refl | sends _ _ ↦ refl | gathers ↦ refl ])
+      (pairs numbers (pairs kinds numbers))
+
+abbrev pub leaders : Key Leader
+leaders =
+    by_key (λ it. ((it.issued, it.phase), ((it.status, it.sent), (it.unread, it.owes))))
+      (λ it. record {
+        status = it.1.0.0; issued = it.0.0; phase = it.0.1; sent = it.1.0.1; unread = it.1.1.0; owes = it.1.1.1;
+      }) (λ _. refl)
+      (pairs (pairs numbers phases) (pairs (pairs statuses numbers) (pairs numbers bools)))
+
+abbrev pub workers : Key Worker
+workers =
+    by_key
+      (λ it. ((it.did, it.status), ((it.over_fast, it.over_slow), ((it.taken, it.waits_for), it.answers))))
+      (λ it. record {
+        status = it.0.1;
+        did = it.0.0;
+        over_fast = it.1.0.0;
+        over_slow = it.1.0.1;
+        taken = it.1.1.0.0;
+        waits_for = it.1.1.0.1;
+        answers = it.1.1.1;
+      }) (λ _. refl)
+      (pairs (pairs (lists numbers) statuses)
+        (pairs (pairs (lists (pairs numbers bools)) (lists packets)) (pairs (pairs numbers (options marks)) bools)))
+
+abbrev pub clusters : Key Cluster
+clusters =
+    by_key (λ it. (it.workers, (it.leader, it.stops)))
+      (λ it. record { leader = it.1.0; workers = it.0; stops = it.1.1 }) (λ _. refl)
+      (pairs (lists workers) (pairs leaders numbers))
+
+-- ## The model
+
+abbrev pub machines : Setting → Model Cluster
+machines setting = record { first = start setting; next = next setting; key = clusters }

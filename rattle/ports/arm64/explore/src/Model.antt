@@ -1,0 +1,37 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A model, and what may be said of it. A reader of a result needs this file and the model, and nothing else.
+
+from Explore.Keys use Key
+from std.Bool use Bool, true
+from std.List use List, [], ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Path use ◌≡◌
+
+pub record Model (State : Type 0) : Type 0 where
+  pub first : State
+  -- All states that can come right after this one. None: the model has stopped.
+  pub next : State → List State
+  -- This is only for the search.
+  pub key : Key State
+
+abbrev pub Among : {A : Type 0} → A → List A → Type 0
+Among _ [] = ⊥
+Among it (first ∷ rest) = (it ≡ first) ⊎ Among it rest
+
+-- The second state can come some steps after the first.
+pub data Reaches {State : Type 0} (model : Model State) (start : State) : State → Type 0 where
+  stays : Reaches model start start
+  goes : {now after : State} → Reaches model start now → Among after (model.next now) → Reaches model start after
+
+abbrev pub IsReachable : {State : Type 0} → Model State → State → Type 0
+IsReachable model state = Reaches model model.first state
+
+-- Whatever happens from here, the model comes to a state that `is_final` accepts.
+pub data MustEnd {State : Type 0} (model : Model State) (is_final : State → Bool) : State → Type 0 where
+  is_there : {now : State} → is_final now ≡ true → MustEnd model is_final now
+  goes_on : {now : State}
+      → ¬ (model.next now ≡ [])
+      → ((after : State) → Among after (model.next now) → MustEnd model is_final after)
+      → MustEnd model is_final now
