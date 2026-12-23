@@ -358,24 +358,25 @@ mod _ {abi : Abi arm_chip} {build : Build (processor_of arm_chip abi)} (for_linu
       → past (ask 222) pc ≡ end
       → At (text build) after_code end
       → start.register 30 % 4 ≡ 0
+      → s.register 8 ≡ 222
       → Keeps build start s
       → Returning build Null start (λ word. word ≡ 0)
       → ((address : ℕ) (block : Block)
           → address < 2 ^ 48
           → Returning build (Given address block) start λ word. word ≡ address)
       → Here build (Gives Null Given) (past (emit (movz 8 222 0)) pc) s
-  answers_map start s own ends at is_whole keeps null given registers shows =
+  answers_map start s own ends at is_whole is_number keeps null given registers shows =
       (λ error. answers build 222 for_linux own
           (λ u answered. goes_here build λ bytes same readable writable. assume_words λ words.
             same_place (sym ends) (
               was_refused start u at is_whole (kept u answered.keeps)
-                (sign_of (u.register 0) (words 0) (negsuc error) answered.has_result) null bytes same
+                (sign_of (u.register 0) (words 0) (negsuc error) (rw is_number at answered.has_result)) null bytes same
                 readable writable))
           registers shows,
         λ address block _ below. answers build 222 for_linux own
           (λ u answered. goes_here build λ bytes same readable writable. assume_words λ words.
             let (is_it, is_low) =
-              sign_of (u.register 0) (words 0) (pos address) answered.has_result in
+              sign_of (u.register 0) (words 0) (pos address) (rw is_number at answered.has_result) in
             same_place (sym ends) (
               was_granted start u at is_whole (kept u answered.keeps) is_low
                 (λ v saved small has. given address block below v saved small (has ∙ is_it)) bytes same readable
@@ -427,7 +428,7 @@ mod _ {abi : Abi arm_chip} {build : Build (processor_of arm_chip abi)} (for_linu
                                 let some_size : ltb 0 (max 1 (s.register 0)) ≡ true = grind_qf in
                                 rw some_size refl))
                             (λ _. refl)
-                            (answers_map s _ own (sym (ends pc)) (rest_of at) is_whole
+                            (answers_map s _ own (sym (ends pc)) (rest_of at) is_whole refl
                               (λ r is_high.
                                 let n0 : eqb r 0 ≡ false = grind_qf only is_high in
                                 let n1 : eqb r 1 ≡ false = grind_qf only is_high in

@@ -11,29 +11,31 @@ from Rattle.assembler.specs.Arm64.Instructions use
 from Rattle.assembler.specs.Arm64.Machine use Around, Core, set_register
 from Rattle.assembler.specs.Arm64.Processor use arm_chip
 from Rattle.assembler.specs.Running use Abi, processor_of
-from Rattle.linux.specs.Kernel use as_usual, moved_flags, service_of, svc_word
-from Rattle.linux.specs.Lemmas.Transfers use ArePassed, Numbered, narrowed
+from Rattle.linux.specs.Kernel use moved_flags, takes_flags
+from Rattle.linux.specs.Lemmas.Transfers use ArePassed, IsServed, Numbered, narrowed
 from RattleFunction.Proofs.Blocks use by_test
 from RattleIntegers.Integer use ℤ
 from RattleLanguage.Syntax use i64
 from RattleLanguage.Value use fits, from_bits
 from RattleMini.Arm64.Code use emit
 from RattleMini.Code use Code, nothing, ◌++◌
-from RattleMini.Runtime use call_code, move_flags, moves_flags, narrow_from
+from RattleMini.Runtime use
+    answer_register, call_code, flags_register, move_flags, moves_flags, narrow_from
 from RattleMiniProof.Arm64.Leaves use chain, runs_nothing
-from RattleMiniProof.Arm64.Running use Goal, Runs, run, same_place
+from RattleMiniProof.Arm64.Running use Goal, Runs, assume_words, run, same_place
 from RattleMiniProof.Machine.Placed use At, first_of, past-join, rest_of
-from RattleMiniProof.Runtime.Running use Here, IsForLinux, Keeps, asks, gets, running, text
-from RattleMiniProof.Runtime.Simple use Returning, answers_and_returns, still
+from RattleMiniProof.Runtime.Running use
+    Here, IsForLinux, Keeps, answers, asks, gets, goes_back, running, text
+from RattleMiniProof.Runtime.Simple use Returning, still
 from RattleThreads.Build use Build
 from RattleThreads.Kernel use Service
 from RattleThreads.Stubs use Condition, HasBuilt, OnResult, Requests, RunsWithin
-from native.Bool use eqb, leb
+from native.Bool use eqb, leb, ltb
 from native.Nat use div-div-eq-div-mul, pow-succ', zero-add
-from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.Bool use Bool, cond, false, true, ◌||◌
 from std.List use []
 from std.Logic use inl, inr, ◌⊎◌
-from std.Option use some
+from std.Option use Option, none, some
 from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
 
 -- The registers from `index` on have only the part of their argument that counts.
@@ -48,9 +50,6 @@ pub record Narrowed (index count bits : ℕ) (s t : Core) : Type 0 where
 
 abbrev only : (bits i n : ℕ) → ℕ
 only bits i n = cond (eqb (bits / 2 ^ i % 2) 1) (n % 2 ^ 32) n
-
-only_small : (bits i n : ℕ) → n < 2 ^ 64 → only bits i n < 2 ^ 64
-only_small bits i n small = grind_qf only small
 
 next_bit : (bits i : ℕ) → bits / 2 / 2 ^ i % 2 ≡ bits / 2 ^ suc i % 2
 next_bit bits i =
@@ -126,19 +125,55 @@ mod _ {around : Around} (goal : Goal around) where
               bytes = λ address. later.bytes address ∙ one.bytes address;
             })
 
--- What the kernel sees in the first six registers of `t` is what `s` has there.
-pub record Moved (number : ℕ) (s t : Core) : Type 0 where
-  pub each : (i : ℕ) → i < 6 → as_usual number t.register i ≡ s.register i
-  pub others : (r : ℕ) → leb 18 r ≡ true → t.register r ≡ s.register r
+moved_twice : (n : ℕ) → moved_flags (moved_flags n) ≡ n
+moved_twice n = omega
+
+moved_back : (test : Bool) (n : ℕ)
+    → let word = cond test (moved_flags n) n in cond test (moved_flags word) word ≡ n
+moved_back true n = moved_twice n
+moved_back false _ = refl
+
+abbrev is_in : (place : Option ℕ) (r : ℕ) → Bool
+is_in none _ = false
+is_in (some place) r = eqb r place
+
+abbrev is_low : (place : Option ℕ) → Bool
+is_low none = true
+is_low (some place) = ltb place 9
+
+takes_them_in : (number i : ℕ) → takes_flags number i ≡ is_in (flags_register number) i
+takes_them_in number i = grind_qf
+
+-- The flags of `open` have moved in this register, if there is one. That uses registers 9 to 13.
+pub record HasMoved (place : Option ℕ) (s t : Core) : Type 0 where
+  pub each : (r : ℕ)
+      → ltb r 9 || leb 14 r ≡ true
+      → t.register r ≡ cond (is_in place r) (moved_flags (s.register r)) (s.register r)
   pub bytes : (address : ℕ) → t.bytes address ≡ s.bytes address
 
+stays_high : (place : Option ℕ) {s t : Core}
+    → is_low place ≡ true
+    → HasMoved place s t
+    → (r : ℕ) → leb 18 r ≡ true → t.register r ≡ s.register r
+stays_high place low moved r is_high =
+    let elsewhere : is_in place r ≡ false = by_place place low in
+    moved.each r (grind_qf only is_high) ∙ rw elsewhere refl
+  where
+    by_place : (place : Option ℕ) → is_low place ≡ true → is_in place r ≡ false
+    by_place none _ = refl
+    by_place (some other) low = grind_qf only (low, is_high)
+
 mod _ {around : Around} (goal : Goal around) where
-  moves_four : {from : ℕ} {s : Core}
-      → s.register 2 < 2 ^ 64
-      → At around.text move_flags from
-      → Runs goal move_flags from s (Moved 56 s)
+  pub moves : (place : Option ℕ) {from : ℕ} {s : Core}
+      → is_low place ≡ true
+      → At around.text (moves_flags place) from
+      → Runs goal (moves_flags place) from s (HasMoved place s)
   unfolding move_flags
-  moves_four {from} {s} small at rest =
+  moves none _ _ rest = runs_nothing goal (record { each = λ _ _. refl; bytes = λ _. refl }) rest
+  moves (some r) {from} {s} low at rest = assume_words λ words.
+      let itself : eqb r r ≡ true = grind_qf in
+      let apart : (other : ℕ) → 9 ≤ other → eqb r other ≡ false = λ other is_high.
+        grind_qf only (low, is_high) in
       let b = rest_of at in
       let c = rest_of b in
       let d = rest_of c in
@@ -152,7 +187,7 @@ mod _ {around : Around} (goal : Goal around) where
       let l = rest_of k in
       run (movz 9 2 0) (first_of at) refl refl (
         run (movz 10 14 0) (first_of b) refl refl (
-          run (three lsr 11 2 10) (first_of c) refl refl (
+          run (three lsr 11 r 10) (first_of c) refl refl (
             run (three lsr 12 11 9) (first_of d) refl refl (
               run (three lsr 13 12 9) (first_of e) refl refl (
                 run (movz 10 5 0) (first_of f) refl refl (
@@ -161,7 +196,7 @@ mod _ {around : Around} (goal : Goal around) where
                       run (three add 11 11 13) (first_of i) refl refl (
                         run (movz 10 0xC000 0) (first_of j) refl refl (
                           run (three mul 11 11 10) (first_of k) refl refl (
-                            run (three add 2 2 11) l refl refl (
+                            run (three add r r 11) l refl refl (
                               same_place
                                 (past-join _ _ _
                                   ∙ past-join _ _ _
@@ -175,35 +210,16 @@ mod _ {around : Around} (goal : Goal around) where
                                   ∙ past-join _ _ _
                                   ∙ past-join _ _ _)
                                 (rest _ (record {
-                                  each = elim [
-                                    | zero ↦ λ _. refl
-                                    | suc zero ↦ λ _. refl
-                                    | suc (suc zero) ↦ λ _. omega only small
-                                    | suc (suc (suc zero)) ↦ λ _. refl
-                                    | suc (suc (suc (suc zero))) ↦ λ _. refl
-                                    | suc (suc (suc (suc (suc zero)))) ↦ λ _. refl
-                                    | suc (suc (suc (suc (suc (suc _))))) ↦ λ never.
-                                        absurd (omega only never)
-                                  ];
-                                  others = λ r is_high. grind_qf only is_high;
+                                  each = λ q is_kept. by_test (eqb q r)
+                                      (λ same.
+                                        let is_it : q ≡ r = grind_qf only same in
+                                        rw
+                                          (is_it, itself, apart 9 omega, apart 10 omega,
+                                            apart 11 omega, apart 12 omega, apart 13 omega)
+                                          (omega only (words r)))
+                                      λ differs. grind_qf only (differs, is_kept);
                                   bytes = λ _. refl;
                                 }))))))))))))))
-
-  pub moves : (number : ℕ) {from : ℕ} {s : Core}
-      → s.register 2 < 2 ^ 64
-      → At around.text (moves_flags number) from
-      → Runs goal (moves_flags number) from s (Moved number s)
-  moves number {from} {s} small = by_test (eqb number 56) refl
-    where
-      by_test : (test : Bool)
-          → eqb number 56 ≡ test
-          → let code = elim test as (λ _. Code) [ true ↦ move_flags | false ↦ nothing ] in
-            At around.text code from
-            → Runs goal code from s (Moved number s)
-      by_test true is at =
-          let is_openat : number ≡ 56 = grind_qf only is in rw is_openat (moves_four small at)
-      by_test false is _ = runs_nothing goal
-            (record { each = λ _ _. rw is refl; others = λ _ _. refl; bytes = λ _. refl })
 
 mod _ {abi : Abi arm_chip} {build : Build (processor_of arm_chip abi)} (for_linux : IsForLinux build)
     {scratch : ℕ → Bool} where
@@ -215,7 +231,7 @@ mod _ {abi : Abi arm_chip} {build : Build (processor_of arm_chip abi)} (for_linu
       → ((register : ℕ → ℕ)
           → register 8 ≡ it.1
           → ArePassed build.host.image register s.register it
-          → service_of build.host.image (some svc_word) register ≡ some service)
+          → IsServed build.host.image register s.register it service)
       → ((result : ℤ)
           → fits i64 result ≡ true
           → Returning build (Answer result) s
@@ -233,33 +249,43 @@ mod _ {abi : Abi arm_chip} {build : Build (processor_of arm_chip abi)} (for_linu
           pc s
   unfolding call_code
   runs_call {it} {s = s} small at is_whole serves done = gets build
-      λ _ words readable writable.
+      λ _ _ readable writable.
         let goal = running build readable writable _ in
         let later = rest_of at in
         narrows goal 0 6 it.2 (first_of at)
           λ t has.
-            let is_word : t.register 2 < 2 ^ 64 =
-              omega only (has.each 2 omega, only_small it.2 2 (s.register 2) (words 2)) in
-            moves goal it.1 is_word (first_of later)
+            moves goal (flags_register it.1) grind_qf (first_of later)
               λ u moved.
                 let is_number : it.1 * 2 ^ (16 * 0) % 2 ^ 64 ≡ it.1 = omega only small in
                 let keeps : Keeps build s u = λ r is_high.
-                  moved.others r is_high ∙ has.others r (inr (grind_qf only is_high)) in
+                  stays_high (flags_register it.1) grind_qf moved r is_high
+                  ∙ has.others r (inr (grind_qf only is_high)) in
                 let asked = set_register 8 (it.1 * 2 ^ (16 * 0)) u in
-                asks build it.1 for_linux (first_of (rest_of later))
-                  (serves asked.register is_number
-                    (λ i is_low.
-                      let other : eqb i 8 ≡ false = grind_qf only is_low in
-                      let same : asked.register i ≡ u.register i = rw other refl in
-                      ap (λ (n : ℕ). cond (eqb it.1 56 && eqb i 2) (moved_flags n) n) same
-                      ∙ moved.each i is_low
-                      ∙ ap t.register (sym (zero-add i))
-                      ∙ has.each i is_low
-                      ∙ ap (λ (j : ℕ). only it.2 i (s.register j)) (zero-add i)))
+                let served = serves asked.register is_number λ i is_low.
+                  let other : eqb i 8 ≡ false = grind_qf only is_low in
+                  rw (other, takes_them_in it.1 i, moved.each i (grind_qf only is_low))
+                    (moved_back (is_in (flags_register it.1) i) (t.register i))
+                  ∙ ap t.register (sym (zero-add i))
+                  ∙ has.each i is_low
+                  ∙ ap (λ (j : ℕ). only it.2 i (s.register j)) (zero-add i) in
+                asks build it.1 for_linux (first_of (rest_of later)) served.0
                   (λ address. moved.bytes address ∙ has.bytes address)
                   λ registers shows. (λ _ never. absurd (cc only never), tt,
                     λ result is_i64.
-                      answers_and_returns for_linux (λ word. from_bits i64 word ≡ result) s it.1
-                        (rest_of later) is_whole
-                        (still s u 8 (it.1 * 2 ^ (16 * 0)) refl keeps)
-                        (λ _ answered. answered.has_result) (done result is_i64) registers shows)
+                      answers build it.1 for_linux (first_of (rest_of later))
+                        (λ v answered. gets build λ _ _ readable writable.
+                          let back_at = rest_of (rest_of later) in
+                          moves (running build readable writable _) (answer_register it.2) grind_qf
+                            (first_of back_at)
+                            λ w given. assume_words λ words.
+                              let kept : Keeps build s w = λ r is_high.
+                                stays_high (answer_register it.2) grind_qf given r is_high
+                                ∙ answered.keeps r (grind_qf only is_high)
+                                ∙ still s u 8 (it.1 * 2 ^ (16 * 0)) refl keeps r is_high in
+                              let is_there : is_in (answer_register it.2) 0 ≡ eqb (it.2 / 64 % 2) 1 =
+                                grind_qf in
+                              goes_back build {start = s} (rest_of back_at) is_whole kept given.bytes
+                                (done result is_i64 w kept words (
+                                  ap (λ (n : ℕ). from_bits i64 n) (given.each 0 refl)
+                                  ∙ rw (is_there, sym served.1) answered.has_result)))
+                        registers shows)

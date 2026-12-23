@@ -24,7 +24,7 @@ from Rattle.linux.specs.Lemmas.SystemCalls use
     AreHeld, IsExit, IsHeldAs, are_passed, at_front, is_a_transfer, is_exit, same_front,
     still_exits, which_exit
 from Rattle.linux.specs.Lemmas.Transfers use
-    IsRow, Numbered, asks_by_list, asks_to_transfer, call_numbered, small_list_number, small_number
+    IsRow, Numbered, asks_by_list, asks_to_transfer, call_numbered, list_number, small_number
 from Rattle.linux.specs.Lemmas.Vectored use is_shared
 from Rattle.base.specs.Item use item_id
 use Rattle.x64_refinement.specs.Convention
@@ -514,7 +514,7 @@ mod _ {places : Places} {build : Build (processor_of arm_chip (mini_abi arm_chip
               inr (never_exits it, shared.0, shared.1, none, λ _ never. cc only never, [], λ _. 0,
                 λ _ never. absurd (cc only never), find_indirect it held,
                 λ bytes _ a b. (named bytes a b).2,
-                runs_call built.for_linux {it = own} (small_list_number it found) there called.1.can_return.1
+                runs_call built.for_linux {it = own} (list_number it found).0 there called.1.can_return.1
                   (λ register is_number are_words.
                     asks_by_list build.host.image register held it found is_number are_words
                       has_flags)

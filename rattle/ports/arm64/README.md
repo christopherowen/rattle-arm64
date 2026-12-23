@@ -33,13 +33,13 @@ The theorem is `pieces_meet_claim`, in `overlay/bootstrap/proof/src/Theorem.antt
 | A model of the ARM64 instructions that the backend uses, and one processor that does as it says | `overlay/build/mounts/assembler/src/specs/Arm64` |
 | Atomics, with `ldar`, `swpal`, `ldaddal`, `casal` and `dmb` | `…/specs/Arm64/Atomics.antt`, `overlay/bootstrap/proof/src/Control/Atomics` |
 | The code generator, and that each function's code does what its MIR says | `overlay/bootstrap/backend/src`, `overlay/bootstrap/proof/src/{Arm64,Control}` |
-| The runtime's routines: overflow, panic with its message, exit, pages, and 77 system calls (below) | `overlay/bootstrap/{backend,proof}/src/Runtime` |
+| The runtime's routines: overflow, panic with its message, exit, pages, and 93 system calls (below) | `overlay/bootstrap/{backend,proof}/src/Runtime` |
 | The linker: Linux maps each item at its place, with its bytes and rights | `overlay/bootstrap/proof/src/{Link,Link.antt}` |
 | Constants, tables and statics are in memory as MIR has them | `overlay/bootstrap/proof/src/Data` |
 | The start code: from the first instruction to `main`, with its stack claimed, and the arguments and environment where `std::env` reads them | `overlay/bootstrap/proof/src/{Starting,Data/Given.antt,Theorem/Started.antt}` |
 | The theorem about whole programs, with ARM64's pages | Rattle's own `compiler/backend/refinement/threads` |
 
-The seven libraries that `merge.sh` changes have 303 files with 4,483 declarations, and Rattle's library
+The seven libraries that `merge.sh` changes have 303 files with 4,495 declarations, and Rattle's library
 about whole programs has 128 files with 2,549. Many of them are Rattle's own, which `merge.sh` and
 `shared.py` change only in their numbers, target or imports; 161 files are in `overlay/`. All of them
 were checked from nothing, without AnTT's cache.
@@ -52,7 +52,8 @@ The system calls are those of Rattle's standard library that mean the same on bo
 - lists of buffers: `readv`, `writev`, `preadv`, `pwritev`, `preadv2`, `pwritev2`, `sendmsg`, `recvmsg`;
 - sockets: `socket`, `socketpair`, `bind`, `listen`, `accept4`, `connect`, `shutdown`, `sendto`, `recvfrom`,
   `getsockname`, `getpeername`, and the options that Rattle's table has;
-- others: `ppoll`, `eventfd2`, `clock_gettime`, `nanosleep`, `clock_nanosleep`, `getrandom`, `getpid`, three of `ioctl`.
+- others: `pipe2`, `ppoll`, `eventfd2`, `clock_gettime`, `nanosleep`, `clock_nanosleep`, `getrandom`, `getpid`, three
+  of `ioctl`, and the 15 commands of `fcntl` that Rattle's table has.
 
 ## What was run
 
@@ -72,10 +73,12 @@ executable that Rattle's own compiler makes of the source. `cat` is Rattle's own
   were right.
 - `calls`, which uses files, lists of buffers and a TCP connection to itself: the same. It makes 25 different
   calls. The others in the list above, `clock_gettime` and `ppoll` among them, are proved from the table in
-  `Kernel.antt` but haven't been run.
+  `Kernel.antt` but haven't been run, except for `pipe2` and `fcntl`.
 - 5 small programs, which are MIR written by hand (`tests/programs/Small.antt`). One uses system calls, recursion, a
   thread local, a static and pages; one copies its input; one runs out of stack; one panics;
   one uses atomics. All end as they should.
+- `tests/programs/Descriptors.antt`, also by hand: `pipe2` and each command of `fcntl`, which all did what they should.
+  It passes on Linux 6.8 and 7.0 too, with pages of 4 and of 64 KiB (`tests/machine`).
 - 9,568 instructions, each on random or extreme operands, against the model: no difference
   (`tests/compare_with_arm.py`).
 
@@ -94,7 +97,9 @@ in code for all processors, was compared with 200 starts on an x86-64 kernel (7.
   `std::io::write` isn't. "Threads" below has a design.
 - `epoll_ctl` and `epoll_pwait`. `struct epoll_event` has 12 bytes on x86-64 and 16 on ARM64, so
   Rattle's description of the call isn't true here. `ppoll` is proved.
-- `fstat` and `newfstatat`, whose structure differs (`statx` is proved), `fcntl`, `pipe2` and `poll`.
+- `fstat` and `newfstatat`, whose structure differs (`statx` is proved).
+- `poll`. ARM64 has only `ppoll`, which reads a timeout and writes the time that is left over it. The theorem doesn't
+  let a routine lend the kernel memory of its own for both.
 - `mmap` of a file. Rattle has no such thing on x86-64 either: its `mmap` only gets fresh pages. The same goes for
   opening a file with `O_DIRECT`, which Rattle's own rule for `open` forbids.
 
@@ -114,11 +119,11 @@ A mistake in one of these could make the theorem say less than it seems to.
 - `overlay/build/mounts/linux/src/specs/Kernel.antt`: what Linux does at each call, for pages of 64 KiB.
   Nothing compares this file with a kernel, but for the programs above. The numbers and the flags agree with the
   header files of Linux 6.8 for both processors. In it:
-  - `arm_calls` pairs ARM64's 50 numbers with x86-64's, from Linux 6.8's `include/uapi/asm-generic/unistd.h`. The call
+  - `arm_calls` pairs ARM64's 52 numbers with x86-64's, from Linux 6.8's `include/uapi/asm-generic/unistd.h`. The call
     then does what Rattle's own table says, so each pair also claims that the two processors agree on its arguments,
     structures and results;
-  - `moved_flags` and `as_usual` change the four flags of `openat` that have other bits, from
-    `arch/arm64/include/uapi/asm/fcntl.h`;
+  - `moved_flags` changes the four flags of `open` that have other bits, from `arch/arm64/include/uapi/asm/fcntl.h`.
+    `as_usual` does so for `openat` and `pipe2`, and `usual_answer` for what `fcntl` answers to `F_GETFL`;
   - `asked_by` reads lists and headers of buffers with Rattle's `Listed.list_service`, which takes `struct iovec` and
     `struct user_msghdr` to be the same on both.
 - `overlay/build/mounts/linux/src/specs/Inputs.antt`: where Linux puts the arguments and the environment (`HoldsEach`,

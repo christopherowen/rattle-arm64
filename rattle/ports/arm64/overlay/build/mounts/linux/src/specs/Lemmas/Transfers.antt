@@ -9,28 +9,32 @@ from Prim.Native.Nat use ℕ, ◌%◌, ◌/◌, ◌<◌, ◌^◌
 from Prim.Native.String use String
 from Rattle.assembler.specs.Arm64.Decoding use or_else, pick
 from Rattle.linux.specs.Kernel use
-    as_usual, asked_by, own_service, service_of, svc_word, transfer_in, usual_number
+    as_usual, asked_by, gives_flags, own_service, service_of, svc_word, transfer_in, usual_number
 from Rattle.linux.specs.Lemmas.Listed use find_indirect, has_known_flags, list_service
 from Rattle.linux.specs.Lemmas.Operands use
-    by_its_row, counts_in, find_transfer, for_rows, itself, may_ask, service_for
+    arguments_of, by_its_row, counts_in, find_transfer, for_rows, is_apart, is_commanded, itself,
+    lows_in, may_ask, operands_of, service_for, was_asked, with_command, with_tail
 from Rattle.linux.specs.Lemmas.SystemCalls use is_cleared
 from RattleCallTable.Std.List use ◌∈◌
 from RattleFunction.Processor use Image
 from RattleLanguage.Options use bind, find, only_if
+from RattleLinux.Calls use command_index
 from RattleLinux.Proofs use
     Indirect, Row, by_attribute, by_header, by_list, indirect_calls, indirect_row, kinds_of, rows
-from RattleLinux.SystemCalls use same_name
+from RattleLinux.SystemCalls use command_of, has_command, padded, passes_test, same_name
 from RattleLinux.Vectored use at_cursor, at_offset, with_flags
+from RattleLists.Cases use both_true
 from RattleThreads.Kernel use Service, finds_transfer
 from native.Bool use eqb, ltb
 from native.List use get_or
-from std.Bool use Bool, cond, false, true, ◌&&◌
-from std.List use List, [], ◌∷◌
+from std.Bool use Bool, cond, false, not, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
 from std.Logic use inl, inr, ◌⊎◌
 from std.Option use Option, none, none-ne-some, some, some-injective
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
--- A call's name, its number on ARM64, and the bits of the arguments that are a `u32`.
+-- A call's name, its number on ARM64, and the bits of the arguments that are a `u32`. Bit 6 is for an
+-- answer that has flags of `open`.
 abbrev pub Numbered : Type 0
 Numbered = String × ℕ × ℕ
 
@@ -58,7 +62,12 @@ numbered_calls = [ ("read", 63, 1), ("write", 64, 1), ("openat", 56, 13), ("lsee
     ("getsockopt_sndtimeo", 209, 7), ("getsockopt_tcp_info", 209, 7), ("getsockopt_ip_ttl", 209, 7),
     ("nanosleep", 101, 0), ("clock_nanosleep", 115, 3), ("ppoll", 73, 2), ("readv", 65, 1),
     ("writev", 66, 1), ("preadv", 69, 1), ("pwritev", 70, 1), ("preadv2", 286, 33),
-    ("pwritev2", 287, 33), ("recvmsg", 212, 5), ("sendmsg", 211, 5) ]
+    ("pwritev2", 287, 33), ("recvmsg", 212, 5), ("sendmsg", 211, 5), ("pipe2", 59, 2),
+    ("fcntl_dupfd", 25, 7), ("fcntl_getfd", 25, 3), ("fcntl_setfd", 25, 7), ("fcntl_getfl", 25, 67),
+    ("fcntl_getlk", 25, 3), ("fcntl_setlk", 25, 3), ("fcntl_setlkw", 25, 3),
+    ("fcntl_ofd_getlk", 25, 3), ("fcntl_ofd_setlk", 25, 3), ("fcntl_ofd_setlkw", 25, 3),
+    ("fcntl_dupfd_cloexec", 25, 7), ("fcntl_setpipe_sz", 25, 7), ("fcntl_getpipe_sz", 25, 3),
+    ("fcntl_add_seals", 25, 7), ("fcntl_get_seals", 25, 3) ]
 
 abbrev pub call_numbered : String → Option Numbered
 call_numbered name = find (λ (it : Numbered). same_name it.0 name) numbered_calls
@@ -91,22 +100,20 @@ small_number {row} {it} member found =
         (λ (own : Row). if_numbered (call_numbered own.name) λ _. some true) refl in
     grind_qf only (rw found at same)
 
-pub small_list_number : (call : Indirect) {it : Numbered}
+-- None of these is `fcntl`.
+pub list_number : (call : Indirect) {it : Numbered}
     → call_numbered (indirect_row call).name ≡ some it
-    → it.1 < 0x10000
-small_list_number call {it} found =
-    let test = λ (it : Option Numbered). if_numbered it λ it. some (ltb it.1 0x10000) in
-    let is_small : test (call_numbered (indirect_row call).name) ≡ some true
-          ⊎ call_numbered (indirect_row call).name ≡ none =
-      each call in
-    elim is_small [
-      | inl small ↦ grind_qf only (rw found at small)
+    → (it.1 < 0x10000) × (eqb it.1 25 ≡ false) × (eqb (it.2 / 64 % 2) 1 ≡ false)
+list_number call {it} found = elim (each call) [
+      | inl passes ↦ grind_qf only (rw found at passes)
       | inr never ↦ absurd (none-ne-some it (sym never ∙ found))
     ]
   where
+    test : Numbered → Option Bool
+    test it = some (ltb it.1 0x10000 && (not (eqb it.1 25) && not (eqb (it.2 / 64 % 2) 1)))
+
     each : (call : Indirect)
-        → (if_numbered (call_numbered (indirect_row call).name) (λ it. some (ltb it.1 0x10000))
-            ≡ some true)
+        → (if_numbered (call_numbered (indirect_row call).name) test ≡ some true)
           ⊎ (call_numbered (indirect_row call).name ≡ none)
     each (by_list (false, at_cursor)) = inl refl
     each (by_list (true, at_cursor)) = inl refl
@@ -129,14 +136,48 @@ mod _ (image : Image) (register word : ℕ → ℕ) where
   abbrev pub ArePassed : Numbered → Type 0
   ArePassed it = (i : ℕ) → i < 6 → as_usual it.1 register i ≡ narrowed it.2 word i
 
+  -- The kernel gives this service, and the routine's row says whether its answer has flags.
+  abbrev pub IsServed : Numbered → Service → Type 0
+  IsServed it service =
+      (service_of image (some svc_word) register ≡ some service)
+      × (gives_flags register ≡ eqb (it.2 / 64 % 2) 1)
+
+  -- Only `F_GETFL` among `fcntl`'s commands gives flags.
+  has_its_answer : {row : Row} {it : Numbered} {service : Service}
+      → row ∈ rows
+      → call_numbered row.name ≡ some it
+      → register 8 ≡ it.1
+      → service_for row (as_usual it.1 register) ≡ some service
+      → gives_flags register ≡ eqb (it.2 / 64 % 2) 1
+  has_its_answer {row} {it} {service} member found is_number is_asked =
+      let own = as_usual it.1 register in
+      let lows = lows_in own in
+      let arguments = λ (it : Row). arguments_of itself (operands_of itself it own λ _. 0) in
+      let passes = (both_true (is_apart row own) _ (was_asked row own service is_asked).0).1 in
+      let starts =
+        for_rows member (is_commanded lows) (λ it. has_command (it.name, it.call) (arguments it)) refl
+        ∙ (both_true _ (passes_test (row.name, row.call) (padded (arguments row))) passes).0 in
+      let (rest, is_split) = with_command (command_index row.call) (command_of row.name) lows starts in
+      let gives = λ (it : Numbered) (lows : List ℕ). eqb it.1 25 && eqb (get_or lows 1 0) 3 in
+      let by_row =
+        for_rows member
+          (λ (own : Row).
+            if_numbered (call_numbered own.name) λ it.
+              some (gives it (with_tail (command_index own.call) lows (command_of own.name ++ rest))))
+          (λ (own : Row).
+            if_numbered (call_numbered own.name) λ it. some (eqb (it.2 / 64 % 2) 1))
+          refl in
+      rw is_number grind_qf
+      ∙ ap (gives it) is_split
+      ∙ some-injective _ _ (rw found at by_row)
+
   pub asks_to_transfer : {row : Row} {it : Numbered}
       → row ∈ rows
       → call_numbered row.name ≡ some it
       → register 8 ≡ it.1
       → ArePassed it
       → may_ask row (counts_in (kinds_of row) word) ≡ true
-      → service_of image (some svc_word) register
-        ≡ some (finds_transfer (find_transfer itself row (counts_in (kinds_of row) word)))
+      → IsServed it (finds_transfer (find_transfer itself row (counts_in (kinds_of row) word)))
   unfolding own_service or_else pick transfer_in
   asks_to_transfer {row} {it} member found is_number are_words may =
       let service = finds_transfer (find_transfer itself row (counts_in (kinds_of row) word)) in
@@ -168,8 +209,9 @@ mod _ (image : Image) (register word : ℕ → ℕ) where
         rw is_direct (by_its_row own service member is_asked) in
       let transfers : transfer_in it.1 register ≡ some service =
         rw (rw found at is_usual) by_table in
-      rw is_number (
-        ap (or_else (own_service image it.1 register)) transfers ∙ (rw found at is_other))
+      (rw is_number (
+        ap (or_else (own_service image it.1 register)) transfers ∙ (rw found at is_other)),
+        has_its_answer member found is_number is_asked)
 
   is_low : (i : ℕ) → ltb (word i % 2 ^ 32) (2 ^ 32) ≡ true
   is_low _ = grind_qf
@@ -221,9 +263,9 @@ mod _ (image : Image) (register word : ℕ → ℕ) where
       → register 8 ≡ it.1
       → ArePassed it
       → has_known_flags call word ≡ true
-      → service_of image (some svc_word) register
-        ≡ some (finds_transfer (find_indirect call word))
+      → IsServed it (finds_transfer (find_indirect call word))
   unfolding transfer_in
   asks_by_list {it} call found is_number are_words known =
       let own = as_usual it.1 register in
-      rw is_number (lists call known found own (same_six own (narrowed it.2 word) are_words))
+      (rw is_number (lists call known found own (same_six own (narrowed it.2 word) are_words)),
+        rw (is_number, (list_number call found).1, (list_number call found).2) refl)
