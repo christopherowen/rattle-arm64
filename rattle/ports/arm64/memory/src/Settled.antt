@@ -1,0 +1,18 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- If no two threads of a program clash on store buffers, the plain accesses of its executions are settled on ARM64.
+
+from ArmMemory.Arm use Execution, IsAllowed
+from ArmMemory.Program use Follows, HasNoLateStore, NeverClash, Program
+from ArmMemory.Proofs.Ordered use settled_below
+from ArmMemory.Runs use IsSettled
+from Prim.Native.Nat use suc
+
+pub is_settled_if_ordered : (program : Program) (x : Execution)
+    → HasNoLateStore x
+    → NeverClash program x
+    → Follows program x
+    → IsAllowed x
+    → IsSettled x
+is_settled_if_ordered program x = settled_below program (suc x.count) x omega

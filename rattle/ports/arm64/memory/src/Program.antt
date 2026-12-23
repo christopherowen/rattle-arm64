@@ -1,0 +1,159 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Programs of several threads, which executions are theirs, and when two of their threads clash.
+--
+-- What the kernel does for a thread in a system call, it does as that thread, between two `dmb ish`. A thread that another
+-- one starts does a `dmb ish` first. What the kernel answers, and what a new thread starts with, are part of the program.
+-- So there is a program for each way that they can turn out.
+
+from ArmMemory.Arm use
+    Execution, Instruction, IsAllowed, Span, casal_fails, dmb_ish, ldapr, ldar, ldr, stlr, str,
+    swaps
+from ArmMemory.Runs use IsEnd, MustFollow, Run
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌≤◌
+from RattleMemory.Memory use ThreadId
+from RattleThreads.Buffers use Buffered
+from native.Bool use eqb
+from native.List use length
+from std.Bool use Bool, cond, false, true, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Option use Option, some
+from std.Path use ◌≡◌
+
+-- What a thread is about to do. What it will read is open.
+pub data Request : Type 0 where
+  loads loads_pc loads_acquire : (start size : ℕ) → Request  -- ldr, ldapr, ldar
+  stores stores_release : (new : Span) → Request  -- str, stlr
+  updates : (start size : ℕ) (new : List ℕ → List ℕ) → Request  -- swpal, ldaddal
+  compares : (expected new : Span) → Request  -- casal
+  fences : Request  -- dmb ish
+
+-- What it may turn out to have done.
+abbrev pub Becomes : Request → Instruction → Type 0
+Becomes (loads start size) i =
+    (old : List ℕ) × (length old ≡ size) × (i ≡ ldr (record { start = start; bytes = old }))
+Becomes (loads_pc start size) i =
+    (old : List ℕ) × (length old ≡ size) × (i ≡ ldapr (record { start = start; bytes = old }))
+Becomes (loads_acquire start size) i =
+    (old : List ℕ) × (length old ≡ size) × (i ≡ ldar (record { start = start; bytes = old }))
+Becomes (stores new) i = i ≡ str new
+Becomes (stores_release new) i = i ≡ stlr new
+Becomes (updates start size new) i =
+    (old : List ℕ) × (length old ≡ size)
+    × (i ≡ swaps (record { start = start; bytes = old })
+          (record { start = start; bytes = new old }))
+Becomes (compares expected new) i =
+    (i ≡ swaps expected new)
+    ⊎ ((old : List ℕ) × (length old ≡ length expected.bytes)
+        × (¬ (old ≡ expected.bytes))
+        × ((i ≡ casal_fails (record { start = expected.start; bytes = old }))
+            ⊎ (i ≡ swaps (record { start = expected.start; bytes = old })
+                  (record { start = expected.start; bytes = old }))))
+Becomes fences i = i ≡ dmb_ish
+
+-- What each thread does next, by all that it did so far, the oldest first. It may be nothing.
+abbrev pub Program : Type 0
+Program = ThreadId → List Instruction → Option Request
+
+-- What `t` did among the first `n` instructions.
+unfoldable pub history : Execution → ThreadId → (n : ℕ) → List Instruction
+history x t zero = []
+history x t (suc n) = history x t n ++ cond (eqb (x.thread n) t) [ x.does n ] []
+
+abbrev pub FollowsAt : Program → Execution → (n : ℕ) → Type 0
+FollowsAt p x n =
+    (r : Request) × (p (x.thread n) (history x (x.thread n) n) ≡ some r) × Becomes r (x.does n)
+
+abbrev pub Follows : Program → Execution → Type 0
+Follows p x = (n : ℕ) → n < x.count → FollowsAt p x n
+
+-- ## When two threads clash
+
+abbrev pub IsAt : Request → (address : ℕ) → Type 0
+IsAt (loads start size) a = start ≤ a × a < start + size
+IsAt (loads_pc start size) a = start ≤ a × a < start + size
+IsAt (loads_acquire start size) a = start ≤ a × a < start + size
+IsAt (stores new) a = new.start ≤ a × a < new.start + length new.bytes
+IsAt (stores_release new) a = new.start ≤ a × a < new.start + length new.bytes
+IsAt (updates start size _) a = start ≤ a × a < start + size
+IsAt (compares expected _) a = expected.start ≤ a × a < expected.start + length expected.bytes
+IsAt fences _ = ⊥
+
+abbrev pub is_plain_one : Request → Bool
+is_plain_one (loads _ _) = true
+is_plain_one (stores _) = true
+is_plain_one _ = false
+
+abbrev pub may_store : Request → Bool
+may_store (loads _ _) = false
+may_store (loads_pc _ _) = false
+may_store (loads_acquire _ _) = false
+may_store fences = false
+may_store _ = true
+
+abbrev pub Clash : Request → Request → Type 0
+Clash r s =
+    ((address : ℕ) × IsAt r address × IsAt s address)
+    × (is_plain_one r || is_plain_one s ≡ true)
+    × (may_store r || may_store s ≡ true)
+
+-- The same, but that a plain load may get other bytes, and `str` and `stlr` may store others.
+abbrev pub IsAlike : Instruction → Instruction → Type 0
+IsAlike (ldr v) (ldr w) = (v.start ≡ w.start) × (length v.bytes ≡ length w.bytes)
+IsAlike (str v) (str w) = (v.start ≡ w.start) × (length v.bytes ≡ length w.bytes)
+IsAlike (stlr v) (stlr w) = (v.start ≡ w.start) × (length v.bytes ≡ length w.bytes)
+IsAlike i j = i ≡ j
+
+-- `y` is `x` without what came later in some threads. What the kernel puts first is not left out.
+pub record IsPart (y x : Execution) : Type 0 where
+  pub same_start : (address : ℕ) → y.start address ≡ x.start address
+  pub place : ℕ → ℕ  -- where it is in `x`
+  pub is_inside : (n : ℕ) → n < y.count → place n < x.count
+  pub grows : (m n : ℕ) → m < n → n < y.count → place m < place n
+  pub same_thread : (n : ℕ) → n < y.count → y.thread n ≡ x.thread (place n)
+  pub is_alike : (n : ℕ) → n < y.count → IsAlike (y.does n) (x.does (place n))
+  -- What a thread did before a fence is the same. So the kernel is asked the same, and a new thread starts with the same.
+  pub same_before : (m n : ℕ)
+      → m < n
+      → n < y.count
+      → y.thread m ≡ y.thread n
+      → y.does n ≡ dmb_ish
+      → y.does m ≡ x.does (place m)
+  pub same_orders : (m n : ℕ)
+      → m < y.count
+      → n < y.count
+      → y.kernel_orders m n ≡ x.kernel_orders (place m) (place n)
+  pub is_closed : (m n : ℕ)
+      → m < x.count
+      → n < y.count
+      → MustFollow x m (place n)
+      → (k : ℕ) × (k < y.count) × (place k ≡ m)
+
+-- In no run on store buffers, of a part of `x`, are two threads about to do what clashes. It is enough to know it when
+-- all has landed.
+abbrev pub NeverClash : Program → Execution → Type 0
+NeverClash p x =
+    (y : Execution) (is_done : ℕ → Bool) (now : Buffered)
+    → IsPart y x
+    → Follows p y
+    → IsAllowed y
+    → Run y is_done now
+    → IsEnd y is_done now
+    → (t u : ThreadId) (r s : Request) → ¬ (t ≡ u)
+    → p t (history y t y.count) ≡ some r
+    → p u (history y u y.count) ≡ some s
+    → ¬ Clash r s
+
+-- No thread does an `str` after an `ldr`, unless a `dmb ish` is between them. So it is if all loads of the program's own
+-- are `ldapr`, or if all its stores are `stlr`.
+abbrev pub HasNoLateStore : Execution → Type 0
+HasNoLateStore x =
+    (m n : ℕ) (old new : Span)
+    → x.thread m ≡ x.thread n
+    → m < n
+    → n < x.count
+    → x.does m ≡ ldr old
+    → x.does n ≡ str new
+    → (k : ℕ) × (m < k) × (k < n) × (x.thread k ≡ x.thread n) × (x.does k ≡ dmb_ish)

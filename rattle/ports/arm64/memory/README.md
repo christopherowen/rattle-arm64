@@ -5,7 +5,7 @@ more than that. This folder says what ARM64's memory may do, and proves that ord
 store buffers don't. That is stage 1 of "Threads: a design" in the port's README. The port's theorem doesn't use it yet.
 
 ```bash
-antt check --no-cache src    # 270 declarations, 1 s
+antt check --no-cache src    # 464 declarations, 1 s
 ./compare.py                 # the model against herd7, 10 minutes
 ```
 
@@ -16,7 +16,10 @@ antt check --no-cache src    # 270 declarations, 1 s
 | `Arm.antt` | The model. This is trusted |
 | `Runs.antt` | What each instruction does on store buffers, what a run is, and which `ldr` and `str` the theorem allows |
 | `Theorem.antt` | `is_buffered`, the theorem |
-| `Proofs/` | Its proof, which needs no trust |
+| `Program.antt` | What a program is, which executions are its own, and when two of its threads clash |
+| `Settled.antt` | `is_settled_if_ordered`: when the plain accesses of a program are settled |
+| `Example.antt` | A small program for which all that this asks holds |
+| `Proofs/` | The proofs, which need no trust |
 | `Litmus/` | All results of a small program in the model, for `compare.py` |
 
 ## The model
@@ -57,6 +60,24 @@ of its thread can have their times the other way round, and that is what a store
 
 So no store ever comes before an older load, and no thread has to promise one.
 
+## When plain accesses are settled
+
+`Settled.antt` gets this from the program. If on store buffers no two threads are ever about to clash, all plain accesses
+of the program's executions on ARM64 are settled. Two accesses clash if they are at the same byte, one is plain, and one
+stores.
+
+`is_settled_if_ordered` has it for programs in which no thread does an `str` after an `ldr`, unless a `dmb ish` is
+between them. So it is if all the program's own loads are `ldapr`, or if all its stores are `stlr`.
+
+- A system call's reads and writes are the thread's own, between two `dmb ish`. `kernel_orders` has the order in which the
+  kernel starts and wakes threads.
+- What the kernel answers and what a new thread starts with are part of the program. So `NeverClash` only speaks of
+  executions that are a *part* of the one at hand: what comes before a fence is the same there, and nothing is missing
+  that the kernel put first.
+
+The proof takes two accesses that aren't settled, and the execution that stops right before both. That one is smaller, so
+all of it is settled already, and `is_buffered` gives its run. At the end of the run the two threads clash.
+
 ## What a program has to do for this
 
 1. It has no other instructions on memory: no pairs, no `ldxr` and `stxr`.
@@ -76,14 +97,13 @@ This is a theorem about accesses to memory, and not yet about programs.
 
 - **The steps of `RattleThreads.Machine`.** A run here has only what its threads do to memory. That machine also asks
   for rights, and for what the processor does with its registers, and it has the system calls.
-- **That a program's plain accesses are settled.** If each byte of one is a byte that the thread has the plain right to
-  write, no other thread has a right to it at that step. Rattle's proof knows that, but neither its machine nor its
-  theorem says so, and it is about runs of the store buffers. It has to be shown for each of ARM64's executions. This
-  needs Arm's rule that a store waits for the loads that it depends on (`needs`), although the theorem doesn't. Take two
-  threads that each load with `ldr`, and store to the other's place only if they got 1. No store buffer ever gives 1.
-  Without that rule ARM64 would: each store would be the reason for the other. So `needs` has to come from the program's
-  registers. A model that has more in it than Arm's rules give would forbid too much.
-- Runs that never end, and the kernel's own accesses.
+- **That no two threads clash.** If each byte of a plain access is one that the thread has the plain right to write, no
+  other thread has a right to it at that step. Rattle's proof knows that, but neither its machine nor its theorem says so.
+- **Programs that do an `str` after an `ldr`.** They need Arm's rule that a store waits for the loads that it depends on
+  (`needs`). Take two threads that each load with `ldr`, and store to the other's place only if they got 1. No store
+  buffer ever gives 1. Without that rule ARM64 would: each store would be the reason for the other. So `needs` has to
+  come from the program's registers. A model that has more in it than Arm's rules give would forbid too much.
+- Runs that never end.
 
 ## How it was checked
 

@@ -1,0 +1,349 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A small program for which all that the theorems of `Settled.antt` ask holds. So they are about something.
+--
+-- A thread stores to a place and starts another one, which loads it and stores it back. Both use plain accesses. Only the
+-- order that the kernel gives keeps them apart: that of the two `dmb ish` around the start.
+
+from ArmMemory.Arm use
+    Before, Directly, Effect, Execution, Exists, InOrder, Instruction, IsAfter, IsAllowed, IsBefore,
+    IsSwap, KernelOrders, Meets, Reads, Span, Writes, at_once, by_kernel, by_memory, by_need,
+    by_swap, by_thread, dmb_ish, fence, is_kind, is_one_access, ldr, number, patch_of, read,
+    read_by, str, thread_of, through, write, written_by
+from ArmMemory.Program use
+    Follows, HasNoLateStore, IsAt, IsPart, NeverClash, Program, Request, fences, history, loads,
+    stores
+from ArmMemory.Proofs.Cut use is_earlier
+from ArmMemory.Proofs.Histories use did_something, is_longer
+from ArmMemory.Proofs.Order use starts
+from ArmMemory.Runs use IsSettled, MustFollow
+from ArmMemory.Settled use is_settled_if_ordered
+from Prim.Native.Nat use suc, zero, ℕ, ◌<◌, ◌≤◌
+from RattleMemory.Memory use ThreadId
+from native.Bool use eqb, ltb
+from native.Decide use dec_lt, ℕ_discrete
+from native.List use length
+from std.Bool use cond, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+place : Span
+place = record { start = 8; bytes = [ 1 ] }
+
+program : Program
+program zero [] = some (stores place)
+program zero [ _ ] = some fences
+program (suc zero) [] = some fences
+program (suc zero) [ _ ] = some (loads 8 1)
+program (suc zero) [ _, ldr old ] = some (stores old)
+program _ _ = none
+
+does : ℕ → Instruction
+does zero = str place
+does (suc zero) = dmb_ish
+does (suc (suc zero)) = dmb_ish
+does (suc (suc (suc zero))) = ldr place
+does _ = str place
+
+-- The first `count` instructions, of five.
+pub example : (count : ℕ) → Execution
+example count = record {
+  start = λ _. 0;
+  count = count;
+  thread = λ n. cond (ltb n 2) 0 1;
+  does = does;
+  source = λ n address. cond (eqb n 3 && eqb address 8) (some 0) none;
+  place = λ _ n. n;
+  needs = λ n m. eqb n 4 && eqb m 3;
+  kernel_orders = λ m n. eqb m 1 && eqb n 2;
+}
+
+mod _ (count : ℕ) (is_part : count ≤ 5) where
+  is_followed : Follows program (example count)
+  unfolding program example does history place
+  is_followed zero h = (stores place, refl, refl)
+  is_followed (suc zero) h = (fences, refl, refl)
+  is_followed (suc (suc zero)) h = (fences, refl, refl)
+  is_followed (suc (suc (suc zero))) h = (loads 8 1, refl, ([ 1 ], refl, refl))
+  is_followed (suc (suc (suc (suc zero)))) h = (stores place, refl, refl)
+  is_followed (suc (suc (suc (suc (suc n))))) h = absurd (omega (h, is_part))
+
+  -- ## Arm allows it
+
+  reads_there : (n : ℕ) {address value : ℕ}
+      → read_by (does n) address ≡ some value
+      → (n ≡ 3) × (address ≡ 8) × (value ≡ 1)
+  unfolding does place
+  reads_there (suc (suc (suc zero))) {address} e =
+      let (at, is) = at_eight address e in (refl, at, is)
+    where
+      at_eight : (address : ℕ) {value : ℕ}
+          → patch_of (record { start = 8; bytes = [ 1 ] }) address ≡ some value
+          → (address ≡ 8) × (value ≡ 1)
+      at_eight address e = (grind, grind)
+  reads_there zero e = absurd grind
+  reads_there (suc zero) e = absurd grind
+  reads_there (suc (suc zero)) e = absurd grind
+  reads_there (suc (suc (suc (suc n)))) e = absurd grind
+
+  writes_there : (n : ℕ) {address value : ℕ}
+      → n < 5
+      → written_by (does n) address ≡ some value
+      → (n ≡ 0) ⊎ (n ≡ 4)
+  unfolding does
+  writes_there zero h e = inl refl
+  writes_there (suc zero) h e = absurd grind
+  writes_there (suc (suc zero)) h e = absurd grind
+  writes_there (suc (suc (suc zero))) h e = absurd grind
+  writes_there (suc (suc (suc (suc n)))) h e = inr omega
+
+  source_is :
+      (n address : ℕ) {w : ℕ} → (example count).source n address ≡ some w → (n ≡ 3) × (w ≡ 0)
+  unfolding example
+  source_is n address e = grind_qf
+
+  -- What comes after the load in memory comes after the first store.
+  after_load : (n : ℕ) {address value w : ℕ}
+      → Reads (example count) n address value
+      → IsAfter (example count) address ((example count).source n address) w
+      → 0 < w
+  unfolding example
+  after_load n {address} {w} reads after =
+      let (is_n, at, _) = reads_there n reads.1 in
+      subst (λ source. elim source [ none ↦ Unit | some v ↦ v < w ]) (known is_n at) after.1
+    where
+      known : n ≡ 3 → address ≡ 8 → (example count).source n address ≡ some 0
+      known e f = grind_qf
+
+  no_swap : (a b : Effect)
+      → Exists (example count) a
+      → Exists (example count) b
+      → ¬ IsSwap (example count) a b
+  unfolding example does
+  no_swap (read m) (write n) h k same =
+      by_number m h.1 (subst (λ n. is_kind (write n) (does n) ≡ true) (sym same) k.1)
+    where
+      by_number : (m : ℕ) → is_kind (read m) (does m) ≡ true → is_kind (write m) (does m) ≡ true → ⊥
+      by_number zero e f = grind
+      by_number (suc zero) e f = grind
+      by_number (suc (suc zero)) e f = grind
+      by_number (suc (suc (suc zero))) e f = grind
+      by_number (suc (suc (suc (suc m)))) e f = grind
+  no_swap (read _) (read _) h k it = it
+  no_swap (read _) (fence _) h k it = it
+  no_swap (write _) _ h k it = it
+  no_swap (fence _) _ h k it = it
+
+  meets_later : (a b : Effect)
+      → ¬ (thread_of (example count) a ≡ thread_of (example count) b)
+      → Meets (example count) a b
+      → number a < number b
+  unfolding example
+  meets_later (write w) (read r) differ (address, it) =
+      let (is_r, is_w) = source_is r address it.1 in omega (is_r, is_w)
+  meets_later (read r) (write w) differ (address, ((_, reads), after)) =
+      let writes = after.0.1 in
+      let (is_r, _, _) = reads_there r reads.1 in
+      elim (writes_there w (omega (writes.0, is_part)) writes.1) [
+        | inl is_w ↦ absurd (omega (after_load r reads after, is_w))
+        | inr is_w ↦ omega (is_r, is_w)
+      ]
+  meets_later (write v) (write w) differ (address, it) = it.1.1
+  meets_later (fence _) (write _) _ (_, it) = absurd it
+  meets_later (read _) (read _) _ it = absurd it
+  meets_later (fence _) (read _) _ it = absurd it
+  meets_later (read _) (fence _) _ it = absurd it
+  meets_later (write _) (fence _) _ it = absurd it
+  meets_later (fence _) (fence _) _ it = absurd it
+
+  kernel_later : (a b : Effect) → KernelOrders (example count) a b → number a < number b
+  unfolding example
+  kernel_later (fence m) (fence n) it = grind
+  kernel_later (fence _) (read _) it = absurd it
+  kernel_later (fence _) (write _) it = absurd it
+  kernel_later (read _) _ it = absurd it
+  kernel_later (write _) _ it = absurd it
+
+  -- Each step of Arm's order goes to a later number.
+  goes_on : (a b : Effect)
+      → Exists (example count) a
+      → Exists (example count) b
+      → Directly (example count) a b
+      → number a < number b
+  goes_on a b h k (by_thread it _) = it.1
+  goes_on a b h k (by_need it _) = it.1
+  goes_on a b h k (by_swap it) = absurd (no_swap a b h k it)
+  goes_on a b h k (by_memory differ it) = meets_later a b differ it
+  goes_on a b h k (by_kernel it) = kernel_later a b it
+
+  goes_far : {a b : Effect} → Before (example count) a b → number a < number b
+  goes_far {a} {b} (at_once h k it) = goes_on a b h k it
+  goes_far {a} (through {b} h it more) =
+      omega (goes_on a b h (starts (example count) more) it, goes_far more)
+
+  given :
+      (n address value : ℕ)
+      → Reads (example count) n address value
+      → elim ((example count).source n address) [
+        | none ↦ (example count).start address ≡ value
+        | some w ↦ Writes (example count) w address value
+      ]
+  unfolding example does
+  given (suc (suc (suc zero))) address value (h, reads) =
+      rw (at_eight (reads_there 3 reads).1) (omega h, reads)
+    where
+      at_eight : address ≡ 8 → eqb address 8 ≡ true
+      at_eight e = grind
+  given zero address value (_, e) = absurd grind
+  given (suc zero) address value (_, e) = absurd grind
+  given (suc (suc zero)) address value (_, e) = absurd grind
+  given (suc (suc (suc (suc n)))) address value (_, e) = absurd grind
+
+  one_access : (n : ℕ) → is_one_access (does n) ≡ true
+  unfolding does place
+  one_access zero = refl
+  one_access (suc zero) = refl
+  one_access (suc (suc zero)) = refl
+  one_access (suc (suc (suc zero))) = refl
+  one_access (suc (suc (suc (suc n)))) = refl
+
+  in_line : (address w : ℕ) (e : Effect)
+      → InOrder (example count) (write w) e
+      → ¬ IsBefore (example count) address e w
+  unfolding example
+  in_line address w (read r) (same, less) ((_, reads), after) =
+      let (is_r, _, _) = reads_there r reads.1 in
+      elim (writes_there w (omega (after.0.1.0, is_part)) after.0.1.1) [
+        | inl is_w ↦ omega (after_load r reads after, is_w)
+        | inr is_w ↦ omega (is_r, is_w, less)
+      ]
+  in_line address w (write v) (same, less) (_, (_, more)) = omega (less, more)
+  in_line address w (fence n) _ it = it
+
+  is_allowed : IsAllowed (example count)
+  unfolding example
+  is_allowed = record {
+    has_accesses = λ n _. one_access n;
+    gives = given;
+    one_by_one = λ _ _ _ _ _ _ _ same. same;
+    external = λ e it. let less = goes_far it in omega less;
+    coRW = λ address w r it _. let (is_r, is_w) = source_is r address it.1 in omega (is_r, is_w);
+    coWM = in_line;
+    atomic = λ address n w ((_, reads), _) (_, ((_, writes), _)).
+        let (is_n, _, _) = reads_there n reads.1 in
+        elim (writes_there n (omega (writes.0, is_part)) writes.1) [
+          | inl f ↦ omega (is_n, f)
+          | inr f ↦ omega (is_n, f)
+        ];
+  }
+
+  -- ## Its two threads never clash
+
+  -- When the second thread has done something, the first is through.
+  waits : {y : Execution}
+      → IsPart y (example count)
+      → 0 < length (history y 1 y.count)
+      → 2 ≤ length (history y 0 y.count)
+  unfolding example does
+  waits {y} part some_done =
+      let (n, h, same) = did_something y 1 y.count some_done in
+      let is_second : cond (ltb (part.place n) 2) 0 1 ≡ 1 = sym (part.same_thread n h) ∙ same in
+      let late : 2 ≤ part.place n = grind in
+      let enough : 2 < count = omega (late, part.is_inside n h) in
+      let (k, k_in, is_k) = begins n h is_second late enough in
+      let (j, j_in, is_j) =
+        part.is_closed 1 k (omega enough) k_in
+          (subst (MustFollow (example count) 1) (sym is_k) (inr (refl, refl, refl))) in
+      let (i, i_in, is_i) =
+        part.is_closed 0 j (omega enough) j_in
+          (subst (MustFollow (example count) 0) (sym is_j) (inl (refl, omega))) in
+      omega
+        (is_longer y 0 (part.same_thread i i_in ∙ ap (example count).thread is_i)
+            (is_earlier part i j i_in (omega (is_i, is_j))),
+          is_longer y 0 (part.same_thread j j_in ∙ ap (example count).thread is_j) j_in)
+    where
+      begins : (n : ℕ)
+          → n < y.count
+          → (example count).thread (part.place n) ≡ 1
+          → 2 ≤ part.place n
+          → 2 < count
+          → (k : ℕ) × (k < y.count) × (part.place k ≡ 2)
+      begins n h same late enough = elim (ℕ_discrete (part.place n) 2) [
+        | yes is_it ↦ (n, h, is_it)
+        | no f ↦ part.is_closed 2 n enough h (inl (sym same, omega (late, f)))
+      ]
+
+  is_through :
+      (done : List Instruction) {r : Request} → 2 ≤ length done → ¬ (program 0 done ≡ some r)
+  unfolding program
+  is_through [] h _ = omega h
+  is_through [ _ ] h _ = omega h
+  is_through (_ ∷ _ ∷ _) h e = grind
+
+  -- Before the second thread has done anything, it is about to do its fence.
+  is_waiting : (done : List Instruction) {r : Request}
+      → ¬ (0 < length done)
+      → program 1 done ≡ some r
+      → r ≡ fences
+  unfolding program
+  is_waiting [] h e = grind
+  is_waiting (_ ∷ _) h e = absurd (h omega)
+
+  no_third : (t : ThreadId) (done : List Instruction) {r : Request}
+      → ¬ (program (suc (suc t)) done ≡ some r)
+  unfolding program
+  no_third t done e = grind
+
+  never_both : (first second : List Instruction) (r s : Request)
+      → (0 < length second → 2 ≤ length first)
+      → program 0 first ≡ some r
+      → program 1 second ≡ some s
+      → s ≡ fences
+  never_both first second r s waits is_r is_s = elim (dec_lt 0 (length second)) [
+    | yes some_done ↦ absurd (is_through first (waits some_done) is_r)
+    | no f ↦ is_waiting second f is_s
+  ]
+
+  never_clash : NeverClash program (example count)
+  never_clash = λ y _ _ part _ _ _ _ t u r s differ is_r is_s (at_both, _, _).
+      go y part t u r s differ is_r is_s at_both.0 at_both.1 at_both.2
+    where
+      at_fence : {s : Request} {address : ℕ} → s ≡ fences → ¬ IsAt s address
+      at_fence {address} same at = subst (λ s. IsAt s address) same at
+
+      go : (y : Execution)
+          → IsPart y (example count)
+          → (t u : ThreadId) (r s : Request) → ¬ (t ≡ u)
+          → program t (history y t y.count) ≡ some r
+          → program u (history y u y.count) ≡ some s
+          → (address : ℕ) → IsAt r address
+          → ¬ IsAt s address
+      go y part zero (suc zero) r s _ is_r is_s address at_r at_s =
+          at_fence (never_both _ _ r s (waits part) is_r is_s) at_s
+      go y part (suc zero) zero r s _ is_r is_s address at_r at_s =
+          at_fence (never_both _ _ s r (waits part) is_s is_r) at_r
+      go y part zero zero r s differ _ _ address _ _ = differ refl
+      go y part (suc zero) (suc zero) r s differ _ _ address _ _ = differ refl
+      go y part (suc (suc t)) u r s _ is_r _ address _ _ =
+          no_third t (history y (suc (suc t)) y.count) is_r
+      go y part zero (suc (suc u)) r s _ _ is_s address _ _ =
+          no_third u (history y (suc (suc u)) y.count) is_s
+      go y part (suc zero) (suc (suc u)) r s _ _ is_s address _ _ =
+          no_third u (history y (suc (suc u)) y.count) is_s
+
+-- Without the last store, no `str` comes after an `ldr`.
+no_late_store : HasNoLateStore (example 4)
+unfolding example does
+no_late_store (suc (suc (suc zero))) n old new same less h _ _ = absurd omega
+no_late_store zero n old new same less h e _ = absurd grind
+no_late_store (suc zero) n old new same less h e _ = absurd grind
+no_late_store (suc (suc zero)) n old new same less h e _ = absurd grind
+no_late_store (suc (suc (suc (suc m)))) n old new same less h e _ = absurd grind
+
+pub four_are_settled : IsSettled (example 4)
+four_are_settled =
+    is_settled_if_ordered program (example 4) no_late_store (never_clash 4 omega)
+      (is_followed 4 omega) (is_allowed 4 omega)

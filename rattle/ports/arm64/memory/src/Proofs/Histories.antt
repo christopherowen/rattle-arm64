@@ -1,0 +1,62 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What a thread did, as a list, and the instructions by their numbers.
+
+from ArmMemory.Arm use Execution
+from ArmMemory.Program use history
+from Prim.Native.Nat use suc, zero, ℕ, ◌<◌, ◌≤◌
+from RattleMemory.Memory use ThreadId
+from native.Bool use eqb
+from native.Decide use ℕ_discrete
+from native.List use length, length-append
+from std.Bool use Bool, cond, false, true
+from std.List use [], append-nil, ◌++◌, ◌∷◌
+from std.Path use ap, refl, ◌≡◌
+
+mod _ (x : Execution) (t : ThreadId) where
+  pub own_step : (n : ℕ) → x.thread n ≡ t → history x t (suc n) ≡ history x t n ++ [ x.does n ]
+  unfolding history
+  own_step n same = go (eqb (x.thread n) t) grind
+    where
+      go : (b : Bool)
+          → b ≡ true
+          → history x t n ++ cond b [ x.does n ] [] ≡ history x t n ++ [ x.does n ]
+      go b e = rw e refl
+
+  pub other_step : (n : ℕ) → ¬ (x.thread n ≡ t) → history x t (suc n) ≡ history x t n
+  unfolding history
+  other_step n differ = go (eqb (x.thread n) t) grind
+    where
+      go : (b : Bool) → b ≡ false → history x t n ++ cond b [ x.does n ] [] ≡ history x t n
+      go b e = rw e (append-nil (history x t n))
+
+  length_step : (n : ℕ) → length (history x t n) ≤ length (history x t (suc n))
+  length_step n = elim (ℕ_discrete (x.thread n) t) [
+    | yes same ↦ omega (ap length (own_step n same), length-append (history x t n) [ x.does n ])
+    | no f ↦ omega (ap length (other_step n f))
+  ]
+
+  length_grows : (m n : ℕ) → m ≤ n → length (history x t m) ≤ length (history x t n)
+  length_grows m zero h =
+      let same : m ≡ 0 = omega h in omega (ap (λ n. length (history x t n)) same)
+  length_grows m (suc n) h = elim (ℕ_discrete m (suc n)) [
+    | yes same ↦ omega (ap (λ n. length (history x t n)) same)
+    | no f ↦ omega (length_grows m n (omega (h, f)), length_step n)
+  ]
+
+  pub is_longer :
+      {m n : ℕ} → x.thread m ≡ t → m < n → length (history x t m) < length (history x t n)
+  is_longer {m} {n} same h = omega (ap length (own_step m same),
+      length-append (history x t m) [ x.does m ], length_grows (suc m) n h)
+
+  -- Whoever has done something is there.
+  pub did_something : (n : ℕ) → 0 < length (history x t n) → (m : ℕ) × (m < n) × (x.thread m ≡ t)
+  unfolding history
+  did_something zero h = absurd omega
+  did_something (suc n) h = elim (ℕ_discrete (x.thread n) t) [
+    | yes same ↦ (n, omega, same)
+    | no f ↦
+        let (m, less, same) = did_something n (omega (h, ap length (other_step n f))) in
+        (m, omega less, same)
+  ]

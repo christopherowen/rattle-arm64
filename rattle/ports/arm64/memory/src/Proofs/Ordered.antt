@@ -1,0 +1,186 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The proof of `is_settled_if_ordered`. No load that stays is stale, so what stays is allowed as it is.
+
+from ArmMemory.Arm use
+    Effect, Execution, Exists, Instruction, IsAllowed, Reads, Span, Writes, at_once, by_thread,
+    fence, is_kind, keeps_order, ldr, number, read, str, through, write
+from ArmMemory.Program use Follows, HasNoLateStore, IsPart, NeverClash, Program
+from ArmMemory.Proofs.Cut use
+    IsAllowedIn, alike_refl, at, at_grows, at_is, cut, cut_follows, cut_is_allowed, cut_is_part,
+    is_earlier, is_fewer, part_join
+from ArmMemory.Proofs.First use
+    AreLoose, AreNeeds, IsSolid, IsStale, NoneStale, exists_load, from_smaller, is_read, none_loose,
+    solid_by
+from ArmMemory.Proofs.Order use join, rank, rank_grows, starts
+from ArmMemory.Proofs.Past use dec_handed, ends, from_other, handed_apart, handed_before, in_thread
+from ArmMemory.Proofs.Stop use
+    IsKept, asks_if_becomes, before_if_meet, earlier_stays, is_kept, keeps, kept_join, never_stops,
+    p_first, p_is_out, source_stays, what_follows_stays
+from ArmMemory.Runs use IsSettled
+from Prim.Native.Nat use suc, zero, ℕ, ◌<◌
+from std.Bool use true
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+mod _ (x : Execution) (allowed : IsAllowed x) (ordered : HasNoLateStore x) where
+  -- Take all that a thread did before as needed.
+  IsOlder : (n m : ℕ) → Type 0
+  IsOlder n m = (x.thread m ≡ x.thread n) × m < n
+
+  stays_first : (m n : ℕ) (i j : Instruction)
+      → is_kind (read m) i ≡ true
+      → is_kind (write n) j ≡ true
+      → (keeps_order (read m) i (write n) j ≡ true)
+        ⊎ (((old : Span) × (i ≡ ldr old)) × ((new : Span) × (j ≡ str new)))
+  stays_first m n (ldr old) (str new) h k = inr ((old, refl), (new, refl))
+  stays_first m n i j h k = inl grind_qf
+
+  older_ones : AreNeeds x IsOlder
+  unfolding IsOlder
+  older_ones = record {
+    is_older = λ it. it.1;
+    join_needs = λ it more. (more.0 ∙ it.0, omega (it.1, more.1));
+    before_store = λ {n} {m} exists it stale.
+        let reads = stale.reads.0.1 in
+        let is_load = is_read m (x.does m) reads.1 in
+        elim (stays_first m n (x.does m) (x.does n) is_load exists.1) [
+          | inl keeps ↦ at_once (reads.0, is_load) exists (by_thread it keeps)
+          | inr (load, store) ↦
+              let (k, after, before, same, is_fence) =
+                ordered m n load.0 store.0 it.0 it.1 exists.0 load.1 store.1 in
+              let there : Exists x (fence k) = (omega (before, exists.0), rw is_fence refl) in
+              through {b = fence k} (reads.0, is_load) (by_thread (it.0 ∙ sym same, after) refl)
+                (at_once there exists (by_thread (same, before) refl))
+        ];
+  }
+
+  mod _ {p q : Effect} (loose : AreLoose x p q) (solid_p : IsSolid x allowed older_ones (number p))
+      (solid_q : IsSolid x allowed older_ones (number q))
+      (none_earlier : NoneStale x allowed older_ones (rank x q)) where
+    -- None of the loads that stay is stale.
+    fresh : (r : ℕ) → IsKept x allowed loose r → ¬ IsStale x r
+    unfolding IsOlder
+    fresh = from_smaller λ r rest kept stale.
+        let is_load = exists_load x stale in
+        let solid = solid_by x allowed older_ones r λ m older is_stale _.
+          rest m older.1 (kept_join x allowed loose (in_thread older.0 older.1) kept) is_stale in
+        elim kept [
+          | inl (in_thread same less) ↦ solid_p r (same, less) stale
+          | inr (in_thread same less) ↦ solid_q r (same, less) stale
+          | inl (from_other it) ↦ none_earlier r stale solid (
+              rank_grows x allowed.external (
+                join x (handed_before x it is_load (starts x (p_first x allowed loose)) refl refl)
+                  (p_first x allowed loose)))
+          | inr (from_other it) ↦ none_earlier r stale solid (
+              rank_grows x allowed.external
+                (handed_before x it is_load (ends x (p_first x allowed loose)) refl refl))
+        ]
+
+    -- What stays is allowed as it is.
+    fine : IsAllowedIn x (keeps x allowed loose) (rank x)
+    fine = record {
+      has_accesses = λ n h _. allowed.has_accesses n h;
+      gives = λ n address value reads kept.
+          given n address value reads kept (x.source n address) refl
+            (allowed.gives n address value reads);
+      one_by_one = λ address m n v w first second _ _ same.
+          allowed.one_by_one address m n v w first second same;
+      grows = λ a b h k _ _ it. rank_grows x allowed.external (at_once h k it);
+      coRW = λ address w r _. allowed.coRW address w r;
+      coWM = λ address w e _ _. allowed.coWM address w e;
+      atomic = λ address n w _ _. allowed.atomic address n w;
+    }
+      where
+        given :
+            (n address value : ℕ)
+            → Reads x n address value
+            → keeps x allowed loose n ≡ true
+            → (source : Option ℕ) → x.source n address ≡ source
+            → elim source [ none ↦ x.start address ≡ value | some w ↦ Writes x w address value ]
+            → elim source [
+              | none ↦ x.start address ≡ value
+              | some w ↦ (Writes x w address value) × (keeps x allowed loose w ≡ true)
+            ]
+        given n address value reads kept none _ it = it
+        given n address value reads kept (some w) e it = (it,
+            source_stays x allowed loose address w n kept ((value, reads), e)
+              (fresh n (is_kept x allowed loose kept)))
+
+    smaller : Execution
+    smaller = cut x (keeps x allowed loose)
+
+    part : IsPart smaller x
+    unfolding smaller
+    part =
+        cut_is_part x x.does x.source (keeps x allowed loose) (λ n _ _. alike_refl (x.does n))
+          (λ _ _ _ _ _ _ _. refl) (what_follows_stays x allowed loose)
+
+    stays_ordered : HasNoLateStore smaller
+    unfolding smaller part
+    stays_ordered m n old new same less h is_load is_store =
+        let place = at (keeps x allowed loose) x.count in
+        let (k', after, before, same_too, is_fence) =
+          ordered (place m) (place n) old new same (at_grows (keeps x allowed loose) less h)
+            (at_is (keeps x allowed loose) x.count h).0 is_load is_store in
+        let (k, inside, is_k) =
+          part.is_closed k' n (omega (before, (at_is (keeps x allowed loose) x.count h).0)) h
+            (inl (same_too, before)) in
+        (k, is_earlier part m k (omega (less, h)) (omega (after, is_k)),
+          is_earlier part k n inside (omega (before, is_k)), ap x.thread is_k ∙ same_too,
+          ap x.does is_k ∙ is_fence)
+
+    -- So the two can't be loose, if smaller executions are settled.
+    no_such_pair : (program : Program)
+        → NeverClash program x
+        → Follows program x
+        → ((y : Execution)
+            → y.count < x.count
+            → HasNoLateStore y
+            → NeverClash program y
+            → Follows program y
+            → IsAllowed y
+            → IsSettled y)
+        → ⊥
+    unfolding smaller
+    no_such_pair program never follows rest =
+        let first = p_first x allowed loose in
+        let kept = keeps x allowed loose in
+        let follows_too = cut_follows x kept program λ n h stays.
+          (λ m less same. earlier_stays x allowed loose m n stays less same, follows n h) in
+        let fine_too = cut_is_allowed x kept fine in
+        let (r, is_r, becomes_r) = follows (number p) (starts x first).0 in
+        let (s, is_s, becomes_s) = follows (number q) (ends x first).0 in
+        never_stops x allowed loose x.does x.source program never part follows_too fine_too
+          (rest smaller (is_fewer kept (p_is_out x allowed loose) (starts x first).0) stays_ordered
+            (λ y is_done now smaller. never y is_done now (part_join smaller part)) follows_too
+            fine_too)
+          r s is_r is_s
+          (asks_if_becomes r (x.does (number p))
+            (allowed.has_accesses (number p) (starts x first).0) becomes_r)
+          (asks_if_becomes s (x.does (number q)) (allowed.has_accesses (number q) (ends x first).0)
+            becomes_s)
+
+-- All executions with fewer instructions than `limit`.
+pub settled_below : (program : Program) (limit : ℕ) (x : Execution)
+    → x.count < limit
+    → HasNoLateStore x
+    → NeverClash program x
+    → Follows program x
+    → IsAllowed x
+    → IsSettled x
+settled_below program zero x less = λ _ _ _ _. absurd omega
+settled_below program (suc limit) x less = λ ordered never follows allowed a b differ meet plain.
+    elim (dec_handed x (number a) (number b)) [
+      | yes it ↦
+          let first = before_if_meet x allowed a b differ meet in
+          handed_apart x it a b (starts x first) (ends x first) refl refl plain
+      | no f ↦ absurd (
+          none_loose x allowed (older_ones x allowed ordered)
+            (λ p q loose solid_p solid_q none_earlier.
+              no_such_pair x allowed ordered loose solid_p solid_q none_earlier program never
+                follows λ y fewer. settled_below program limit y (omega (fewer, less)))
+            a b (record { differ = differ; meet = meet; has_plain = plain; not_handed = f }))
+    ]

@@ -5,7 +5,10 @@
 -- `README.md` says what to read.
 
 pub mod Arm
+pub mod Example
+pub mod Program
 pub mod Proofs
 pub mod Runs
+pub mod Settled
 pub mod Theorem
 pub mod Litmus

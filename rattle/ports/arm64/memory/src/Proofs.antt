@@ -3,8 +3,14 @@
 
 -- The proof of the theorem in `Theorem.antt`. None of it needs to be read to trust that.
 
+pub mod Cut
 pub mod Decisions
+pub mod First
+pub mod Histories
 pub mod Keys
 pub mod Order
+pub mod Ordered
+pub mod Past
 pub mod Pending
+pub mod Stop
 pub mod Walk

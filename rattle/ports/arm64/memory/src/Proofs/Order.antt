@@ -113,7 +113,7 @@ mod _ (x : Execution) where
   is_before (_ ∷ stops) (inl it) = is_before stops it
   is_before (_ ∷ stops) (inr it) = join (is_before stops it.0) (is_before stops it.1)
 
-  dec_before : (a b : Effect) → Dec (Before x a b)
+  pub dec_before : (a b : Effect) → Dec (Before x a b)
   dec_before a b = map_dec (is_before (effects x.count)) reaches (dec_reaches (effects x.count) a b)
 
   one_if : {A : Type 0} → Dec A → ℕ
