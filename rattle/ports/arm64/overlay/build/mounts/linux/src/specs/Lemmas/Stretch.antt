@@ -18,23 +18,23 @@ from Rattle.assembler.specs.Arm64.Processor use Registers
 from Rattle.linux.specs.Effects use Does, Flow, Sources, all_of, sources_after, waited_for
 from Rattle.linux.specs.Lemmas.Enough use request_at
 from Rattle.linux.specs.Lemmas.Following use
-    IsLeft, IsWalked, asking_step, asks_for, is_followed, number_of, or_below, registers_below,
-    untested
+    IsLeft, IsWalked, asking_step, asks_for, ends_left, is_followed, number_of, or_below,
+    registers_below, untested
 from Rattle.linux.specs.Lemmas.Story use
     Story, does_it_again, end_at, program, request_of, start_at, starts_at, uses
 from Rattle.linux.specs.Lemmas.Taken use is_turn
 from Rattle.linux.specs.Lemmas.Turn use
     IsTurn, IsUntested, flow_at, is_ready, no_trap, own_of, taken_next
 from Rattle.linux.specs.Lemmas.Waiting use
-    IsBehind, IsTracked, IsUsed, Place, WaitsFor, others_tracked, silent_tracked, still_tracked,
-    waits_for_all, way
+    IsBehind, IsTracked, IsUsed, Place, WaitsFor, later_behind, others_tracked, silent_tracked,
+    still_tracked, waits_for_all, way
 from Rattle.linux.specs.Lemmas.Walk use
-    End, Goes, asks, begins, begun, others, shows, stops, used_at, walk, works
+    End, Goes, asks, begins, begun, others, shows, used_at, walk, works
 from RattleFunction.Processor use Cpu, Image
 from RattleLists.Cases use both_true, either_true
 from RattleMemory.Memory use ThreadId
 from native.Bool use ltb
-from native.Decide use dec_lt, ℕ_discrete
+from native.Decide use dec_lt
 from native.List use drop, drop-append_of_le, drop-length, length, length-append
 from std.Bool use Bool, false, true, ◌||◌
 from std.List use List, [], append-nil, ◌++◌
@@ -57,7 +57,7 @@ mod _ {image : Image} {x : Execution} {id : ThreadId} {first : ℕ} {start : Reg
     pub waits : (m : ℕ) → waited_for n flow (some (x.does n)) was m ≡ true → x.needs n m ≡ true
     pub own : x.thread n ≡ id
 
-  is_later : {n count : ℕ} {now : Registers} {was : Sources}
+  pub is_later : {n count : ℕ} {now : Registers} {was : Sources}
       → Goes image x id first start sources n count now was
       → first ≤ n
   is_later begins = omega
@@ -65,22 +65,8 @@ mod _ {image : Image} {x : Execution} {id : ThreadId} {first : ℕ} {start : Reg
   is_later (works went _) = is_later went
   is_later (shows went _ _ _ _) = let h = is_later went in omega only h
 
-  pub longer : {n limit later : ℕ} → limit ≤ later → IsShown n limit → IsShown n later
-  longer h it = record {
-    count = it.count;
-    is_within = omega (it.is_within, h);
-    before = it.before;
-    after = it.after;
-    flow = it.flow;
-    was = it.was;
-    went = it.went;
-    does = it.does;
-    waits = it.waits;
-    own = it.own;
-  }
-
   -- As `shows` has it.
-  abbrev newest :
+  abbrev pub newest :
       {n count limit : ℕ} {before after : Cpu Registers} {flow : Flow} {was : Sources}
       {it : Arm.Instruction}
       → count < limit
@@ -104,26 +90,6 @@ mod _ {image : Image} {x : Execution} {id : ThreadId} {first : ℕ} {start : Reg
         waits = rw is_it waits;
         own = own;
       }
-
-  pub is_shown : {limit count : ℕ} {now : Registers} {was : Sources}
-      → Goes image x id first start sources limit count now was
-      → (n : ℕ) → first ≤ n
-      → n < limit
-      → x.thread n ≡ id
-      → IsShown n count
-  is_shown begins n h k _ = absurd (omega (h, k))
-  is_shown (others {n = last} went other) n h k own = elim (ℕ_discrete n last) [
-    | yes same ↦ absurd (other (subst (λ n. x.thread n ≡ id) same own))
-    | no differ ↦ is_shown went n h (omega (k, differ)) own
-  ]
-  is_shown (works went _) n h k own = longer omega (is_shown went n h k own)
-  is_shown (shows {n = last} {count = count} went does own_too is_it waits) n h k own =
-      elim (ℕ_discrete n last) [
-        | yes same ↦
-            subst (λ n. IsShown n (suc count)) (sym same)
-              (newest omega went does own_too is_it waits)
-        | no differ ↦ longer omega (is_shown went n h (omega (k, differ)) own)
-      ]
 
   -- `walk` starts at the same place.
   mod _ (fuel : ℕ) where
@@ -165,14 +131,7 @@ mod _ {image : Image} {x : Execution} {id : ThreadId} {first : ℕ} {start : Reg
             → count ≤ fuel
             → IsAbout n shown.flow shown.was
         has_stopped {count} it h =
-            let is_end : end_of it.done ≡ stops it.thread it.at (it.rest ++ []) =
-              let same : fuel ≡ count + (fuel - count) = omega only h in
-              ap (λ n. walk image n (begun (own_of start)) (number_of x id first) it.done) same
-              ∙ ap
-                  (walk image (count + (fuel - count)) (begun (own_of start))
-                    (number_of x id first))
-                  (sym (append-nil it.done))
-              ∙ it.stops_there (fuel - count) [] in
+            let is_end = ends_left it h in
             record {
               done = it.done;
               is_done = it.is_done;
@@ -288,26 +247,30 @@ mod _ {image : Image} {x : Execution} {id : ThreadId} {first : ℕ} {start : Reg
           told.nowhere_since k more (omega only (less, longer));
     }
 
+    start_there : {n : ℕ} {done : List Arm.Instruction}
+        → IsToldTo n
+        → history x id n ≡ history x id first ++ done
+        → start_at image story id (history x id n)
+          ≡ record { first = number_of x id first; own = some (own_of start) }
+    start_there {n} {done} told is_done =
+        let longer = ap length is_done ∙ length-append (history x id first) done in
+        starts_at (story id).begins (number_of x id first) (number_of x id n) told.starts_there
+          (omega only longer) told.nowhere_since
+
+    pub end_there : {n : ℕ} {done : List Arm.Instruction}
+        → IsToldTo n
+        → history x id n ≡ history x id first ++ done
+        → end_at image story id (history x id n) ≡ end_of (story id).fuel done
+    end_there {n} {done} told is_done =
+        let before = history x id first in
+        let rest : drop (length before) (history x id n) ≡ done =
+          rw (is_done, drop-append_of_le (length before) before done omega, drop-length before)
+            refl in
+        rw (start_there told is_done, rest) refl
+
     mod _ {n : ℕ} (told : IsToldTo n) (shown : IsShown n (story id).fuel) where
       abbrev about : IsAbout (story id).fuel n shown.flow shown.was
       about = is_about (story id).fuel shown
-
-      start_there :
-          start_at image story id (history x id n)
-          ≡ record { first = number_of x id first; own = some (own_of start) }
-      start_there =
-          let longer = ap length about.is_done ∙ length-append (history x id first) about.done in
-          starts_at (story id).begins (number_of x id first) (number_of x id n) told.starts_there
-            (omega only longer) told.nowhere_since
-
-      end_there : end_at image story id (history x id n) ≡ end_of (story id).fuel about.done
-      end_there =
-          let before = history x id first in
-          let rest : drop (length before) (history x id n) ≡ about.done =
-            rw (about.is_done, drop-append_of_le (length before) before about.done omega,
-                drop-length before)
-              refl in
-          rw (start_there, rest) refl
 
       pub follows_there :
           IsAllowed x
@@ -321,7 +284,8 @@ mod _ {image : Image} {x : Execution} {id : ThreadId} {first : ℕ} {start : Reg
             (λ t.
               (r : Request) × (program image story t (history x t n) ≡ some r)
               × Becomes r (x.does n))
-            (sym shown.own) (r, rw (did, end_there) is_r, becomes (allowed.has_accesses n h))
+            (sym shown.own)
+            (r, rw (did, end_there told about.is_done) is_r, becomes (allowed.has_accesses n h))
 
       used_way : (allowed : IsAllowed x)
           -- What the thread loaded before is behind a fence.
@@ -337,7 +301,7 @@ mod _ {image : Image} {x : Execution} {id : ThreadId} {first : ℕ} {start : Reg
             ⊎ IsBehind x allowed (uses image story) id m n
       used_way allowed behind m own reads used =
           let (_, needed) = both_true (ltb (number_of x id m) (number_of x id n)) _ used in
-          let its = rw (end_there, start_there) at needed in
+          let its = rw (end_there told about.is_done, start_there told about.is_done) at needed in
           elim (either_true (ltb (number_of x id m) (number_of x id first)) _ its) [
             | inl before ↦
                 let earlier : m < first = elim (dec_lt m first) [
@@ -347,21 +311,16 @@ mod _ {image : Image} {x : Execution} {id : ThreadId} {first : ℕ} {start : Reg
                       let less : number_of x id m < number_of x id first = grind_qf only before in
                       absurd (omega only (longer, less))
                 ] in
-                let it = behind m own earlier reads in
-                inr (record {
-                  at = it.at;
-                  same_thread = it.same_thread;
-                  is_later = it.is_later;
-                  is_ahead = omega (it.is_ahead, is_later shown.went);
-                  is_fence = it.is_fence;
-                })
+                inr (
+                  later_behind x allowed (uses image story) id (is_later shown.went)
+                    (behind m own earlier reads))
             | inr it ↦ inl it
           ]
 
       used_value : (k : ℕ)
           → uses image story id (history x id n) for_value k ≡ true
           → used_at (end_of (story id).fuel about.done) for_value k ≡ true
-      used_value k used = rw end_there at used
+      used_value k used = rw (end_there told about.is_done) at used
 
     -- What the thread loaded before `first` is behind a fence, and `last` is one of its instructions here.
     pub waits_there : {last : ℕ} (allowed : IsAllowed x)

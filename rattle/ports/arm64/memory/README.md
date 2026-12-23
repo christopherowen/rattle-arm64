@@ -87,11 +87,17 @@ that fails may have no store that would wait. The port puts a branch right befor
 the next instruction either way is enough. A `dmb ish` before or after the `casal` would do as well. With none of these,
 plain accesses can be unsettled on ARM64 though no two threads clash on store buffers.
 
+The port proves `IsEnough` and `HasNeeds` for each execution of a process that starts as Linux starts one, across its
+system calls and with the threads that it starts (`Lemmas/Settled.antt`, beside `Parallel.antt`). `HasNeeds` can't be left
+out. Take two places that hold 0, and two threads that each load one of them with `ldr`, and store 1 to the other with
+`str` only if they got 1. No store buffer ever gives 1. Without `needs` ARM64 would: each store would be the reason for the
+other.
+
 What a program is leaves room for the kernel:
 
-- A system call's reads and writes are the thread's own `ldr` and `str`, between two `dmb ish`. `kernel_orders` has the
-  order in which the kernel starts and wakes threads. It also has to say when a call can only answer as it did after
-  another thread's call. So it is if one thread gets memory that another one gave back.
+- A system call's reads and writes are the thread's own `ldapr` and `stlr`, a byte each, between two `dmb ish`.
+  `kernel_orders` has the order in which the kernel starts and wakes threads. It also has to say when a call can only
+  answer as it did after another thread's call. So it is if one thread gets memory that another one gave back.
 - The word that a `futex` wait looks at is another matter, since other threads store there. A program here has that look
   as one `ldapr`. That this is right is an assumption, and not shown: a wait with a time also reads the time between the
   same two fences, and Linux may look at the word more than once.
@@ -129,11 +135,6 @@ This is a theorem about accesses to memory, and not yet about programs.
 - **That no two threads clash.** The port proves it for a program whose MIR is safe, in all states of its machine until
   the program ends (`pieces_never_clash`). `NeverClash` here is about a `Program`, so it still has to be shown from
   that.
-- **That a program's `needs` are what Arm says, across a system call.** For real instructions, with their registers and
-  flags, the port proves `HasNeeds` and `IsEnough` for threads that make no calls (`Lemmas/Settled.antt`, beside
-  `Parallel.antt`). Its parts hold between two calls too. The two can't be left out. Take two threads that each load with
-  `ldr`, and store to the other's place only if they got 1. No store buffer ever gives 1. Without `needs` ARM64 would:
-  each store would be the reason for the other.
 - Runs that never end.
 
 ## How it was checked

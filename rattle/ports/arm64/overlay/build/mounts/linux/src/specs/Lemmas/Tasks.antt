@@ -5,7 +5,7 @@
 
 -- What a step of Linux for one thread does to the others, and when a call can return.
 
-from Prim.Native.Nat use ℕ, ◌+◌
+from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌≤◌
 from Rattle.assembler.specs.Arm64.Machine use fetched
 from Rattle.assembler.specs.Arm64.Processor use
     Registers, arm_chip, code_text, counter_in, register_in
@@ -19,6 +19,7 @@ from RattleIntegers.Integer use pos
 from RattleLanguage.Options use bind, only_if
 from RattleLists.Cases use same_some
 from RattleMemory.Memory use ThreadId
+from RattleThreads.Buffers use Holds, Patch
 from RattleThreads.Kernel use Service, ends_process, found_in, starts_thread, waits
 from RattleThreads.Machine use
     Host, KernelStep, Phase, Process, Task, answered, asleep, ends, entered, grants_thread,
@@ -26,12 +27,11 @@ from RattleThreads.Machine use
 from native.Bool use eqb, eqb-eq-true_iff
 from std.Bool use Bool, cond, false, true
 from std.Logic use inl, inr, ◌⊎◌
-from std.Option use Option, none, some
+from std.Option use Option, get_or, none, some
 from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
 
-mod _ {abi : Abi arm_chip} (host : Host (processor_of arm_chip abi)) (registers : Registers)
-    (service : Service) (count : ℕ) where
-  -- It sleeps no more, or it is new.
+-- One of them sleeps no more, or it is new. `Begins` is with which registers that can be.
+mod _ {abi : Abi arm_chip} (Begins : Registers → Type 0) (count next : ℕ) where
   pub data Changed (id : ThreadId)
       : (before after : Task (processor_of arm_chip abi)) → Type 0 where
     is_same : {task : Task (processor_of arm_chip abi)} → Changed id task task
@@ -40,10 +40,17 @@ mod _ {abi : Abi arm_chip} (host : Host (processor_of arm_chip abi)) (registers 
             (in_kernel own (waits address expected timeout) (asleep may_retry))
             (in_kernel own (waits address expected timeout) (answered (pos 0)))
     is_started : {before : Task (processor_of arm_chip abi)} {child : Registers}
-        → service ≡ starts_thread
+        → Begins child
         → id ≡ count
-        → host.kernel.Forks registers child
+        → next ≡ suc count
         → Changed id before (ready child)
+
+-- Whatever Linux has seen, some memory has it.
+abbrev pub filled : Patch → (address : ℕ) → ℕ
+filled seen address = get_or (seen address) 0
+
+pub some_bytes : (seen : Patch) → Holds (filled seen) seen
+some_bytes seen address n is_it = rw is_it refl
 
 pub by_test : {A : Type 0} (P : A → Type 0) (test : Bool) {one other : A}
     → (test ≡ true → P one)
@@ -52,29 +59,55 @@ pub by_test : {A : Type 0} (P : A → Type 0) (test : Bool) {one other : A}
 by_test P true first _ = first refl
 by_test P false _ second = second refl
 
+abbrev pub IsChild : {abi : Abi arm_chip}
+    → Host (processor_of arm_chip abi)
+    → (caller : Registers) → Service
+    → (child : Registers) → Type 0
+IsChild host caller service child = (service ≡ starts_thread) × host.kernel.Forks caller child
+
 pub changes :
     {abi : Abi arm_chip} {host : Host (processor_of arm_chip abi)} {id : ThreadId}
     {now after : Process (processor_of arm_chip abi)} {registers : Registers} {service : Service}
     {phase next : Phase}
     → KernelStep host now id registers service phase next after
     → (other : ThreadId)
-    → Changed host registers service now.task_count other (now.tasks other) (after.tasks other)
+    → Changed
+        (IsChild host registers service)
+        now.task_count after.task_count other
+        (now.tasks other)
+        (after.tasks other)
 changes {host = host} {now = now} {registers = registers} (grants_thread child number _ forks)
       other =
-    by_test (Changed host registers starts_thread now.task_count other (now.tasks other))
-      (eqb other now.task_count) (λ same. is_started refl ((eqb-eq-true_iff _ _).0 same) forks)
-      λ _. is_same
-changes {host = host} {now = now} {registers = registers} {service = service}
+    by_test
+      (Changed (IsChild host registers starts_thread) now.task_count (suc now.task_count) other
+        (now.tasks other))
+      (eqb other now.task_count)
+      (λ same. is_started (refl, forks) ((eqb-eq-true_iff _ _).0 same) refl) λ _. is_same
+changes {abi = abi} {host = host} {now = now} {registers = registers} {service = service}
       (wakes_some {address = address} is_woken_up result _ sleep _) other =
-    by_test (Changed host registers service now.task_count other (now.tasks other))
+    by_test
+      (Changed (IsChild host registers service) now.task_count now.task_count other
+        (now.tasks other))
       (is_woken_up other) (λ woken. by_task (now.tasks other) (sleep other woken)) λ _. is_same
   where
-    by_task : (task : Task _)
+    by_task : (task : Task (processor_of arm_chip abi))
         → sleeps_at address task ≡ true
-        → Changed host registers service now.task_count other task (woken_up task)
+        → Changed
+            (IsChild host registers service)
+            now.task_count now.task_count other task
+            (woken_up task)
     by_task (in_kernel _ (waits _ _ _) (asleep _)) _ = is_woken
     by_task _ never = absurd (cc only never)
 changes _ _ = is_same
+
+pub count_grows :
+    {abi : Abi arm_chip} {host : Host (processor_of arm_chip abi)} {id : ThreadId}
+    {now after : Process (processor_of arm_chip abi)} {registers : Registers} {service : Service}
+    {phase next : Phase}
+    → KernelStep host now id registers service phase next after
+    → now.task_count ≤ after.task_count
+count_grows (grants_thread _ _ _ _) = omega
+count_grows _ = omega
 
 -- ## Where a call returns to
 

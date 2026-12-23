@@ -26,7 +26,7 @@ from std.Bool use Bool, cond, false, true, ◌||◌
 from std.Option use Option, none, some
 from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
 
-decodes_svc : decode svc_word ≡ some svc
+pub decodes_svc : decode svc_word ≡ some svc
 unfolding decode checked guess from_fields by_top pick mapped or_else condition_with size_with two_with
     three_with
 decodes_svc = refl

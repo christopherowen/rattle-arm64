@@ -15,7 +15,7 @@ from ArmMemory.Needs use
 from ArmMemory.Program use history
 from ArmMemory.Proofs.First use is_read
 from ArmMemory.Runs use is_plain
-from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
 from Rattle.linux.specs.Effects use
     Flow, Loads, Sources, all_of, loaded, no_sources, places_from, read_places, sources_after,
     waited_for
@@ -116,6 +116,11 @@ mod _ (table : ℕ → Loads) (k : ℕ) where
   brings_place (stlr _) = λ never _. absurd (cc only never)
   brings_place dmb_ish = λ never _. absurd (cc only never)
 
+pub no_loads : (at : Place) (m : ℕ) → ¬ (sources_of no_sources at m ≡ true)
+no_loads (register _) m it = cc only it
+no_loads (memory _) m it = cc only it
+no_loads way m it = cc only it
+
 mod _ (x : Execution) (allowed : IsAllowed x) (uses : Uses) (id : ThreadId) where
   -- A fence is between them. So `n` comes after `m` anyway.
   pub record IsBehind (m n : ℕ) : Type 0 where
@@ -124,6 +129,15 @@ mod _ (x : Execution) (allowed : IsAllowed x) (uses : Uses) (id : ThreadId) wher
     pub is_later : m < at
     pub is_ahead : at < n
     pub is_fence : x.does at ≡ dmb_ish
+
+  pub later_behind : {m n later : ℕ} → n ≤ later → IsBehind m n → IsBehind m later
+  later_behind h it = record {
+    at = it.at;
+    same_thread = it.same_thread;
+    is_later = it.is_later;
+    is_ahead = omega (it.is_ahead, h);
+    is_fence = it.is_fence;
+  }
 
   abbrev pub IsIn : Loads → (m n : ℕ) → Type 0
   IsIn loads m n = (loads m ≡ true) ⊎ IsBehind m n
@@ -142,9 +156,13 @@ mod _ (x : Execution) (allowed : IsAllowed x) (uses : Uses) (id : ThreadId) wher
       ((value : ℕ) × Writes x w address value)
       × ((v value : ℕ) → x.thread v ≡ id → w < v → v < n → ¬ Writes x v address value)
 
+  -- All of them are loads of this thread that came before.
+  abbrev pub AreOwn : (n : ℕ) → Sources → Type 0
+  AreOwn n was = (at : Place) (m : ℕ) → sources_of was at m ≡ true → (x.thread m ≡ id) × m < n
+
   -- Before the `n`-th instruction, `was` has all that counts.
   pub record IsTracked (n : ℕ) (was : Sources) : Type 0 where
-    pub are_own : (at : Place) (m : ℕ) → sources_of was at m ≡ true → (x.thread m ≡ id) × m < n
+    pub are_own : AreOwn n was
     pub are_closed : (at : Place) → IsClosed n (sources_of was at)
     pub is_last : (address w k : ℕ)
         → x.thread w ≡ id
@@ -173,6 +191,41 @@ mod _ (x : Execution) (allowed : IsAllowed x) (uses : Uses) (id : ThreadId) wher
         → m < n
         → uses id (history x id n) for_value (length (history x id m)) ≡ true
         → all_of was.register flow.stored m ≡ true
+
+  -- An instruction can add itself, and what stood in memory where it reads.
+  pub still_own : {n later : ℕ} (flow : Flow) (it : Option Arm.Instruction) {was : Sources}
+      → n ≤ later
+      → (is_some it ≡ true → (x.thread n ≡ id) × n < later)
+      → AreOwn n was
+      → AreOwn later (sources_after n flow it was)
+  still_own {n} {later} flow it {was} low new are_own =
+      after_has Own (λ m never. absurd (cc only never)) either_own n flow it was before
+        (brings it new)
+    where
+      Own : Loads → Type 0
+      Own loads = (m : ℕ) → loads m ≡ true → (x.thread m ≡ id) × m < later
+
+      either_own : (one other : Loads) → Own one → Own other → Own λ m. one m || other m
+      either_own one other first second m it = elim (either_true (one m) (other m) it) [
+        | inl it ↦ first m it
+        | inr it ↦ second m it
+      ]
+
+      before : (at : Place) → Own (sources_of was at)
+      before at m it = let (own, h) = are_own at m it in (own, omega (h, low))
+
+      brings : (it : Option Arm.Instruction)
+          → (is_some it ≡ true → (x.thread n ≡ id) × n < later)
+          → Own (loaded n flow it was)
+      brings none _ m never = absurd (cc only never)
+      brings (some i) new m it = elim (either_true (eqb m n) _ it) [
+        | inl is_n ↦
+            let same : m ≡ n = (eqb-eq-true_iff m n).0 is_n in
+            let (own, h) = new refl in (ap x.thread same ∙ own, omega only (same, h))
+        | inr it ↦
+            all_has Own (λ m never. absurd (cc only never)) either_own was.memory
+              (λ address. before (memory address)) (read_places i) m it
+      ]
 
   is_older : {m w : ℕ} → ReadsOwn x m w → w < m
   is_older {m} {w} (same, (address, from)) = allowed.coRW address w m from same
@@ -209,13 +262,7 @@ mod _ (x : Execution) (allowed : IsAllowed x) (uses : Uses) (id : ThreadId) wher
       → IsIn loads k n
       → IsIn others k later
   more _ _ all h (inl it) = inl (all it)
-  more _ _ all h (inr it) = inr (record {
-    at = it.at;
-    same_thread = it.same_thread;
-    is_later = it.is_later;
-    is_ahead = omega (it.is_ahead, h);
-    is_fence = it.is_fence;
-  })
+  more _ _ all h (inr it) = inr (later_behind (omega h) it)
 
   either_closed : {n : ℕ} (one other : Loads)
       → IsClosed n one
@@ -261,7 +308,7 @@ mod _ (x : Execution) (allowed : IsAllowed x) (uses : Uses) (id : ThreadId) wher
         | inr it ↦ inr (still_behind from then it)
       ]
 
-  as_own : {why : Use} {n m : ℕ}
+  pub as_own : {why : Use} {n m : ℕ}
       → x.thread n ≡ id
       → UsesAt uses x why n m
       → uses id (history x id n) why (length (history x id m)) ≡ true
@@ -329,15 +376,6 @@ mod _ (x : Execution) (allowed : IsAllowed x) (uses : Uses) (id : ThreadId) wher
               from needs)
     ]
 
-    all_own : (places : List ℕ) (m : ℕ)
-        → all_of was.memory places m ≡ true
-        → (x.thread m ≡ id) × m < suc n
-    all_own (first ∷ rest) m it = elim (either_true (was.memory first m) _ it) [
-      | inl it ↦ let (own, h) = tracked.are_own (memory first) m it in (own, omega h)
-      | inr it ↦ all_own rest m it
-    ]
-    all_own [] m never = absurd (cc only never)
-
     by_store : (address w k : ℕ)
         → x.thread w ≡ id
         → w < suc n
@@ -368,21 +406,7 @@ mod _ (x : Execution) (allowed : IsAllowed x) (uses : Uses) (id : ThreadId) wher
 
     pub still_tracked : IsTracked (suc n) (sources_after n flow (some (x.does n)) was)
     still_tracked = record {
-      are_own =
-          after_has (λ loads. (m : ℕ) → loads m ≡ true → (x.thread m ≡ id) × m < suc n)
-            (λ m never. absurd (cc only never))
-            (λ one other first second m it. elim (either_true (one m) (other m) it) [
-              | inl it ↦ first m it
-              | inr it ↦ second m it
-            ])
-            n flow (some (x.does n)) was
-            (λ at m it. let (own, h) = tracked.are_own at m it in (own, omega h))
-            λ m it. elim (either_true (eqb m n) _ it) [
-              | inl is_n ↦
-                  let same : m ≡ n = (eqb-eq-true_iff m n).0 is_n in
-                  (ap x.thread same ∙ own, omega only same)
-              | inr it ↦ all_own (read_places (x.does n)) m it
-            ];
+      are_own = still_own flow (some (x.does n)) omega (λ _. (own, omega)) tracked.are_own;
       are_closed =
           after_has (IsClosed (suc n)) (λ m _ _ it _ _. absurd (cc only it)) either_closed n flow
             (some (x.does n)) was
@@ -467,32 +491,23 @@ mod _ (x : Execution) (allowed : IsAllowed x) (uses : Uses) (id : ThreadId) wher
 
   -- ## Where nothing of this is done
 
-  pub starts_tracked : IsTracked 0 no_sources
-  starts_tracked = record {
-    are_own = λ at m it. absurd (nothing_there at m it);
-    are_closed = λ at m _ _ it _ _. absurd (nothing_there at m it);
-    is_last = λ _ _ _ _ h _ _. absurd omega;
-    is_ordered = λ _ _ _ _ h _ _ _. absurd omega;
+  pub new_tracked : {n : ℕ} {was : Sources}
+      → ((m : ℕ) → m < n → ¬ (x.thread m ≡ id))
+      → ((at : Place) (m : ℕ) → ¬ (sources_of was at m ≡ true))
+      → IsTracked n was
+  new_tracked nothing empty = record {
+    are_own = λ at m it. absurd (empty at m it);
+    are_closed = λ at m _ _ it _ _. absurd (empty at m it);
+    is_last = λ _ w _ own h _ _. absurd (nothing w h own);
+    is_ordered = λ l _ _ own h _ _ _. absurd (nothing l h own);
   }
-    where
-      nothing_there : (at : Place) (m : ℕ) → ¬ (sources_of no_sources at m ≡ true)
-      nothing_there (register _) m it = cc only it
-      nothing_there (memory _) m it = cc only it
-      nothing_there way m it = cc only it
 
   -- An instruction that no other thread can see.
   pub silent_tracked : {n : ℕ} {was : Sources} (flow : Flow)
       → IsTracked n was
       → IsTracked n (sources_after n flow none was)
   silent_tracked {n} {was} flow tracked = record {
-    are_own =
-        after_has (λ loads. (m : ℕ) → loads m ≡ true → (x.thread m ≡ id) × m < n)
-          (λ m never. absurd (cc only never))
-          (λ one other first second m it. elim (either_true (one m) (other m) it) [
-            | inl it ↦ first m it
-            | inr it ↦ second m it
-          ])
-          n flow none was tracked.are_own λ m never. absurd (cc only never);
+    are_own = still_own flow none omega (λ never. absurd (cc only never)) tracked.are_own;
     are_closed =
         after_has (IsClosed n) (λ m _ _ it _ _. absurd (cc only it)) either_closed n flow none was
           tracked.are_closed λ m _ _ it _ _. absurd (cc only it);

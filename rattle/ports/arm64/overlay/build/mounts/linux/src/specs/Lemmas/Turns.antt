@@ -25,6 +25,7 @@ from Rattle.linux.specs.Lemmas.Covered use IsCovered, is_covered
 from Rattle.linux.specs.Lemmas.Found use Includes, Looks, Set, can_find, knows, looks, nothing
 from Rattle.linux.specs.Lemmas.InOrder use
     in_order, is_allowed, is_end, is_too_late, is_unsettled, left
+from Rattle.linux.specs.Lemmas.Tasks use count_grows
 use Rattle.linux.specs.Parallel as Parallel
 from Rattle.linux.specs.Parallel use
     IsBy, IsRun, MayLoad, MayStore, Reaches, RunsWellOnArm, Step, begun, goes_on, is_looking, just,
@@ -474,14 +475,6 @@ mod _ {abi : Abi arm_chip} (host : Host (processor_of arm_chip abi)) where
     are_left _ are (clobbers piece can _) _ = after_piece are piece can
     are_left _ are (clobbers_early piece can _) _ = after_piece are piece can
     are_left _ are _ _ = are
-
-    grows :
-        {registers : Registers} {service : Service} {phase next : Phase}
-        {after : Process (processor_of arm_chip abi)}
-        → KernelStep host (record now { memory = just bytes }) id registers service phase next after
-        → now.task_count ≤ after.task_count
-    grows (grants_thread _ _ _ _) = omega
-    grows _ = omega
 
     -- ## What Linux knows then
 
@@ -935,7 +928,7 @@ mod _ {abi : Abi arm_chip} (host : Host (processor_of arm_chip abi)) where
             is_fine {after = record after { memory = now.memory }}
               (in_kernel registers service next) lives
               (λ other. others_known {now = now} other (seen other) (fine.is_empty other) step)
-              (grows {now = now} step) (are_left {now = now} known.0 fine.are step does_so)
+              (count_grows step) (are_left {now = now} known.0 fine.are step does_so)
 
         by_most :
             IsOther phase service → ¬ (next ≡ asleep true) → Goes next_one (seen_by after.memory id)

@@ -24,8 +24,8 @@ from Rattle.linux.specs.Lemmas.Kernel use shares_no_service
 from Rattle.linux.specs.Lemmas.Steered use IsSteered, starts_steered, steered_for, still_steered
 from Rattle.linux.specs.Lemmas.Taken use IsStep, is_step, is_turn, ordinary_next, sharing_next
 from Rattle.linux.specs.Lemmas.Tasks use
-    Changed, HasReturn, IsAtFence, by_test, changes, has_return, is_same, is_started, is_woken,
-    keeps_return
+    Changed, HasReturn, IsAtFence, IsChild, by_test, changes, filled, has_return, is_same,
+    is_started, is_woken, keeps_return, some_bytes
 from Rattle.linux.specs.Lemmas.Turn use
     Own, Turn, flow_at, is_ready, is_taken, next_turn, own_of, sharing, taken_next, turn_at
 from Rattle.linux.specs.Parallel use
@@ -36,7 +36,7 @@ from RattleFunction.Processor use Cpu, Image, Rights, atomic, plain
 from RattleIntegers.Integer use ℤ
 from RattleLists.Cases use same_some
 from RattleMemory.Memory use ThreadId
-from RattleThreads.Buffers use Holds, Patch, assigned
+from RattleThreads.Buffers use assigned
 from RattleThreads.Kernel use Kernel, Service
 use RattleThreads.Machine as Machine
 from RattleThreads.Machine use
@@ -47,7 +47,7 @@ from native.Bool use eqb, eqb-eq-true_iff
 from std.Bool use Bool, cond, false, true
 from std.List use List, [], ◌++◌, ◌∷◌
 from std.Logic use inl, inr, ◌⊎◌
-from std.Option use Option, get_or, none, some
+from std.Option use Option, none, some
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
 steps_by : (own : Around) (pc : ℕ) (s : Core) (after : ℕ) (t : Core)
@@ -100,21 +100,22 @@ mod _ {abi : Abi arm_chip} (host : Host (processor_of arm_chip abi))
 
   -- What another thread's call did to it.
   still_fine :
-      {registers : Registers} {service : Service} {phase : Phase} {count : ℕ} {id : ThreadId}
+      {registers : Registers} {service : Service} {phase : Phase} {count next : ℕ} {id : ThreadId}
       {before after : Task (processor_of arm_chip abi)} {was : Sources}
       → HasReturn host.image registers service phase
-      → Changed host registers service count id before after
+      → Changed (IsChild host registers service) count next id before after
       → IsFine before was
       → IsFine after was
   still_fine _ is_same fine = fine
   still_fine _ is_woken (inl it) = inl it
   still_fine _ is_woken (inr (_, never, _)) = absurd (cc only never)
-  still_fine {registers} (inl it) (is_started {child} _ _ forks) _ =
+  still_fine {registers} (inl it) (is_started {child} (_, forks) _ _) _ =
       let is_forked : Forked registers child =
         subst (λ (kernel : Kernel (processor_of arm_chip abi)). kernel.Forks registers child)
           is_linux forks in
       inr (rw is_forked.is_next it)
-  still_fine (inr (_, is_end, _)) (is_started is_start _ _) _ = absurd (cc only (is_end, is_start))
+  still_fine (inr (_, is_end, _)) (is_started (is_start, _) _ _) _ =
+      absurd (cc only (is_end, is_start))
 
   is_back : {before after : Registers} {service : Service} {result : ℤ} (was : Sources)
       → HasReturn host.image before service (answered result)
@@ -159,13 +160,6 @@ mod _ {abi : Abi arm_chip} (host : Host (processor_of arm_chip abi))
 
   AreFine : State host → Type 0
   AreFine now = (id : ThreadId) → IsFine (now.process.tasks id) (now.sources id)
-
-  -- Whatever Linux has seen, some memory has it.
-  abbrev filled : Patch → (address : ℕ) → ℕ
-  filled seen address = get_or (seen address) 0
-
-  some_bytes : (seen : Patch) → Holds (filled seen) seen
-  some_bytes seen address n is_it = rw is_it refl
 
   step_fine : {x : Execution} {n : ℕ} {own : ThreadId} {later : ℕ} {now next : State host}
       → Step host x n now own later next

@@ -3,88 +3,723 @@
 --
 -- New for ARM64.
 
--- Where threads make no calls and never clash, their plain accesses are settled, if memory holds bytes at first. The
--- other premises of `is_settled` hold for ARM64's instructions, by `Effects.antt`.
+-- What a process does on ARM64 follows a program, across its calls and with the threads that it starts. Where no two of
+-- its threads clash in that program, its plain accesses are settled. The other premises of `is_settled` hold for ARM64's
+-- instructions, by `Effects.antt`. The process has to start as Linux starts one (`IsStart`): no thread is in a call, and
+-- memory holds bytes.
+--
+-- The program takes from the execution with which registers a thread starts and comes back from each call, and what
+-- Linux does for it in a call. After a `casal` without its `cbz` it takes the rest from there too. At a trap it only asks
+-- for a `dmb ish`, and that is all that Linux does there. All else follows from the registers (`Story.antt`).
 
-from ArmMemory.Arm use Execution, IsAllowed
-from ArmMemory.Needs use HasNeeds
-from ArmMemory.Program use Follows, FollowsAt, NeverClash, history
+from ArmMemory.Arm use Execution, Exists, IsAllowed, Span, dmb_ish, read, str
+from ArmMemory.Needs use HasNeeds, Uses
+from ArmMemory.Program use Follows, FollowsAt, NeverClash, Program, history
+from ArmMemory.Proofs.Histories use is_longer, length_grows
 from ArmMemory.Runs use IsSettled
 from ArmMemory.Settled use is_settled
 from Prim.Native.Nat use suc, zero, ℕ, ◌<◌, ◌≤◌
-from Rattle.assembler.specs.Arm64.Processor use Registers
+from Rattle.assembler.specs.Arm64.Processor use Registers, arm_chip, counter_in
+from Rattle.assembler.specs.Running use Abi, processor_of
 from Rattle.linux.specs.Effects use Sources, no_sources
+from Rattle.linux.specs.Kernel use called_at, linux_for
+from Rattle.linux.specs.Lemmas.Called use
+    Agrees, Ends, Fenced, Runs, Stops, calls, fenced_beside, follows_told, gets_fence, returns,
+    runs_beside, runs_later, shows_on, shows_right, starts_new, stays_stopped, still_fenced,
+    stops_beside, stops_later, trap_ends, works_on
+from Rattle.linux.specs.Lemmas.Following use number_of
+from Rattle.linux.specs.Lemmas.Kernel use is_trap
 from Rattle.linux.specs.Lemmas.Story use
     Story, did_in, did_single, did_there, is_enough, program, uses
-from Rattle.linux.specs.Lemmas.Stretch use
-    IsShown, IsToldTo, follows_there, is_shown, longer, waits_there
-from Rattle.linux.specs.Lemmas.Turn use own_of
-from Rattle.linux.specs.Lemmas.Waiting use WaitsFor, starts_tracked
-from Rattle.linux.specs.Lemmas.Walk use Goes
-from RattleFunction.Processor use Image
+from Rattle.linux.specs.Lemmas.Tasks use
+    Changed, IsChild, changes, count_grows, filled, is_same, is_started, is_woken, some_bytes
+from Rattle.linux.specs.Lemmas.Turn use Own, own_of
+from Rattle.linux.specs.Lemmas.Turns use IsStart, at_other, at_own
+from Rattle.linux.specs.Lemmas.Waiting use Place, WaitsFor, no_loads, sources_of
+from Rattle.linux.specs.Parallel use
+    IsRun, MayLoad, MayStore, Reaches, State, Step, begins, enters, goes_on, is_looking, leaves,
+    loads, resumes, runs, serves, sleeps, stores
+from RattleBehavior.Behavior use Status
 from RattleMemory.Memory use ThreadId
-from std.Option use none, some
-from std.Path use refl, ◌≡◌
+from RattleThreads.Buffers use Patch, assigned
+from RattleThreads.Kernel use Kernel, Service, ends_process
+from RattleThreads.Machine use
+    Host, Phase, Process, Task, abandoned, absent, answered, asking, asleep, copying, entered,
+    executing, holding, in_kernel, ready, withdrawn, working
+from native.Decide use dec_lt, ℕ_discrete
+from std.Bool use false, true
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
--- Each thread goes through all of `x`. What it starts with comes from no load.
-pub record AreThreads (image : Image) (x : Execution) : Type 0 where
-  pub start : ThreadId → Registers
-  pub count : ThreadId → ℕ
-  pub now : ThreadId → Registers
-  pub was : ThreadId → Sources
-  pub goes :
-      (id : ThreadId) → Goes image x id 0 (start id) no_sources x.count (count id) (now id) (was id)
+mod _ {abi : Abi arm_chip} where
+  -- It goes on by itself now, and didn't before.
+  abbrev started : (before after : Task (processor_of arm_chip abi)) → Option Own
+  started (ready _) _ = none
+  started _ (ready registers) = some (own_of registers)
+  started _ _ = none
 
-mod _ {image : Image} {x : Execution} (threads : AreThreads image x) (fuel : ThreadId → ℕ)
-    (is_long : (id : ThreadId) → threads.count id ≤ fuel id) (allowed : IsAllowed x) where
-  -- Each starts once.
-  abbrev pub story : ThreadId → Story
-  story id = record {
-    begins = λ k. elim k [ zero ↦ some (own_of (threads.start id)) | suc _ ↦ none ];
+  not_started : (task : Task (processor_of arm_chip abi)) → started task task ≡ none
+  not_started (ready _) = refl
+  not_started (executing _ _) = refl
+  not_started (in_kernel _ _ _) = refl
+  not_started absent = refl
+
+abbrev from_there : Option Own → (at : ℕ) (starts : (k : ℕ) → Option Own) (k : ℕ) → Option Own
+from_there none _ starts = starts
+from_there it at starts = assigned starts at it
+
+mod _ {abi : Abi arm_chip} {host : Host (processor_of arm_chip abi)} {x : Execution}
+    {first : Process (processor_of arm_chip abi)} where
+  -- With what each thread goes on by itself, after how many of its instructions.
+  unfoldable pub starts_of :
+      {n : ℕ} {now : State host} → Reaches host x first n now → ThreadId → (k : ℕ) → Option Own
+  starts_of begins id = from_there (started absent (first.tasks id)) 0 λ _. none
+  starts_of (goes_on {later = later} {now = now} {next = next} _ before _ _) id =
+      from_there (started (now.process.tasks id) (next.process.tasks id)) (number_of x id later)
+        (starts_of before id)
+
+  -- No thread does more by itself.
+  unfoldable pub steps_of : {n : ℕ} {now : State host} → Reaches host x first n now → ℕ
+  steps_of begins = 0
+  steps_of (goes_on _ before _ _) = suc (steps_of before)
+
+  abbrev pub story_of : {n : ℕ} {now : State host} → Reaches host x first n now → ThreadId → Story
+  story_of reached id = record {
+    begins = starts_of reached id;
     did = did_in x id;
-    fuel = fuel id;
+    fuel = suc (steps_of reached);
   }
 
-  mod _ {n : ℕ} (h : n < x.count) where
-    abbrev id : ThreadId
-    id = x.thread n
+mod _ {abi : Abi arm_chip} (host : Host (processor_of arm_chip abi))
+    (is_linux : host.kernel ≡ linux_for abi host.image) {x : Execution} (allowed : IsAllowed x)
+    (story : ThreadId → Story) where
+  -- ## Where each thread is
 
-    shown :
-        IsShown {image = image} {x = x} {id = id} {first = 0} {start = threads.start id}
-          {sources = no_sources} n
-          (fuel id)
-    shown = longer (is_long id) (is_shown (threads.goes id) n omega h refl)
+  abbrev Stands : (id : ThreadId) (starts : (k : ℕ) → Option Own) (limit n : ℕ)
+      → Sources
+      → Task (processor_of arm_chip abi)
+      → Type 0
+  Stands id starts limit n was (ready registers) =
+      Runs host.image allowed story id starts limit n registers was
+      ⊎ (Stops host.image allowed story id starts limit n registers was
+          × (service : Service) × (host.kernel.service_at registers ≡ some service))
+  Stands id starts limit n was (in_kernel registers service phase) =
+      Stops host.image allowed story id starts limit n registers was
+      × (is_trap host.image (counter_in registers) ≡ true → Ends service)
+      × (is_looking host phase ≡ false → Fenced host.image allowed story id n was)
+  Stands _ _ _ _ _ _ = Unit {0}
 
-    told :
-        IsToldTo {image = image} {x = x} {id = id} {first = 0} {start = threads.start id}
-          {sources = no_sources} story n
-    unfolding history
-    told = record { starts_there = refl; nowhere_since = λ k more _. by_count k more }
+  -- ## What another thread does
+
+  mod _ {id : ThreadId} {starts : (k : ℕ) → Option Own} {was : Sources} where
+    stands_later : {limit later n : ℕ} (task : Task (processor_of arm_chip abi))
+        → limit ≤ later
+        → Stands id starts limit n was task
+        → Stands id starts later n was task
+    stands_later (ready _) h (inl it) = inl (runs_later h it)
+    stands_later (ready _) h (inr (it, service, asks)) = inr (stops_later h it, service, asks)
+    stands_later (in_kernel _ _ _) h (it, ends, fence) = (stops_later h it, ends, fence)
+    stands_later (executing _ _) _ _ = tt
+    stands_later absent _ _ = tt
+
+    stands_beside : {limit n : ℕ} (task : Task (processor_of arm_chip abi))
+        → ¬ (x.thread n ≡ id)
+        → Stands id starts limit n was task
+        → Stands id starts limit (suc n) was task
+    stands_beside (ready _) other (inl it) = inl (runs_beside other it)
+    stands_beside (ready _) other (inr (it, service, asks)) =
+        inr (stops_beside other it, service, asks)
+    stands_beside (in_kernel _ _ _) other (it, ends, fence) =
+        (stops_beside other it, ends, λ still. fenced_beside other (fence still))
+    stands_beside (executing _ _) _ _ = tt
+    stands_beside absent _ _ = tt
+
+    stands_past : {limit n : ℕ} (later : ℕ) (task : Task (processor_of arm_chip abi))
+        → n ≤ later
+        → ((m : ℕ) → n ≤ m → m < later → ¬ (x.thread m ≡ id))
+        → Stands id starts limit n was task
+        → Stands id starts limit later was task
+    stands_past {limit} {n} zero task h _ it =
+        let same : n ≡ 0 = omega h in subst (λ n. Stands id starts limit n was task) same it
+    stands_past {limit} {n} (suc later) task h other it = elim (ℕ_discrete n (suc later)) [
+      | yes same ↦ subst (λ n. Stands id starts limit n was task) same it
+      | no differ ↦
+          let low : n ≤ later = omega (h, differ) in
+          stands_beside task (other later low omega)
+            (stands_past later task low (λ m low high. other m low (omega high)) it)
+    ]
+
+  -- ## A step
+
+  -- It hasn't started.
+  pub record IsNew (id : ThreadId) (starts : (k : ℕ) → Option Own) (n : ℕ) (was : Sources)
+      (task : Task (processor_of arm_chip abi)) : Type 0 where
+    pub is_absent : task ≡ absent
+    pub never : (k : ℕ) → starts k ≡ none
+    pub nothing : (m : ℕ) → m < n → ¬ (x.thread m ≡ id)
+    pub no_loads : (place : Place) (m : ℕ) → ¬ (sources_of was place m ≡ true)
+
+  abbrev Right : ℕ → Type 0
+  Right n =
+      FollowsAt (program host.image story) x n
+      × ((new : Span)
+          → x.does n ≡ str new
+          → WaitsFor x allowed (uses host.image story) (x.thread n) n)
+
+  mod _ {id : ThreadId} {starts : (k : ℕ) → Option Own} {n later : ℕ} {was : Sources}
+      {Begins : Registers → Type 0} {count next : ℕ} (h : n ≤ later)
+      (other : (m : ℕ) → n ≤ m → m < later → ¬ (x.thread m ≡ id)) where
+    -- Another thread's step leaves it as it was, but if it wakes or starts it.
+    beside : {limit : ℕ} {task after : Task (processor_of arm_chip abi)}
+        → Changed Begins count next id task after
+        → Stands id starts limit n was task
+        → (count ≤ id → IsNew id starts n was task)
+        → Stands id
+            (from_there (started task after) (number_of x id later) starts)
+            (suc limit)
+            later was after
+    beside {task = task} is_same it _ =
+        rw (not_started task) (stands_past later task h other (stands_later task omega it))
+    beside {after = after} is_woken (it, ends, fence) _ =
+        stands_past later after h other (stands_later after omega (it, ends, λ _. fence refl))
+    beside {limit} (is_started _ is_id _) _ is_new =
+        let new = is_new (omega is_id) in
+        rw new.is_absent (
+          inl (
+            starts_new new.never
+              (λ m less own. elim (dec_lt m n) [
+                | yes before ↦ new.nothing m before own
+                | no f ↦ other m (omega f) less own
+              ])
+              new.no_loads (suc limit) _))
+
+    new_beside : {task after : Task (processor_of arm_chip abi)}
+        → Changed Begins count next id task after
+        → next ≤ id
+        → IsNew id starts n was task
+        → IsNew id (from_there (started task after) (number_of x id later) starts) later was after
+    new_beside {task} is_same _ new = record {
+      is_absent = new.is_absent;
+      never = rw (not_started task) new.never;
+      nothing = λ m less own. elim (dec_lt m n) [
+        | yes before ↦ new.nothing m before own
+        | no f ↦ other m (omega f) less own
+      ];
+      no_loads = new.no_loads;
+    }
+    new_beside is_woken _ new = absurd (cc only new.is_absent)
+    new_beside (is_started _ is_id is_next) high _ = absurd (omega (is_id, is_next, high))
+
+  asks_linux : {registers : Registers} {service : Service}
+      → host.kernel.service_at registers ≡ some service
+      → called_at host.image registers ≡ some service
+  asks_linux {registers} {service} asks =
+      subst
+        (λ (kernel : Kernel (processor_of arm_chip abi)).
+          kernel.service_at registers ≡ some service)
+        is_linux asks
+
+  -- One that asks for nothing goes by itself.
+  by_itself :
+      {id : ThreadId} {starts : (k : ℕ) → Option Own} {limit n : ℕ} {was : Sources}
+      {registers : Registers}
+      → Stands id starts limit n was (ready registers)
+      → host.kernel.service_at registers ≡ none
+      → Runs host.image allowed story id starts limit n registers was
+  by_itself (inl it) _ = it
+  by_itself (inr (_, _, asks)) nothing = absurd (cc only (asks, nothing))
+
+  -- ## Linux's instructions
+
+  enters_on :
+      {id : ThreadId} {starts : (k : ℕ) → Option Own} {limit n : ℕ} {was : Sources}
+      {registers : Registers} {service : Service}
+      → host.kernel.service_at registers ≡ some service
+      → Stands id starts limit n was (ready registers)
+      → Stops host.image allowed story id starts (suc limit) n registers was
+  enters_on asks (inl it) = calls it (asks_linux asks)
+  enters_on _ (inr (it, _, _)) = stops_later omega it
+
+  -- Linux does something for a call, or for one that the thread is about to do, and it is at no trap. After that the
+  -- thread is where it was, if `Also` holds.
+  record Serves (Also : (later : ℕ) → Type 0) (id : ThreadId) (starts : (k : ℕ) → Option Own)
+      (limit n : ℕ) (was : Sources) (task : Task (processor_of arm_chip abi)) : Type 0 where
+    pub is_there : ¬ (task ≡ absent)
+    pub registers : Registers
+    pub stops : Stops host.image allowed story id starts limit n registers was
+    pub no_trap : ¬ (is_trap host.image (counter_in registers) ≡ true)
+    pub still : {later : ℕ}
+        → Stops host.image allowed story id starts limit later registers was
+        → Also later
+        → Stands id starts limit later was task
+
+  loads_for :
+      {id : ThreadId} {starts : (k : ℕ) → Option Own} {limit n : ℕ} {was : Sources} {seen : Patch}
+      {address : ℕ} (task : Task (processor_of arm_chip abi))
+      → MayLoad host seen task address
+      → Stands id starts limit n was task
+      → Serves (λ _. Unit {0}) id starts (suc limit) n was task
+  loads_for (ready registers) (_, asks, _) it = record {
+    is_there = λ never. cc only never;
+    registers = registers;
+    stops = enters_on asks it;
+    no_trap = λ trapped. cc only (trap_ends host.image registers (asks_linux asks) trapped).1;
+    still = λ it _. inr (it, _, asks);
+  }
+  loads_for (in_kernel registers service phase) (looks, reads) (it, ends, _) = record {
+    is_there = λ never. cc only never;
+    registers = registers;
+    stops = stops_later omega it;
+    no_trap = λ trapped. let same = (ends trapped).1 in cc only (rw same at reads);
+    still = λ it _. (it, ends, λ not. absurd (cc only (looks, not)));
+  }
+  loads_for (executing _ _) never _ = absurd never
+  loads_for absent never _ = absurd never
+
+  is_storing : (registers : Registers) {service : Service} {address value : ℕ} (phase : Phase)
+      → MayStore host (in_kernel registers service phase) address value
+      → is_looking host phase ≡ false
+  is_storing _ (answered _) _ = refl
+  is_storing _ (copying _ _) _ = refl
+  is_storing _ abandoned _ = refl
+  is_storing _ withdrawn _ = refl
+  is_storing _ entered never = absurd never
+  is_storing _ working never = absurd never
+  is_storing _ (asleep _) never = absurd never
+  is_storing _ (holding _) never = absurd never
+  is_storing _ (asking _) never = absurd never
+
+  ends_storing : (registers : Registers) {address value : ℕ} (phase : Phase) (status : Status)
+      → ¬ MayStore host (in_kernel registers (ends_process status) phase) address value
+  ends_storing _ (answered _) _ (never, _) = cc only never
+  ends_storing _ (copying _ _) _ never = cc only never
+  ends_storing _ abandoned _ never = cc only never
+  ends_storing _ withdrawn _ never = cc only never
+  ends_storing _ entered _ never = never
+  ends_storing _ working _ never = never
+  ends_storing _ (asleep _) _ never = never
+  ends_storing _ (holding _) _ never = never
+  ends_storing _ (asking _) _ never = never
+
+  -- What it stores for a call comes after a fence.
+  stores_for :
+      {id : ThreadId} {starts : (k : ℕ) → Option Own} {limit n : ℕ} {was : Sources}
+      {address value : ℕ} (task : Task (processor_of arm_chip abi))
+      → MayStore host task address value
+      → Stands id starts limit n was task
+      → Serves (λ later. Fenced host.image allowed story id later was) id starts limit n was task
+        × Fenced host.image allowed story id n was
+  stores_for (in_kernel registers service phase) may (it, ends, fence) =
+      (record {
+        is_there = λ never. cc only never;
+        registers = registers;
+        stops = it;
+        no_trap = λ trapped.
+            let (status, same) = ends trapped in
+            ends_storing registers phase status (rw same at may);
+        still = λ it fence. (it, ends, λ _. fence);
+      },
+        fence (is_storing registers phase may))
+  stores_for (ready _) never _ = absurd never
+  stores_for (executing _ _) never _ = absurd never
+  stores_for absent never _ = absurd never
+
+  mod _ {first : Process (processor_of arm_chip abi)} where
+    pub record Holds {n : ℕ} {now : State host} (reached : Reaches host x first n now)
+        : Type 0 where
+      pub stands : (id : ThreadId)
+          → Stands id
+              (starts_of reached id)
+              (steps_of reached)
+              n
+              (now.sources id)
+              (now.process.tasks id)
+      pub are_new : (id : ThreadId)
+          → now.process.task_count ≤ id
+          → IsNew id (starts_of reached id) n (now.sources id) (now.process.tasks id)
+      pub are_right : (m : ℕ) → m < n → Right m
+
+    grows : {n : ℕ} {own : ThreadId} {later : ℕ} {now next : State host}
+        → Step host x n now own later next
+        → n ≤ later
+    grows (runs {it = none} _ _ _ _) = omega
+    grows (runs {it = some _} _ _ _ _) = omega
+    grows (loads _ _ _) = omega
+    grows (stores _ _ _) = omega
+    grows (enters _ _ _) = omega
+    grows (serves _ _ _ _) = omega
+    grows (sleeps _ _ _ _ _ _) = omega
+    grows (resumes _ _ _) = omega
+    grows (leaves _) = omega
+
+    -- What a step of thread `own` changes.
+    record Acts {n : ℕ} {now : State host} (before : Reaches host x first n now) (own : ThreadId)
+        (later : ℕ) (next : State host) : Type 1 where
+      pub task : Task (processor_of arm_chip abi)
+      pub after : Task (processor_of arm_chip abi)
+      pub was : Sources
+      pub had : now.process.tasks own ≡ task
+      pub has : next.process.tasks own ≡ after
+      pub gets : next.sources own ≡ was
+      pub is_there : ¬ (task ≡ absent)
+      pub stands :
+          Stands own
+            (from_there (started task after) (number_of x own later) (starts_of before own))
+            (suc (steps_of before))
+            later was after
+      pub are_right : (m : ℕ) → n ≤ m → m < later → (x.thread m ≡ own) × Right m
+      pub Begins : Registers → Type 0
+      pub others : (id : ThreadId)
+          → ¬ (id ≡ own)
+          → Changed Begins now.process.task_count next.process.task_count id
+              (now.process.tasks id)
+              (next.process.tasks id)
+      pub keep : (id : ThreadId) → ¬ (id ≡ own) → next.sources id ≡ now.sources id
+      pub count_grows : now.process.task_count ≤ next.process.task_count
+
+    then_holds :
+        {n : ℕ} {now : State host} {before : Reaches host x first n now} {own : ThreadId}
+        {later : ℕ} {next : State host} (going : now.process.ended ≡ none)
+        (step : Step host x n now own later next)
+        → Holds before
+        → Acts before own later next
+        → Holds (goes_on own before going step)
+    unfolding starts_of steps_of
+    then_holds {n} {now} {before} {own} {later} {next} going step it acts = record {
+      stands = λ id. elim (ℕ_discrete id own) [
+        | yes same ↦
+            subst
+              (λ id.
+                Stands id (starts_of (goes_on own before going step) id) (suc (steps_of before))
+                  later (next.sources id) (next.process.tasks id))
+              (sym same) (rw (acts.had, acts.has, acts.gets) acts.stands)
+        | no other ↦ rw (acts.keep id other) (
+            beside (grows step) (elsewhere id other) (acts.others id other) (it.stands id)
+              (it.are_new id))
+      ];
+      are_new = λ id high.
+          let new = it.are_new id (omega (high, acts.count_grows)) in
+          let other : ¬ (id ≡ own) = λ same.
+            acts.is_there (sym acts.had ∙ ap now.process.tasks (sym same) ∙ new.is_absent) in
+          rw (acts.keep id other)
+            (new_beside (grows step) (elsewhere id other) (acts.others id other) high new);
+      are_right = λ m h. elim (dec_lt m n) [
+        | yes before ↦ it.are_right m before
+        | no after ↦ (acts.are_right m (omega after) h).1
+      ];
+    }
       where
-        by_count : (k : ℕ) → 0 < k → (story id).begins k ≡ none
-        by_count zero never = absurd (omega never)
-        by_count (suc _) _ = refl
+        elsewhere :
+            (id : ThreadId) → ¬ (id ≡ own) → (m : ℕ) → n ≤ m → m < later → ¬ (x.thread m ≡ id)
+        elsewhere id other m low high is_id = other (sym is_id ∙ (acts.are_right m low high).0)
 
-    follows_at : FollowsAt (program image story) x n
-    follows_at = follows_there story told shown allowed h (did_there x id n refl h)
+    -- ## What each step changes
 
-    waits_at : WaitsFor x allowed (uses image story) id n
-    waits_at =
-        waits_there story allowed (λ m _ never. absurd (omega never))
-          (starts_tracked x allowed (uses image story) id) told shown h
+    unchanged : {A : Type 0} (table : ThreadId → A) (own : ThreadId) {value : A}
+        → table own ≡ value
+        → (id : ThreadId) → table id ≡ assigned table own value id
+    unchanged table own {value} is_value id = elim (ℕ_discrete id own) [
+      | yes same ↦
+          ap table same
+          ∙ is_value
+          ∙ sym (at_own table own value)
+          ∙ ap (assigned table own value) (sym same)
+      | no other ↦ sym (at_other table own value id other)
+    ]
 
-  pub follows : Follows (program image story) x
-  follows n h = follows_at h
+    -- Of the instructions of a step, if it has none, one or three.
+    nothing : (P : ℕ → Type 0) {n : ℕ} (m : ℕ) → n ≤ m → m < n → P m
+    nothing _ _ low high = absurd (omega (low, high))
 
-  pub has_needs : HasNeeds (uses image story) x
+    only : (P : ℕ → Type 0) {n : ℕ} → P n → (m : ℕ) → n ≤ m → m < suc n → P m
+    only P {n} has m low high = let same : n ≡ m = omega (low, high) in subst P same has
+
+    each : (P : ℕ → Type 0) {n : ℕ}
+        → P n
+        → P (suc n)
+        → P (suc (suc n))
+        → (m : ℕ) → n ≤ m
+        → m < suc (suc (suc n))
+        → P m
+    each P {n} one two three m low high = elim (ℕ_discrete m n) [
+      | yes same ↦ subst P (sym same) one
+      | no f ↦ elim (ℕ_discrete m (suc n)) [
+        | yes same ↦ subst P (sym same) two
+        | no g ↦ let same : suc (suc n) ≡ m = omega (low, high, f, g) in subst P same three
+      ]
+    ]
+
+    -- A step that changes nothing of the other threads.
+    alone :
+        {n : ℕ} {now : State host} {before : Reaches host x first n now} {own : ThreadId}
+        {later : ℕ} {next : State host} {task after : Task (processor_of arm_chip abi)}
+        {was : Sources}
+        → now.process.tasks own ≡ task
+        → ¬ (task ≡ absent)
+        → ((id : ThreadId) → next.process.tasks id ≡ assigned now.process.tasks own after id)
+        → ((id : ThreadId) → next.sources id ≡ assigned now.sources own was id)
+        → next.process.task_count ≡ now.process.task_count
+        → Stands own
+            (from_there (started task after) (number_of x own later) (starts_of before own))
+            (suc (steps_of before))
+            later was after
+        → ((m : ℕ) → n ≤ m → m < later → (x.thread m ≡ own) × Right m)
+        → Acts before own later next
+    alone {now = now} {own = own} {task = task} {after = after} {was = was} had is_there tasks
+          sources same_count stands are_right =
+        record {
+          task = task;
+          after = after;
+          was = was;
+          had = had;
+          has = tasks own ∙ at_own now.process.tasks own after;
+          gets = sources own ∙ at_own now.sources own was;
+          is_there = is_there;
+          stands = stands;
+          are_right = are_right;
+          Begins = λ _. ⊥;
+          others =
+              λ id other. rw (tasks id ∙ at_other now.process.tasks own after id other) is_same;
+          keep = λ id other. sources id ∙ at_other now.sources own was id other;
+          count_grows = omega only same_count;
+        }
+
+    stands_at :
+        {n : ℕ} {now : State host} {before : Reaches host x first n now} {own : ThreadId}
+        {task : Task (processor_of arm_chip abi)}
+        → Holds before
+        → now.process.tasks own ≡ task
+        → Stands own (starts_of before own) (steps_of before) n (now.sources own) task
+    stands_at {n} {now} {before} {own} it is_task =
+        subst (Stands own (starts_of before own) (steps_of before) n (now.sources own)) is_task
+          (it.stands own)
+
+    mod _
+        (told : (id : ThreadId) (m : ℕ)
+          → x.thread m ≡ id
+          → m < x.count
+          → (story id).did (number_of x id m) ≡ some (x.does m)) where
+      so_far : {id : ThreadId} {starts : (k : ℕ) → Option Own} {later : ℕ}
+          → ((k : ℕ) → k < number_of x id later → (story id).begins k ≡ starts k)
+          → (m : ℕ) → x.thread m ≡ id
+          → m < later
+          → Agrees host.image allowed story id starts m
+      so_far {id} agrees m own h k less = agrees k (omega (less, is_longer x id own h))
+
+      -- An instruction of Linux.
+      told_right :
+          {id : ThreadId} {starts : (k : ℕ) → Option Own} {limit n later : ℕ}
+          {registers : Registers} {was : Sources}
+          → Stops host.image allowed story id starts limit n registers was
+          → limit ≤ (story id).fuel
+          → ((k : ℕ) → k < number_of x id later → (story id).begins k ≡ starts k)
+          → n < later
+          → later ≤ x.count
+          → x.thread n ≡ id
+          → (is_trap host.image (counter_in registers) ≡ true → x.does n ≡ dmb_ish)
+          → ((new : Span) → ¬ (x.does n ≡ str new))
+          → (x.thread n ≡ id) × Right n
+      told_right {id} {n = n} it long agrees less h own fences_only no_str = (own,
+          (follows_told it long (so_far agrees n own less) own (omega (less, h))
+            (told id n own (omega (less, h))) fences_only,
+          λ new is_str. absurd (no_str new is_str)))
+
+      acts :
+          {n : ℕ} {own : ThreadId} {later : ℕ} {now : State host}
+          (before : Reaches host x first n now) {next : State host}
+          → Step host x n now own later next
+          → suc (steps_of before) ≤ (story own).fuel
+          → ((k : ℕ) → k < number_of x own later → (story own).begins k ≡ starts_of before own k)
+          → later ≤ x.count
+          → Holds before
+          → Acts before own later next
+      acts {now = now} before (runs {it = none} is_ready asks does _) long agrees h it =
+          alone is_ready (λ never. cc only never) (λ _. refl) (λ _. refl) refl
+            (inl (works_on (by_itself (stands_at it is_ready) asks) does)) (nothing _)
+      acts {n} {own} {now = now} before (runs {it = some i} is_ready asks does shows) long agrees h
+            it =
+          let goes = by_itself (stands_at it is_ready) asks in
+          let ((mine, is_it), needs) = shows in
+          let (follows, enough) =
+            shows_right goes does mine is_it needs h long (so_far agrees n mine omega)
+              (told own n mine h) in
+          alone is_ready (λ never. cc only never) (λ _. refl) (λ _. refl) refl
+            (inl (shows_on goes does mine is_it needs))
+            (only (λ m. (x.thread m ≡ own) × Right m) (mine, (follows,
+                λ new _.
+                  subst (λ id. WaitsFor x allowed (uses host.image story) id n) (sym mine) enough)))
+      acts {n} {own} {now = now} before (loads {task = task} is_task may (mine, is_load)) long
+            agrees h it =
+          let for_it = loads_for task may (stands_at it is_task) in
+          let is_right =
+            told_right for_it.stops long agrees omega h mine
+              (λ trapped. absurd (for_it.no_trap trapped))
+              λ new is_str. cc only (is_load, is_str) in
+          alone is_task for_it.is_there (unchanged now.process.tasks own is_task)
+            (unchanged now.sources own refl) refl
+            (rw (not_started task) (for_it.still (stays_stopped for_it.stops mine) tt))
+            (only (λ m. (x.thread m ≡ own) × Right m) is_right)
+      acts {n} {own} {now = now} before (stores {task = task} is_task may (mine, is_store)) long
+            agrees h it =
+          let (for_it, fence) =
+            stores_for task may (stands_later task omega (stands_at it is_task)) in
+          let stops = for_it.stops in
+          let is_right =
+            told_right stops long agrees omega h mine (λ trapped. absurd (for_it.no_trap trapped))
+              λ new is_str. cc only (is_store, is_str) in
+          let no_read : ¬ Exists x (read n) = λ (_, is_it). cc only (rw is_store at is_it) in
+          let fenced = still_fenced stops long (so_far agrees n mine omega) mine no_read fence in
+          alone is_task for_it.is_there (unchanged now.process.tasks own is_task)
+            (unchanged now.sources own refl) refl
+            (rw (not_started task) (for_it.still (stays_stopped stops mine) fenced))
+            (only (λ m. (x.thread m ≡ own) × Right m) is_right)
+      acts {own = own} {now = now} before (enters {registers} is_ready asks finds) long agrees h
+            it =
+          alone is_ready (λ never. cc only never) (λ _. refl) (unchanged now.sources own refl) refl
+            (enters_on asks (stands_at it is_ready),
+              λ trapped.
+                let (status, same) = trap_ends host.image registers (asks_linux asks) trapped in
+                (status,
+                  sym (rw same at finds (filled (now.seen own)) (some_bytes (now.seen own)))),
+              λ never. absurd (cc only never))
+            (nothing _)
+      acts {n} {own} {now = now} before
+            (serves {registers} {service} {phase} {next} {after} is_there steps _ (mine, is_fence))
+            long agrees h it =
+          let (stopped, ends, _) = stands_at it is_there in
+          let stops = stops_later omega stopped in
+          let is_right =
+            told_right stops long agrees omega h mine (λ _. is_fence)
+              λ new is_str. cc only (is_fence, is_str) in
+          let seen = now.seen own in
+          let (_, _, _, step) = steps (filled seen) (some_bytes seen) in
+          let new = in_kernel registers service next in
+          record {
+            task = in_kernel registers service phase;
+            after = new;
+            was = now.sources own;
+            had = is_there;
+            has = at_own after.tasks own new;
+            gets = refl;
+            is_there = λ never. cc only never;
+            stands = (stays_stopped stops mine, ends, λ _. gets_fence stops mine is_fence);
+            are_right = only (λ m. (x.thread m ≡ own) × Right m) is_right;
+            Begins = IsChild host registers service;
+            others = λ id other. rw (at_other after.tasks own new id other) (changes step id);
+            keep = λ _ _. refl;
+            count_grows = count_grows step;
+          }
+      acts {n} {own} {now = now} before
+            (sleeps _ is_there _ (mine, is_fence) (mine', is_load) (mine'', is_last)) long agrees h
+            it =
+          let (stopped, ends, _) = stands_at it is_there in
+          let one = stops_later omega stopped in
+          let two = stays_stopped one mine in
+          let three = stays_stopped two mine' in
+          alone is_there (λ never. cc only never) (λ _. refl) (unchanged now.sources own refl) refl
+            (stays_stopped three mine'', ends, λ _. gets_fence three mine'' is_last)
+            (each (λ m. (x.thread m ≡ own) × Right m)
+              (told_right one long agrees omega h mine (λ _. is_fence)
+                λ new is_str. cc only (is_fence, is_str))
+              (told_right two long agrees omega h mine'
+                (λ trapped. absurd (cc only (ends trapped).1))
+                λ new is_str. cc only (is_load, is_str))
+              (told_right three long agrees omega h mine'' (λ _. is_last)
+                λ new is_str. cc only (is_last, is_str)))
+      acts {own = own} {now = now} before (resumes {after = after} is_there _ _) long agrees h it =
+          let (stopped, _, fence) = stands_at it is_there in
+          alone is_there (λ never. cc only never) (λ _. refl) (unchanged now.sources own refl) refl
+            (inl (returns (stops_later omega stopped) (fence refl) after)) (nothing _)
+      acts {own = own} {now = now} before (leaves is_there) long agrees h it =
+          alone is_there (λ never. cc only never) (λ _. refl) (unchanged now.sources own refl) refl
+            tt (nothing _)
+
+      begins_well : (id : ThreadId) (task : Task (processor_of arm_chip abi))
+          → elim task [ ready _ ↦ Unit | absent ↦ Unit | _ ↦ ⊥ ]
+          → Stands id (from_there (started absent task) 0 λ _. none) 0 0 no_sources task
+      unfolding history
+      begins_well id (ready registers) _ =
+          inl (starts_new (λ _. refl) (λ _ h. absurd (omega h)) no_loads 0 registers)
+      begins_well id absent _ = tt
+      begins_well id (executing _ _) never = absurd never
+      begins_well id (in_kernel _ _ _) never = absurd never
+
+      kept : (it : Option Own) (at : ℕ) (starts : (k : ℕ) → Option Own) (k : ℕ)
+          → k < at
+          → from_there it at starts k ≡ starts k
+      kept none _ _ _ _ = refl
+      kept (some own) at starts k less = at_other starts at (some own) k (omega less)
+
+      pub holds : {n : ℕ} {now : State host} (reached : Reaches host x first n now)
+          → IsStart host first
+          → ((id : ThreadId) → suc (steps_of reached) ≤ (story id).fuel)
+          → ((id : ThreadId) (k : ℕ)
+              → k < number_of x id n
+              → (story id).begins k ≡ starts_of reached id k)
+          → n ≤ x.count
+          → Holds reached
+      unfolding starts_of steps_of
+      holds begins start _ _ _ = record {
+        stands = λ id. begins_well id (first.tasks id) (start.is_ready id);
+        are_new = λ id more.
+            let is_absent = start.is_absent id more in
+            record {
+              is_absent = is_absent;
+              never = λ _. rw is_absent refl;
+              nothing = λ _ h. absurd (omega h);
+              no_loads = no_loads;
+            };
+        are_right = λ m less. absurd (omega less);
+      }
+      holds (goes_on {n = n} {later = later} {now = now} {next = next} own before going step) start
+            long agrees h =
+          let more = grows step in
+          let enough : (id : ThreadId) → suc (steps_of before) ≤ (story id).fuel =
+            λ id. let its = long id in omega only its in
+          let agree = λ (id : ThreadId) (k : ℕ) (less : k < number_of x id later).
+            agrees id k less
+            ∙ kept (started (now.process.tasks id) (next.process.tasks id)) (number_of x id later)
+                (starts_of before id) k less in
+          let earlier =
+            holds before start enough
+              (λ id k less. agree id k (omega (less, length_grows x id n later more)))
+              (omega (more, h)) in
+          then_holds going step earlier (acts before step (enough own) (agree own) h earlier)
+
+-- ## The premises of `is_settled`
+
+mod _ {abi : Abi arm_chip} {host : Host (processor_of arm_chip abi)} {x : Execution}
+    {first : Process (processor_of arm_chip abi)} {now : State host} (start : IsStart host first)
+    (run : IsRun host x first now) where
+  -- What the process does, by its registers where they say it, and else as in `x`.
+  abbrev pub its_program : Program
+  its_program = program host.image (story_of run.reaches)
+
+  abbrev pub its_uses : Uses
+  its_uses = uses host.image (story_of run.reaches)
+
+  all_hold : Holds host start.is_linux run.is_allowed (story_of run.reaches) run.reaches
+  all_hold =
+      holds host start.is_linux run.is_allowed (story_of run.reaches) (λ id m. did_there x id m)
+        run.reaches start (λ _. omega) (λ _ _ _. refl) omega
+
+  pub follows : Follows its_program x
+  follows m h = (all_hold.are_right m h).0
+
+  pub has_needs : HasNeeds its_uses x
   has_needs = record {
-    waits = λ why n m new _ h k needs. (waits_at k.0).waits why m h k needs;
-    waits_after = λ n l w m new _ h k same less is_ordered from needs.
-        (waits_at k.0).waits_after l w m h k same less is_ordered from needs;
+    waits = λ why n m new is_str h k needs.
+        (((all_hold.are_right n k.0).1) new is_str).waits why m h k needs;
+    waits_after = λ n l w m new is_str h k same less is_ordered from needs.
+        (((all_hold.are_right n k.0).1) new is_str).waits_after l w m h k same less is_ordered from
+          needs;
   }
 
-  pub are_settled :
-      NeverClash (program image story) x → ((address : ℕ) → x.start address < 256) → IsSettled x
-  are_settled never small =
-      is_settled x (is_enough image story λ t k i. did_single x t k i allowed) has_needs never small
-        follows allowed
+  -- If no two of its threads clash on store buffers, its plain accesses are settled on ARM64.
+  pub are_settled : NeverClash its_program x → IsSettled x
+  are_settled never =
+      is_settled x
+        (is_enough host.image (story_of run.reaches) λ t k i. did_single x t k i run.is_allowed)
+        has_needs never (λ address. rw (run.has_memory address) (start.are address)) follows
+        run.is_allowed

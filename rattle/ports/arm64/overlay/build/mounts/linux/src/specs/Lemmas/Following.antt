@@ -204,7 +204,7 @@ mod _ {image : Image} {x : Execution} {id : ThreadId} {first : ℕ} {start : Reg
         → walk image (count + fuel) (begun (own_of start)) (number_of x id first) (done ++ more)
           ≡ stops thread at (rest ++ more)
 
-  still_left : {Why : Own → Type 0} {n later count count' : ℕ} {was now : Sources}
+  pub still_left : {Why : Own → Type 0} {n later count count' : ℕ} {was now : Sources}
       → IsLeft Why n count was
       → (more : List Arm.Instruction) → history x id later ≡ history x id n ++ more
       → count ≤ count'
@@ -222,6 +222,36 @@ mod _ {image : Image} {x : Execution} {id : ThreadId} {first : ℕ} {start : Reg
         let same : count' + fuel ≡ count + (count' - count + fuel) = omega only h in
         rw (same, append_assoc it.done more others, append_assoc it.rest more others)
           (it.stops_there (count' - count + fuel) (more ++ others));
+  }
+
+  pub ends_left :
+      {Why : Own → Type 0} {n count fuel : ℕ} {was : Sources} (it : IsLeft Why n count was)
+      → count ≤ fuel
+      → walk image fuel (begun (own_of start)) (number_of x id first) it.done
+        ≡ stops it.thread it.at it.rest
+  ends_left {count = count} {fuel = fuel} it h =
+      let from = begun (own_of start) in
+      let same : fuel ≡ count + (fuel - count) = omega only h in
+      ap (λ n. walk image n from (number_of x id first) it.done) same
+      ∙ ap (walk image (count + (fuel - count)) from (number_of x id first))
+          (sym (append-nil it.done))
+      ∙ it.stops_there (fuel - count) []
+      ∙ ap (stops it.thread it.at) (append-nil it.rest)
+
+  -- For another reason.
+  pub left_for : {Why Other : Own → Type 0} {n count : ℕ} {was : Sources}
+      → ((own : Own) → Why own → Other own)
+      → IsLeft Why n count was
+      → IsLeft Other n count was
+  left_for other it = record {
+    done = it.done;
+    is_done = it.is_done;
+    thread = it.thread;
+    at = it.at;
+    rest = it.rest;
+    way_below = it.way_below;
+    why = other it.thread.own it.why;
+    stops_there = it.stops_there;
   }
 
   pub left_here :

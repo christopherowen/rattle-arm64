@@ -188,7 +188,7 @@ is_encoded word i found = by_guess (guess word) found
     by_guess none never = absurd (cc only never)
     by_guess (some j) it = grind_qf only it
 
-abbrev IsFor : (word : ℕ) → Turn → Type 0
+abbrev pub IsFor : (word : ℕ) → Turn → Type 0
 IsFor word (ordinary i) = (decode word ≡ some i) × (is_call i ≡ false)
 IsFor word (sharing i) = (fits_atomic i ≡ true) × (encode_atomic i ≡ word)
 
@@ -224,12 +224,12 @@ is_for word turn is_it =
         subst (IsFor word) (same_some it) (right, (eqb-eq-true_iff _ _).0 same)
     by_test false _ it = by_plain (decode word) refl it
 
-record IsFetched (image : Image) (counter : ℕ) (turn : Turn) : Type 0 where
+pub record IsFetched (image : Image) (counter : ℕ) (turn : Turn) : Type 0 where
   pub word : ℕ
   pub is_word : fetched (code_text image) 4 counter ≡ some word
   pub is_it : IsFor word turn
 
-is_fetched : (image : Image) (counter : ℕ) (turn : Turn)
+pub is_fetched : (image : Image) (counter : ℕ) (turn : Turn)
     → turn_at image counter ≡ some turn
     → IsFetched image counter turn
 unfolding turn_at

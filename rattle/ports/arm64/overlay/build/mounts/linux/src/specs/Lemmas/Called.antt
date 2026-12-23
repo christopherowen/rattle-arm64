@@ -1,0 +1,509 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- New for ARM64.
+
+-- A thread in a call: the walk has stopped, and Linux acts for it. A `dmb ish` ends that before the thread goes on.
+
+use ArmMemory.Arm as Arm
+from ArmMemory.Arm use Execution, Exists, IsAllowed, dmb_ish, read
+from ArmMemory.Needs use Uses, UsesAt, for_value
+from ArmMemory.Program use Becomes, FollowsAt, Request, fences, history
+from ArmMemory.Proofs.Histories use length_grows, other_step, own_step
+from Prim.Native.Nat use suc, ℕ, ◌<◌, ◌≤◌
+from Rattle.assembler.specs.Arm64.Decoding use decode
+from Rattle.assembler.specs.Arm64.Instructions use Instruction
+from Rattle.assembler.specs.Arm64.Machine use fetched, is_call
+from Rattle.assembler.specs.Arm64.Processor use Registers, code_text, counter_in, register_in
+from Rattle.linux.specs.Effects use Does, Flow, Sources, sources_after, waited_for
+from Rattle.linux.specs.Kernel use brk_word, called_at, service_of, svc_word, udf_word
+from Rattle.linux.specs.Lemmas.Following use
+    IsLeft, ends_left, is_followed, left_for, left_here, number_of, still_left
+from Rattle.linux.specs.Lemmas.Kernel use decodes_svc, is_trap, plain_no_trap, shares_no_service
+from Rattle.linux.specs.Lemmas.Story use Story, does_it_again, end_at, program, request_of, uses
+from Rattle.linux.specs.Lemmas.Stretch use
+    IsToldTo, end_there, follows_there, is_later, newest, waits_there
+from Rattle.linux.specs.Lemmas.Turn use
+    IsUntested, Own, Turn, is_fetched, is_taken, next_turn, no_trap, ordinary, own_of, sharing
+from Rattle.linux.specs.Lemmas.Turns use at_other, at_own
+from Rattle.linux.specs.Lemmas.Waiting use
+    AreOwn, IsBehind, IsTracked, Place, WaitsFor, as_own, fenced_tracked, later_behind, new_tracked,
+    sources_of, still_own
+from Rattle.linux.specs.Lemmas.Walk use Goes, begins, others, shows, stops, works
+from RattleBehavior.Behavior use Status, overflowed, panicked
+from RattleFunction.Processor use Cpu, Image
+from RattleLists.Cases use by_test
+from RattleMemory.Memory use ThreadId
+from RattleThreads.Buffers use assigned
+from RattleThreads.Kernel use Service, ends_process
+from native.Bool use eqb, eqb-eq-true_iff
+from native.Decide use ℕ_discrete
+from native.List use length, length-append
+from std.Bool use cond, false, true
+from std.List use [], append-nil, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+no_service : (image : Image) (word : ℕ) (i : Instruction) (register : ℕ → ℕ)
+    → decode word ≡ some i
+    → is_call i ≡ false
+    → service_of image (some word) register ≡ none
+no_service image word i register is_it no_call =
+    let not_svc : eqb word svc_word ≡ false =
+      by_test (eqb word svc_word)
+        (λ same.
+          let is_svc =
+            sym is_it ∙ ap decode ((eqb-eq-true_iff word svc_word).0 same) ∙ decodes_svc in
+          absurd (cc only (is_svc, no_call)))
+        λ other. other in
+    let no_trap = plain_no_trap word i is_it in
+    let (not_udf, not_brk) : (eqb word udf_word ≡ false) × (eqb word brk_word ≡ false) =
+      (grind_qf only no_trap, grind_qf only no_trap) in
+    rw (not_svc, not_udf, not_brk) refl
+
+-- Where a thread asks for a service, it does nothing more by itself.
+pub calls_stop : (image : Image) (registers : Registers) {service : Service}
+    → called_at image registers ≡ some service
+    → next_turn image (own_of registers) ≡ none
+calls_stop image registers asks = by_turn (next_turn image (own_of registers)) refl
+  where
+    by_turn : (it : Option Turn)
+        → next_turn image (own_of registers) ≡ it
+        → next_turn image (own_of registers) ≡ none
+    by_turn none is_none = is_none
+    by_turn (some (sharing i)) is_next =
+        let it =
+          is_fetched image (counter_in registers) (sharing i)
+            (is_taken image (own_of registers) (sharing i) is_next).is_there in
+        let nothing =
+          shares_no_service image registers i
+            (record { fits = it.is_it.0; is_word = rw it.is_it.1 it.is_word }) in
+        absurd (cc only (rw nothing at asks))
+    by_turn (some (ordinary i)) is_next =
+        let it =
+          is_fetched image (counter_in registers) (ordinary i)
+            (is_taken image (own_of registers) (ordinary i) is_next).is_there in
+        let nothing = no_service image it.word i (register_in registers) it.is_it.0 it.is_it.1 in
+        absurd (cc only (rw (it.is_word, nothing) at asks))
+
+-- At a trap, that ends the process.
+abbrev pub Ends : Service → Type 0
+Ends service = (status : Status) × (service ≡ ends_process status)
+
+pub trap_ends : (image : Image) (registers : Registers) {service : Service}
+    → called_at image registers ≡ some service
+    → is_trap image (counter_in registers) ≡ true
+    → Ends service
+trap_ends image registers {service} asks trapped =
+    by_word (fetched (code_text image) 4 (counter_in registers)) refl
+  where
+    by_word :
+        (word : Option ℕ) → fetched (code_text image) 4 (counter_in registers) ≡ word → Ends service
+    by_word none is_word = absurd (cc only (rw is_word at trapped))
+    by_word (some word) is_word =
+        by_test (eqb word udf_word) (λ same. (panicked, grind_qf only (rw is_word at asks, same)))
+          λ not_udf.
+            (overflowed, grind_qf only (rw is_word at asks, rw is_word at trapped, not_udf))
+
+-- ## Between two instructions
+
+mod _ (image : Image) {x : Execution} (allowed : IsAllowed x) (story : ThreadId → Story)
+    (id : ThreadId) where
+  abbrev its_uses : Uses
+  its_uses = uses image story
+
+  -- What the story will say of it, up to its `n`-th instruction.
+  abbrev pub Agrees : (starts : (k : ℕ) → Option Own) (n : ℕ) → Type 0
+  Agrees starts n = (k : ℕ) → k ≤ number_of x id n → (story id).begins k ≡ starts k
+
+  -- Where it began to go by itself last. What it loaded before is behind a fence.
+  pub record Stretch (starts : (k : ℕ) → Option Own) : Type 0 where
+    pub first : ℕ
+    pub start : Registers
+    pub sources : Sources
+    pub starts_there : starts (number_of x id first) ≡ some (own_of start)
+    pub nowhere_since : (k : ℕ) → number_of x id first < k → starts k ≡ none
+    pub tracked : IsTracked x allowed its_uses id first sources
+    pub behind : (m : ℕ)
+        → x.thread m ≡ id
+        → m < first
+        → Exists x (read m)
+        → IsBehind x allowed its_uses id m first
+
+  mod _ (starts : (k : ℕ) → Option Own) (limit n : ℕ) where
+    -- It goes by itself.
+    pub record Runs (now : Registers) (was : Sources) : Type 0 where
+      pub since : Stretch starts
+      pub count : ℕ
+      pub is_within : count ≤ limit
+      pub goes : Goes image x id since.first since.start since.sources n count now was
+
+    -- With these registers it is in a call, or Linux loads what the call will ask for. The walk stopped there, or before at
+    -- an untested `casal`.
+    pub record Stops (registers : Registers) (was : Sources) : Type 0 where
+      pub since : Stretch starts
+      pub count : ℕ
+      pub is_within : count ≤ limit
+      pub left :
+          IsLeft {image = image} {x = x} {id = id} {first = since.first} {start = since.start}
+            {sources = since.sources}
+            (λ own. (own ≡ own_of registers) ⊎ IsUntested image own)
+            n count was
+      pub are_own : AreOwn x allowed its_uses id n was
+
+  -- After this fence Linux loads nothing for it, and stores nothing that comes from a load.
+  pub record Fenced (n : ℕ) (was : Sources) : Type 0 where
+    pub at : ℕ
+    pub is_ahead : at < n
+    pub own : x.thread at ≡ id
+    pub is_fence : x.does at ≡ dmb_ish
+    pub since :
+        (v : ℕ) → at < v → v < n → x.thread v ≡ id → (m : ℕ) → ¬ UsesAt its_uses x for_value v m
+    pub are_before :
+        (place : Place) (m : ℕ) → sources_of was place m ≡ true → (x.thread m ≡ id) × m < at
+    pub behind :
+        (m : ℕ) → x.thread m ≡ id → m < n → Exists x (read m) → IsBehind x allowed its_uses id m n
+
+mod _ {image : Image} {x : Execution} {allowed : IsAllowed x} {story : ThreadId → Story}
+    {id : ThreadId} where
+  is_told : {starts : (k : ℕ) → Option Own} {n : ℕ} (it : Stretch image allowed story id starts)
+      → Agrees image allowed story id starts n
+      → number_of x id it.first ≤ number_of x id n
+      → IsToldTo {image = image} {x = x} {id = id} {first = it.first} {start = it.start}
+          {sources = it.sources} story n
+  is_told it agrees low = record {
+    starts_there = agrees (number_of x id it.first) low ∙ it.starts_there;
+    nowhere_since = λ k more less. agrees k less ∙ it.nowhere_since k more;
+  }
+
+  -- ## By itself
+
+  mod _ {starts : (k : ℕ) → Option Own} {limit n : ℕ} {before after : Cpu Registers} {flow : Flow}
+      {was : Sources} (it : Runs image allowed story id starts limit n before.registers was) where
+    pub works_on :
+        Does image before after flow none
+        → Runs image allowed story id starts
+            (suc limit)
+            n after.registers
+            (sources_after n flow none was)
+    works_on does = record {
+      since = it.since;
+      count = suc it.count;
+      is_within = omega it.is_within;
+      goes = works it.goes does;
+    }
+
+    pub shows_on : {i : Arm.Instruction}
+        → Does image before after flow (some i)
+        → x.thread n ≡ id
+        → x.does n ≡ i
+        → ((m : ℕ) → waited_for n flow (some i) was m ≡ true → x.needs n m ≡ true)
+        → Runs image allowed story id starts
+            (suc limit)
+            (suc n)
+            after.registers
+            (sources_after n flow (some i) was)
+    shows_on does own is_it waits = record {
+      since = it.since;
+      count = suc it.count;
+      is_within = omega it.is_within;
+      goes = shows it.goes does own is_it waits;
+    }
+
+    pub shows_right : {i : Arm.Instruction}
+        → Does image before after flow (some i)
+        → x.thread n ≡ id
+        → x.does n ≡ i
+        → ((m : ℕ) → waited_for n flow (some i) was m ≡ true → x.needs n m ≡ true)
+        → n < x.count
+        → limit < (story id).fuel
+        → Agrees image allowed story id starts n
+        → (story id).did (number_of x id n) ≡ some (x.does n)
+        → FollowsAt (program image story) x n × WaitsFor x allowed (uses image story) id n
+    shows_right does own is_it waits h long agrees did =
+        let since = it.since in
+        let shown = newest (omega (it.is_within, long)) it.goes does own is_it waits in
+        let told = is_told since agrees (length_grows x id since.first n (is_later it.goes)) in
+        (follows_there story told shown allowed h did,
+          waits_there story allowed since.behind since.tracked told shown h)
+
+  all_own :
+      {first : ℕ} {start : Registers} {sources : Sources} {n count : ℕ} {now : Registers}
+      {was : Sources}
+      → AreOwn x allowed (uses image story) id first sources
+      → Goes image x id first start sources n count now was
+      → AreOwn x allowed (uses image story) id n was
+  all_own own begins at m it = own at m it
+  all_own own (others went _) at m it = let (same, h) = all_own own went at m it in (same, omega h)
+  all_own own (works {flow = flow} went _) at m it =
+      still_own x allowed (uses image story) id flow none omega (λ never. absurd (cc only never))
+        (all_own own went) at m it
+  all_own own (shows {flow = flow} {it = i} went _ same _ _) at m it =
+      still_own x allowed (uses image story) id flow (some i) omega (λ _. (same, omega))
+        (all_own own went) at m it
+
+  pub calls :
+      {starts : (k : ℕ) → Option Own} {limit n : ℕ} {registers : Registers} {was : Sources}
+      {service : Service}
+      → Runs image allowed story id starts limit n registers was
+      → called_at image registers ≡ some service
+      → Stops image allowed story id starts (suc limit) n registers was
+  calls {starts} {limit} {n} {registers} {was} it asks = record {
+    since = it.since;
+    count = suc it.count;
+    is_within = omega it.is_within;
+    left = elim (is_followed it.goes) [
+      | inl walked ↦
+          left_here walked (rw walked.same_own (calls_stop image registers asks))
+            (inl walked.same_own)
+      | inr left ↦
+          left_for (λ _ it. inr it)
+            (still_left left [] (sym (append-nil (history x id n))) omega λ _ h. h)
+    ];
+    are_own = all_own it.since.tracked.are_own it.goes;
+  }
+
+  -- ## In a call
+
+  mod _ {starts : (k : ℕ) → Option Own} {limit n : ℕ} {registers : Registers} {was : Sources}
+      (it : Stops image allowed story id starts limit n registers was) where
+    -- The walk has nothing to say of what comes next.
+    has_stopped :
+        limit ≤ (story id).fuel
+        → Agrees image allowed story id starts n
+        → end_at image story id (history x id n) ≡ stops it.left.thread it.left.at it.left.rest
+    has_stopped long agrees =
+        let since = it.since in
+        let longer =
+          ap length it.left.is_done ∙ length-append (history x id since.first) it.left.done in
+        let told = is_told since agrees (omega only longer) in
+        end_there story told it.left.is_done ∙ ends_left it.left (omega (it.is_within, long))
+
+    pub follows_told :
+        limit ≤ (story id).fuel
+        → Agrees image allowed story id starts n
+        → x.thread n ≡ id
+        → n < x.count
+        → (story id).did (number_of x id n) ≡ some (x.does n)
+        → (is_trap image (counter_in registers) ≡ true → x.does n ≡ dmb_ish)
+        → FollowsAt (program image story) x n
+    follows_told long agrees own h did fences_only =
+        let there = is_trap image it.left.thread.own.counter in
+        let is_end : program image story id (history x id n)
+            ≡ cond there (some fences) (some (request_of (x.does n))) =
+          rw (did, has_stopped long agrees) refl in
+        subst
+          (λ t.
+            (r : Request) × (program image story t (history x t n) ≡ some r) × Becomes r (x.does n))
+          (sym own)
+          (by_test there
+            (λ trapped.
+              (fences, rw (is_end, trapped) refl, fences_only (stands_there it.left.why trapped)))
+            λ other. (request_of (x.does n), rw (is_end, other) refl,
+              does_it_again (x.does n) (allowed.has_accesses n h)))
+      where
+        stands_there : {own : Own}
+            → (own ≡ own_of registers) ⊎ IsUntested image own
+            → is_trap image own.counter ≡ true
+            → is_trap image (counter_in registers) ≡ true
+        stands_there (inl same) trapped = rw same at trapped
+        stands_there {own} (inr (turn, is_there, _)) trapped =
+            absurd (cc only (trapped, no_trap image own.counter turn is_there))
+
+    needs_nothing :
+        limit ≤ (story id).fuel
+        → Agrees image allowed story id starts n
+        → x.thread n ≡ id
+        → (m : ℕ) → ¬ UsesAt (uses image story) x for_value n m
+    needs_nothing long agrees own m needs =
+        let used = as_own x allowed (uses image story) id {why = for_value} own needs in
+        cc only (rw (has_stopped long agrees) at used)
+
+    -- What Linux does for it is one more.
+    pub stays_stopped :
+        x.thread n ≡ id → Stops image allowed story id starts limit (suc n) registers was
+    stays_stopped own = record {
+      since = it.since;
+      count = it.count;
+      is_within = it.is_within;
+      left = still_left it.left [ x.does n ] (own_step x id n own) omega λ _ h. h;
+      are_own = λ place m has. let (same, h) = it.are_own place m has in (same, omega h);
+    }
+
+    pub gets_fence :
+        x.thread n ≡ id → x.does n ≡ dmb_ish → Fenced image allowed story id (suc n) was
+    gets_fence own is_fence =
+        let no_read : ¬ Exists x (read n) = λ (_, is_it). cc only (rw is_fence at is_it) in
+        record {
+          at = n;
+          is_ahead = omega;
+          own = own;
+          is_fence = is_fence;
+          since = λ v later before. absurd omega;
+          are_before = it.are_own;
+          behind = λ m same h reads. elim (ℕ_discrete m n) [
+            | yes is_n ↦ absurd (no_read (subst (λ m. Exists x (read m)) is_n reads))
+            | no differ ↦ record {
+              at = n;
+              same_thread = own ∙ sym same;
+              is_later = omega (h, differ);
+              is_ahead = omega;
+              is_fence = is_fence;
+            }
+          ];
+        }
+
+    pub still_fenced :
+        limit ≤ (story id).fuel
+        → Agrees image allowed story id starts n
+        → x.thread n ≡ id
+        → ¬ Exists x (read n)
+        → Fenced image allowed story id n was
+        → Fenced image allowed story id (suc n) was
+    still_fenced long agrees own no_read fence = record {
+      at = fence.at;
+      is_ahead = omega fence.is_ahead;
+      own = fence.own;
+      is_fence = fence.is_fence;
+      since = λ v later before same m. elim (ℕ_discrete v n) [
+        | yes is_n ↦
+            subst (λ v. ¬ UsesAt (uses image story) x for_value v m) (sym is_n)
+              (needs_nothing long agrees own m)
+        | no differ ↦ fence.since v later (omega (before, differ)) same m
+      ];
+      are_before = fence.are_before;
+      behind = λ m same h reads. elim (ℕ_discrete m n) [
+        | yes is_n ↦ absurd (no_read (subst (λ m. Exists x (read m)) is_n reads))
+        | no differ ↦
+            later_behind x allowed (uses image story) id omega
+              (fence.behind m same (omega (h, differ)) reads)
+      ];
+    }
+
+  -- ## After a call
+
+  pub returns :
+      {starts : (k : ℕ) → Option Own} {limit n : ℕ} {registers : Registers} {was : Sources}
+      → Stops image allowed story id starts limit n registers was
+      → Fenced image allowed story id n was
+      → (after : Registers)
+      → Runs image allowed story id
+          (assigned starts (number_of x id n) (some (own_of after)))
+          limit n after was
+  returns {starts} {n = n} {was = was} it fence after = record {
+    since = record {
+      first = n;
+      start = after;
+      sources = was;
+      starts_there = at_own starts (number_of x id n) (some (own_of after));
+      nowhere_since = λ k more.
+          at_other starts (number_of x id n) (some (own_of after)) k (omega more)
+          ∙ it.since.nowhere_since k (omega (more, longer));
+      tracked =
+          fenced_tracked x allowed (uses image story) id was fence.is_ahead fence.own fence.is_fence
+            fence.since fence.are_before;
+      behind = fence.behind;
+    };
+    count = 0;
+    is_within = omega;
+    goes = begins;
+  }
+    where
+      longer : number_of x id it.since.first ≤ number_of x id n
+      longer =
+          omega
+            (ap length it.left.is_done ∙ length-append (history x id it.since.first) it.left.done)
+
+  pub starts_new : {starts : (k : ℕ) → Option Own} {n : ℕ} {was : Sources}
+      → ((k : ℕ) → starts k ≡ none)
+      → ((m : ℕ) → m < n → ¬ (x.thread m ≡ id))
+      → ((place : Place) (m : ℕ) → ¬ (sources_of was place m ≡ true))
+      → (limit : ℕ) (after : Registers)
+      → Runs image allowed story id
+          (assigned starts (number_of x id n) (some (own_of after)))
+          limit n after was
+  starts_new {starts} {n} {was} never nothing no_sources limit after = record {
+    since = record {
+      first = n;
+      start = after;
+      sources = was;
+      starts_there = at_own starts (number_of x id n) (some (own_of after));
+      nowhere_since = λ k more.
+          at_other starts (number_of x id n) (some (own_of after)) k (omega more) ∙ never k;
+      tracked = new_tracked x allowed (uses image story) id nothing no_sources;
+      behind = λ m same h _. absurd (nothing m h same);
+    };
+    count = 0;
+    is_within = omega;
+    goes = begins;
+  }
+
+  -- ## Another thread's step
+
+  mod _ {starts : (k : ℕ) → Option Own} {limit later n : ℕ} {was : Sources}
+      (longer : limit ≤ later) where
+    pub runs_later : {now : Registers}
+        → Runs image allowed story id starts limit n now was
+        → Runs image allowed story id starts later n now was
+    runs_later it = record {
+      since = it.since;
+      count = it.count;
+      is_within = omega (it.is_within, longer);
+      goes = it.goes;
+    }
+
+    pub stops_later : {registers : Registers}
+        → Stops image allowed story id starts limit n registers was
+        → Stops image allowed story id starts later n registers was
+    stops_later it = record {
+      since = it.since;
+      count = it.count;
+      is_within = omega (it.is_within, longer);
+      left = it.left;
+      are_own = it.are_own;
+    }
+
+  mod _ {n : ℕ} {was : Sources} (other : ¬ (x.thread n ≡ id)) where
+    pub runs_beside : {starts : (k : ℕ) → Option Own} {limit : ℕ} {now : Registers}
+        → Runs image allowed story id starts limit n now was
+        → Runs image allowed story id starts limit (suc n) now was
+    runs_beside it = record {
+      since = it.since;
+      count = it.count;
+      is_within = it.is_within;
+      goes = others it.goes other;
+    }
+
+    pub stops_beside : {starts : (k : ℕ) → Option Own} {limit : ℕ} {registers : Registers}
+        → Stops image allowed story id starts limit n registers was
+        → Stops image allowed story id starts limit (suc n) registers was
+    stops_beside it = record {
+      since = it.since;
+      count = it.count;
+      is_within = it.is_within;
+      left =
+          still_left it.left [] (other_step x id n other ∙ sym (append-nil (history x id n))) omega
+            λ _ h. h;
+      are_own = λ place m has. let (same, h) = it.are_own place m has in (same, omega h);
+    }
+
+    pub fenced_beside :
+        Fenced image allowed story id n was → Fenced image allowed story id (suc n) was
+    fenced_beside fence = record {
+      at = fence.at;
+      is_ahead = omega fence.is_ahead;
+      own = fence.own;
+      is_fence = fence.is_fence;
+      since = λ v later before same m. elim (ℕ_discrete v n) [
+        | yes is_n ↦ absurd (other (ap x.thread (sym is_n) ∙ same))
+        | no differ ↦ fence.since v later (omega (before, differ)) same m
+      ];
+      are_before = fence.are_before;
+      behind = λ m same h reads. elim (ℕ_discrete m n) [
+        | yes is_n ↦ absurd (other (ap x.thread (sym is_n) ∙ same))
+        | no differ ↦
+            later_behind x allowed (uses image story) id omega
+              (fence.behind m same (omega (h, differ)) reads)
+      ];
+    }
