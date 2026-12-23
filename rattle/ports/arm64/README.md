@@ -192,8 +192,9 @@ and `Kernel.antt` gets `clone` (220; on ARM64 the thread pointer comes before th
    but CoRR are, LB too. `compare.py` ran 17,768 more
    programs of stage 1's instructions, with two to four threads, and compared every result with what store buffers give.
    ARM64 had no other result in any of them, and the same results in all but 36, where it had fewer. The same with `ldr`
-   and `str` does find differences. A trusted model has to pass these tests too. On an Apple M5 Max, the 73 ran 100
-   million times each, and none of the results that `expected.txt` forbids showed.
+   and `str` does find differences. A trusted model has to pass these tests too. The 73 ran on two processors,
+   100 million times each on an Apple M5 Max and 10 million on a DGX Spark, and none of the results that `expected.txt`
+   forbids showed.
 2. *An explorer of small models, written in AnTT*, in [`explore`](explore). One theorem says: if a list has the first state, has
    every state after each of its states, and each passes a test, then every state that can be reached passes. AnTT
    checks this by computing, so the search needn't be trusted. It covers the sizes that were run and no others. Two

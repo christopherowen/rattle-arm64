@@ -29,10 +29,18 @@ On an Apple M5 Max, in a virtual machine with Linux 6.8, each program ran 100 mi
   never did, so the other tests of LB say nothing here. MP's also showed with only one side ordered.
 - Allowed but never seen: SB, R and `SB+own` with `ldapr` and `stlr`, and SB and R with a `casal` that fails after a
   plain `str`. So these tests can't tell `ldapr` from `ldar` on this processor, or show that stage 2 needs a `dmb ish`
-  after such a `casal`. Another processor may differ.
+  after such a `casal`.
 
 In 2 million more runs of each, every result was one that herd7 allows. With only stage 1's instructions, every result
 was also one that store buffers give.
+
+On a DGX Spark, with Linux 6.17 and no virtual machine, each program ran 10 million times on all 20 cores, and 2 million
+times on the Cortex-X925 and on the Cortex-A725 cores alone:
+
+- None of the 57 forbidden results showed.
+- 13 of the 16 allowed ones showed, on each kind of core too. SB, R and `SB+own` with `ldapr` and `stlr` are among them,
+  and never showed with `ldar`. So this processor does let an `ldapr` pass an older `stlr`, as the model says.
+- LB and the two with a `casal` that fails never showed here either.
 
 `litmus.py` has the programs. Run alone, it writes `tests/` again.
 
