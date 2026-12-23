@@ -56,10 +56,14 @@ is_loadable it = it.kind ≡ 1
 -- What Linux wants of a segment that it maps, with pages of 64 KiB.
 pub record CanMap (bytes : Bytes) (it : Segment) : Type 0 where
   pub is_in_file : it.offset + it.file_size ≤ length bytes
-  pub has_room : it.file_size ≤ it.memory_size
+  -- If a segment that isn't writable had more memory than file, Linux would make its further pages
+  -- writable, and might not clear the rest of its last page.
+  pub has_room :
+      (it.file_size ≡ it.memory_size) ⊎ ((it.flags ≡ 6) × it.file_size ≤ it.memory_size)
   pub is_not_empty : 0 < it.memory_size
   pub is_aligned : (it.address % 65536 ≡ 0) × (it.offset % 65536 ≡ 0)
-  pub is_in_user_space : 65536 ≤ it.address × it.address + it.memory_size + 65536 ≤ 2 ^ 48
+  -- Linux would load a segment over the stack too.
+  pub is_below_stack : 65536 ≤ it.address × it.address + it.memory_size ≤ 2 ^ 47
   -- Readable, and never both writable and executable: 4, 5 or 6.
   pub has_flags : (it.flags ≡ 4) ⊎ (it.flags ≡ 5) ⊎ (it.flags ≡ 6)
 
