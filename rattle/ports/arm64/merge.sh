@@ -59,6 +59,10 @@ cp "$here/tests/plain_accesses.py" "$out.new/bootstrap/"
 echo '"$here/plain_accesses.py" "$output" >&2 || { rm "$output"; exit 1; }' >> "$out.new/bootstrap/assemble.sh"
 python3 -I "$here/shared.py" "$rattle" "$out.new"
 cp -R "$here/overlay/." "$out.new/"
+# The model of ARM64's memory, which is a library of its own.
+mkdir -p "$out.new/ports/arm64"
+cp -R "$here/memory" "$out.new/ports/arm64/memory"
+sed -i 's|\.\./\.\./\.\./\.\./antt|../../../antt|' "$out.new/ports/arm64/memory/antt-project.json"
 # Rattle's proof about threads says that no two of them clash, too.
 patch --silent --fuzz=0 --strip=1 --directory="$out.new" < "$here/apart.patch"
 # No library names one that isn't here.

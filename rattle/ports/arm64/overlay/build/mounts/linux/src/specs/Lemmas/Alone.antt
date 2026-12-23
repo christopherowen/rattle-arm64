@@ -1,0 +1,307 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- New for ARM64.
+
+-- An instruction that may run, and that nothing interrupts, has its access in `Effects.antt`, and that access does the
+-- same to memory.
+
+from ArmMemory.Arm use
+    Instruction, are_bytes, is_one_access, is_single, patch_of, read_by, swaps, written_by
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌
+from Rattle.assembler.specs.Arm64.Atomics use
+    Atomic, Sharing, casal, ldaddal, ldar, performed, swpal
+use Rattle.assembler.specs.Arm64.Instructions as Code
+from Rattle.assembler.specs.Arm64.Instructions use
+    Size, bits16, bits32, bits64, bits8, dmb, ldapr, load, load_under, stlr, store, store_under
+from Rattle.assembler.specs.Arm64.Machine use
+    Access, Around, Core, access_of, all_from, byte_count, execute, fetch, is_aligned, is_allowed,
+    is_call, may_run, next, no_access, owns, reads, step, writes
+from Rattle.assembler.specs.Arm64.Processor use
+    MayRun, Registers, Step, around, core_in, counter_in, register_in
+from Rattle.assembler.specs.Lemmas.Atomics use same_atomic
+from Rattle.assembler.specs.Words use stored
+from Rattle.linux.specs.Effects use
+    Does, Flow, IsDoneBy, anywhere, atomically, done_by, flow_by, flow_of, plainly, span_of
+from RattleFunction.Processor use Cpu, Image, Rights, atomic, plain
+from RattleLanguage.Bytes use in_range, range
+from RattleLists.Cases use both_true, same_some
+from RattleThreads.Buffers use Holds, no_patch, patched
+from RattleThreads.Kernel use bytes_in
+from native.Bool use eqb, ltb
+from native.List use get_elem?, length
+from std.Bool use Bool, cond, false, not, true
+from std.Logic use inl
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev pub AreBytes : (bytes : ℕ → ℕ) → Type 0
+AreBytes bytes = (address : ℕ) → bytes address < 256
+
+-- ## Bytes in a row
+
+mod _ (bytes : ℕ → ℕ) where
+  nth_byte : (start size i : ℕ)
+      → get_elem? (bytes_in bytes start size) i ≡ cond (ltb i size) (some (bytes (start + i))) none
+  nth_byte _ zero _ = grind
+  nth_byte start (suc size) zero = grind
+  nth_byte start (suc size) (suc i) = nth_byte (suc start) size i ∙ grind
+
+  how_many : (start size : ℕ) → length (bytes_in bytes start size) ≡ size
+  how_many _ zero = refl
+  how_many start (suc size) = ap suc (how_many (suc start) size)
+
+  all_bytes : AreBytes bytes → (start size : ℕ) → are_bytes (bytes_in bytes start size) ≡ true
+  all_bytes _ _ zero = refl
+  all_bytes are start (suc size) = grind_qf only (are start, all_bytes are (suc start) size)
+
+  -- What an access of these bytes reads or stores.
+  pub at_span : (start size address : ℕ)
+      → patch_of (span_of bytes start size) address
+        ≡ cond (in_range (range start size) address) (some (bytes address)) none
+  at_span start size address = grind only (nth_byte start size (address - start))
+
+-- ## Accesses
+
+is_unchanged : (count address word : ℕ) (bytes : ℕ → ℕ) (a : ℕ)
+    → in_range (range address count) a ≡ false
+    → stored count address word bytes a ≡ bytes a
+unfolding stored
+is_unchanged zero _ _ _ _ _ = refl
+is_unchanged (suc count) address word bytes a outside =
+    grind_qf only
+      (outside, is_unchanged count (address + 1) (word / 256) bytes a (grind only outside))
+
+pub are_stored : (count address word : ℕ) (bytes : ℕ → ℕ)
+    → AreBytes bytes
+    → AreBytes (stored count address word bytes)
+unfolding stored
+are_stored zero _ _ _ are a = are a
+are_stored (suc count) address word bytes are a =
+    grind_qf only (are_stored count (address + 1) (word / 256) bytes are a)
+
+-- It finds what is there, and leaves what the instruction does.
+abbrev pub IsDone : (before after : ℕ → ℕ) → Option Instruction → Type 0
+IsDone before after none = before ≡ after
+IsDone before after (some it) =
+    (is_one_access it ≡ true) × Holds before (read_by it) × (patched (written_by it) before ≡ after)
+
+mod _ (bytes : ℕ → ℕ) (are : AreBytes bytes) (start : ℕ) where
+  pub is_one : (size : Size)
+      → eqb (start % byte_count size) 0 ≡ true
+      → is_single (span_of bytes start (byte_count size)) ≡ true
+  is_one bits8 whole = grind_qf only (whole, all_bytes bytes are start 1)
+  is_one bits16 whole = grind_qf only (whole, all_bytes bytes are start 2)
+  is_one bits32 whole = grind_qf only (whole, all_bytes bytes are start 4)
+  is_one bits64 whole = grind_qf only (whole, all_bytes bytes are start 8)
+
+  pub finds : (size : ℕ) → Holds bytes (patch_of (span_of bytes start size))
+  finds size address value found = by_place _ (sym (at_span bytes start size address) ∙ found)
+    where
+      by_place : (inside : Bool)
+          → cond inside (some (bytes address)) none ≡ some value
+          → bytes address ≡ value
+      by_place true same = cc only same
+      by_place false never = absurd (cc only never)
+
+  leaves : (size word : ℕ)
+      → let after = stored size start word bytes in
+        patched (patch_of (span_of after start size)) bytes ≡ after
+  leaves size word = λ k address. at address k
+    where
+      after : ℕ → ℕ
+      after = stored size start word bytes
+
+      by_place : (address : ℕ) (inside : Bool)
+          → in_range (range start size) address ≡ inside
+          → elim (cond inside (some (after address)) none) [ some n ↦ n | none ↦ bytes address ]
+            ≡ after address
+      by_place _ true _ = refl
+      by_place address false outside = sym (is_unchanged size start word bytes address outside)
+
+      at : (address : ℕ)
+          → patched (patch_of (span_of after start size)) bytes address ≡ after address
+      at address = rw (at_span after start size address) (by_place address _ refl)
+
+-- ## Ordinary instructions
+
+all_anywhere : (count start : ℕ) → all_from anywhere count start ≡ true
+unfolding all_from
+all_anywhere zero _ = refl
+all_anywhere (suc count) start = all_anywhere count (start + 1)
+
+abbrev IsWhole : Access → Type 0
+IsWhole no_access = Unit
+IsWhole (reads start count) = eqb (start % count) 0 ≡ true
+IsWhole (writes start count) = eqb (start % count) 0 ≡ true
+IsWhole (owns start count) = eqb (start % count) 0 ≡ true
+
+mod _ (s t : Core) (are : AreBytes s.bytes) where
+  loads : (size : Size) (start : ℕ)
+      → t.bytes ≡ s.bytes
+      → eqb (start % byte_count size) 0 ≡ true
+      → let old = span_of s.bytes start (byte_count size) in
+        (is_single old ≡ true) × Holds s.bytes (patch_of old) × (s.bytes ≡ t.bytes)
+  loads size start same whole =
+      (is_one s.bytes are start size whole, finds s.bytes are start (byte_count size), sym same)
+
+  stores : (size : Size) (start word : ℕ)
+      → t.bytes ≡ stored (byte_count size) start word s.bytes
+      → eqb (start % byte_count size) 0 ≡ true
+      → let new = span_of t.bytes start (byte_count size) in
+        (is_single new ≡ true) × Holds s.bytes no_patch × (patched (patch_of new) s.bytes ≡ t.bytes)
+  stores size start word same whole =
+      subst
+        (λ (bytes : ℕ → ℕ).
+          let new = span_of bytes start (byte_count size) in
+          (is_single new ≡ true)
+          × Holds s.bytes no_patch
+          × (patched (patch_of new) s.bytes ≡ bytes))
+        (sym same) (is_one _ (are_stored _ _ _ _ are) start size whole,
+          λ _ _ never. absurd (cc only never), leaves s.bytes are start (byte_count size) word)
+
+mod _ (image : Image) (readable writable : ℕ → Bool) (pc : ℕ) (s : Core) where
+  -- With more rights it may too, and it is at a multiple of its size.
+  is_whole : (access : Access)
+      → is_allowed (around image readable writable) access ≡ true
+      → (is_allowed (around image anywhere anywhere) access ≡ true) × IsWhole access
+  is_whole no_access _ = (refl, tt)
+  is_whole (reads start count) may =
+      let whole = (both_true _ _ may).0 in (rw (whole, all_anywhere count start) refl, whole)
+  is_whole (writes start count) may =
+      let whole = (both_true _ _ may).0 in (rw (whole, all_anywhere count start) refl, whole)
+  is_whole (owns start count) may =
+      let whole = (both_true _ _ may).0 in (rw (whole, all_anywhere count start) refl, whole)
+
+  may_anywhere : (i : Code.Instruction)
+      → may_run (around image readable writable) i s ≡ true
+      → (may_run (around image anywhere anywhere) i s ≡ true) × IsWhole (access_of i s)
+  may_anywhere i may =
+      let (is_other, rest) = both_true (not (is_call i)) _ may in
+      let (is_level, is_right) = both_true (is_aligned i s) _ rest in
+      let (is_right_too, whole) = is_whole (access_of i s) is_right in
+      (rw (is_other, is_level, is_right_too) refl, whole)
+
+  mod _ (are : AreBytes s.bytes) (t : Core) where
+    pub does_its_access : (i : Code.Instruction)
+        → may_run (around image readable writable) i s ≡ true
+        → t.bytes ≡ (execute i pc s).bytes
+        → IsDone s.bytes t.bytes (done_by i s t)
+    does_its_access i may same = by_access i same (may_anywhere i may).1
+      where
+        by_access : (i : Code.Instruction)
+            → t.bytes ≡ (execute i pc s).bytes
+            → IsWhole (access_of i s)
+            → IsDone s.bytes t.bytes (done_by i s t)
+        by_access (load size _ _ _) = loads s t are size _
+        by_access (load_under _ _ _) = loads s t are bits64 _
+        by_access (ldapr size _ _) = loads s t are size _
+        by_access (store size _ _ _) = stores s t are size _ _
+        by_access (store_under _ _ _) = stores s t are bits64 _ _
+        by_access (stlr size _ _) = stores s t are size _ _
+        by_access dmb = λ same _. (refl, λ _ _ never. absurd (cc only never), sym same)
+        by_access _ = λ same _. sym same
+
+mod _ {image : Image} {before after : Cpu Registers} (are : AreBytes before.bytes) where
+  -- ## Any instruction
+
+  abbrev Shown : Type 0
+  Shown =
+      (flow : Flow) × (it : Option Instruction) × Does image before after flow it
+      × IsDone before.bytes after.bytes it
+
+  is_ordinary :
+      (readable writable : ℕ → Bool) → Step image (plain readable writable) before after → Shown
+  unfolding step fetch
+  is_ordinary readable writable (next_place, t, goes, is_after, word) = by_fetch _ refl goes
+    where
+      pc : ℕ
+      pc = counter_in before.registers
+
+      s : Core
+      s = core_in before
+
+      own : Around
+      own = around image readable writable
+
+      by_right : (i : Code.Instruction)
+          → fetch (around image anywhere anywhere) pc ≡ some i
+          → (may : Bool) → may_run own i s ≡ may
+          → let gone : ℕ × Core = (next i pc s, execute i pc s) in
+            elim may [ true ↦ some gone | false ↦ none ] ≡ some (next_place, t) → Shown
+      by_right _ _ false _ never = absurd (cc only never)
+      by_right i is_it true may gives =
+          let is_t : execute i pc s ≡ t = cc only gives in
+          (flow_of i, done_by i s (core_in after),
+            plainly i is_it (next_place, t,
+              rw (is_it, (may_anywhere image readable writable pc s i may).0) gives, is_after,
+              word),
+            does_its_access image readable writable pc s are (core_in after) i may
+              (is_after.bytes ∙ ap (λ (it : Core). it.bytes) (sym is_t)))
+
+      by_fetch : (found : Option Code.Instruction)
+          → fetch own pc ≡ found
+          → elim found [
+            | none ↦ none
+            | some i ↦
+                let gone : ℕ × Core = (next i pc s, execute i pc s) in
+                elim (may_run own i s) [ true ↦ some gone | false ↦ none ]
+          ]
+            ≡ some (next_place, t)
+          → Shown
+      by_fetch none _ never = absurd (cc only never)
+      by_fetch (some i) is_it gives = by_right i is_it _ refl gives
+
+  is_atomic : {access : _}
+      → MayRun image (atomic access) before
+      → Step image (atomic access) before after
+      → Shown
+  is_atomic (i, is_next, _, is_whole) (j, is_next_too, is_after, word) =
+      let same : i ≡ j =
+        same_atomic i j is_next.fits is_next_too.fits
+          (same_some (sym is_next.is_word ∙ is_next_too.is_word)) in
+      let whole : start % byte_count j.size ≡ 0 =
+        subst (λ (i : Atomic). register_in before.registers i.rn % byte_count i.size ≡ 0) same
+          is_whole in
+      let (it, is_it, is_done) = by_sharing j.does is_after.bytes whole in
+      (flow_by j, some it, atomically j it is_next_too whole (j, is_next_too, is_after, word) is_it,
+        is_done)
+    where
+      s : Core
+      s = core_in before
+
+      start : ℕ
+      start = s.register j.rn
+
+      count : ℕ
+      count = byte_count j.size
+
+      by_swap : (word : ℕ)
+          → after.bytes ≡ stored count start word before.bytes
+          → start % count ≡ 0
+          → IsDone before.bytes after.bytes
+              (some (swaps (span_of before.bytes start count) (span_of after.bytes start count)))
+      by_swap word same whole =
+          let old = is_one before.bytes are start j.size (rw whole refl) in
+          let (new, _, leaves) =
+            stores s (core_in after) are j.size start word same (rw whole refl) in
+          (grind_qf only
+              (old, new, how_many before.bytes start count, how_many after.bytes start count),
+            finds before.bytes are start count, leaves)
+
+      by_sharing : (does : Sharing)
+          → let own = record j { does = does } in
+            after.bytes ≡ (performed own s).bytes
+            → start % count ≡ 0
+            → (it : Instruction) × IsDoneBy own s (core_in after) it
+              × IsDone before.bytes after.bytes (some it)
+      by_sharing ldar same whole = (_, refl, (is_one before.bytes are start j.size (rw whole refl),
+          finds before.bytes are start count, sym same))
+      by_sharing swpal same whole = (_, refl, by_swap _ same whole)
+      by_sharing ldaddal same whole = (_, refl, by_swap _ same whole)
+      by_sharing casal same whole = (_, inl refl, by_swap _ same whole)
+
+  pub is_shown :
+      (rights : Rights) → MayRun image rights before → Step image rights before after → Shown
+  is_shown (plain readable writable) _ goes = is_ordinary readable writable goes
+  is_shown (atomic _) may goes = is_atomic may goes

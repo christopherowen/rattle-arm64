@@ -1,0 +1,165 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- New for ARM64.
+
+-- The port asks for nothing that `Parallel.antt` leaves out: no `remaps`, and no lent stack.
+
+from Prim.Native.Nat use ℕ
+from Rattle.assembler.specs.Arm64.Decoding use or_else, pick
+from Rattle.assembler.specs.Arm64.Machine use fetched
+from Rattle.assembler.specs.Arm64.Processor use Registers, code_text, counter_in, register_in
+from Rattle.linux.specs.Kernel use
+    as_usual, asked_by, brk_word, called_at, own_service, service_of, svc_word, transfer_in,
+    udf_word, usual_number
+from Rattle.linux.specs.Lemmas.Listed use find_indirect, if_asked, list_service
+from Rattle.linux.specs.Lemmas.Operands use find_transfer, is_chosen, itself, lows_in, service_by
+from RattleBehavior.Behavior use overflowed, panicked
+from RattleFunction.Processor use Image
+from RattleLanguage.Options use bind, find, only_if
+from RattleLinux.Proofs use
+    Indirect, Row, by_attribute, by_header, by_list, indirect_calls, indirect_row, rows
+from RattleThreads.Kernel use Service, Transfer, ends_process, finds_transfer, remaps, transfers
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use refl, subst, ◌≡◌
+
+abbrev LendsNothing : Transfer → Type 0
+LendsNothing it = it.lent ≡ none
+
+abbrev pub IsCovered : Service → Type 0
+IsCovered (remaps _ _) = ⊥
+IsCovered (transfers it) = LendsNothing it
+IsCovered (finds_transfer find) =
+    (bytes : ℕ → ℕ) (it : Transfer) → find bytes ≡ some it → LendsNothing it
+IsCovered _ = Unit
+
+mod _ {A : Type 0} (P : A → Type 0) where
+  abbrev If : Option A → Type 0
+  If none = Unit
+  If (some it) = P it
+
+  abbrev Each : List (Bool × A) → Type 0
+  Each [] = Unit
+  Each ((_, it) ∷ rest) = P it × Each rest
+
+  if_only : (test : Bool) (it : A) → P it → If (only_if test it)
+  if_only true _ holds = holds
+  if_only false _ _ = tt
+
+  if_kept : (test : Bool) (it : Option A) → If it → If (bind it (only_if test))
+  if_kept true (some _) holds = holds
+  if_kept false (some _) _ = tt
+  if_kept _ none _ = tt
+
+  if_bound : {B : Type 0} (it : Option B) (f : B → Option A) → ((b : B) → If (f b)) → If (bind it f)
+  if_bound none _ _ = tt
+  if_bound (some b) _ holds = holds b
+
+  if_either : (first second : Option A) → If first → If second → If (or_else first second)
+  unfolding or_else
+  if_either (some _) _ holds _ = holds
+  if_either none _ _ holds = holds
+
+  if_picked : (choices : List (Bool × A)) → Each choices → If (pick choices none)
+  unfolding pick
+  if_picked [] _ = tt
+  if_picked ((true, _) ∷ _) (holds, _) = holds
+  if_picked ((false, _) ∷ rest) (_, holds) = if_picked rest holds
+
+  holds_of : (found : Option A) (it : A) → If found → found ≡ some it → P it
+  holds_of none _ _ never = absurd (cc only never)
+  holds_of (some _) _ holds same = subst P (cc only same) holds
+
+-- `P` is about how a call finds its buffers in memory.
+abbrev Of : (P : (find : (bytes : ℕ → ℕ) → Option Transfer) → Type 0) → Service → Type 0
+Of P (finds_transfer find) = P find
+Of _ (transfers _) = ⊥
+Of _ (remaps _ _) = ⊥
+Of _ _ = Unit
+
+-- If it holds of each call in the tables, it holds of each that a thread asks for.
+mod _ (P : (find : (bytes : ℕ → ℕ) → Option Transfer) → Type 0)
+    (by_row : (word : ℕ → ℕ) (row : Row) → P (find_transfer itself row word))
+    (by_lists : (word : ℕ → ℕ) (call : Indirect) → P (find_indirect call word)) where
+  of_asked : (word : ℕ → ℕ) (number : ℕ) → If (Of P) (asked_by number word)
+  of_asked word number =
+      by_kind (find (λ (it : Indirect). eqb (indirect_row it).number number) indirect_calls)
+    where
+      by_kind : (found : Option Indirect)
+          → If
+              (Of P)
+              (elim found [ some it ↦ list_service it word | none ↦ service_by number word ])
+      by_kind (some it) = if_only (Of P) _ _ (by_lists word it)
+      by_kind none =
+          if_bound (Of P) (find (is_chosen word number (lows_in word)) rows) _
+            λ row. if_only (Of P) _ _ (by_row word row)
+
+  mod _ (image : Image) where
+    of_own : (number : ℕ) (word : ℕ → ℕ) → If (Of P) (own_service image number word)
+    unfolding own_service
+    of_own _ _ =
+        if_picked (Of P) _ (tt, (tt, (tt, (tt, (tt, (tt, (tt, (tt, (tt, (tt, (tt, tt)))))))))))
+
+    of_service : (next : Option ℕ) (register : ℕ → ℕ) → If (Of P) (service_of image next register)
+    unfolding transfer_in
+    of_service none _ = tt
+    of_service (some next) register =
+        by_word (eqb next svc_word) (eqb next udf_word) (eqb next brk_word)
+      where
+        by_word : (calls stops traps : Bool)
+            → If (Of P) (
+                cond calls
+                  (or_else
+                    (own_service image (register 8) register)
+                    (transfer_in (register 8) register))
+                  (cond stops
+                    (some (ends_process panicked))
+                    (cond traps (some (ends_process overflowed)) none)))
+        by_word true _ _ = if_either (Of P) _ _ (of_own (register 8) register) (
+            if_bound (Of P) (usual_number (register 8)) _
+              λ usual. of_asked (as_usual (register 8) register) usual)
+        by_word false true _ = tt
+        by_word false false true = tt
+        by_word false false false = tt
+
+    pub of_called : (registers : Registers) (service : Service)
+        → called_at image registers ≡ some service
+        → Of P service
+    of_called registers service =
+        let next = fetched (code_text image) 4 (counter_in registers) in
+        holds_of (Of P) _ service (if_kept (Of P) _ _ (of_service next (register_in registers)))
+
+mod _ (word bytes : ℕ → ℕ) where
+  lists_lend_nothing : (call : Indirect) → If LendsNothing (find_indirect call word bytes)
+  lists_lend_nothing (by_list _) = if_only LendsNothing _ _ refl
+  lists_lend_nothing (by_header _) = if_only LendsNothing _ _ refl
+  lists_lend_nothing (by_attribute _) = if_after _ _ _ refl
+    where
+      if_after : (passes test : Bool) (it : Transfer)
+          → LendsNothing it
+          → If LendsNothing (if_asked word passes (only_if test it))
+      if_after true true _ holds = holds
+      if_after true false _ _ = tt
+      if_after false _ _ _ = tt
+
+pub is_covered : (image : Image) (registers : Registers) (service : Service)
+    → called_at image registers ≡ some service
+    → IsCovered service
+is_covered image registers service asks = by_service service (
+    of_called (λ find. (bytes : ℕ → ℕ) (it : Transfer) → find bytes ≡ some it → LendsNothing it)
+      (λ word row bytes it. holds_of LendsNothing _ it (if_only LendsNothing _ _ refl))
+      (λ word call bytes it. holds_of LendsNothing _ it (lists_lend_nothing word bytes call)) image
+      registers service asks)
+  where
+    by_service : (service : Service)
+        → Of
+            (λ find. (bytes : ℕ → ℕ) (it : Transfer) → find bytes ≡ some it → LendsNothing it)
+            service
+        → IsCovered service
+    by_service (finds_transfer _) lends = lends
+    by_service (transfers _) never = absurd never
+    by_service (remaps _ _) never = absurd never
+    by_service _ _ = tt

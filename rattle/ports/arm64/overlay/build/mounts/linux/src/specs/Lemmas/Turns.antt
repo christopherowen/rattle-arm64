@@ -1,0 +1,1421 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- New for ARM64.
+
+-- If the threads take turns, and each store is in memory at once, Rattle's machine does nothing that `Parallel.antt`
+-- leaves out.
+
+from ArmMemory.Arm use
+    Execution, Instruction, Span, are_bytes, dmb_ish, is_one_access, is_single, ldapr, ldr,
+    patch_of, read_by, stlr, str, swaps, write, written_by
+from ArmMemory.Runs use IsEnd, is_plain
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.assembler.specs.Arm64.Atomics use Atomic, casal
+from Rattle.assembler.specs.Arm64.Instructions use bits32
+use Rattle.assembler.specs.Arm64.Processor as Arm64
+from Rattle.assembler.specs.Arm64.Processor use IsNext, MayRun, Registers, arm_chip
+from Rattle.assembler.specs.Running use Abi, processor_of
+from Rattle.linux.specs.Claim use KeepsClaim, snapshot
+from Rattle.linux.specs.Effects use Does, Flow, Sources, no_sources, sources_after, span_of
+from Rattle.linux.specs.Kernel use called_at, linux_for
+from Rattle.linux.specs.Lemmas.Alone use AreBytes, IsDone, at_span, finds, is_one, is_shown
+from Rattle.linux.specs.Lemmas.Complete use falls_asleep, is_served, is_used
+from Rattle.linux.specs.Lemmas.Covered use IsCovered, is_covered
+from Rattle.linux.specs.Lemmas.Found use Includes, Looks, Set, can_find, knows, looks, nothing
+from Rattle.linux.specs.Lemmas.InOrder use
+    in_order, is_allowed, is_end, is_too_late, is_unsettled, left
+use Rattle.linux.specs.Parallel as Parallel
+from Rattle.linux.specs.Parallel use
+    IsBy, IsRun, MayLoad, MayStore, Reaches, RunsWellOnArm, Step, begun, goes_on, is_looking, just,
+    loads, stores
+from RattleBehavior.Behavior use Source
+from RattleFunction.Processor use Cpu, Processor, Rights
+from RattleGuarantees.Guarantee use Claim
+from RattleIntegers.Integer use ℤ
+from RattleLanguage.Bytes use Range, in_range, range
+from RattleMemory.Memory use ThreadId
+from RattleThreads.Buffers use
+    CanAct, Holds, IsWithin, Patch, Store, after_action, assigned, no_patch, patched, seen_by,
+    stores as storing, through
+from RattleThreads.Kernel use
+    Kernel, LentStack, Service, Transfer, answer_at, claims_stack, finds_transfer, found_in,
+    in_lent, in_ranges, kernel_reads, kernel_writes, maps, reads_size, sets_up, transfers, waits,
+    whole_pages
+use RattleThreads.Machine as Machine
+from RattleThreads.Machine use
+    Host, KernelStep, Label, Phase, Process, Task, UserStep, abandoned, abandons, absent, acts,
+    answered, asking, asleep, begins, clobbers, clobbers_early, copies, copying, entered, executing,
+    grants_pages, grants_stack, grants_thread, has_copied, holding, in_kernel, moves_pages,
+    pages_from, ready, refuses_move, refuses_pages, reserves_pages, retires, retries, settles,
+    sleeps_at, stops_sleeping, uses_stack, wakes_some, with_task, withdrawn, withdraws, woken_up,
+    working
+from RattleThreads.Runs use IsSound, is_pinned
+from native.Bool use eqb
+from native.Decide use ℕ_discrete
+from native.List use get_elem?, length
+from std.Bool use Bool, cond, false, true, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, get_or, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## Executions, one instruction after the other
+
+-- What the threads did, latest first.
+abbrev pub Events : Type 0
+Events = List (ThreadId × Instruction)
+
+abbrev left_by : (start : ℕ → ℕ) → Events → (address : ℕ) → ℕ
+left_by start [] = start
+left_by start ((_, it) ∷ earlier) = patched (written_by it) (left_by start earlier)
+
+-- Each finds what is there.
+abbrev AreRight : (start : ℕ → ℕ) → Events → Type 0
+AreRight _ [] = Unit
+AreRight start ((_, it) ∷ earlier) =
+    (is_one_access it ≡ true) × Holds (left_by start earlier) (read_by it) × AreRight start earlier
+
+-- They are the first ones of the execution.
+abbrev HasDone : Execution → Events → Type 0
+HasDone _ [] = Unit
+HasDone x ((id, it) ∷ earlier) =
+    (x.thread (length earlier) ≡ id) × (x.does (length earlier) ≡ it) × HasDone x earlier
+
+abbrev at : Events → (n : ℕ) → ThreadId × Instruction
+at [] _ = (0, dmb_ish)
+at (latest ∷ earlier) n = cond (eqb n (length earlier)) latest (at earlier n)
+
+mod _ (start : ℕ → ℕ) (events : Events) where
+  abbrev whole : Execution
+  whole = in_order start (length events) (λ n. (at events n).0) λ n. (at events n).1
+
+has_done : (start : ℕ → ℕ) (events part : Events)
+    → ((n : ℕ) → n < length part → at events n ≡ at part n)
+    → HasDone (whole start events) part
+has_done _ _ [] _ = tt
+has_done start events (latest ∷ earlier) same =
+    let is_latest : at events (length earlier) ≡ latest = same (length earlier) omega ∙ grind in
+    (ap (λ it. it.0) is_latest, ap (λ it. it.1) is_latest,
+      has_done start events earlier λ n less. same n (omega only less) ∙ grind)
+
+mod _ (x : Execution) (start : ℕ → ℕ) where
+  same_left : (events : Events)
+      → HasDone x events
+      → left x.does start (length events) ≡ left_by start events
+  unfolding left
+  same_left [] _ = refl
+  same_left (_ ∷ earlier) (_, is_it, has) = rw (is_it, same_left earlier has) refl
+
+  are_right_at : (events : Events)
+      → HasDone x events
+      → AreRight start events
+      → (n : ℕ) → n < length events
+      → (is_one_access (x.does n) ≡ true) × Holds (left x.does start n) (read_by (x.does n))
+  are_right_at [] _ _ _ never = absurd (omega only never)
+  are_right_at (_ ∷ earlier) (_, is_it, has) (is_one, finds, rest) n less =
+      elim (ℕ_discrete n (length earlier)) [
+        | yes same ↦
+            subst
+              (λ (n : ℕ).
+                (is_one_access (x.does n) ≡ true)
+                × Holds (left x.does start n) (read_by (x.does n)))
+              (sym same) (rw (is_it, same_left earlier has) (is_one, finds))
+        | no other ↦ are_right_at earlier has rest n (omega only (less, other))
+      ]
+
+pub at_own : {A : Type 0} (table : ℕ → A) (own : ℕ) (new : A) → assigned table own new own ≡ new
+at_own _ own _ = let same : eqb own own ≡ true = grind in rw same refl
+
+pub at_other : {A : Type 0} (table : ℕ → A) (own : ℕ) (new : A) (other : ℕ)
+    → ¬ (other ≡ own)
+    → assigned table own new other ≡ table other
+at_other _ own _ other apart =
+    let differs : eqb other own ≡ false = grind only apart in rw differs refl
+
+-- ## What is stored is bytes
+
+is_byte_in : (bytes : List ℕ) (i value : ℕ)
+    → are_bytes bytes ≡ true
+    → get_elem? bytes i ≡ some value
+    → value < 256
+is_byte_in [] _ _ _ never = absurd (cc only never)
+is_byte_in (first ∷ _) zero value are found = grind only (are, found)
+is_byte_in (_ ∷ rest) (suc i) value are found = is_byte_in rest i value (grind_qf only are) found
+
+mod _ (it : Span) (address value : ℕ) where
+  is_in_span : is_single it ≡ true → patch_of it address ≡ some value → value < 256
+  is_in_span is_one found = by_place _ found
+    where
+      by_place : (inside : Bool)
+          → cond inside (get_elem? it.bytes (address - it.start)) none ≡ some value
+          → value < 256
+      by_place true found = is_byte_in it.bytes (address - it.start) value (grind only is_one) found
+      by_place false never = absurd (cc only never)
+
+is_stored : (it : Instruction) (address value : ℕ)
+    → is_one_access it ≡ true
+    → written_by it address ≡ some value
+    → value < 256
+is_stored (str new) address value is_one found = is_in_span new address value is_one found
+is_stored (stlr new) address value is_one found = is_in_span new address value is_one found
+is_stored (swaps old new) address value is_one found =
+    is_in_span new address value (grind only is_one) found
+is_stored _ _ _ _ never = absurd (cc only never)
+
+are_after : (it : Instruction) {bytes : ℕ → ℕ}
+    → is_one_access it ≡ true
+    → AreBytes bytes
+    → AreBytes (patched (written_by it) bytes)
+are_after it {bytes} is_one are address = by_patch _ (is_stored it address)
+  where
+    by_patch : (new : Option ℕ)
+        → ((value : ℕ) → is_one_access it ≡ true → new ≡ some value → value < 256)
+        → elim new [ some n ↦ n | none ↦ bytes address ] < 256
+    by_patch none _ = are address
+    by_patch (some n) are_new = are_new n is_one refl
+
+-- What `found_in` gives if there is no such call.
+abbrev no_transfer : Transfer
+no_transfer = record { name = ""; arguments = []; sent = []; unshown = 0; filled = []; lent = none }
+
+-- ## Byte after byte
+
+mod _ (T : (done : Set) → Type 0) where
+  abbrev AddsOne : (address : ℕ) → Type 0
+  AddsOne address = (done : Set) → T done → T λ own. eqb own address || done own
+
+  every_byte : (size start : ℕ)
+      → ((address : ℕ) → in_range (range start size) address ≡ true → AddsOne address)
+      → (done : Set) → T done
+      → (more : Set) × Includes more done × Includes more (in_range (range start size)) × T more
+  every_byte zero _ _ done has =
+      (done, λ _ is_done. is_done, λ _ never. absurd (grind_qf only never), has)
+  every_byte (suc size) start adds done has =
+      let (more, has_more, has_all, last) =
+        every_byte size (suc start) (λ address inside. adds address (grind_qf only inside)) _
+          (adds start grind done has) in
+      (more, λ address is_done. has_more address (rw is_done grind),
+        λ address inside. elim (ℕ_discrete address start) [
+          | yes same ↦ has_more address (grind only same)
+          | no apart ↦ has_all address (grind_qf only (inside, apart))
+        ],
+        last)
+
+  every_part : (parts : List Range)
+      → ((address : ℕ) → in_ranges parts address ≡ true → AddsOne address)
+      → (done : Set) → T done
+      → (more : Set) × Includes more done × Includes more (in_ranges parts) × T more
+  every_part [] _ done has = (done, λ _ is_done. is_done, λ _ never. absurd (cc only never), has)
+  every_part (part ∷ parts) adds done has =
+      let (more, has_more, has_first, next) =
+        every_byte part.size part.start (λ address inside. adds address (rw inside refl)) done
+          has in
+      let (most, has_most, has_rest, last) =
+        every_part parts (λ address inside. adds address (grind_qf only inside)) more next in
+      (most, λ address is_done. has_most address (has_more address is_done),
+        λ address. by_place address _ refl has_most has_first has_rest, last)
+    where
+      by_place : (address : ℕ) (is_first : Bool)
+          → in_range part address ≡ is_first
+          → {more most : Set} → Includes most more
+          → Includes more (in_range part)
+          → Includes most (in_ranges parts)
+          → is_first || in_ranges parts address ≡ true
+          → most address ≡ true
+      by_place address true inside has_most has_first _ _ =
+          has_most address (has_first address inside)
+      by_place address false _ _ _ has_rest inside = has_rest address inside
+
+-- ## Taking turns
+
+-- Not in the middle of an instruction.
+abbrev pub IsBetween : {processor : Processor} → Task processor → Type 0
+IsBetween (executing _ _) = ⊥
+IsBetween _ = Unit
+
+-- Two things that Rattle's machine may do and Linux doesn't. It lets a thread sleep at an address that isn't a multiple
+-- of 4, where Linux gives EINVAL. And it may put any bytes on the main stack when the process claims it. Here they are
+-- there from the start.
+abbrev pub IsLinux : Service → (next : Phase) (before after : ℕ → ℕ) → Type 0
+IsLinux (waits address _ _) (asleep true) _ _ = address % 4 ≡ 0
+IsLinux (claims_stack _) _ before after = (address : ℕ) → before address ≡ after address
+IsLinux _ _ _ _ = Unit
+
+mod _ {abi : Abi arm_chip} (host : Host (processor_of arm_chip abi)) where
+  -- Memory stands beside the process. What the process has for it says nothing.
+  pub data Turn (now : Process (processor_of arm_chip abi)) (bytes : ℕ → ℕ) (id : ThreadId)
+      : Process (processor_of arm_chip abi) → (after : ℕ → ℕ) → Type 0 where
+    by_instruction : {before : Registers} {after : Cpu Registers} (rights : Rights)
+        → now.tasks id ≡ ready before
+        → host.kernel.service_at before ≡ none
+        → MayRun host.image rights (record { registers = before; bytes = bytes })
+        → Arm64.Step host.image rights (record { registers = before; bytes = bytes }) after
+        → Turn now bytes id (with_task now id (ready after.registers)) after.bytes
+    by_user :
+        {task : Task (processor_of arm_chip abi)} {label : Label}
+        {after : Process (processor_of arm_chip abi)}
+        → now.tasks id ≡ task
+        → IsBetween task
+        → UserStep host (record now { memory = just bytes }) id task label after
+        → IsBetween (after.tasks id)
+        → Turn now bytes id (record after { memory = now.memory }) bytes
+    by_kernel :
+        {registers : Registers} {service : Service} {phase next : Phase}
+        {after : Process (processor_of arm_chip abi)}
+        → now.tasks id ≡ in_kernel registers service phase
+        → KernelStep host (record now { memory = just bytes }) id registers service phase next after
+        → IsLinux service next bytes (seen_by after.memory id)
+        → Turn now bytes id
+            (with_task (record after { memory = now.memory }) id (in_kernel registers service next))
+            (seen_by after.memory id)
+
+  pub data Turns (first : Process (processor_of arm_chip abi))
+      : Process (processor_of arm_chip abi) → (bytes : ℕ → ℕ) → Type 0 where
+    begins : Turns first first first.memory.ram
+    then_ : {now after : Process (processor_of arm_chip abi)} {bytes left : ℕ → ℕ} (id : ThreadId)
+        → Turns first now bytes
+        → now.ended ≡ none
+        → Turn now bytes id after left
+        → Turns first after left
+
+  -- What Linux knows of a call that isn't done.
+  abbrev HasNoPages : Service → Type 0
+  HasNoPages service = (result : ℤ) (address : ℕ) → pages_from service result address ≡ false
+
+  abbrev KnowsPages : Service → Phase → (seen : Patch) → Type 0
+  KnowsPages service (asleep _) _ = HasNoPages service
+  KnowsPages service (copying _ _) _ = HasNoPages service
+  KnowsPages service (answered result) seen =
+      (address : ℕ) → pages_from service result address ≡ true → seen address ≡ some 0
+  KnowsPages _ _ _ = Unit
+
+  abbrev IsKnown : Task (processor_of arm_chip abi) → (seen : Patch) → Type 0
+  IsKnown (in_kernel _ service phase) seen = IsCovered service × KnowsPages service phase seen
+  IsKnown (ready _) seen = seen ≡ no_patch
+  IsKnown (executing _ _) _ = ⊥
+  IsKnown absent _ = Unit
+
+  -- ## What a step of Linux does to memory
+
+  -- Linux loads before a step, and stores before it too. Only new pages come with their step.
+  abbrev there : Phase → (bytes after : ℕ → ℕ) (address : ℕ) → ℕ
+  there (copying _ _) _ after = after
+  there abandoned _ after = after
+  there withdrawn _ after = after
+  there _ bytes _ = bytes
+
+  abbrev IsOther : Phase → Service → Type 0
+  IsOther working (maps _) = ⊥
+  IsOther _ _ = Unit
+
+  -- For the other threads there is as much as before.
+  abbrev IsNoOther :
+      (other : ThreadId) (seen : Patch) (before after : Process (processor_of arm_chip abi))
+      → Type 0
+  IsNoOther other seen before after =
+      (IsKnown (before.tasks other) seen → IsKnown (after.tasks other) seen)
+      × ((before.task_count ≤ other → before.tasks other ≡ absent)
+          → after.task_count ≤ other
+          → after.tasks other ≡ absent)
+
+  -- ## What Linux loads and stores ahead of a step
+
+  abbrev written_parts : Service → List Range
+  written_parts (transfers it) = it.filled
+  written_parts (reads_size size place) = [ answer_at size place ]
+  written_parts _ = []
+
+  abbrev used_parts : Service → List Range
+  used_parts (transfers it) = it.sent ++ it.filled
+  used_parts (waits _ _ (some timeout)) = [ timeout ]
+  used_parts (sets_up settings) = [ settings ]
+  used_parts service = written_parts service
+
+  abbrev parts_at : Service → Phase → List Range
+  parts_at service (copying _ _) = written_parts service
+  parts_at service abandoned = written_parts service
+  parts_at service withdrawn = written_parts service
+  parts_at _ (asleep _) = []
+  parts_at _ (answered _) = []
+  parts_at service _ = used_parts service
+
+  in_both : (parts more : List Range) (address : ℕ)
+      → in_ranges (parts ++ more) address ≡ in_ranges parts address || in_ranges more address
+  in_both [] _ _ = refl
+  in_both (part ∷ parts) more address = rw (in_both parts more address) grind
+
+  are_written : (service : Service) (address : ℕ)
+      → IsCovered service
+      → in_ranges (written_parts service) address ≡ kernel_writes service address
+  are_written (transfers it) address is_none = rw is_none refl
+  are_written (reads_size size place) address _ = grind
+  are_written _ _ _ = refl
+
+  are_used : (service : Service) (address : ℕ)
+      → IsCovered service
+      → in_ranges (used_parts service) address
+        ≡ kernel_reads service address || kernel_writes service address
+  are_used (transfers it) address is_none = rw is_none (in_both it.sent it.filled address)
+  are_used (waits _ _ (some timeout)) address _ = grind
+  are_used (sets_up settings) address _ = grind
+  are_used (reads_size size place) address _ = grind
+  are_used _ _ _ = refl
+
+  are_parts : (service : Service) (phase : Phase) (address : ℕ)
+      → IsCovered service
+      → is_used service phase address ≡ true
+      → in_ranges (parts_at service phase) address ≡ true
+  are_parts service (copying _ _) address covered used = are_written service address covered ∙ used
+  are_parts _ abandoned _ _ never = absurd (cc only never)
+  are_parts _ withdrawn _ _ never = absurd (cc only never)
+  are_parts _ (asleep _) _ _ never = absurd (cc only never)
+  are_parts _ (answered _) _ _ never = absurd (cc only never)
+  are_parts service _ address covered used = are_used service address covered ∙ used
+
+  mod _ {now : Process (processor_of arm_chip abi)} {bytes : ℕ → ℕ} {id : ThreadId} where
+    pub after_store : (piece : Store) (address : ℕ)
+        → seen_by (after_action (just bytes) id (storing piece)) id address
+          ≡ patched piece.patch bytes address
+    after_store piece address =
+        ap (λ (buffer : List Store). through buffer bytes address) (at_own (λ _. []) id [ piece ])
+
+    after_piece :
+        AreBytes bytes
+        → (piece : Store) → CanAct (just bytes) id (storing piece)
+        → AreBytes (seen_by (after_action (just bytes) id (storing piece)) id)
+    after_piece are piece can address = rw (after_store piece address) (by_patch _ refl)
+      where
+        by_patch : (new : Option ℕ)
+            → piece.patch address ≡ new
+            → elim new [ some n ↦ n | none ↦ bytes address ] < 256
+        by_patch none _ = are address
+        by_patch (some n) is_new = can.writes_bytes address n is_new
+
+    outside : {area : Set} (piece : Store) (address : ℕ)
+        → IsWithin piece.patch area
+        → area address ≡ false
+        → seen_by (after_action (just bytes) id (storing piece)) id address ≡ bytes address
+    outside piece address within is_out = after_store piece address ∙ by_patch _ refl
+      where
+        by_patch : (new : Option ℕ)
+            → piece.patch address ≡ new
+            → elim new [ some n ↦ n | none ↦ bytes address ] ≡ bytes address
+        by_patch none _ = refl
+        by_patch (some _) is_new = absurd (cc only (is_out, within address (rw is_new refl)))
+
+    unchanged :
+        {registers : Registers} {service : Service} {phase next : Phase}
+        {after : Process (processor_of arm_chip abi)}
+        → KernelStep host (record now { memory = just bytes }) id registers service phase next after
+        → (address : ℕ) → kernel_writes service address ≡ false
+        → there phase bytes (seen_by after.memory id) address ≡ bytes address
+    unchanged (copies piece _ within) address is_out = outside piece address within is_out
+    unchanged (clobbers piece _ within) address is_out = outside piece address within is_out
+    unchanged (clobbers_early piece _ within) address is_out = outside piece address within is_out
+    unchanged _ _ _ = refl
+
+    outside_parts :
+        {registers : Registers} {service : Service} {phase next : Phase}
+        {after : Process (processor_of arm_chip abi)}
+        → IsCovered service
+        → KernelStep host (record now { memory = just bytes }) id registers service phase next after
+        → (address : ℕ) → in_ranges (parts_at service phase) address ≡ false
+        → there phase bytes (seen_by after.memory id) address ≡ bytes address
+    outside_parts {service} {phase} {after} covered step address is_out =
+        by_phase phase is_out (unchanged step address)
+      where
+        by_phase : (phase : Phase)
+            → in_ranges (parts_at service phase) address ≡ false
+            → (kernel_writes service address ≡ false
+                → there phase bytes (seen_by after.memory id) address ≡ bytes address)
+            → there phase bytes (seen_by after.memory id) address ≡ bytes address
+        by_phase (copying _ _) is_out same =
+            same (sym (are_written service address covered) ∙ is_out)
+        by_phase abandoned is_out same = same (sym (are_written service address covered) ∙ is_out)
+        by_phase withdrawn is_out same = same (sym (are_written service address covered) ∙ is_out)
+        by_phase _ _ _ = refl
+
+    is_there :
+        {registers : Registers} {service : Service} {phase next : Phase}
+        {after : Process (processor_of arm_chip abi)}
+        → IsCovered service
+        → KernelStep host (record now { memory = just bytes }) id registers service phase next after
+        → IsLinux service next bytes (seen_by after.memory id)
+        → IsOther phase service
+        → (address : ℕ)
+        → there phase bytes (seen_by after.memory id) address ≡ seen_by after.memory id address
+    is_there _ (grants_pages _ _ _ _ _) _ never _ = absurd never
+    is_there never (moves_pages _ _ _ _ _) _ _ _ = absurd never
+    is_there _ (grants_stack _ _) same _ address = same address
+    is_there is_none (uses_stack piece _ within) _ _ address = sym (
+        outside {area = λ _. false} piece address
+          (λ own inside.
+            ap (λ (lent : Option LentStack). in_lent lent own) (sym is_none) ∙ within own inside)
+          refl)
+    is_there _ _ _ _ _ = refl
+
+    are_left :
+        {registers : Registers} {service : Service} {phase next : Phase}
+        {after : Process (processor_of arm_chip abi)}
+        → IsCovered service
+        → AreBytes bytes
+        → KernelStep host (record now { memory = just bytes }) id registers service phase next after
+        → IsLinux service next bytes (seen_by after.memory id)
+        → AreBytes (seen_by after.memory id)
+    are_left _ are (grants_pages start _ _ _ _) _ = λ address. by_place address _
+      where
+        by_place : (address : ℕ) (inside : Bool) → cond inside 0 (bytes address) < 256
+        by_place _ true = omega
+        by_place address false = are address
+    are_left never _ (moves_pages _ _ _ _ _) _ = absurd never
+    are_left _ are (grants_stack _ _) same = λ address. subst (◌< 256) (same address) (are address)
+    are_left _ are (uses_stack piece can _) _ = after_piece are piece can
+    are_left _ are (copies piece can _) _ = after_piece are piece can
+    are_left _ are (clobbers piece can _) _ = after_piece are piece can
+    are_left _ are (clobbers_early piece can _) _ = after_piece are piece can
+    are_left _ are _ _ = are
+
+    grows :
+        {registers : Registers} {service : Service} {phase next : Phase}
+        {after : Process (processor_of arm_chip abi)}
+        → KernelStep host (record now { memory = just bytes }) id registers service phase next after
+        → now.task_count ≤ after.task_count
+    grows (grants_thread _ _ _ _) = omega
+    grows _ = omega
+
+    -- ## What Linux knows then
+
+    all_known : (service : Service) (next : Phase) (seen : Patch)
+        → HasNoPages service
+        → KnowsPages service next seen
+    all_known _ (asleep _) _ none_new = none_new
+    all_known _ (copying _ _) _ none_new = none_new
+    all_known _ (answered result) _ none_new =
+        λ address new. absurd (cc only (new, none_new result address))
+    all_known _ _ _ _ = tt
+
+    still_known :
+        {registers : Registers} {service : Service} {phase next : Phase}
+        {after : Process (processor_of arm_chip abi)} (seen later : Patch)
+        → IsKnown (in_kernel registers service phase) seen
+        → KernelStep host (record now { memory = just bytes }) id registers service phase next after
+        → IsOther phase service
+        → IsKnown (in_kernel registers service next) later
+    still_known _ _ _ (grants_pages _ _ _ _ _) never = absurd never
+    still_known _ _ (never, _) (moves_pages _ _ _ _ _) _ = absurd never
+    still_known _ _ (never, _) (refuses_move _) _ = absurd never
+    still_known _ _ (covered, known) settles _ = (covered, known)
+    still_known _ _ (covered, known) (stops_sleeping result) _ =
+        (covered, λ address new. absurd (cc only (new, known result address)))
+    still_known _ _ (covered, known) (has_copied _) _ =
+        (covered, λ address new. absurd (cc only (new, known _ address)))
+    still_known _ _ (covered, known) (copies _ _ _) _ = (covered, known)
+    still_known _ _ _ reserves_pages _ = (tt, tt)
+    still_known _ _ _ (refuses_pages _) _ = (tt, λ _ new. absurd (cc only new))
+    still_known _ _ (covered, _) retries _ = (covered, tt)
+    still_known _ _ (covered, _) abandons _ = (covered, tt)
+    still_known _ _ (covered, _) (clobbers _ _ _) _ = (covered, tt)
+    still_known _ _ (covered, _) withdraws _ = (covered, tt)
+    still_known _ _ (covered, _) (clobbers_early _ _ _) _ = (covered, tt)
+    still_known {service} {next} _ later (covered, _) _ _ =
+        (covered, all_known service next later λ _ _. refl)
+
+    woken_known : (address : ℕ) (task : Task (processor_of arm_chip abi)) (seen : Patch)
+        → sleeps_at address task ≡ true
+        → IsKnown (woken_up task) seen
+    woken_known _ (in_kernel _ (waits _ _ _) (asleep _)) _ _ =
+        (tt, λ _ never. absurd (cc only never))
+    woken_known _ _ _ never = absurd (cc only never)
+
+    others_known :
+        {registers : Registers} {service : Service} {phase next : Phase}
+        {after : Process (processor_of arm_chip abi)} (other : ThreadId) (seen : Patch)
+        → (now.task_count ≤ other → seen ≡ no_patch)
+        → KernelStep host (record now { memory = just bytes }) id registers service phase next after
+        → IsNoOther other seen now after
+    others_known other seen fresh (grants_thread child _ _ _) =
+        elim (ℕ_discrete other now.task_count) [
+          | yes same ↦
+              (λ _.
+                  subst (λ (task : Task (processor_of arm_chip abi)). IsKnown task seen)
+                    (sym (at_place same)) (fresh (omega only same)),
+                λ _ later. absurd (omega only (same, later)))
+          | no apart ↦
+              let kept = at_other now.tasks now.task_count (ready child) other apart in
+              (subst (λ (task : Task (processor_of arm_chip abi)). IsKnown task seen) (sym kept),
+                λ is_absent later. kept ∙ is_absent (omega only later))
+        ]
+      where
+        at_place :
+            other ≡ now.task_count
+            → assigned now.tasks now.task_count (ready child) other ≡ ready child
+        at_place same =
+            let is_own : eqb other now.task_count ≡ true = grind only same in rw is_own refl
+    others_known other seen _ (wakes_some {address} is_woken _ _ sleep _) =
+        by_wake (is_woken other) (sleep other)
+      where
+        by_wake : (woken : Bool)
+            → (woken ≡ true → sleeps_at address (now.tasks other) ≡ true)
+            → let task = cond woken (woken_up (now.tasks other)) (now.tasks other) in
+              (IsKnown (now.tasks other) seen → IsKnown task seen)
+              × ((now.task_count ≤ other → now.tasks other ≡ absent)
+                  → now.task_count ≤ other
+                  → task ≡ absent)
+        by_wake true sleeps = (λ _. woken_known address (now.tasks other) seen (sleeps refl),
+            λ is_absent later. ap woken_up (is_absent later))
+        by_wake false _ = (λ known. known, λ is_absent. is_absent)
+    others_known _ _ _ _ = (λ known. known, λ is_absent. is_absent)
+
+  mod _ (first : Process (processor_of arm_chip abi)) where
+    -- Some execution gets there.
+    record IsReached (now : Process (processor_of arm_chip abi)) (bytes : ℕ → ℕ)
+        (seen : ThreadId → Patch) : Type 0 where
+      events : Events
+      sources : ThreadId → Sources
+      called : ThreadId → ℕ
+      are_right : AreRight first.memory.ram events
+      leaves : left_by first.memory.ram events ≡ bytes
+      reaches : (x : Execution)
+          → ((n m : ℕ) → x.needs n m ≡ true)
+          → HasDone x events
+          → Reaches host x first
+              (length events)
+              (record { process = now; seen = seen; sources = sources; called = called })
+
+    mod _ {now : Process (processor_of arm_chip abi)} {bytes : ℕ → ℕ} {seen : ThreadId → Patch}
+        (id : ThreadId) (r : IsReached now bytes seen) (runs : now.ended ≡ none) where
+      -- One more instruction.
+      unfoldable does_one :
+          (it : Instruction) {after : Process (processor_of arm_chip abi)} {left : ℕ → ℕ}
+          {later : ThreadId → Patch} {sources : ThreadId → Sources} {called : ThreadId → ℕ}
+          → is_one_access it ≡ true
+          → Holds bytes (read_by it)
+          → patched (written_by it) bytes ≡ left
+          → ((x : Execution)
+              → ((n m : ℕ) → x.needs n m ≡ true)
+              → IsBy host x id (length r.events) it
+              → Step host x
+                  (length r.events)
+                  (record { process = now; seen = seen; sources = r.sources; called = r.called })
+                  id
+                  (suc (length r.events))
+                  (record { process = after; seen = later; sources = sources; called = called }))
+          → IsReached after left later
+      does_one it is_one finds leaves step = record {
+        events = (id, it) ∷ r.events;
+        sources = _;
+        called = _;
+        are_right = (is_one,
+            λ address value reads.
+              ap (λ (bytes : ℕ → ℕ). bytes address) r.leaves ∙ finds address value reads,
+            r.are_right);
+        leaves = ap (patched (written_by it)) r.leaves ∙ leaves;
+        reaches = λ x needs (is_by, does_it, has).
+            goes_on id (r.reaches x needs has) runs (step x needs (is_by, does_it));
+      }
+
+      -- A step that no other thread can see.
+      unfoldable does_none :
+          {after : Process (processor_of arm_chip abi)} {later : ThreadId → Patch}
+          {sources : ThreadId → Sources} {called : ThreadId → ℕ}
+          → ((x : Execution)
+              → Step host x
+                  (length r.events)
+                  (record { process = now; seen = seen; sources = r.sources; called = r.called })
+                  id
+                  (length r.events)
+                  (record { process = after; seen = later; sources = sources; called = called }))
+          → IsReached after bytes later
+      does_none step = record {
+        events = r.events;
+        sources = _;
+        called = _;
+        are_right = r.are_right;
+        leaves = r.leaves;
+        reaches = λ x needs has. goes_on id (r.reaches x needs has) runs (step x);
+      }
+
+    -- ## What Linux loads and stores
+
+    -- It has done so for these bytes, which has made them `into`.
+    abbrev Has :
+        (now : Process (processor_of arm_chip abi)) (bytes into : ℕ → ℕ) (seen : ThreadId → Patch)
+        (id : ThreadId) (done : Set)
+        → Type 0
+    Has now bytes into seen id done =
+        (later : ThreadId → Patch) × IsReached now
+          (λ address. cond (done address) (into address) (bytes address)) later
+        × ((address : ℕ) → done address ≡ true → later id address ≡ some (into address))
+        × ((other : ThreadId) → ¬ (other ≡ id) → later other ≡ seen other)
+
+    mod _ {now : Process (processor_of arm_chip abi)} {bytes into : ℕ → ℕ} {seen : ThreadId → Patch}
+        {id : ThreadId} (runs : now.ended ≡ none) (are : AreBytes into) (address : ℕ)
+        (done : Set) where
+      abbrev one : Span
+      one = record { start = address; bytes = [ into address ] }
+
+      is_byte : is_single one ≡ true
+      is_byte = grind only (are address)
+
+      abbrev now_seen : (seen : ThreadId → Patch) → ThreadId → Patch
+      now_seen seen = assigned seen id (assigned (seen id) address (some (into address)))
+
+      one_more : {before : ThreadId → Patch}
+          → IsReached now
+              (λ own. cond (eqb own address || done own) (into own) (bytes own))
+              (now_seen before)
+          → ((own : ℕ) → done own ≡ true → before id own ≡ some (into own))
+          → ((other : ThreadId) → ¬ (other ≡ id) → before other ≡ seen other)
+          → Has now bytes into seen id λ own. eqb own address || done own
+      one_more {before} r covers others =
+          (_, r, covered, λ other apart. at_other before id _ other apart ∙ others other apart)
+        where
+          covered : (own : ℕ)
+              → eqb own address || done own ≡ true
+              → now_seen before id own ≡ some (into own)
+          covered own is_done =
+              ap (λ (seen : Patch). seen own) (at_own before id _) ∙ elim (ℕ_discrete own address) [
+                | yes same ↦
+                    subst
+                      (λ (own : ℕ).
+                        assigned (before id) address (some (into address)) own ≡ some (into own))
+                      (sym same) (at_own (before id) address _)
+                | no apart ↦
+                    at_other (before id) address _ own apart
+                    ∙ covers own (grind_qf only (is_done, apart))
+              ]
+
+      -- What is there now.
+      abbrev memory : (address : ℕ) → ℕ
+      memory own = cond (done own) (into own) (bytes own)
+
+      after_one : (own : ℕ)
+          → patched (patch_of one) memory own
+            ≡ cond (eqb own address || done own) (into own) (bytes own)
+      after_one own = rw (at_span into address 1 own) (by_place _ refl)
+        where
+          by_place : (inside : Bool)
+              → in_range (range address 1) own ≡ inside
+              → elim (cond inside (some (into own)) none) [ some n ↦ n | none ↦ memory own ]
+                ≡ cond (eqb own address || done own) (into own) (bytes own)
+          by_place true inside = grind_qf only inside
+          by_place false outside = grind_qf only outside
+
+      is_same : (known : Bool) (own : ℕ)
+          → into own ≡ bytes own
+          → cond known (into own) (bytes own) ≡ into own
+      is_same true _ _ = refl
+      is_same false _ same = sym same
+
+      loads_one : {task : Task (processor_of arm_chip abi)}
+          → now.tasks id ≡ task
+          → ((own : ℕ) → into own ≡ bytes own)
+          → ((seen : Patch)
+              → ((own : ℕ) → done own ≡ true → seen own ≡ some (into own))
+              → MayLoad host seen task address)
+          → Has now bytes into seen id done
+          → Has now bytes into seen id λ own. eqb own address || done own
+      loads_one is_there same may (before, r, covers, others) =
+          one_more
+            (does_one id r runs (ldapr one) is_byte
+              (λ own value found.
+                is_same (done own) own (same own) ∙ finds into are address 1 own value found)
+              (λ k own.
+                (is_same (done own) own (same own)
+                    ∙ sym (is_same (eqb own address || done own) own (same own)))
+                  k)
+              λ x _ is_by. loads is_there (may (before id) covers) is_by)
+            covers others
+
+      stores_one : {task : Task (processor_of arm_chip abi)}
+          → now.tasks id ≡ task
+          → MayStore host task address (into address)
+          → Has now bytes into seen id done
+          → Has now bytes into seen id λ own. eqb own address || done own
+      stores_one is_there may (before, r, covers, others) =
+          one_more
+            (does_one id r runs (stlr one) is_byte (λ _ _ never. absurd (cc only never))
+              (λ k own. after_one own k) λ x _ is_by. stores is_there may is_by)
+            covers others
+
+    -- The same for all bytes of these ranges.
+    all_bytes :
+        {now : Process (processor_of arm_chip abi)} {bytes into : ℕ → ℕ} {seen : ThreadId → Patch}
+        {id : ThreadId} (parts : List Range)
+        → ((address : ℕ) → in_ranges parts address ≡ false → into address ≡ bytes address)
+        → ((address : ℕ)
+            → in_ranges parts address ≡ true
+            → AddsOne (Has now bytes into seen id) address)
+        → IsReached now bytes seen
+        → (later : ThreadId → Patch) × IsReached now into later
+          × ((address : ℕ)
+              → in_ranges parts address ≡ true
+              → later id address ≡ some (into address))
+          × ((other : ThreadId) → ¬ (other ≡ id) → later other ≡ seen other)
+    all_bytes {now} {bytes} {into} {seen} {id} parts outside adds r =
+        let (done, _, has_all, (later, last, covers, others)) =
+          every_part (Has now bytes into seen id) parts adds nothing
+            (seen, r, λ _ never. absurd (cc only never), λ _ _. refl) in
+        (later,
+          subst (λ (bytes : ℕ → ℕ). IsReached now bytes later)
+            (λ k address.
+              by_done address (done address) (in_ranges parts address) done refl refl
+                (has_all address) k)
+            last,
+          λ address inside. covers address (has_all address inside), others)
+      where
+        by_done : (address : ℕ) (is_done inside : Bool) (done : Set)
+            → done address ≡ is_done
+            → in_ranges parts address ≡ inside
+            → (in_ranges parts address ≡ true → done address ≡ true)
+            → cond is_done (into address) (bytes address) ≡ into address
+        by_done _ true _ _ _ _ _ = refl
+        by_done address false true _ is_not inside has_all =
+            absurd (cc only (is_not, has_all inside))
+        by_done address false false _ _ out _ = sym (outside address out)
+
+    mod _ {now : Process (processor_of arm_chip abi)} {bytes : ℕ → ℕ} {seen : ThreadId → Patch}
+        {id : ThreadId} (runs : now.ended ≡ none) {registers : Registers} {service : Service}
+        {phase next : Phase} {after : Process (processor_of arm_chip abi)}
+        (asks : now.tasks id ≡ in_kernel registers service phase) (covered : IsCovered service)
+        (step : KernelStep host
+          (record now { memory = just bytes })
+          id registers service phase next after) where
+      abbrev new : (address : ℕ) → ℕ
+      new = seen_by after.memory id
+
+      uses_part :
+          AreBytes bytes
+          → AreBytes new
+          → (address : ℕ) → in_ranges (parts_at service phase) address ≡ true
+          → AddsOne (Has now bytes (there phase bytes new) seen id) address
+      uses_part are are_new address = by_phase phase asks
+        where
+          looks_at : (phase : Phase)
+              → now.tasks id ≡ in_kernel registers service phase
+              → is_looking host phase ≡ true
+              → in_ranges (used_parts service) address ≡ true
+              → AddsOne (Has now bytes bytes seen id) address
+          looks_at phase asks looking inside done =
+              loads_one runs are address done asks (λ _. refl)
+                λ _ _. (looking, sym (are_used service address covered) ∙ inside)
+
+          by_phase : (phase : Phase)
+              → now.tasks id ≡ in_kernel registers service phase
+              → in_ranges (parts_at service phase) address ≡ true
+              → AddsOne (Has now bytes (there phase bytes new) seen id) address
+          by_phase (copying _ _) asks inside done =
+              stores_one runs are_new address done asks
+                (sym (are_written service address covered) ∙ inside)
+          by_phase abandoned asks inside done =
+              stores_one runs are_new address done asks
+                (sym (are_written service address covered) ∙ inside)
+          by_phase withdrawn asks inside done =
+              stores_one runs are_new address done asks
+                (sym (are_written service address covered) ∙ inside)
+          by_phase (asleep _) _ never _ = absurd (cc only never)
+          by_phase (answered _) _ never _ = absurd (cc only never)
+          by_phase entered asks inside done = looks_at entered asks refl inside done
+          by_phase working asks inside done = looks_at working asks refl inside done
+          by_phase (holding sent) asks inside done = looks_at (holding sent) asks refl inside done
+          by_phase (asking sent) asks inside done = looks_at (asking sent) asks refl inside done
+
+      abbrev goes_to : Process (processor_of arm_chip abi)
+      goes_to =
+          with_task (record after { memory = now.memory }) id (in_kernel registers service next)
+
+      -- Its one moment, once Linux has seen what it needs.
+      at_moment : {bytes_then : ℕ → ℕ} {later : ThreadId → Patch}
+          → IsReached now bytes_then later
+          → ((address : ℕ)
+              → is_used service phase address ≡ true
+              → later id address ≡ some (new address))
+          → ¬ (next ≡ asleep true)
+          → IsReached goes_to bytes_then later
+      at_moment r has_seen is_awake =
+          does_one id r runs dmb_ish refl (λ _ _ never. absurd (cc only never)) refl
+            λ x _. is_served host x asks covered step has_seen is_awake
+
+      is_served_here :
+          IsReached now bytes seen
+          → AreBytes bytes
+          → AreBytes new
+          → IsLinux service next bytes new
+          → IsOther phase service
+          → ¬ (next ≡ asleep true)
+          → (later : ThreadId → Patch) × IsReached goes_to new later
+            × ((other : ThreadId) → ¬ (other ≡ id) → later other ≡ seen other)
+      is_served_here r are are_new is_linux is_other is_awake =
+          let (later, ready_, has_seen, others) =
+            all_bytes (parts_at service phase) (outside_parts {now = now} covered step)
+              (uses_part are are_new) r in
+          let same = is_there {now = now} covered step is_linux is_other in
+          (later,
+            subst (λ (bytes : ℕ → ℕ). IsReached goes_to bytes later) (λ k address. same address k)
+              (at_moment ready_
+                (λ address used.
+                  has_seen address (are_parts service phase address covered used)
+                  ∙ ap some (same address))
+                is_awake),
+            others)
+
+    -- What stays true from one turn to the next.
+    record IsFine (now : Process (processor_of arm_chip abi)) (bytes : ℕ → ℕ)
+        (seen : ThreadId → Patch) : Type 0 where
+      are : AreBytes bytes
+      is_known : (id : ThreadId) → IsKnown (now.tasks id) (seen id)
+      is_absent : (id : ThreadId) → now.task_count ≤ id → now.tasks id ≡ absent
+      is_empty : (id : ThreadId) → now.task_count ≤ id → seen id ≡ no_patch
+
+    abbrev Goes : (after : Process (processor_of arm_chip abi)) (bytes : ℕ → ℕ) → Type 0
+    Goes after bytes =
+        (later : ThreadId → Patch) × IsReached after bytes later × IsFine after bytes later
+
+    mod _ {now : Process (processor_of arm_chip abi)} {bytes : ℕ → ℕ} {seen : ThreadId → Patch}
+        {id : ThreadId} (r : IsReached now bytes seen) (fine : IsFine now bytes seen)
+        (runs : now.ended ≡ none) (is_linux : host.kernel ≡ linux_for abi host.image) where
+      -- The others stay as they are, so only `id` counts.
+      is_fine :
+          {after : Process (processor_of arm_chip abi)} {left : ℕ → ℕ} {later : ThreadId → Patch}
+          (task : Task (processor_of arm_chip abi))
+          → ¬ (now.tasks id ≡ absent)
+          → ((other : ThreadId) → IsNoOther other (seen other) now after)
+          → now.task_count ≤ after.task_count
+          → AreBytes left
+          → IsKnown task (later id)
+          → ((other : ThreadId) → ¬ (other ≡ id) → later other ≡ seen other)
+          → IsFine (with_task after id task) left later
+      is_fine {after} {later} task lives others grows are known same = record {
+        are = are;
+        is_known = λ other. elim (ℕ_discrete other id) [
+          | yes is_own ↦
+              subst
+                (λ (other : ThreadId). IsKnown (assigned after.tasks id task other) (later other))
+                (sym is_own)
+                (subst (λ (own : Task (processor_of arm_chip abi)). IsKnown own (later id))
+                  (sym (at_own after.tasks id task)) known)
+          | no apart ↦
+              rw (at_other after.tasks id task other apart, same other apart)
+                ((others other).0 (fine.is_known other))
+        ];
+        is_absent = λ other late.
+            let apart = is_apart other late in
+            at_other after.tasks id task other apart ∙ (others other).1 (fine.is_absent other) late;
+        is_empty = λ other late.
+            same other (is_apart other late) ∙ fine.is_empty other (omega only (grows, late));
+      }
+        where
+          is_apart : (other : ThreadId) → after.task_count ≤ other → ¬ (other ≡ id)
+          is_apart other late is_own = lives (fine.is_absent id (omega only (grows, late, is_own)))
+
+      mod _ {registers : Registers} {service : Service} {phase next : Phase}
+          {after : Process (processor_of arm_chip abi)}
+          (asks : now.tasks id ≡ in_kernel registers service phase)
+          (step : KernelStep host
+            (record now { memory = just bytes })
+            id registers service phase next after)
+          (does_so : IsLinux service next bytes (seen_by after.memory id)) where
+        known : IsKnown (in_kernel registers service phase) (seen id)
+        known =
+            subst (λ (task : Task (processor_of arm_chip abi)). IsKnown task (seen id)) asks
+              (fine.is_known id)
+
+        lives : ¬ (now.tasks id ≡ absent)
+        lives never = absurd (cc only (asks, never))
+
+        abbrev next_one : Process (processor_of arm_chip abi)
+        next_one =
+            with_task (record after { memory = now.memory }) id (in_kernel registers service next)
+
+        is_fine_then : {later : ThreadId → Patch}
+            → IsKnown (in_kernel registers service next) (later id)
+            → ((other : ThreadId) → ¬ (other ≡ id) → later other ≡ seen other)
+            → IsFine next_one (seen_by after.memory id) later
+        is_fine_then =
+            is_fine {after = record after { memory = now.memory }}
+              (in_kernel registers service next) lives
+              (λ other. others_known {now = now} other (seen other) (fine.is_empty other) step)
+              (grows {now = now} step) (are_left {now = now} known.0 fine.are step does_so)
+
+        by_most :
+            IsOther phase service → ¬ (next ≡ asleep true) → Goes next_one (seen_by after.memory id)
+        by_most is_other is_awake =
+            let (later, reached, same) =
+              is_served_here runs asks known.0 step r fine.are
+                (are_left {now = now} known.0 fine.are step does_so) does_so is_other is_awake in
+            (later, reached,
+              is_fine_then (still_known {now = now} (seen id) (later id) known step is_other) same)
+
+        -- New pages come first, and then their zeros.
+        by_pages : (part : Range)
+            → ((address : ℕ) → is_used service phase address ≡ false)
+            → ¬ (next ≡ asleep true)
+            → ((address : ℕ)
+                → in_range part address ≡ false
+                → seen_by after.memory id address ≡ bytes address)
+            → ((address : ℕ) → in_range part address ≡ true → seen_by after.memory id address ≡ 0)
+            → ((address : ℕ)
+                → in_range part address ≡ true
+                → MayStore host (in_kernel registers service next) address 0)
+            → next_one.ended ≡ none
+            → ((later : Patch)
+                → ((address : ℕ) → in_range part address ≡ true → later address ≡ some 0)
+                → IsKnown (in_kernel registers service next) later)
+            → Goes next_one (seen_by after.memory id)
+        by_pages part uses_none is_awake outside are_zero may still_runs then_known =
+            let moment =
+              at_moment {seen = seen} runs asks known.0 step r
+                (λ address used. absurd (cc only (used, uses_none address))) is_awake in
+            let (later, reached, has_zeros, same) =
+              all_bytes [ part ] (λ address is_out. outside address (grind only is_out))
+                (λ address inside done.
+                  let is_in : in_range part address ≡ true = grind only inside in
+                  stores_one still_runs (are_left {now = now} known.0 fine.are step does_so) address
+                    done (at_own after.tasks id _)
+                    (subst
+                      (λ (value : ℕ).
+                        MayStore host (in_kernel registers service next) address value)
+                      (sym (are_zero address is_in)) (may address is_in)))
+                moment in
+            (later, reached,
+              is_fine_then
+                (then_known (later id) λ address inside.
+                  has_zeros address (rw inside refl) ∙ ap some (are_zero address inside))
+                same)
+
+      by_service :
+          {registers : Registers} {service : Service} {phase next : Phase}
+          {after : Process (processor_of arm_chip abi)}
+          → now.tasks id ≡ in_kernel registers service phase
+          → KernelStep host
+              (record now { memory = just bytes })
+              id registers service phase next after
+          → IsLinux service next bytes (seen_by after.memory id)
+          → Goes
+              (with_task
+                (record after { memory = now.memory })
+                id
+                (in_kernel registers service next))
+              (seen_by after.memory id)
+      by_service asks (grants_pages {size} start whole low fits free) does_so =
+          by_pages asks (grants_pages start whole low fits free) does_so
+            (whole_pages (range start size)) (λ _. refl) (λ never. absurd (cc only never))
+            (λ _ is_out. rw is_out refl) (λ _ inside. rw inside refl) (λ _ inside. (inside, refl))
+            runs λ _ are_zero. (tt, are_zero)
+      by_service {registers} asks (Machine.sleeps {address} {expected} {timeout} drained is_word)
+            whole =
+          let step : KernelStep host (record now { memory = just bytes }) id registers
+              (waits address expected timeout) entered (asleep true)
+              (record now { memory = just bytes }) =
+            Machine.sleeps drained is_word in
+          let look = ldapr (span_of bytes address 4) in
+          let is_here : Holds (left_by first.memory.ram r.events) (read_by look) =
+            λ own value reads.
+              ap (λ (bytes : ℕ → ℕ). bytes own) r.leaves
+              ∙ finds bytes fine.are address 4 own value reads in
+          (seen,
+            record {
+              events = (id, dmb_ish) ∷ (id, look) ∷ (id, dmb_ish) ∷ r.events;
+              sources = _;
+              called = _;
+              are_right = (refl, λ _ _ never. absurd (cc only never),
+                  (is_one bytes fine.are address bits32 (rw whole refl), is_here, (refl,
+                  λ _ _ never. absurd (cc only never), r.are_right)));
+              leaves = r.leaves;
+              reaches = λ x needs (last_by, last, (by_look, is_look, (first_by, is_first, has))).
+                  goes_on id (r.reaches x needs has) runs (
+                    falls_asleep host x asks step (first_by, is_first) (by_look, is_look)
+                      (last_by, last));
+            },
+            is_fine_then asks step whole
+              (still_known {now = now} (seen id) (seen id) (known asks step whole) step tt)
+              λ _ _. refl)
+      by_service asks step does_so = by_most asks step does_so tt λ never. absurd (cc only never)
+
+      -- ## A step of its own
+
+      changes :
+          {task next : Task (processor_of arm_chip abi)} {left : ℕ → ℕ} {later : ThreadId → Patch}
+          → now.tasks id ≡ task
+          → ¬ (task ≡ absent)
+          → AreBytes left
+          → IsKnown next (later id)
+          → ((other : ThreadId) → ¬ (other ≡ id) → later other ≡ seen other)
+          → IsFine (with_task now id next) left later
+      changes {next} is_there lives are known same =
+          is_fine {after = now} next (λ never. lives (sym is_there ∙ never))
+            (λ _. (λ known. known, λ is_absent. is_absent)) omega are known same
+
+      by_own_instruction : {before : Registers} {after : Cpu Registers} (rights : Rights)
+          → now.tasks id ≡ ready before
+          → host.kernel.service_at before ≡ none
+          → MayRun host.image rights (record { registers = before; bytes = bytes })
+          → Arm64.Step host.image rights (record { registers = before; bytes = bytes }) after
+          → Goes (with_task now id (ready after.registers)) after.bytes
+      by_own_instruction {before} {after} rights is_ready none_asked may step =
+          let (flow, it, does, is_done) = is_shown fine.are rights may step in
+          by_access flow it does is_done
+        where
+          is_empty_here : seen id ≡ no_patch
+          is_empty_here =
+              subst (λ (task : Task (processor_of arm_chip abi)). IsKnown task (seen id)) is_ready
+                (fine.is_known id)
+
+          by_access : (flow : Flow) (it : Option Instruction)
+              → Does host.image (record { registers = before; bytes = bytes }) after flow it
+              → IsDone bytes after.bytes it
+              → Goes (with_task now id (ready after.registers)) after.bytes
+          by_access flow none does same = (seen,
+              subst
+                (λ (bytes : ℕ → ℕ). IsReached (with_task now id (ready after.registers)) bytes seen)
+                same (does_none id r runs λ x. Parallel.runs is_ready none_asked does tt),
+              changes is_ready (λ never. absurd (cc only never)) (subst AreBytes same fine.are)
+                is_empty_here λ _ _. refl)
+          by_access flow (some it) does (is_one, holds, leaves) = (seen,
+              does_one id r runs it is_one holds leaves
+                λ x needs is_by. Parallel.runs is_ready none_asked does (is_by, λ m _. needs _ m),
+              changes is_ready (λ never. absurd (cc only never))
+                (subst AreBytes leaves (are_after it is_one fine.are)) is_empty_here λ _ _. refl)
+
+      called_so : {registers : Registers} {it : Option Service}
+          → host.kernel.service_at registers ≡ it
+          → called_at host.image registers ≡ it
+      called_so {registers} asks =
+          sym (
+            ap (λ (kernel : Kernel (processor_of arm_chip abi)). kernel.service_at registers)
+              is_linux)
+          ∙ asks
+
+      -- What Linux has seen makes it certain what the call is.
+      abbrev Knows : Service → Type 0
+      Knows service =
+          (later : ThreadId → Patch) × IsReached now bytes later
+          × ((other : ℕ → ℕ)
+              → Holds other (later id)
+              → found_in other service ≡ found_in bytes service)
+          × ((other : ThreadId) → ¬ (other ≡ id) → later other ≡ seen other)
+
+      follows : {registers : Registers} {find : (bytes : ℕ → ℕ) → Option Transfer} {known : Set}
+          → now.tasks id ≡ ready registers
+          → host.kernel.service_at registers ≡ some (finds_transfer find)
+          → Looks find bytes known
+          → Has now bytes bytes seen id known
+          → Knows (finds_transfer find)
+      follows {known} is_ready asks (knows same) (later, reached, covers, others) = (later,
+          subst (λ (bytes : ℕ → ℕ). IsReached now bytes later)
+            (λ k address. either (known address) (bytes address) k) reached,
+          λ other holds.
+            ap (λ (it : Option Transfer). transfers (get_or it no_transfer))
+              (same other λ own is_known. holds own (bytes own) (covers own is_known)),
+          others)
+        where
+          either : (test : Bool) (value : ℕ) → cond test value value ≡ value
+          either true _ = refl
+          either false _ = refl
+      follows {find} {known} is_ready asks (looks address certain rest) has =
+          follows is_ready asks rest (
+            loads_one runs fine.are address known is_ready (λ _. refl)
+              (λ now_seen covers. (find, asks,
+                λ other it holds found.
+                  certain other it (λ own is_known. holds own (bytes own) (covers own is_known))
+                    found))
+              has)
+
+      by_find : (service : Service) {registers : Registers}
+          → now.tasks id ≡ ready registers
+          → host.kernel.service_at registers ≡ some service
+          → Knows service
+      by_find (finds_transfer find) {registers} is_ready asks =
+          follows is_ready asks
+            (can_find {image = host.image} registers find (called_so asks) bytes)
+            (seen, r, λ _ never. absurd (cc only never), λ _ _. refl)
+      by_find _ _ _ = (seen, r, λ _ _. refl, λ _ _. refl)
+
+      are_covered : (service : Service) → IsCovered service → IsCovered (found_in bytes service)
+      are_covered (finds_transfer find) lends = by_result (find bytes) (lends bytes)
+        where
+          by_result : (result : Option Transfer)
+              → ((it : Transfer) → result ≡ some it → it.lent ≡ none)
+              → (get_or result no_transfer).lent ≡ none
+          by_result none _ = refl
+          by_result (some it) lends = lends it refl
+      are_covered _ covered = covered
+
+      by_own_step :
+          {task : Task (processor_of arm_chip abi)} {label : Label}
+          {after : Process (processor_of arm_chip abi)}
+          → now.tasks id ≡ task
+          → IsBetween task
+          → UserStep host (record now { memory = just bytes }) id task label after
+          → IsBetween (after.tasks id)
+          → Goes (record after { memory = now.memory }) bytes
+      by_own_step is_ready _ (begins {start} none_asked) between =
+          absurd (subst IsBetween (at_own now.tasks id (executing start [])) between)
+      by_own_step is_ready never (acts _ _ _) _ = absurd never
+      by_own_step is_ready never (retires _ _ _ _) _ = absurd never
+      by_own_step is_ready _ (Machine.enters {registers} {service} asks) _ =
+          let (later, reached, certain, others) = by_find service is_ready asks in
+          (later, does_none id reached runs λ x. Parallel.enters is_ready asks certain,
+            changes is_ready (λ never. absurd (cc only never)) fine.are
+              (are_covered service (is_covered host.image registers service (called_so asks)), tt)
+              others)
+      by_own_step is_ready _ (Machine.resumes back) _ =
+          let known =
+            subst (λ (task : Task (processor_of arm_chip abi)). IsKnown task (seen id)) is_ready
+              (fine.is_known id) in
+          (assigned seen id no_patch,
+            does_none id r runs λ x. Parallel.resumes is_ready back known.1,
+            changes is_ready (λ never. absurd (cc only never)) fine.are (at_own seen id no_patch)
+              (at_other seen id no_patch))
+      by_own_step is_ready _ Machine.leaves _ = (seen,
+          does_none id r runs λ x. Parallel.leaves is_ready,
+          changes is_ready (λ never. absurd (cc only never)) fine.are tt λ _ _. refl)
+
+    abbrev its :
+        {now : Process (processor_of arm_chip abi)} {bytes : ℕ → ℕ} {seen : ThreadId → Patch}
+        → IsReached now bytes seen
+        → Execution
+    its reached = whole first.memory.ram reached.events
+
+    runs_so :
+        {now : Process (processor_of arm_chip abi)} {bytes : ℕ → ℕ} {seen : ThreadId → Patch}
+        (reached : IsReached now bytes seen)
+        → IsRun host (its reached) first (record {
+          process = now;
+          seen = seen;
+          sources = reached.sources;
+          called = reached.called;
+        })
+          × IsEnd (its reached) (λ _. true) (just bytes)
+    runs_so reached =
+        let ram = first.memory.ram in
+        let events = reached.events in
+        let x = its reached in
+        let has : HasDone x events = has_done ram events events λ _ _. refl in
+        let each = are_right_at x ram events has reached.are_right in
+        let are_single = λ (n : ℕ) (less : n < x.count). (each n less).0 in
+        let finds =
+          λ (n address value : ℕ) (less : n < x.count)
+              (reads : read_by (x.does n) address ≡ some value).
+            (each n less).1 address value reads in
+        (record {
+          is_allowed = is_allowed ram (length events) x.thread x.does are_single finds;
+          has_memory = λ _. refl;
+          in_order = λ m n less _ _ _. grind_qf only less;
+          reaches = reached.reaches x (λ _ _. refl) has;
+        },
+          subst (λ (bytes : ℕ → ℕ). IsEnd x (λ _. true) (just bytes))
+            (same_left x ram events has ∙ reached.leaves)
+            (is_end ram (length events) x.thread x.does are_single finds))
+
+    -- What a process begins with.
+    pub record IsStart : Type 1 where
+      pub are : AreBytes first.memory.ram
+      pub is_linux : host.kernel ≡ linux_for abi host.image
+      pub is_ready :
+          (id : ThreadId) → elim (first.tasks id) [ ready _ ↦ Unit | absent ↦ Unit | _ ↦ ⊥ ]
+      pub is_absent : (id : ThreadId) → first.task_count ≤ id → first.tasks id ≡ absent
+
+    mod _ (start : IsStart) where
+      begins_well : (task : Task (processor_of arm_chip abi))
+          → elim task [ ready _ ↦ Unit | absent ↦ Unit | _ ↦ ⊥ ]
+          → IsKnown task no_patch
+      begins_well (ready _) _ = refl
+      begins_well absent _ = tt
+      begins_well (executing _ _) never = absurd never
+      begins_well (in_kernel _ _ _) never = absurd never
+
+      gets_there : {now : Process (processor_of arm_chip abi)} {bytes : ℕ → ℕ}
+          → Turns first now bytes
+          → Goes now bytes
+      gets_there begins = (λ _. no_patch,
+          record {
+            events = [];
+            sources = _;
+            called = _;
+            are_right = tt;
+            leaves = refl;
+            reaches = λ _ _ _. Parallel.begins;
+          },
+          record {
+            are = start.are;
+            is_known = λ id. begins_well (first.tasks id) (start.is_ready id);
+            is_absent = start.is_absent;
+            is_empty = λ _ _. refl;
+          })
+      gets_there (then_ id before runs turn) =
+          let (seen, reached, fine) = gets_there before in by_turn reached fine runs turn
+        where
+          by_turn :
+              {now : Process (processor_of arm_chip abi)} {bytes : ℕ → ℕ} {seen : ThreadId → Patch}
+              {id : ThreadId} {after : Process (processor_of arm_chip abi)} {left : ℕ → ℕ}
+              → IsReached now bytes seen
+              → IsFine now bytes seen
+              → now.ended ≡ none
+              → Turn now bytes id after left
+              → Goes after left
+          by_turn r fine runs (by_instruction rights is_ready none_asked may step) =
+              by_own_instruction r fine runs start.is_linux rights is_ready none_asked may step
+          by_turn r fine runs (by_user is_there before step after) =
+              by_own_step r fine runs start.is_linux is_there before step after
+          by_turn r fine runs (by_kernel asks step fits) =
+              by_service r fine runs start.is_linux asks step fits
+
+      -- The execution of these turns.
+      pub is_run : {now : Process (processor_of arm_chip abi)} {bytes : ℕ → ℕ}
+          → Turns first now bytes
+          → (x : Execution) × (seen : ThreadId → Patch) × (sources : ThreadId → Sources)
+            × (called : ThreadId → ℕ) × IsRun host x first
+                (record { process = now; seen = seen; sources = sources; called = called })
+            × IsEnd x (λ _. true) (just bytes)
+      is_run turns =
+          let (seen, reached, _) = gets_there turns in
+          let (is_run, is_end) = runs_so reached in
+          (_, seen, reached.sources, reached.called, is_run, is_end)
+
+      -- ## So nothing wrong in a turn is missed
+
+      mod _ {κ μ} {source : Source} {claim : Claim {κ, μ}}
+          (well : RunsWellOnArm host source claim first) {now : Process (processor_of arm_chip abi)}
+          {bytes : ℕ → ℕ} (turns : Turns first now bytes) where
+        pub is_sound_then :
+            now.ended ≡ none
+            → (id : ThreadId)
+            → IsSound host
+                (record now {
+                  tasks = assigned now.tasks id (begun host (now.tasks id));
+                  stable = assigned now.stable id now.mapped;
+                  memory = just bytes;
+                })
+                id
+        is_sound_then runs id =
+            let (x, _, _, _, is_run, ends) = is_run turns in
+            well.is_sound x _ is_run runs id bytes ends
+
+        pub keeps_claim : KeepsClaim claim (snapshot now)
+        keeps_claim = let (x, _, _, _, is_run, _) = is_run turns in well.keeps x _ is_run
+
+        -- ## Nor two threads that meet too soon
+
+        -- Another thread stores to memory, and then this one goes on.
+        mod _ (runs : now.ended ≡ none) {id other : ThreadId} (apart : ¬ (other ≡ id))
+            {before : Registers} {after : Cpu Registers} {flow : Flow} {it : Instruction}
+            (is_ready : now.tasks other ≡ ready before)
+            (none_asked : host.kernel.service_at before ≡ none)
+            (does_store : Does host.image
+              (record { registers = before; bytes = bytes })
+              after flow
+              (some it))
+            (is_done : IsDone bytes after.bytes (some it)) {own next : Registers} {next_flow : Flow}
+            (is_own : now.tasks id ≡ ready own) (none_yet : host.kernel.service_at own ≡ none) where
+          abbrev stored_too : Process (processor_of arm_chip abi)
+          stored_too = with_task now other (ready after.registers)
+
+          is_still_ready : stored_too.tasks id ≡ ready own
+          is_still_ready = at_other now.tasks other _ id (λ same. apart (sym same)) ∙ is_own
+
+          unfoldable has_stored : IsReached stored_too after.bytes (gets_there turns).0
+          has_stored =
+              does_one other (gets_there turns).1 runs it is_done.0 is_done.1 is_done.2
+                λ x needs is_by.
+                  Parallel.runs is_ready none_asked does_store (is_by, λ m _. needs _ m)
+
+          -- It has a `dmb ish` and begins a call. Without a fence of the other thread, the call can't use what that
+          -- stored.
+          pub is_not_pinned :
+              Does host.image
+                (record { registers = own; bytes = after.bytes })
+                (record { registers = next; bytes = after.bytes })
+                next_flow
+                (some dmb_ish)
+              → {service found : Service} → host.kernel.service_at next ≡ some service
+              → ((bytes : ℕ → ℕ) → found_in bytes service ≡ found)
+              → (address value : ℕ) → written_by it address ≡ some value
+              → read_by it address ≡ none
+              → ¬ (
+                  is_pinned {processor = processor_of arm_chip abi}
+                    (in_kernel next found entered)
+                    address
+                  ≡ true)
+          unfolding does_one does_none has_stored
+          is_not_pinned does_fence asks is_found address value stores_it loads_none uses_it =
+              let m = length (gets_there turns).1.events in
+              let has_fence =
+                does_one id has_stored runs dmb_ish refl (λ _ _ never. absurd (cc only never)) refl
+                  λ x needs is_by.
+                    Parallel.runs is_still_ready none_yet does_fence (is_by, λ m _. needs _ m) in
+              let asked = does_none id has_fence runs λ x.
+                Parallel.enters (at_own stored_too.tasks id _) asks λ bytes _. is_found bytes in
+              let (is_run, _) = runs_so asked in
+              let (_, _, (is_by, does_it, _)) =
+                has_done first.memory.ram asked.events asked.events λ _ _. refl in
+              let (n, less, (is_own_fence, _), before) =
+                well.hands_over _ _ is_run id (write m) (λ same. apart (sym is_by ∙ same)) (address,
+                    value,
+                    ap (λ (task : Task (processor_of arm_chip abi)). is_pinned task address)
+                        (at_own (with_task stored_too id (ready next)).tasks id _)
+                      ∙ uses_it,
+                    (omega, ap (λ (it : Instruction). written_by it address) does_it ∙ stores_it),
+                    λ (_, reads).
+                      cc only (ap (λ (it : Instruction). read_by it address) does_it, reads,
+                        loads_none)) in
+              is_too_late _ _ _ _ m n (λ same. apart (sym is_by ∙ same ∙ is_own_fence))
+                (omega only (
+                  subst (λ (count : ℕ). n < count) (at_own has_fence.called id (suc (suc m))) less))
+                before
+
+          -- Or it loads what the other one stored, by an `ldr`.
+          pub is_not_loaded : {old : Span}
+              → Does host.image
+                  (record { registers = own; bytes = after.bytes })
+                  (record { registers = next; bytes = after.bytes })
+                  next_flow
+                  (some (ldr old))
+              → IsDone after.bytes after.bytes (some (ldr old))
+              → (address value : ℕ) → written_by it address ≡ some value
+              → ¬ (patch_of old address ≡ some value)
+          unfolding does_one has_stored
+          is_not_loaded {old} does_load is_done_too address value stores_it loads_it =
+              let has_loaded =
+                does_one id has_stored runs (ldr old) is_done_too.0 is_done_too.1 is_done_too.2
+                  λ x needs is_by.
+                    Parallel.runs is_still_ready none_yet does_load (is_by, λ m _. needs _ m) in
+              let (is_run, _) = runs_so has_loaded in
+              let (is_next, does_next, (is_by, does_it, _)) =
+                has_done first.memory.ram has_loaded.events has_loaded.events λ _ _. refl in
+              is_unsettled _ _ _ _ _ address value (λ same. apart (sym is_by ∙ same ∙ is_next))
+                omega (ap (λ (it : Instruction). written_by it address) does_it ∙ stores_it)
+                (ap (λ (it : Instruction). read_by it address) does_next ∙ loads_it)
+                (ap is_plain does_next) (well.is_settled _ _ is_run)
+
+      -- ## Nor a comparison with what only an `ldr` gave
+
+      -- The first instruction of a thread is an `ldr`, and its second is a `casal` that compares with what that gave.
+      pub is_not_steered {κ μ} : {source : Source} {claim : Claim {κ, μ}}
+          → RunsWellOnArm host source claim first
+          → first.ended ≡ none
+          → {id : ThreadId} {before : Registers} {after : Cpu Registers} {flow : Flow} {old : Span}
+          → first.tasks id ≡ ready before
+          → host.kernel.service_at before ≡ none
+          → Does host.image
+              (record { registers = before; bytes = first.memory.ram })
+              after flow
+              (some (ldr old))
+          → IsDone first.memory.ram after.bytes (some (ldr old))
+          → (i : Atomic) → IsNext host.image i after.registers
+          → i.does ≡ casal
+          → let gives = sources_after 0 flow (some (ldr old)) no_sources in
+            gives.register i.rs 0 ≡ true → ¬ (gives.way 0 ≡ false)
+      unfolding does_one gets_there
+      is_not_steered well runs {id} is_ready none_asked does_load is_done i is_next is_casal
+            compares no_branch =
+          let has_loaded =
+            does_one id (gets_there begins).1 runs (ldr _) is_done.0 is_done.1 is_done.2
+              λ x needs is_by.
+                Parallel.runs is_ready none_asked does_load (is_by, λ m _. needs _ m) in
+          let (is_run, _) = runs_so has_loaded in
+          let own = at_own {A = Sources} (λ _. no_sources) id _ in
+          let steered =
+            well.steers_first _ _ is_run id i (at_own first.tasks id _) is_next is_casal 0
+              (ap (λ (it : Sources). it.register i.rs 0) own ∙ compares) in
+          cc only (ap (λ (it : Sources). it.way 0) own, steered, no_branch)

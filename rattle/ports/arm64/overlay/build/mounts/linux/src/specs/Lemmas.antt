@@ -4,15 +4,24 @@
 -- New for ARM64, and in part follows Rattle's code and proofs for x86-64.
 
 -- What a system call's registers stand for.
+pub mod Accepted
+pub mod Alone
 pub mod Claim
+pub mod Complete
+pub mod Covered
+pub mod Found
+pub mod InOrder
 pub mod Kernel
 pub mod Listed
 pub mod Meaning
 pub mod Messages
+pub mod Refused
 pub mod Reports
 pub mod Operands
+pub mod Small
 pub mod SystemCalls
 pub mod Traces
 pub mod Transfers
+pub mod Turns
 pub mod Vectored
 pub mod Words

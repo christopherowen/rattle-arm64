@@ -1,0 +1,514 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- New for ARM64.
+
+-- Before a call begins, Linux can load all that says what the call sends and fills, though each time only a byte that
+-- it is certain to need.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.assembler.specs.Arm64.Processor use Registers
+from Rattle.linux.specs.Kernel use called_at
+from Rattle.linux.specs.Lemmas.Complete use same_bytes, same_sent
+from Rattle.linux.specs.Lemmas.Covered use of_called
+from Rattle.linux.specs.Lemmas.Listed use
+    Extras, Fields, after_header, as_listed, attribute_at, extras_of, fields_at, find_attribute,
+    find_by_fields, find_indirect, find_message, find_spread, find_vectored, half_from, if_asked,
+    listed, loaded_by, may_be_listed, message_extras, spread_words, transfer_over, word_from
+from Rattle.linux.specs.Lemmas.Operands use
+    Operand, a_path, counts_in, find_transfer, if_valid, is_lendable, itself, may_ask, operand_at,
+    operands_from, path_size, resolved, sending, sent_by, transfer_with, updating
+from RattleFunction.Processor use Image
+from RattleLanguage.Bytes use Range, end_of, in_range, range
+from RattleLanguage.Options use all, only_if
+from RattleLanguage.Proofs.Options use only_if_found
+from RattleLemmas.Digits use of_digits
+from RattleLinux.Proofs use
+    Indirect, Row, Vectored, attribute_row, by_attribute, by_header, by_list, call_of, kinds_of
+from RattleLinux.Translation use Kind
+from RattleThreads.Kernel use Transfer, finds_transfer, in_ranges
+from native.Bool use eqb, leb, ltb
+from native.Decide use ℕ_discrete
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev pub Set : Type 0
+Set = (address : ℕ) → Bool
+
+abbrev pub AgreeOn : Set → (a b : ℕ → ℕ) → Type 0
+AgreeOn known a b = (address : ℕ) → known address ≡ true → a address ≡ b address
+
+abbrev pub Includes : (more less : Set) → Type 0
+Includes more less = (address : ℕ) → less address ≡ true → more address ≡ true
+
+sent_later : (first : Operand ℕ) (rest : List (Operand ℕ)) (address : ℕ)
+    → in_ranges (sent_by itself rest) address ≡ true
+    → in_ranges (sent_by itself (first ∷ rest)) address ≡ true
+sent_later (a_path _ _) _ _ is_sent = grind_qf only is_sent
+sent_later (sending _ _ _ _) _ _ is_sent = grind_qf only is_sent
+sent_later (updating _ _ _ _) _ _ is_sent = grind_qf only is_sent
+sent_later _ _ _ is_sent = is_sent
+
+mod _ (find : (bytes : ℕ → ℕ) → Option Transfer) (bytes : ℕ → ℕ) where
+  -- From what it knows, Linux can get to know what the call is.
+  pub data Looks : (known : Set) → Type 0 where
+    knows : {known : Set}
+        → ((other : ℕ → ℕ) → AgreeOn known other bytes → find other ≡ find bytes)
+        → Looks known
+    looks : {known : Set} (address : ℕ)
+        → ((other : ℕ → ℕ) (it : Transfer)
+            → AgreeOn known other bytes
+            → find other ≡ some it
+            → in_ranges it.sent address ≡ true)
+        → Looks (λ own. eqb own address || known own)
+        → Looks known
+
+  -- It loads one byte after the other.
+  over : (size start : ℕ) (known : Set)
+      → ((address : ℕ) (other : ℕ → ℕ) (it : Transfer)
+          → in_range (range start size) address ≡ true
+          → AgreeOn known other bytes
+          → ((before : ℕ) → start ≤ before → before < address → other before ≡ bytes before)
+          → find other ≡ some it
+          → in_ranges it.sent address ≡ true)
+      → ((more : Set)
+          → Includes more known
+          → Includes more (in_range (range start size))
+          → Looks more)
+      → Looks known
+  over zero _ known _ next =
+      next known (λ _ is_known. is_known) λ _ never. absurd (grind_qf only never)
+  over (suc size) start known certain next =
+      looks start
+        (λ other it agrees.
+          certain start other it grind agrees λ _ from to. absurd (omega only (from, to)))
+        (over size (suc start) (λ own. eqb own start || known own)
+          (λ address other it inside agrees before.
+            certain address other it (grind_qf only inside)
+              (λ own is_known. agrees own (rw is_known grind))
+              λ own from to. elim (ℕ_discrete own start) [
+                | yes same ↦ agrees own (grind only same)
+                | no apart ↦ before own (omega only (from, apart)) to
+              ])
+          λ more has_more has_all.
+            next more (λ own is_known. has_more own (rw is_known grind))
+              λ own inside. elim (ℕ_discrete own start) [
+                | yes same ↦ has_more own (grind only same)
+                | no apart ↦ has_all own (grind_qf only (inside, apart))
+              ])
+
+  -- And one range after the other, if it is certain of all of them.
+  over_all : (parts : List Range) (known : Set)
+      → ((address : ℕ) (other : ℕ → ℕ) (it : Transfer)
+          → in_ranges parts address ≡ true
+          → AgreeOn known other bytes
+          → find other ≡ some it
+          → in_ranges it.sent address ≡ true)
+      → ((more : Set) → Includes more known → Includes more (in_ranges parts) → Looks more)
+      → Looks known
+  over_all [] known _ next = next known (λ _ is_known. is_known) λ _ never. absurd (cc only never)
+  over_all (part ∷ parts) known certain next =
+      over part.size part.start known
+        (λ address other it inside agrees _. certain address other it (rw inside refl) agrees)
+        λ more has_more has_all.
+          over_all parts more
+            (λ address other it inside agrees.
+              certain address other it (grind_qf only inside)
+                λ own is_known. agrees own (has_more own is_known))
+            λ most has_most has_rest.
+              next most (λ own is_known. has_most own (has_more own is_known))
+                λ own inside. by_place own (in_range part own) refl inside has_most has_all has_rest
+    where
+      by_place : (own : ℕ) (first : Bool)
+          → in_range part own ≡ first
+          → first || in_ranges parts own ≡ true
+          → {more most : Set} → Includes most more
+          → Includes more (in_range part)
+          → Includes most (in_ranges parts)
+          → most own ≡ true
+      by_place own true is_first _ has_most has_all _ = has_most own (has_all own is_first)
+      by_place own false _ is_rest _ _ has_rest = has_rest own is_rest
+
+  -- ## A call whose registers say where its buffers are
+
+  path_stays : (left start : ℕ) (other : ℕ → ℕ) (address : ℕ)
+      → in_range (range start (path_size bytes left start)) address ≡ true
+      → ((before : ℕ) → start ≤ before → before < address → other before ≡ bytes before)
+      → in_range (range start (path_size other left start)) address ≡ true
+  unfolding path_size
+  path_stays zero _ _ _ inside _ = inside
+  path_stays (suc left) start other address inside same = elim (ℕ_discrete address start) [
+    | yes is_first ↦ grind only is_first
+    | no is_later ↦
+        let is_same : other start ≡ bytes start =
+          same start omega (grind_qf only (inside, is_later)) in
+        by_end (path_stays left (suc start) other address) (eqb (bytes start) 0) (rw is_same refl)
+          inside is_later
+  ]
+    where
+      by_end :
+          (in_range (range (suc start) (path_size bytes left (suc start))) address ≡ true
+            → ((before : ℕ) → suc start ≤ before → before < address → other before ≡ bytes before)
+            → in_range (range (suc start) (path_size other left (suc start))) address ≡ true)
+          → (ends : Bool) → eqb (other start) 0 ≡ ends
+          → in_range (range start (cond ends 1 (suc (path_size bytes left (suc start))))) address
+            ≡ true
+          → ¬ (address ≡ start)
+          → in_range
+              (range start (cond (eqb (other start) 0) 1 (suc (path_size other left (suc start)))))
+              address
+            ≡ true
+      by_end _ true _ inside is_later = absurd (grind_qf only (inside, is_later))
+      by_end later false goes_on inside is_later =
+          let rest =
+            later (grind_qf only (inside, is_later))
+              λ before from to. same before (omega only from) to in
+          grind_qf only (goes_on, rest)
+
+  same_path : (left start : ℕ) (other : ℕ → ℕ)
+      → AgreeOn (in_range (range start (path_size bytes left start))) other bytes
+      → path_size other left start ≡ path_size bytes left start
+  unfolding path_size
+  same_path zero _ _ _ = refl
+  same_path (suc left) start other same =
+      let first : other start ≡ bytes start = same start grind in
+      by_end (same_path left (suc start) other) (eqb (bytes start) 0) refl first
+    where
+      by_end :
+          (AgreeOn (in_range (range (suc start) (path_size bytes left (suc start)))) other bytes
+            → path_size other left (suc start) ≡ path_size bytes left (suc start))
+          → (ends : Bool) → eqb (bytes start) 0 ≡ ends
+          → other start ≡ bytes start
+          → cond (eqb (other start) 0) 1 (suc (path_size other left (suc start)))
+            ≡ cond (eqb (bytes start) 0) 1 (suc (path_size bytes left (suc start)))
+      by_end _ true ends first = grind_qf only (ends, first)
+      by_end later false goes_on first =
+          let rest = later λ address inside. same address (grind_qf only (goes_on, inside)) in
+          grind_qf only (goes_on, first, rest)
+
+  mod _ (word counts : (index : ℕ) → ℕ) where
+    abbrev passed : (index : ℕ) → List Kind → (memory : ℕ → ℕ) → List (Operand ℕ)
+    passed index kinds memory =
+        map (resolved itself) (operands_from itself word memory counts index kinds)
+
+    -- Linux gets to know these operands, if what they send is certain.
+    abbrev Finds : (operands : (memory : ℕ → ℕ) → List (Operand ℕ)) (known : Set) → Type 0
+    Finds operands known =
+        ((address : ℕ) (other : ℕ → ℕ) (it : Transfer)
+          → in_ranges (sent_by itself (operands other)) address ≡ true
+          → AgreeOn known other bytes
+          → find other ≡ some it
+          → in_ranges it.sent address ≡ true)
+        → ((more : Set)
+            → Includes more known
+            → ((other : ℕ → ℕ) → AgreeOn more other bytes → operands other ≡ operands bytes)
+            → Looks more)
+        → Looks known
+
+    over_paths : (kinds : List Kind) (index : ℕ) (known : Set) → Finds (passed index kinds) known
+    over_paths [] _ known = λ _ next. next known (λ _ is_known. is_known) λ _ _. refl
+    over_paths (kind ∷ kinds) index known = by_kind kind (over_paths kinds (suc index))
+      where
+        later : (kind : Kind) (other : ℕ → ℕ) (address : ℕ)
+            → in_ranges (sent_by itself (passed (suc index) kinds other)) address ≡ true
+            → in_ranges (sent_by itself (passed index (kind ∷ kinds) other)) address ≡ true
+        later kind other address =
+            sent_later (resolved itself (operand_at itself word other counts index kind))
+              (passed (suc index) kinds other) address
+
+        by_kind : (kind : Kind)
+            → ((known : Set) → Finds (passed (suc index) kinds) known)
+            → Finds (passed index (kind ∷ kinds)) known
+        by_kind Kind.path rest certain next =
+            over (path_size bytes 4096 (word index)) (word index) known
+              (λ address other it inside agrees before.
+                certain address other it
+                  (rw (path_stays 4096 (word index) other address inside before) refl) agrees)
+              λ more has_more has_all.
+                rest more
+                  (λ address other it inside agrees.
+                    certain address other it (later Kind.path other address inside)
+                      λ own is_known. agrees own (has_more own is_known))
+                  λ most has_most same.
+                    next most (λ own is_known. has_most own (has_more own is_known))
+                      λ other agrees.
+                        let size =
+                          same_path 4096 (word index) other
+                            λ own inside. agrees own (has_most own (has_all own inside)) in
+                        cc only (size, same other agrees)
+        by_kind kind rest certain next =
+            rest known
+              (λ address other it inside.
+                certain address other it (later kind other address inside))
+              λ most has_most same. next most has_most λ other agrees. cc only (same other agrees)
+
+  -- The rest of what the call sends says whether it is a valid one.
+  over_row : (row : Row) (word : ℕ → ℕ) (known : Set)
+      → ((other : ℕ → ℕ) (it : Transfer)
+          → AgreeOn known other bytes
+          → find other ≡ some it
+          → (own : Transfer) × (find_transfer itself row word other ≡ some own)
+            × ((address : ℕ)
+                → in_ranges own.sent address ≡ true
+                → in_ranges it.sent address ≡ true))
+      → ((other : ℕ → ℕ)
+          → AgreeOn known other bytes
+          → find_transfer itself row word other ≡ find_transfer itself row word bytes
+          → find other ≡ find bytes)
+      → Looks known
+  over_row row word known is_part same_find =
+      over_paths word counts (kinds_of row) 0 known
+        (λ address other it inside agrees found.
+          let (own, own_found, within) = is_part other it agrees found in
+          let (_, is_own) = only_if_found _ _ own_found in
+          within address
+            (subst (λ (it : Transfer). in_ranges it.sent address ≡ true) is_own inside))
+        λ more has_more same.
+          over_all it.sent more
+            (λ address other it inside agrees found.
+              let (own, own_found, within) =
+                is_part other it (λ own is_known. agrees own (has_more own is_known)) found in
+              let (_, is_own) = only_if_found _ _ own_found in
+              within address (
+                subst (λ (it : Transfer). in_ranges it.sent address ≡ true)
+                  (ap (transfer_with itself row.name) (sym (same other agrees)) ∙ is_own) inside))
+            λ most has_most has_all. knows λ other agrees.
+              let sent =
+                same_sent other bytes it.sent λ own inside. agrees own (has_all own inside) in
+              same_find other (λ own is_known. agrees own (has_most own (has_more own is_known)))
+                (ap (if_valid itself row other)
+                    (same other λ own is_known. agrees own (has_most own is_known))
+                  ∙ ap
+                      (λ (sent : List (List ℕ)).
+                        only_if
+                          (all (is_lendable itself) (operands bytes) && (call_of row).accepts sent)
+                          it)
+                      sent)
+    where
+      counts : (index : ℕ) → ℕ
+      counts = counts_in (kinds_of row) word
+
+      operands : (memory : ℕ → ℕ) → List (Operand ℕ)
+      operands = passed word counts 0 (kinds_of row)
+
+      it : Transfer
+      it = transfer_with itself row.name (operands bytes)
+
+-- ## A call that finds its buffers in memory
+
+mod _ (other bytes : ℕ → ℕ) where
+  same_word : (start : ℕ)
+      → AgreeOn (in_range (range start 8)) other bytes
+      → word_from other start ≡ word_from bytes start
+  unfolding word_from
+  same_word start same = ap (of_digits 256) (same_bytes other bytes start 8 same)
+
+  same_half : (start : ℕ)
+      → AgreeOn (in_range (range start 4)) other bytes
+      → half_from other start ≡ half_from bytes start
+  unfolding half_from
+  same_half start same = ap (of_digits 256) (same_bytes other bytes start 4 same)
+
+  same_fields : (start : ℕ)
+      → AgreeOn (in_range (range start 56)) other bytes
+      → fields_at other start ≡ fields_at bytes start
+  same_fields start same =
+      let address = same_word start λ own inside. same own (grind_qf only inside) in
+      let size = same_half (start + 8) λ own inside. same own (grind_qf only inside) in
+      let list = same_word (start + 16) λ own inside. same own (grind_qf only inside) in
+      let count = same_word (start + 24) λ own inside. same own (grind_qf only inside) in
+      let control = same_word (start + 32) λ own inside. same own (grind_qf only inside) in
+      let control_size = same_word (start + 40) λ own inside. same own (grind_qf only inside) in
+      cc only (address, size, list, count, control, control_size)
+
+  same_list : (count start : ℕ)
+      → AgreeOn (in_range (range start (16 * count))) other bytes
+      → listed other count start ≡ listed bytes count start
+  same_list zero _ _ = refl
+  same_list (suc count) start same =
+      let address = same_word start λ own inside. same own (grind_qf only inside) in
+      let size = same_word (start + 8) λ own inside. same own (grind_qf only inside) in
+      let rest = same_list count (start + 16) λ own inside. same own (grind_qf only inside) in
+      cc only (address, size, rest)
+
+in_front : (front back : List Range) (address : ℕ)
+    → in_ranges front address ≡ true
+    → in_ranges (front ++ back) address ≡ true
+in_front [] _ _ never = absurd (cc only never)
+in_front (first ∷ rest) back address inside =
+    by_first (in_range first address) (in_front rest back address) inside
+  where
+    by_first : (is_first : Bool)
+        → (in_ranges rest address ≡ true → in_ranges (rest ++ back) address ≡ true)
+        → is_first || in_ranges rest address ≡ true
+        → is_first || in_ranges (rest ++ back) address ≡ true
+    by_first true _ _ = refl
+    by_first false later inside = later inside
+
+in_back : (front back : List Range) (address : ℕ)
+    → in_ranges back address ≡ true
+    → in_ranges (front ++ back) address ≡ true
+in_back [] _ _ inside = inside
+in_back (first ∷ rest) back address inside = grind_qf only (in_back rest back address inside)
+
+abbrev pub nothing : Set
+nothing _ = false
+
+mod _ (find : (bytes : ℕ → ℕ) → Option Transfer) (bytes : ℕ → ℕ) where
+  over_list : (extras : Extras) (word : ℕ → ℕ) (known : Set)
+      → ((other : ℕ → ℕ) (it : Transfer)
+          → AgreeOn known other bytes
+          → find other ≡ some it
+          → (rest : List Range) × (loaded_by extras word ++ rest ≡ it.sent))
+      → ((other : ℕ → ℕ)
+          → AgreeOn known other bytes
+          → listed other (word 2) (word 1) ≡ listed bytes (word 2) (word 1)
+          → find other ≡ find bytes)
+      → Looks find bytes known
+  over_list extras word known has_list same_find =
+      over_all find bytes (loaded_by extras word) known
+        (λ address other it inside agrees found.
+          let (rest, is_sent) = has_list other it agrees found in
+          subst (λ (sent : List Range). in_ranges sent address ≡ true) is_sent
+            (in_front (loaded_by extras word) rest address inside))
+        λ more has_more has_all. knows λ other agrees.
+          same_find other (λ own is_known. agrees own (has_more own is_known))
+            (same_list other bytes (word 2) (word 1) λ own inside.
+              agrees own (has_all own (in_back extras.header _ own (in_list own _ refl inside))))
+    where
+      in_list : (own : ℕ) (is_empty : Bool)
+          → eqb (16 * word 2) 0 ≡ is_empty
+          → in_range (range (word 1) (16 * word 2)) own ≡ true
+          → in_ranges (cond is_empty [] [ range (word 1) (16 * word 2) ]) own ≡ true
+      in_list own true is_empty never = absurd (grind_qf only (is_empty, never))
+      in_list own false _ inside = grind_qf only inside
+
+mod _ (word bytes : ℕ → ℕ) where
+  finds_list : (call : Vectored) → Looks (find_vectored call word) bytes nothing
+  finds_list call =
+      over_list (find_vectored call word) bytes extras word nothing
+        (λ other it _ found. (_, ap (λ (it : Transfer). it.sent) (only_if_found _ _ found).1))
+        λ other _ same.
+          ap
+            (λ (buffers : List Range).
+              only_if
+                (leb (word 2) 1024
+                  && all (may_be_listed call.0 (range (word 1) (16 * word 2))) buffers)
+                (transfer_over call.0 extras word buffers))
+            same
+    where
+      extras : Extras
+      extras = extras_of call word
+
+  finds_message : (fills : Bool) → Looks (find_message fills word) bytes nothing
+  finds_message fills =
+      over_all find bytes [ header ] nothing
+        (λ address other it inside _ found.
+          let is_it = (only_if_found _ _ found).1 in
+          subst (λ (it : Transfer). in_ranges it.sent address ≡ true) is_it (grind_qf only inside))
+        λ more _ has_all.
+          let same_fields = λ (other : ℕ → ℕ) (agrees : AgreeOn more other bytes).
+            same_fields other bytes (word 1)
+              λ own inside. agrees own (has_all own (grind_qf only inside)) in
+          over_list find bytes (extras fields) (as_listed fills word fields) more
+            (λ other it agrees found.
+              let found =
+                sym (
+                  ap (λ (it : Fields). find_by_fields fills word it other)
+                    (same_fields other agrees))
+                ∙ found in
+              (_, ap (λ (it : Transfer). it.sent) (only_if_found _ _ found).1))
+            λ other agrees same.
+              ap (λ (it : Fields). find_by_fields fills word it other) (same_fields other agrees)
+              ∙ ap
+                  (λ (buffers : List Range).
+                    only_if
+                      ((eqb (end_of fields.control) 0
+                          && (eqb fields.address.start 0 || ltb 0 fields.address.size))
+                        && all (may_be_listed true header) (cond fills buffers [])
+                        && (leb fields.count 1024
+                            && all (may_be_listed fills (range fields.list (16 * fields.count)))
+                                buffers))
+                      (transfer_over fills (extras fields) (as_listed fills word fields) buffers))
+                  same
+    where
+      find : (memory : ℕ → ℕ) → Option Transfer
+      find = find_message fills word
+
+      header : Range
+      header = range (word 1) 56
+
+      fields : Fields
+      fields = fields_at bytes (word 1)
+
+      extras : Fields → Extras
+      extras it = message_extras fills word (eqb it.address.start 0) it.address
+
+  asked : (passes : Bool) (found : Option Transfer) {it : Transfer}
+      → if_asked word passes found ≡ some it
+      → (own : Transfer) × (found ≡ some own) × (after_header word own ≡ it)
+  asked true (some own) same = (own, refl, cc only same)
+  asked true none never = absurd (cc only never)
+  asked false _ never = absurd (cc only never)
+
+  finds_attribute : (fills : Bool) → Looks (find_attribute word fills) bytes nothing
+  finds_attribute fills =
+      over_all find bytes [ header ] nothing
+        (λ address other it inside _ found.
+          let (_, _, is_it) = asked _ _ found in
+          subst (λ (it : Transfer). in_ranges it.sent address ≡ true) is_it (grind_qf only inside))
+        λ more _ has_all.
+          let same_own = λ (other : ℕ → ℕ) (agrees : AgreeOn more other bytes).
+            same_attribute other λ own inside. agrees own (has_all own (grind_qf only inside)) in
+          over_row find bytes (attribute_row fills) (words bytes) more
+            (λ other it agrees found.
+              let (own, own_found, is_it) = asked _ _ found in
+              (own,
+                sym (
+                    ap (λ (words : ℕ → ℕ). find_transfer itself (attribute_row fills) words other)
+                      (same_own other agrees))
+                  ∙ own_found,
+                λ address inside.
+                  subst (λ (it : Transfer). in_ranges it.sent address ≡ true) is_it
+                    (grind_qf only inside)))
+            λ other agrees same.
+              ap (λ (words : ℕ → ℕ). find_spread word fills words other) (same_own other agrees)
+              ∙ ap (if_asked word (may_ask (attribute_row fills) (words bytes))) same
+    where
+      find : (memory : ℕ → ℕ) → Option Transfer
+      find = find_attribute word fills
+
+      header : Range
+      header = range (word 4) 16
+
+      words : (memory : ℕ → ℕ) (index : ℕ) → ℕ
+      words memory = spread_words word (attribute_at memory (word 4))
+
+      same_attribute :
+          (other : ℕ → ℕ) → AgreeOn (in_range header) other bytes → words other ≡ words bytes
+      same_attribute other same =
+          let value =
+            same_word other bytes (word 4) λ own inside. same own (grind_qf only inside) in
+          let size =
+            same_word other bytes (word 4 + 8) λ own inside. same own (grind_qf only inside) in
+          cc only (value, size)
+
+  pub finds_indirect : (call : Indirect) → Looks (find_indirect call word) bytes nothing
+  finds_indirect (by_list call) = finds_list call
+  finds_indirect (by_header fills) = finds_message fills
+  finds_indirect (by_attribute fills) = finds_attribute fills
+
+  pub finds_direct : (row : Row) → Looks (find_transfer itself row word) bytes nothing
+  finds_direct row =
+      over_row (find_transfer itself row word) bytes row word nothing
+        (λ _ it _ found. (it, found, λ _ inside. inside)) λ _ _ same. same
+
+pub can_find : {image : Image} (registers : Registers) (find : (bytes : ℕ → ℕ) → Option Transfer)
+    → called_at image registers ≡ some (finds_transfer find)
+    → (bytes : ℕ → ℕ) → Looks find bytes nothing
+can_find {image} registers find =
+    of_called (λ find. (bytes : ℕ → ℕ) → Looks find bytes nothing)
+      (λ word row bytes. finds_direct word bytes row)
+      (λ word call bytes. finds_indirect word bytes call) image registers (finds_transfer find)

@@ -13,7 +13,8 @@ because Rattle's optimizing backend is another program, and that one still write
 missing, see "What it can't compile".
 
 Nothing outside this folder has changed, so Rattle builds and works on x86-64 as before. `merge.sh`
-writes a second copy of the theories, with the target changed, `overlay/` laid over it and `apart.patch` applied.
+writes a second copy of the theories, with the target changed, `overlay/` and `memory/` laid over it, and `apart.patch`
+applied.
 
 ## What is proved
 
@@ -47,10 +48,10 @@ look at it for another thread's wait. ARM64's memory will need that ("Threads").
 | The start code: from the first instruction to `main`, with its stack claimed, and the arguments and environment where `std::env` reads them | `overlay/bootstrap/proof/src/{Starting,Data/Given.antt,Theorem/Started.antt}` |
 | The theorem about whole programs, with ARM64's pages | Rattle's own `compiler/backend/refinement/threads` |
 
-The seven libraries that `merge.sh` changes have 314 files with 4,788 declarations, and Rattle's library
+The seven libraries that `merge.sh` changes have 325 files with 5,147 declarations, and Rattle's library
 about whole programs has 131 files with 2,575. Many of them are Rattle's own, which `merge.sh` and
 `shared.py` change only in their numbers, target or imports, in a few lines about where a function's frame
-has its locals, and for `pieces_never_clash`; 172 files are in `overlay/`. All of them were checked from nothing,
+has its locals, and for `pieces_never_clash`; 183 files are in `overlay/`. All of them were checked from nothing,
 without AnTT's cache.
 
 The system calls are those of Rattle's standard library that mean the same on both processors:
@@ -193,6 +194,101 @@ A mistake in one of these could make the theorem say less than it seems to.
   the theorem yet for a program that starts a thread**. "Threads" says what is missing. AnTT computes with native
   numbers, characters and strings here, as Rattle's own project files have it.
 
+## A process on ARM64
+
+What the theorem about threads will have to be about: `RunsWellOnArm`, in two files of
+`overlay/build/mounts/linux/src/specs`. **It isn't proved for any of Rattle's programs yet.** Once the theorem speaks of
+it, both files are trusted, and so are `memory/src/Arm.antt` and `IsEnd`, `is_plain` and `IsSettled` in
+`memory/src/Runs.antt`.
+
+An execution, as in [`memory`](memory/README.md), is a numbered list of what the threads do to memory. Arm's rules say
+which bytes each load may get. The numbers follow each thread, and the `dmb ish` of all threads. They say nothing else
+about time, so only the end of a run means something. A run can end anywhere. Then
+
+- no thread may be about to trap, or to use memory that it doesn't have or that Linux is using (`is_sound`);
+- if a call runs, what other threads did with its bytes has to come before a `dmb ish` that the caller did ahead of it
+  (`hands_over`). That leaves out the word of a wait, bytes that both only read, and a swap that changes nothing;
+- what a `casal` compares with has to have steered its thread already, by a branch or by an ordered load
+  (`steers_first`). The port has a `cbz` before each `casal`;
+- where an `ldr` or `str` meets an access of another thread, an ordered access or a fence has to come between them
+  (`is_settled`);
+- the claim has to hold, and the source has to allow what shows (`keeps`, `may_show`).
+
+| What | Where | Taken from |
+|---|---|---|
+| Which access an instruction is, of which bytes | `Effects.antt`, `Does` | `Processor.antt`, and Arm's manual: an access at a multiple of its size is one access |
+| Which loads a store waits for: through registers, flags, branches, addresses, and what the thread stored | `Effects.antt`, `Sources` | `addr`, `data`, `ctrl` and `pick-` in Arm's `aarch64.cat` |
+| What Linux does for a call | `Parallel.antt`, `serves` | `RattleThreads.Machine` and `Kernel.antt`, as before, with no store buffers |
+| How that comes into the execution | `Parallel.antt`, the other cases of `Step` | Linux 6.8, as follows |
+
+- **Memory of the caller.** Linux loads and stores it byte by byte, as the thread that called, between the two `dmb ish`
+  of the call. Each is an `ldapr` or a `stlr`. It has done all loads that matter before the first store. Linux knows no
+  other bytes: what it does has to be possible whatever they are.
+- **A step of Linux** is one `dmb ish` of that thread. All `dmb ish` are in one order, so each call finds what earlier ones
+  did. That gives the order from a `munmap` to an `mmap` of the same pages.
+- **New pages.** Linux stores 0 in each byte that the thread will find, before the call returns. The real one does it
+  when a page is first used, but nobody can tell. The main stack isn't new. It holds what the process starts with: the
+  arguments and the environment, and else any bytes.
+- **`clone`.** The new thread begins with the `dmb ish` after the `svc`, which comes after the step that started it.
+- **Waits.** Linux loads the word at once, with a `dmb ish` on each side and no other `dmb ish` between them, and then the
+  thread sleeps. `futex_wait_setup` does so under a lock that `futex_wake` takes too. Without that, a wake could be lost.
+- **Wakes.** A step of the waking thread. The other one returns through a `dmb ish` of its own, which comes later. The real
+  `futex_wake` takes no lock if it sees nobody wait. The one that waits says so before it looks at the word, with a full
+  barrier between, and `futex_wake` has one too before it looks. So one of them sees the other, as herd7 confirms.
+
+This is assumed of Linux:
+
+- each of its steps is as if at one moment, in an order that agrees with Arm's. Locks do that for pages, futexes and new
+  threads;
+- it uses the process's memory only in a call, and only what the call is about. No other process, signal or device
+  does. Pages keep their bytes when Linux moves them;
+- a store of Linux waits, in Arm's order, for each load that it rests on;
+- memory is Normal and Write-Back, and an address with a tag in its top byte isn't mapped.
+
+The order in which a call uses its bytes is less free here than in Linux 6.8. `hands_over`, `steers_first` and
+`is_settled` are why that doesn't matter. Some calls store first and load after:
+
+- `recvfrom` with an address and `recvmsg` with a name store the data, and then load how long the address may be
+  (`move_addr_to_user` in `net/socket.c`);
+- a `ppoll` that starts again loads its list and its timeout again.
+
+A call may also send some bytes before it loads the rest, or load what it doesn't use. And some store before the moment of
+their reply, as a `recvfrom` does that waits for more.
+
+- **A late load** only matters if it gets what another thread stored, and not before the caller's fence. Take the first
+  such store, and all that Arm puts before it or before that fence. By `steers_first` a store waits for all that it rests
+  on, so these can happen without the rest. The late load isn't among them, and nothing that the caller did after the call,
+  or Arm's order would go in a circle. So some run here ends at that store, with the call still running, and `hands_over`
+  refuses it.
+- **An early store** only matters if another thread uses that byte, and not after the call. By `is_settled`, what told that
+  thread to do so came before it, so it isn't from after the call either. Again some run here ends right there.
+
+That is an argument and no proof, and no kernel was tested for it. herd7 agrees with it, on random programs around a call:
+
+| | Compared | Linux's order can do more | Refused by `hands_over` | The others, all refused by |
+|---|---|---|---|---|
+| Late loads (2,266 more took too long) | 17,734 | 3,095 | 2,489 | `steers_first`, 606 |
+| Early stores, where the answer waits for another thread's call (22 more) | 2,078 | 749 | 689 | `is_settled` or `steers_first`, 60 |
+
+This is left out:
+
+- runs that never end. So it doesn't say that a process ends, as `MeetsClaim` does;
+- `mremap`, and a kernel that runs on its caller's stack. Rattle's machine has both. The port asks for neither, and
+  `Lemmas/Covered.antt` proves that. With either, the statement would be wrong.
+
+A statement about all runs is worth nothing if it leaves out runs by mistake. So these are proved in `Lemmas/`:
+
+- **No step is missing** (`Complete.antt`, `Turns.antt`). Let the threads take turns, one instruction or one step of Linux
+  at a time, with each store in memory at once. Then all that `RattleThreads.Machine` does is a run here, but for two
+  things. A thread doesn't sleep at an address that isn't a multiple of 4, where Linux gives EINVAL. And the main stack
+  doesn't change when it is claimed.
+- **Seven bad processes are refused** (`Refused.antt`). One traps after a `write`, one uses a page after `munmap`, one
+  breaks its claim after a `read`, one has a second thread that traps, one stores to a buffer from one thread while the
+  other calls `write`, one loads with `ldrb` what another thread stores, with nothing ordered between, and one compares in
+  a `casal` with what an `ldr` just gave.
+- **A right one is accepted** (`Accepted.antt`): a `dmb ish` and `exit_group(3)`. That is all of it, so it says nothing of
+  calls that return.
+
 ## Threads: a design
 
 The port has the ordered accesses and the routines of stage 1, and a proof about ARM64's memory in
@@ -247,7 +343,7 @@ about each function keeps them out of storage that MIR hasn't written since then
 - the step from there to `RattleThreads.Machine`. For it, `ldr` and `str` have to be kept from what other threads use in
   each execution that ARM64 allows, and not only on store buffers. `is_settled` in that folder is a part of this: each
   execution has a run there, if no two threads clash on store buffers and Arm orders what each store needs. Neither is
-  shown yet for Rattle's programs.
+  shown yet for Rattle's programs. "A process on ARM64" says what the executions of one are.
 
 A `casal` that fails needs no fence after it in stage 1. It changes nothing, but it still reads with acquire, and such a
 read waits for an older `stlr`: SB and R are forbidden with it. After a plain `str` they are allowed. Stage 2 needs no

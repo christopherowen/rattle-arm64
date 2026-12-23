@@ -14,7 +14,7 @@ antt check --no-cache src    # 674 declarations, 1 s
 | File | What it has |
 |---|---|
 | `Arm.antt` | The model. This is trusted |
-| `Runs.antt` | What each instruction does on store buffers, what a run is, and which `ldr` and `str` the theorem allows |
+| `Runs.antt` | What each instruction does on store buffers, what a run is, and which `ldr` and `str` the theorem allows. `IsEnd`, `is_plain` and `IsSettled` are trusted once the port's theorem uses its `Parallel.antt` |
 | `Theorem.antt` | `is_buffered`, the theorem |
 | `Program.antt` | What a program is, which executions are its own, and when two of its threads clash |
 | `Needs.antt` | What an instruction needs of what its thread loaded before, and which stores Arm lets wait for that |
@@ -124,7 +124,8 @@ The threads still go the same way. This execution is allowed and smaller, so all
 This is a theorem about accesses to memory, and not yet about programs.
 
 - **The steps of `RattleThreads.Machine`.** A run here has only what its threads do to memory. That machine also asks
-  for rights, and for what the processor does with its registers, and it has the system calls.
+  for rights, and for what the processor does with its registers, and it has the system calls. `Parallel.antt` of the
+  port (`overlay/build/mounts/linux/src/specs`) says what a run with all of that is.
 - **That no two threads clash.** The port proves it for a program whose MIR is safe, in all states of its machine until
   the program ends (`pieces_never_clash`). `NeverClash` here is about a `Program`, so it still has to be shown from
   that.

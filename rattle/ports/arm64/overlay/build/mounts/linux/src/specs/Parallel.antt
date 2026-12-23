@@ -1,0 +1,288 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- New for ARM64.
+
+-- What a process of several threads does on ARM64 Linux, and what it means for it to do as it should.
+--
+-- Trusted. `ArmMemory.Arm` says which executions the processors allow, and `Effects.antt` what an instruction does in
+-- one. This puts threads and Linux into it. `RattleThreads.Machine` says what Linux does for a call, over store
+-- buffers. Here that is the same, but without a memory: Linux knows only the bytes that it has loaded or stored.
+--
+-- Don't use it for a kernel that has `remaps`, or that borrows its caller's stack (`uses_stack`). Moved pages would be
+-- 0 here, and what Linux stores on that stack is missing. The port asks for neither (`Lemmas/Covered.antt`).
+--
+-- What is assumed of Linux is in the README, under "A process on ARM64".
+
+use ArmMemory.Arm as Arm
+from ArmMemory.Arm use
+    Before, Effect, Execution, IsAllowed, Reads, Writes, dmb_ish, fence, ldapr, read, stlr,
+    thread_of, write
+from ArmMemory.Runs use IsEnd, IsSettled
+from Prim.Native.Nat use suc, ℕ, ◌<◌
+from Rattle.assembler.specs.Arm64.Atomics use Atomic, casal
+from Rattle.assembler.specs.Arm64.Processor use IsNext, Registers, arm_chip
+from Rattle.assembler.specs.Running use Abi, processor_of
+from Rattle.linux.specs.Claim use KeepsClaim, MayShow, snapshot
+from Rattle.linux.specs.Effects use
+    Does, Flow, Sources, no_sources, sources_after, span_of, waited_for
+from RattleBehavior.Behavior use Source
+from RattleFunction.Processor use Cpu
+from RattleGuarantees.Guarantee use Claim
+from RattleMemory.Memory use ThreadId
+from RattleThreads.Buffers use Buffered, Holds, Patch, assigned, no_patch
+from RattleThreads.Kernel use
+    Service, Transfer, ends_thread, finds_transfer, found_in, in_ranges, kernel_fills, kernel_reads,
+    kernel_writes, waits
+from RattleThreads.Machine use
+    Host, KernelStep, Phase, Process, Task, abandoned, absent, answered, asking, asleep, copying,
+    entered, executing, holding, in_kernel, pages_from, ready, with_task, withdrawn, word_at,
+    working
+from RattleThreads.Runs use IsSound, is_being_filled, is_pinned
+from std.Bool use Bool, false, true, ◌||◌
+from std.List use [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+-- Memory that has these bytes for everybody.
+abbrev pub just : (bytes : ℕ → ℕ) → Buffered
+just bytes = record { ram = bytes; buffers = λ _. [] }
+
+-- What Linux is about to store matters only where the call wants an answer.
+abbrev pub IsAlike : Service → (phase next : Phase) → Type 0
+IsAlike service (copying wanted result) next = elim next [
+  | copying other same ↦
+      ((address : ℕ) → kernel_fills service address ≡ true → wanted address ≡ other address)
+      × (result ≡ same)
+  | _ ↦ ⊥
+]
+IsAlike _ phase next = phase ≡ next
+
+mod _ {abi : Abi arm_chip} (host : Host (processor_of arm_chip abi)) where
+  pub record State : Type 0 where
+    pub process : Process (processor_of arm_chip abi)  -- its `memory` says nothing here
+    -- What Linux has last loaded or stored at each address, in the call that the thread is in.
+    pub seen : ThreadId → Patch
+    pub sources : ThreadId → Sources
+    pub called : ThreadId → ℕ  -- how many instructions were done when its last call began
+
+  -- ## Linux's accesses
+
+  -- Later loads don't matter, since nothing rests on what they give.
+  abbrev pub is_looking : Phase → Bool
+  is_looking entered = true
+  is_looking working = true
+  is_looking (holding _) = true
+  is_looking (asking _) = true
+  is_looking _ = false
+
+  -- Until it has read a list, it only looks where the request must have something, whatever is in the
+  -- bytes that it hasn't seen.
+  abbrev pub MayLoad : Patch → Task (processor_of arm_chip abi) → (address : ℕ) → Type 0
+  MayLoad seen (ready registers) address =
+      (find : (ℕ → ℕ) → Option Transfer) × (host.kernel.service_at registers
+        ≡ some (finds_transfer find))
+      × ((bytes : ℕ → ℕ) (it : Transfer)
+          → Holds bytes seen
+          → find bytes ≡ some it
+          → in_ranges it.sent address ≡ true)
+  MayLoad _ (in_kernel _ service phase) address =
+      (is_looking phase ≡ true)
+      × (kernel_reads service address || kernel_writes service address ≡ true)
+  MayLoad _ _ _ = ⊥
+
+  -- New pages are 0, and all else that it stores goes where the call wants an answer.
+  abbrev pub MayStore : Task (processor_of arm_chip abi) → (address value : ℕ) → Type 0
+  MayStore (in_kernel _ service (answered result)) address value =
+      (pages_from service result address ≡ true) × (value ≡ 0)
+  MayStore (in_kernel _ service (copying _ _)) address _ = kernel_writes service address ≡ true
+  MayStore (in_kernel _ service abandoned) address _ = kernel_writes service address ≡ true
+  MayStore (in_kernel _ service withdrawn) address _ = kernel_writes service address ≡ true
+  MayStore _ _ _ = ⊥
+
+  mod _ (x : Execution) where
+    abbrev pub IsBy : ThreadId → (n : ℕ) → Arm.Instruction → Type 0
+    IsBy id n it = (x.thread n ≡ id) × (x.does n ≡ it)
+
+    -- What other threads can see of an instruction, and that a store waits for what it comes from.
+    abbrev pub Shows : ThreadId → (n : ℕ) → Flow → Option Arm.Instruction → Sources → Type 0
+    Shows _ _ _ none _ = Unit
+    Shows id n flow (some it) was =
+        IsBy id n it × ((m : ℕ) → waited_for n flow (some it) was m ≡ true → x.needs n m ≡ true)
+
+    -- Thread `id` goes on, or Linux does for it. `n` instructions are done, and then `later`.
+    pub data Step (n : ℕ) (now : State) (id : ThreadId) : (later : ℕ) → State → Type 0 where
+      runs : {before after : Cpu Registers} {flow : Flow} {it : Option Arm.Instruction}
+          → now.process.tasks id ≡ ready before.registers
+          → host.kernel.service_at before.registers ≡ none
+          → Does host.image before after flow it
+          → Shows id n flow it (now.sources id)
+          → Step n now id
+              (elim it [ none ↦ n | some _ ↦ suc n ])
+              (record now {
+                process = with_task now.process id (ready after.registers);
+                sources = assigned now.sources id (sources_after n flow it (now.sources id));
+              })
+      loads : {task : Task (processor_of arm_chip abi)} {address value : ℕ}
+          → now.process.tasks id ≡ task
+          → MayLoad (now.seen id) task address
+          → IsBy id n (ldapr (record { start = address; bytes = [ value ] }))
+          → Step n now id (suc n) (record now {
+            seen = assigned now.seen id (assigned (now.seen id) address (some value));
+          })
+      stores : {task : Task (processor_of arm_chip abi)} {address value : ℕ}
+          → now.process.tasks id ≡ task
+          → MayStore task address value
+          → IsBy id n (stlr (record { start = address; bytes = [ value ] }))
+          → Step n now id (suc n) (record now {
+            seen = assigned now.seen id (assigned (now.seen id) address (some value));
+          })
+      -- What it finds has to be certain, from what it has seen.
+      enters : {registers : Registers} {service found : Service}
+          → now.process.tasks id ≡ ready registers
+          → host.kernel.service_at registers ≡ some service
+          → ((bytes : ℕ → ℕ) → Holds bytes (now.seen id) → found_in bytes service ≡ found)
+          → Step n now id n (record now {
+            process = with_task now.process id (in_kernel registers found entered);
+            called = assigned now.called id n;
+          })
+      -- Each step of Linux is at one moment, which a `dmb ish` stands for. It is the same whatever is in
+      -- the bytes that Linux hasn't seen.
+      serves :
+          {registers : Registers} {service : Service} {phase next : Phase}
+          {after : Process (processor_of arm_chip abi)}
+          → now.process.tasks id ≡ in_kernel registers service phase
+          → ((bytes : ℕ → ℕ)
+              → Holds bytes (now.seen id)
+              → (memory : Buffered) × (into : Phase) × IsAlike service into next
+                × KernelStep host
+                    (record now.process { memory = just bytes })
+                    id registers service phase into
+                    (record after { memory = memory }))
+          → ¬ (next ≡ asleep true)  -- only `sleeps` does that
+          → IsBy id n dmb_ish
+          → Step n now id
+              (suc n)
+              (record now { process = with_task after id (in_kernel registers service next) })
+      -- Linux looks at the word and puts the thread to sleep under a lock that each wake takes.
+      sleeps : {registers : Registers} {address expected : ℕ} {timeout : _} (bytes : ℕ → ℕ)
+          → now.process.tasks id ≡ in_kernel registers (waits address expected timeout) entered
+          → word_at bytes address ≡ expected
+          → IsBy id n dmb_ish
+          → IsBy id (suc n) (ldapr (span_of bytes address 4))
+          → IsBy id (suc (suc n)) dmb_ish
+          → Step n now id (suc (suc (suc n))) (record now {
+            process =
+                with_task now.process id
+                  (in_kernel registers (waits address expected timeout) (asleep true));
+          })
+      -- What the call gave or stored keeps its old `sources`. That adds no order. They are loads from before the call,
+      -- and its `dmb ish` puts those before all later stores anyway.
+      resumes : {before after : Registers} {service : Service} {result : _}
+          → now.process.tasks id ≡ in_kernel before service (answered result)
+          → host.kernel.Resumes before result after
+          → ((address : ℕ)
+              → pages_from service result address ≡ true
+              → now.seen id address ≡ some 0)
+          → Step n now id n (record now {
+            process = with_task now.process id (ready after);
+            seen = assigned now.seen id no_patch;
+          })
+      leaves : {registers : Registers}
+          → now.process.tasks id ≡ in_kernel registers ends_thread entered
+          → Step n now id n (record now { process = with_task now.process id absent })
+
+    mod _ (first : Process (processor_of arm_chip abi)) where
+      pub data Reaches : (n : ℕ) → State → Type 0 where
+        begins : Reaches 0 (record {
+          process = first;
+          seen = λ _. no_patch;
+          sources = λ _. no_sources;
+          called = λ _. 0;
+        })
+        goes_on : {n later : ℕ} {now next : State} (id : ThreadId)
+            → Reaches n now
+            → now.process.ended ≡ none
+            → Step n now id later next
+            → Reaches later next
+
+      -- The execution is all that the process has done until now.
+      pub record IsRun (now : State) : Type 0 where
+        pub is_allowed : IsAllowed x
+        -- With what the main stack holds when it is claimed. `IsLoaded` lets that be any bytes.
+        pub has_memory : (address : ℕ) → x.start address ≡ first.memory.ram address
+        -- Any order of the fences that Arm allows can be their order here.
+        pub in_order : (m n : ℕ)
+            → m < n
+            → n < x.count
+            → x.does m ≡ dmb_ish
+            → x.does n ≡ dmb_ish
+            → x.kernel_orders m n ≡ true
+        pub reaches : Reaches x.count now
+
+  -- ## What the theorem says
+
+  -- The task with its next instruction begun, unless that asks for a service.
+  abbrev pub begun : Task (processor_of arm_chip abi) → Task (processor_of arm_chip abi)
+  begun (ready registers) = elim (host.kernel.service_at registers) [
+    | none ↦ executing registers []
+    | some _ ↦ ready registers
+  ]
+  begun task = task
+
+  -- It can go on, as `RattleThreads.Runs` has it, in the memory that the execution leaves.
+  abbrev pub IsSoundIn : Execution → State → ThreadId → Type 0
+  IsSoundIn x now id =
+      (bytes : ℕ → ℕ)
+      → IsEnd x (λ _. true) (just bytes)
+      → IsSound host
+          (record now.process {
+            tasks = assigned now.process.tasks id (begun (now.process.tasks id));
+            stable = assigned now.process.stable id now.process.mapped;
+            memory = just bytes;
+          })
+          id
+
+  -- It can change what Linux loads for a call, or show what Linux stores for one.
+  abbrev pub Disturbs : Execution → Task (processor_of arm_chip abi) → Effect → Type 0
+  Disturbs x task (write m) =
+      (address value : ℕ) × (is_pinned task address ≡ true)
+      × Writes x m address value
+      × ¬ (Reads x m address value)  -- else it is a swap that leaves the byte as it was
+  Disturbs x task (read m) =
+      (address value : ℕ) × (is_being_filled task address ≡ true) × Reads x m address value
+  Disturbs _ _ (fence _) = ⊥
+
+  pub record RunsWellOnArm {κ μ} (source : Source) (claim : Claim {κ, μ})
+      (first : Process (processor_of arm_chip abi)) : Type (κ ⊔ μ) where
+    -- No thread traps, or uses memory that it doesn't have, or races with Linux.
+    pub is_sound : (x : Execution) (now : State)
+        → IsRun x first now
+        → now.process.ended ≡ none
+        → (id : ThreadId) → IsSoundIn x now id
+    -- While a call runs, what other threads did with its bytes comes before a `dmb ish` that the caller did ahead of it.
+    -- With the next two, it then doesn't matter when, or how often, Linux uses them. The README says why.
+    pub hands_over : (x : Execution) (now : State)
+        → IsRun x first now
+        → (id : ThreadId) (e : Effect) → ¬ (thread_of x e ≡ id)
+        → Disturbs x (now.process.tasks id) e
+        → (n : ℕ) × n < now.called id × IsBy x id n dmb_ish × Before x e (fence n)
+    -- What a `casal` compares with has already steered its thread, by a branch say, so all later stores wait for it. Arm
+    -- doesn't see to that: one that fails stores nothing, and what comes next can tell.
+    pub steers_first : (x : Execution) (now : State)
+        → IsRun x first now
+        → (id : ThreadId) {registers : Registers} (i : Atomic)
+        → now.process.tasks id ≡ ready registers
+        → IsNext host.image i registers
+        → i.does ≡ casal
+        → (m : ℕ) → (now.sources id).register i.rs m ≡ true
+        → (now.sources id).way m ≡ true
+    -- Where an `ldr` or `str` meets what another thread does, something ordered lies between. Else a thread could learn by
+    -- an `ldr` that a call is over, and Arm could still let its next loads come before that.
+    pub is_settled : (x : Execution) (now : State) → IsRun x first now → IsSettled x
+    pub keeps :
+        (x : Execution) (now : State) → IsRun x first now → KeepsClaim claim (snapshot now.process)
+    pub may_show : (x : Execution) (now : State)
+        → IsRun x first now
+        → now.process.ended ≡ none
+        → MayShow source (snapshot now.process)

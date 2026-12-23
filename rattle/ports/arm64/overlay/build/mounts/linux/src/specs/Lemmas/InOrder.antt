@@ -1,0 +1,271 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- New for ARM64.
+
+-- If each instruction comes after the one before it, and finds what they all left, Arm allows it.
+
+from ArmMemory.Arm use
+    Before, Directly, Effect, Execution, Instruction, IsAllowed, IsBefore, Writes, at_once,
+    by_kernel, by_memory, by_need, by_swap, by_thread, fence, is_one_access, number, read, read_by,
+    through, write, written_by
+from ArmMemory.Runs use IsEnd, IsSettled, is_plain
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.linux.specs.Parallel use just
+from RattleLanguage.Options use is_some
+from RattleMemory.Memory use ThreadId
+from RattleThreads.Buffers use patched
+from native.Bool use ltb
+from native.Decide use dec_lt, ℕ_discrete
+from std.Bool use cond, true
+from std.Logic use inr
+from std.Option use Option, none, some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+mod _ (does : (n : ℕ) → Instruction) where
+  -- Which of the first `n` stored there last.
+  pub last_store : (n address : ℕ) → Option ℕ
+  last_store zero _ = none
+  last_store (suc n) address =
+      cond (is_some (written_by (does n) address)) (some n) (last_store n address)
+
+  mod _ (start : (address : ℕ) → ℕ) where
+    -- Memory after the first `n`.
+    unfoldable pub left : (n address : ℕ) → ℕ
+    left zero = start
+    left (suc n) = patched (written_by (does n)) (left n)
+
+    abbrev IsUntouched : (n address : ℕ) → Type 0
+    IsUntouched n address =
+        (left n address ≡ start address)
+        × ((m value : ℕ) → m < n → ¬ (written_by (does m) address ≡ some value))
+
+    is_untouched : (n address : ℕ) → last_store n address ≡ none → IsUntouched n address
+    unfolding left last_store
+    is_untouched zero _ _ = (refl, λ _ _ less _. omega only less)
+    is_untouched (suc n) address found = by_new (is_untouched n address) _ refl found
+      where
+        by_new :
+            (last_store n address ≡ none → IsUntouched n address)
+            → (new : Option ℕ) → written_by (does n) address ≡ new
+            → cond (is_some new) (some n) (last_store n address) ≡ none
+            → (elim new [ some it ↦ it | none ↦ left n address ] ≡ start address)
+              × ((m value : ℕ) → m < suc n → ¬ (written_by (does m) address ≡ some value))
+        by_new _ (some _) _ never = absurd (cc only never)
+        by_new earlier none is_new found =
+            let (same, others) = earlier found in
+            (same,
+              λ m value less writes. elim (ℕ_discrete m n) [
+                | yes is_it ↦ cc only (is_new, writes, is_it)
+                | no other ↦ others m value (omega only (less, other)) writes
+              ])
+
+    abbrev IsLast : (n address w : ℕ) → Type 0
+    IsLast n address w =
+        w < n
+        × (written_by (does w) address ≡ some (left n address))
+        × ((m value : ℕ) → w < m → m < n → ¬ (written_by (does m) address ≡ some value))
+
+    is_last : (n address w : ℕ) → last_store n address ≡ some w → IsLast n address w
+    unfolding left last_store
+    is_last zero _ _ never = absurd (cc only never)
+    is_last (suc n) address w found = by_new (is_last n address w) _ refl found
+      where
+        by_new :
+            (last_store n address ≡ some w → IsLast n address w)
+            → (new : Option ℕ) → written_by (does n) address ≡ new
+            → cond (is_some new) (some n) (last_store n address) ≡ some w
+            → w < suc n
+              × (written_by (does w) address
+                  ≡ some (elim new [ some it ↦ it | none ↦ left n address ]))
+              × ((m value : ℕ) → w < m → m < suc n → ¬ (written_by (does m) address ≡ some value))
+        by_new _ (some it) is_new found =
+            let same : n ≡ w = cc only found in
+            (omega only same, ap (λ m. written_by (does m) address) (sym same) ∙ is_new,
+              λ m _ after before _. omega only (same, after, before))
+        by_new earlier none is_new found =
+            let (less, stored, others) = earlier found in
+            (omega only less, stored,
+              λ m value after before writes. elim (ℕ_discrete m n) [
+                | yes is_it ↦ cc only (is_new, writes, is_it)
+                | no other ↦ others m value after (omega only (before, other)) writes
+              ])
+
+mod _ (start : (address : ℕ) → ℕ) (count : ℕ) (thread : (n : ℕ) → ThreadId)
+    (does : (n : ℕ) → Instruction) where
+  abbrev pub in_order : Execution
+  in_order = record {
+    start = start;
+    count = count;
+    thread = thread;
+    does = does;
+    source = last_store does;
+    place = λ _ n. n;
+    needs = λ _ _. true;
+    kernel_orders = ltb;
+  }
+
+  -- A swap reads before it stores.
+  abbrev time : Effect → ℕ
+  time (read n) = 2 * n
+  time (write n) = 2 * n + 1
+  time (fence n) = 2 * n
+
+  is_after : (address : ℕ) (e : Effect) (w : ℕ) → IsBefore in_order address e w → time e < 2 * w + 1
+  is_after address (read r) w (_, ((value, (_, writes)), later)) = by_source _ refl later
+    where
+      by_source : (source : Option ℕ)
+          → last_store does r address ≡ source
+          → elim source [ none ↦ Unit | some v ↦ v < w ]
+          → 2 * r < 2 * w + 1
+      by_source none found _ = elim (dec_lt w r) [
+        | yes less ↦ absurd ((is_untouched does start r address found).1 w value less writes)
+        | no is_later ↦ omega only is_later
+      ]
+      by_source (some v) found less = elim (dec_lt w r) [
+        | yes before ↦ absurd ((is_last does start r address v found).2 w value less before writes)
+        | no is_later ↦ omega only is_later
+      ]
+  is_after _ (write v) w (_, (_, less)) = let is_less : v < w = less in omega only is_less
+  is_after _ (fence _) _ never = absurd never
+
+  by_number : (a b : Effect) → number a < number b → time a < time b
+  by_number (read _) (read _) less = omega only less
+  by_number (read _) (write _) less = omega only less
+  by_number (read _) (fence _) less = omega only less
+  by_number (write _) (read _) less = omega only less
+  by_number (write _) (write _) less = omega only less
+  by_number (write _) (fence _) less = omega only less
+  by_number (fence _) (read _) less = omega only less
+  by_number (fence _) (write _) less = omega only less
+  by_number (fence _) (fence _) less = omega only less
+
+  rises : (a b : Effect) → Directly in_order a b → time a < time b
+  rises a b (by_thread (_, less) _) = by_number a b less
+  rises a b (by_need (_, less) _) = by_number a b less
+  rises (read _) (write _) (by_swap same) = omega only same
+  rises (read _) (write w) (by_memory _ (address, before)) = is_after address (read _) w before
+  rises (write v) (write w) (by_memory _ (address, before)) =
+      let less : v < w = before.1.1 in omega only less
+  rises (write w) (read r) (by_memory _ (address, (_, found))) =
+      omega only ((is_last does start r address w found).0)
+  rises (fence m) (fence n) (by_kernel order) =
+      let is_less : ltb m n ≡ true = order in grind_qf only is_less
+  rises (read _) (read _) (by_swap never) = absurd never
+  rises (read _) (fence _) (by_swap never) = absurd never
+  rises (write _) _ (by_swap never) = absurd never
+  rises (fence _) _ (by_swap never) = absurd never
+  rises (read _) (read _) (by_memory _ never) = absurd never
+  rises (read _) (fence _) (by_memory _ never) = absurd never
+  rises (write _) (fence _) (by_memory _ never) = absurd never
+  rises (fence _) (read _) (by_memory _ never) = absurd never
+  rises (fence _) (write _) (by_memory _ (_, never)) = absurd never
+  rises (fence _) (fence _) (by_memory _ never) = absurd never
+  rises (read _) _ (by_kernel never) = absurd never
+  rises (write _) _ (by_kernel never) = absurd never
+  rises (fence _) (read _) (by_kernel never) = absurd never
+  rises (fence _) (write _) (by_kernel never) = absurd never
+
+  climbs : {a b : Effect} → Before in_order a b → time a < time b
+  climbs (at_once {a} {b} _ _ step) = rises a b step
+  climbs (through {a} {b} _ step rest) = omega only (rises a b step, climbs rest)
+
+  -- A store isn't before a fence just because that comes next, in another thread.
+  pub is_too_late :
+      (m n : ℕ) → ¬ (thread m ≡ thread n) → n ≤ suc m → ¬ Before in_order (write m) (fence n)
+  is_too_late m n apart next (at_once _ _ step) = by_step step
+    where
+      by_step : ¬ Directly in_order (write m) (fence n)
+      by_step (by_thread (same, _) _) = apart same
+      by_step (by_need _ never) = never
+      by_step (by_swap never) = never
+      by_step (by_memory _ never) = never
+      by_step (by_kernel never) = never
+  is_too_late m n _ next (through {b} _ step rest) =
+      omega only (rises (write m) b step, climbs rest, next)
+
+  -- Nothing comes between a store and the load that comes next, in another thread.
+  pub is_unsettled : (m address value : ℕ)
+      → ¬ (thread m ≡ thread (suc m))
+      → suc m < count
+      → written_by (does m) address ≡ some value
+      → read_by (does (suc m)) address ≡ some value
+      → is_plain (does (suc m)) ≡ true
+      → ¬ IsSettled in_order
+  unfolding last_store
+  is_unsettled m address value apart less stores loads plain settled =
+      let (_, _, after, before) =
+        settled (write m) (read (suc m)) apart (address, ((value, (less, loads)), rw stores refl))
+          (inr plain) in
+      omega only (climbs after, climbs before)
+
+  mod _ (are_single : (n : ℕ) → n < count → is_one_access (does n) ≡ true)
+      (finds : (n address value : ℕ)
+        → n < count
+        → read_by (does n) address ≡ some value
+        → left does start n address ≡ value) where
+    pub is_allowed : IsAllowed in_order
+    is_allowed = record {
+      has_accesses = are_single;
+      gives = λ n address value (less, reads).
+          by_source n address value less _ refl (finds n address value less reads);
+      one_by_one = λ _ _ _ _ _ _ _ same. same;
+      external = λ _ before. omega only (climbs before);
+      coRW = λ address w r (_, found) _. (is_last does start r address w found).0;
+      coWM = λ address w e order before.
+          absurd (omega only (is_after address e w before, by_number (write w) e order.1));
+      atomic = λ address n w before (_, (_, less)).
+          let is_less : w < n = less in omega only (is_less, is_after address (read n) w before);
+    }
+      where
+        by_source :
+            (n address value : ℕ)
+            → n < count
+            → (source : Option ℕ) → last_store does n address ≡ source
+            → left does start n address ≡ value
+            → elim source [
+              | none ↦ start address ≡ value
+              | some w ↦ Writes in_order w address value
+            ]
+        by_source n address value _ none found same =
+            sym (is_untouched does start n address found).0 ∙ same
+        by_source n address value less (some w) found same =
+            let (before, stored, _) = is_last does start n address w found in
+            (omega only (before, less), stored ∙ ap some same)
+
+    pub is_end : IsEnd in_order (λ _. true) (just (left does start count))
+    is_end = record {
+      all_done = λ _ _. refl;
+      all_landed = λ _. refl;
+      has_last = λ n address value (less, writes) is_last_one.
+          by_last n address value less writes is_last_one _ refl;
+      has_others = λ address nobody. by_nobody address nobody _ refl;
+    }
+      where
+        by_last : (n address value : ℕ)
+            → n < count
+            → written_by (does n) address ≡ some value
+            → ((w : ℕ) → ¬ IsBefore in_order address (write n) w)
+            → (source : Option ℕ) → last_store does count address ≡ source
+            → left does start count address ≡ value
+        by_last n address value less writes _ none found =
+            absurd ((is_untouched does start count address found).1 n value less writes)
+        by_last n address value less writes no_later (some w) found =
+            let (before, stored, others) = is_last does start count address w found in
+            elim (ℕ_discrete n w) [
+              | yes same ↦ cc only (stored, writes, same)
+              | no other ↦ elim (dec_lt n w) [
+                | yes later ↦
+                    absurd (no_later w ((value, (less, writes)), ((_, (before, stored)), later)))
+                | no earlier ↦ absurd (others n value (omega only (other, earlier)) less writes)
+              ]
+            ]
+
+        by_nobody : (address : ℕ)
+            → ((n value : ℕ) → ¬ Writes in_order n address value)
+            → (source : Option ℕ) → last_store does count address ≡ source
+            → left does start count address ≡ start address
+        by_nobody address _ none found = (is_untouched does start count address found).0
+        by_nobody address nobody (some w) found =
+            let (before, stored, _) = is_last does start count address w found in
+            absurd (nobody w _ (before, stored))
