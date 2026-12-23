@@ -158,8 +158,9 @@ holds le it = it.zero || not (same it.negative it.overflow)
 
 -- `ldr` isn't ordered, so it `owns` what it reads: the thread needs the right to write there too.
 -- `RattleThreads.Runs` gives that right for any writable byte that no system call is using, and
--- to many threads at once. Only the proof about each function keeps `ldr` and `str` to its thread's
--- private stack, and to what its MIR wrote since it last synchronized.
+-- to many threads at once. The proof about each function keeps `ldr` and `str` to its thread's
+-- private stack, and to what its MIR wrote since it last synchronized. So no other thread touches it
+-- then (`RattleThreads.Proofs.Apart`).
 pub data Access : Type 0 where
   no_access : Access
   reads writes owns : (start count : ℕ) → Access

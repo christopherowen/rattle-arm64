@@ -94,8 +94,10 @@ use RattleMiniProof.Theorem.Built
 use RattleMiniProof.Theorem.Locals
 from RattleMiniProof.Theorem.Built use symbol_in
 from RattleMiniProof.Theorem.Checks use HasRuntime, statics_are_distinct
+from RattleThreads.Apart use StaysApart
 from RattleThreads.Build use Build, Region
 from RattleThreads.Machine use Host, Process, code_bytes, stack_above, with_bytes
+from RattleThreads.Proofs.Apart use threads_stay_apart
 from RattleThreads.Proofs.Theorem use threads_are_correct
 from RattleThreads.Runs use FollowsSource
 from RattleThreads.Start use
@@ -640,15 +642,13 @@ mod _ (source : Source) (ids : List StaticId) (hints : Hints)
 
   -- ## The process
 
-  pub follows : (first : Process (processor_of arm_chip abi))
+  is_start : (first : Process (processor_of arm_chip abi))
       → IsFirst process first
       → IsSafe (declaring given no_instances)
-      → FollowsSource host (declaring given no_instances) first
-  follows first it is_safe =
+      → IsStart host layouts first
+  is_start first it is_safe =
       let (statics, is_first, _) = first_memory is_safe in
-      threads_are_correct (processor_of arm_chip abi) host (declaring given no_instances) layouts first
-        (λ _. is_linked)
-        (record {
+        record {
           registers = it.registers;
           is_new = it.is_new;
           is_ready = it.is_ready;
@@ -669,5 +669,19 @@ mod _ (source : Source) (ids : List StaticId) (hints : Hints)
           is_initial = is_first;
           prepares =
               prepares is_safe it.registers first.memory.ram it.is_at it.has_pointer it.has_memory;
-        })
-        is_safe
+        }
+
+  pub follows : (first : Process (processor_of arm_chip abi))
+      → IsFirst process first
+      → IsSafe (declaring given no_instances)
+      → FollowsSource host (declaring given no_instances) first
+  follows first it is_safe =
+      threads_are_correct (processor_of arm_chip abi) host (declaring given no_instances) layouts first
+        (λ _. is_linked) (is_start first it is_safe) is_safe
+
+  pub stays_apart : (first : Process (processor_of arm_chip abi))
+      → IsFirst process first
+      → IsSafe (declaring given no_instances)
+      → StaysApart host first
+  stays_apart first it is_safe =
+      threads_stay_apart layouts first (λ _. is_linked) (is_start first it is_safe) is_safe

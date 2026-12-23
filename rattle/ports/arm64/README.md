@@ -13,7 +13,7 @@ because Rattle's optimizing backend is another program, and that one still write
 missing, see "What it can't compile".
 
 Nothing outside this folder has changed, so Rattle builds and works on x86-64 as before. `merge.sh`
-writes a second copy of the theories, with the target changed and `overlay/` laid over it.
+writes a second copy of the theories, with the target changed, `overlay/` laid over it and `apart.patch` applied.
 
 ## What is proved
 
@@ -32,6 +32,10 @@ The theorem is `pieces_meet_claim`, in `overlay/bootstrap/proof/src/Theorem.antt
 `assemble.sh` checks `pieces_are_compiled` for each program, and `recheck.sh` checks its claim too. Both hold for the
 pieces that the backend computes (`AreComputed`).
 
+`pieces_never_clash` stands beside them, for a program whose MIR is safe. In every state that it reaches on store
+buffers, until it ends, what a thread may write with `ldr` or `str` is touched by no other thread, and Linux doesn't
+look at it for another thread's wait. ARM64's memory will need that ("Threads").
+
 | Part | Where |
 |---|---|
 | A model of the ARM64 instructions that the backend uses, and one processor that does as it says | `overlay/build/mounts/assembler/src/specs/Arm64` |
@@ -43,10 +47,11 @@ pieces that the backend computes (`AreComputed`).
 | The start code: from the first instruction to `main`, with its stack claimed, and the arguments and environment where `std::env` reads them | `overlay/bootstrap/proof/src/{Starting,Data/Given.antt,Theorem/Started.antt}` |
 | The theorem about whole programs, with ARM64's pages | Rattle's own `compiler/backend/refinement/threads` |
 
-The seven libraries that `merge.sh` changes have 314 files with 4,781 declarations, and Rattle's library
-about whole programs has 128 files with 2,549. Many of them are Rattle's own, which `merge.sh` and
-`shared.py` change only in their numbers, target or imports, and in a few lines about where a function's frame
-has its locals; 169 files are in `overlay/`. All of them were checked from nothing, without AnTT's cache.
+The seven libraries that `merge.sh` changes have 314 files with 4,786 declarations, and Rattle's library
+about whole programs has 131 files with 2,575. Many of them are Rattle's own, which `merge.sh` and
+`shared.py` change only in their numbers, target or imports, in a few lines about where a function's frame
+has its locals, and for `pieces_never_clash`; 172 files are in `overlay/`. All of them were checked from nothing,
+without AnTT's cache.
 
 The system calls are those of Rattle's standard library that mean the same on both processors:
 
@@ -209,12 +214,12 @@ whole programs. With `ldar`, not even that load may pass, so `ldapr` is the weak
 *Done:* the compiled code and the routines are like this. The check `may_run` wants each access at a multiple of its
 size, and `ldr` and `str` only where the thread has the right to write. `RattleThreads.Runs` gives that right for any
 byte that is mapped, writable, and in no use by another thread's system call, and to many threads at once. So the
-theorem would allow `ldr` and `str` at all of these. Only the proof about each function keeps them to its thread's
+claim would allow `ldr` and `str` at all of these. The proof about each function keeps them to its thread's
 private stack, and to what its MIR wrote since it last synchronized (`is_writable` in `RattleFunction.Operations`). That
-may be on the heap too. The proof about each routine keeps them below the stack pointer. So `assemble.sh` also runs
-`tests/plain_accesses.py`, which looks where each `ldr` and `str` of the finished program gets its address, and fails if
-that isn't the frame. Inside the frame, only the proof about each function keeps them out of storage that MIR hasn't
-written since then.
+may be on the heap too. `pieces_never_clash` follows from it for the whole program. The proof about each routine keeps
+them below the stack pointer. So `assemble.sh` also runs `tests/plain_accesses.py`, which looks where each `ldr` and
+`str` of the finished program gets its address, and fails if that isn't the frame. Inside the frame, only the proof
+about each function keeps them out of storage that MIR hasn't written since then.
 
 - `ldapr` and `stlr` may fault at other addresses: FEAT_LSE2 allows some, but not every processor has it. So the code
   tests a pointer first, and goes byte by byte if it has to.

@@ -1,0 +1,205 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- New for ARM64.
+
+-- `Core` keeps the threads apart: MIR has no races, and a private stack is one thread's.
+
+from Prim.Native.Nat use ℕ
+from RattleDenotation.Operations use wait
+from RattleFunction.Processor use Processor, Rights, atomic, reads, updates
+from RattleFunction.Simulation use State
+from RattleLanguage.Bytes use Range, in_range, range
+from RattleLanguage.Options use is_some
+from RattleMachine.Proofs.Progress use by_option
+from RattleMemory.Memory use ThreadId
+from RattleThreads.Apart use AreApart, may_touch
+from RattleThreads.Buffers use Buffered, IsPlain, Log, lets_read, lets_write
+from RattleThreads.Build use Region, setting_of
+from RattleThreads.Kernel use waits
+from RattleThreads.Machine use Host, MayBeAlone, Process, Task, entered, executing, in_kernel
+from RattleThreads.Proofs.Foresight use Tags
+from RattleThreads.Proofs.Protocol use
+    CodeMove, Sequel, Serves, Spare, atomically, clears, for_wait, offers, on_cache, plainly, takes
+from RattleThreads.Proofs.SharingLaws use Local, rights_of
+from RattleThreads.Proofs.Steps.Alone use own_rights, runs_alone
+from RattleThreads.Proofs.Steps.Invariant use
+    Behaves, Core, Delay, Ghost, IsIn, Premises, leaving, leaving_rights, living, local_of,
+    rights_for, scene_of, slice_of, unborn, whole_of
+from RattleThreads.Proofs.Steps.Moves use IsAwake, defined_of, inside_of, sync_of
+from RattleThreads.Proofs.Steps.Outcomes use is_also_readable, or_left
+from RattleThreads.Proofs.Steps.Tidy use tidied, tidy_or_idle, tidy_task
+from RattleThreads.Proofs.Steps.User use bare_image, leaves_alone, may_be_alone
+from RattleThreads.Runs use is_update, is_waiting_on
+from std.Bool use Bool, false, false≢true, true, ◌||◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+either : (p q : Bool) → p || q ≡ true → (p ≡ true) ⊎ (q ≡ true)
+either true _ _ = inl refl
+either false _ holds = inr holds
+
+update_reads : (rights : Rights) (address : ℕ)
+    → is_update rights ≡ true
+    → lets_write rights address ≡ true
+    → lets_read rights address ≡ true
+update_reads (atomic (updates _)) _ _ may = may
+update_reads _ _ never _ = absurd (false≢true never)
+
+mod _ {processor : Processor} (given : Premises processor) {now : Process processor} {tags : Tags}
+    {delays : ThreadId → Delay given.protocol.Rank} {ghost : Ghost processor}
+    (core : Core given now tags delays ghost) where
+  abbrev BehavesAs : ThreadId → Task processor → Type 0
+  BehavesAs id task = Behaves given id task (delays id) (now.stable id) (slice_of ghost id)
+
+  -- A thread that doesn't run has no use for rights.
+  abbrev no_rights : Rights
+  no_rights = atomic (reads (range 0 0))
+
+  abbrev rights_in : (id : ThreadId) (task : Task processor) → BehavesAs id task → Rights
+  rights_in id (executing _ _) (living it) = own_rights given id it
+  rights_in _ (executing _ _) (leaving _ _ _ _ _) = leaving_rights given
+  rights_in _ _ _ = no_rights
+
+  runs :
+      (id : ThreadId) (start : processor.Registers) (log : Log)
+      (it : BehavesAs id (executing start log))
+      → (bytes : ℕ → ℕ) × MayBeAlone given.build.host
+          (now.stable id)
+          start log
+          (rights_in id (executing start log) it)
+          bytes
+  runs id _ _ (living it) =
+      let alone = runs_alone given id it (scene_of now tags) ghost core.books core.shared refl in
+      (alone.bytes, may_be_alone given id alone (now.stable id) it.is_stable)
+  runs id start log (leaving _ _ _ _ it) = (bare_image given id,
+      (leaves_alone given id (whole_of (scene_of now tags) ghost) core.shared (now.stable id) start
+        log it).0)
+  runs _ _ _ (unborn _ _ _ _ never _) = absurd (cc only never)
+
+  -- MIR reads the word of a wait too, so no other thread may write it plainly.
+  word_is_alone :
+      (id : ThreadId) (address : ℕ) {region : Region} {spare : Spare} {state : State processor}
+      {sequel : Sequel given.build} {start expected : ℕ} {timeout : Option Range}
+      → Serves given.build id region sequel spare state (waits start expected timeout)
+      → IsIn (slice_of ghost id) region spare state
+      → IsAwake given id ghost
+      → in_range (range start 4) address ≡ true
+      → (other : ThreadId) (theirs : Local processor) → ghost.locals other ≡ some theirs
+      → lets_write (rights_of given.build other theirs) address ≡ true
+      → other ≡ id
+  word_is_alone id address
+        (for_wait pointer expected timeout next callers is_at in_sync _ is_shared _ _) is_in awake
+        in_word =
+      let inside = inside_of given id core is_in in
+      (((sync_of given id inside in_sync).on_wait pointer expected (is_some timeout) is_shared (
+          defined_of given id inside awake (wait pointer expected (is_some timeout)) next callers
+            is_at)).2.0
+        address in_word).1
+
+  -- `other` may touch the byte, which `id` could write plainly.
+  only_one : (id other : ThreadId) (own : Local processor) (address : ℕ)
+      → ghost.locals id ≡ some own
+      → lets_write (rights_of given.build id own) address ≡ true
+      → (task : Task processor) (theirs : BehavesAs other task)
+      → may_touch task (rights_in other task theirs) address ≡ true
+      → other ≡ id
+  only_one id other own address found may (executing _ _) (living it) touches =
+      let alone = runs_alone given other it (scene_of now tags) ghost core.books core.shared refl in
+      let if_read = λ (reads : lets_read (own_rights given other it) address ≡ true).
+        sym (alone.reads_alone address reads id own found may) in
+      elim (either (lets_read (own_rights given other it) address) _ touches) [
+        | inl does ↦ if_read does
+        | inr does ↦ elim alone.writes_alone [
+          | inl unread ↦ sym (
+              unread address does id own found (
+                is_also_readable (setting_of given.build own.region) own.memory own.touched address
+                  (or_left _ may)))
+          | inr unchanged ↦
+              if_read (update_reads (own_rights given other it) address unchanged.0 does)
+        ]
+      ]
+  only_one id other own address found may (executing _ _) (leaving _ _ _ _ _) touches =
+      by_option (given.build.host.image.bytes address)
+        (λ is_none. absurd (grind_qf only (is_none, touches)))
+        λ n in_image. sym (
+          (given.laws.has_image (whole_of (scene_of now tags) ghost) other address n core.shared
+              in_image).3.1
+            id own found may)
+  only_one id other own address found may (in_kernel _ (waits _ _ _) entered) (living it) in_word =
+      sym (word_is_alone other address it.serves it.is_in it.awake in_word id own found may)
+  only_one _ _ _ _ _ _ (in_kernel _ (waits _ _ _) entered) (leaving _ _ _ _ never) _ =
+      absurd (cc only never)
+  only_one _ _ _ _ _ _ (in_kernel _ (waits _ _ _) entered) (unborn _ _ _ _ never _) _ =
+      absurd (cc only never)
+  only_one _ _ _ _ _ _ (executing _ _) (unborn _ _ _ _ never _) _ = absurd (cc only never)
+  only_one _ _ _ _ _ _ _ _ never = absurd (false≢true never)
+
+  others_wait :
+      (id other : ThreadId) (region : Region) (spare : Spare) (state : State processor)
+      (own : Local processor) (sequel : Sequel given.build)
+      (move : CodeMove given.build id region sequel spare state) (address : ℕ)
+      → ghost.locals id ≡ some own
+      → rights_of given.build id own ≡ rights_of given.build id (local_of region spare state)
+      → IsPlain (rights_for given id region spare sequel state move)
+      → lets_write (rights_for given id region spare sequel state move) address ≡ true
+      → may_touch (now.tasks other) (rights_in other (now.tasks other) (core.behaves other)) address
+        ≡ true
+      → other ≡ id
+  others_wait id other _ _ _ own _ (plainly _) address found same _ may touches =
+      only_one id other own address found (ap (λ it. lets_write it address) same ∙ may)
+        (now.tasks other) (core.behaves other) touches
+  others_wait _ _ _ _ _ _ _ (on_cache _ _ _ _ _ _ _) _ _ _ never _ _ = absurd never
+  others_wait _ _ _ _ _ _ _ (atomically _ _ _ _) _ _ _ never _ _ = absurd never
+  others_wait _ _ _ _ _ _ _ (takes _ _ _ _ _) _ _ _ never _ _ = absurd never
+  others_wait _ _ _ _ _ _ _ (clears _ _ _ _ _) _ _ _ never _ _ = absurd never
+  others_wait _ _ _ _ _ _ _ (offers _ _ _ _ _ _ _ _ _ _) _ _ _ never _ _ = absurd never
+
+  is_alone_in :
+      (id other : ThreadId) (address : ℕ) (task : Task processor) (mine : BehavesAs id task)
+      → IsPlain (rights_in id task mine)
+      → lets_write (rights_in id task mine) address ≡ true
+      → may_touch (now.tasks other) (rights_in other (now.tasks other) (core.behaves other)) address
+        ≡ true
+      → other ≡ id
+  is_alone_in id other address (executing _ _) (living it) =
+      others_wait id other it.region it.spare it.now _ _ it.move address it.is_in.own refl
+  is_alone_in _ _ _ (executing _ _) (leaving _ _ _ _ _) = λ _ never. absurd (false≢true never)
+  is_alone_in _ _ _ _ _ = λ never. absurd never
+
+  pub core_is_apart : AreApart given.build.host now
+  core_is_apart = record {
+    rights = λ id. rights_in id (now.tasks id) (core.behaves id);
+    can_run = λ id start log is_task.
+        subst
+          (λ task.
+            (it : BehavesAs id task)
+            → (bytes : ℕ → ℕ) × MayBeAlone given.build.host (now.stable id) start log
+                (rights_in id task it) bytes)
+          (sym is_task) (runs id start log) (core.behaves id);
+    is_alone = λ id other address. is_alone_in id other address (now.tasks id) (core.behaves id);
+  }
+
+-- The process itself is as its tidy form is.
+mod _ {processor : Processor} (host : Host processor) (now : Process processor)
+    (will_retry : ThreadId → Bool) (clean : Buffered) where
+  still_touches : (task : Task processor) (will_retry : Bool) (rights : Rights) (address : ℕ)
+      → may_touch task rights address ≡ true
+      → may_touch (tidy_task task will_retry) rights address ≡ true
+  still_touches (in_kernel registers service phase) will_retry _ address touches =
+      elim (tidy_or_idle {processor = processor} (in_kernel registers service phase) will_retry) [
+        | inl same ↦ subst (λ task. is_waiting_on task address ≡ true) (sym same) touches
+        | inr idle ↦ absurd (false≢true (ap (λ (it : ℕ → Bool). it address) (sym idle.0) ∙ touches))
+      ]
+  still_touches _ _ _ _ touches = touches
+
+  pub really_apart : AreApart host (tidied now will_retry clean) → AreApart host now
+  really_apart tidy = record {
+    rights = tidy.rights;
+    can_run = λ id start log is_task.
+        tidy.can_run id start log (ap (λ task. tidy_task task (will_retry id)) is_task);
+    is_alone = λ id other address plain may touches.
+        tidy.is_alone id other address plain may
+          (still_touches (now.tasks other) (will_retry other) (tidy.rights other) address touches);
+  }

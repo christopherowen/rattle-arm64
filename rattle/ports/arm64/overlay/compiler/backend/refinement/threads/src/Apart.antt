@@ -1,0 +1,46 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- New for ARM64.
+
+-- No two threads clash: what a thread may write without a lock, no other thread touches.
+--
+-- `RattleThreads.Runs` says of each thread that it may run, and that Linux doesn't use the same bytes for another. It
+-- says nothing of two threads that both run, and store buffers don't need it. ARM64 needn't keep the order of `ldr` and
+-- `str`, so there it matters.
+
+from Prim.Native.Nat use ℕ
+from RattleFunction.Processor use Processor, Rights
+from RattleMemory.Memory use ThreadId
+from RattleThreads.Buffers use IsPlain, Log, lets_read, lets_write
+from RattleThreads.Machine use Host, Label, MayBeAlone, Process, Task, executing
+from RattleThreads.Runs use ProcessSteps, is_waiting_on
+from std.Bool use Bool, true, ◌||◌
+from std.List use List
+from std.Option use none
+from std.Path use ◌≡◌
+
+-- What its instruction may use with these rights, or the word that Linux looks at before the thread sleeps.
+abbrev pub may_touch : {processor : Processor} → Task processor → Rights → (address : ℕ) → Bool
+may_touch (executing _ _) rights = λ address. lets_read rights address || lets_write rights address
+may_touch task _ = is_waiting_on task
+
+mod _ {processor : Processor} (host : Host processor) where
+  pub record AreApart (now : Process processor) : Type 0 where
+    pub rights : ThreadId → Rights
+    pub can_run : (id : ThreadId) (start : processor.Registers) (log : Log)
+        → now.tasks id ≡ executing start log
+        → (bytes : ℕ → ℕ) × MayBeAlone host (now.stable id) start log (rights id) bytes
+    pub is_alone : (id other : ThreadId) (address : ℕ)
+        → IsPlain (rights id)
+        → lets_write (rights id) address ≡ true
+        → may_touch (now.tasks other) (rights other) address ≡ true
+        → other ≡ id
+
+  -- In each state that the process can reach.
+  abbrev pub StaysApart : Process processor → Type 0
+  StaysApart first =
+      (labels : List Label) (now : Process processor)
+      → ProcessSteps host first labels now
+      → now.ended ≡ none
+      → AreApart now

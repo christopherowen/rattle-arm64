@@ -1,0 +1,186 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- Rattle's proof about threads, so that it says that no two of them clash too. `Proofs/Forward.antt` carries
+-- this from state to state as it carries `is_sound`, and `Proofs/Apart.antt` takes it out.
+
+--- a/compiler/backend/refinement/threads/src/Lib.antt
++++ b/compiler/backend/refinement/threads/src/Lib.antt
+@@ -10,2 +10,3 @@
+ pub mod Runs
++pub mod Apart
+ pub mod Build
+--- a/compiler/backend/refinement/threads/src/Proofs/Forward.antt
++++ b/compiler/backend/refinement/threads/src/Proofs/Forward.antt
+@@ -18,2 +18,3 @@
+ from RattleMemory.Memory use ThreadId
++from RattleThreads.Apart use AreApart
+ from RattleThreads.Buffers use assigned
+@@ -104,2 +105,8 @@
+       → (id : ThreadId) → IsSound host now id
++  pub is_apart :
++      (now : Process processor) (foresight : Foresight) (state : State) (used : Usage)
++      (measures : ThreadId → Measure)
++      → Related now foresight state used measures
++      → now.ended ≡ none
++      → AreApart host now
+   pub is_needed :
+--- a/compiler/backend/refinement/threads/src/Proofs/Rehost.antt
++++ b/compiler/backend/refinement/threads/src/Proofs/Rehost.antt
+@@ -13,2 +13,3 @@
+ from RattleMemory.Memory use ThreadId
++from RattleThreads.Apart use AreApart, may_touch
+ from RattleThreads.Buffers use Action, Holds, Log, assigned, lets_write, locks, seen_by
+@@ -569,2 +570,21 @@
+   mod _ (now : Process processor) (view : ViewOf cache pages now) where
++    touches_alike : (task : Task processor) (rights : Rights)
++        → may_touch task rights ≡ may_touch (converted cache task) rights
++    touches_alike (executing _ _) _ = refl
++    touches_alike (in_kernel _ _ _) _ = refl
++    touches_alike (ready _) _ = refl
++    touches_alike absent _ = refl
++
++    apart_outside : AreApart wider (viewed cache pages now view) → AreApart host now
++    apart_outside inside = record {
++      rights = inside.rights;
++      can_run = λ id start log is_task.
++          let (bytes, alone) = inside.can_run id start log (has_task now view id is_task) in
++          (bytes, alone_outside now view id is_task (inside.rights id) bytes alone);
++      is_alone = λ id other address plain may touches. inside.is_alone id other address plain may (
++          ap (λ task. may_touch task (inside.rights other) address) (sym (view.same_tasks other))
++          ∙ (λ i. sym (touches_alike (now.tasks other) (inside.rights other)) i address)
++          ∙ touches);
++    }
++
+     status_inside :
+@@ -615,2 +635,5 @@
+           (inner.is_sound _ foresight state used measures related.1 is_alive id);
++    is_apart = λ now foresight state used measures related is_alive.
++        apart_outside now related.0
++          (inner.is_apart _ foresight state used measures related.1 is_alive);
+     is_needed = λ now foresight state used measures related past is_alive id.
+--- a/compiler/backend/refinement/threads/src/Proofs/Solo/Beginning.antt
++++ b/compiler/backend/refinement/threads/src/Proofs/Solo/Beginning.antt
+@@ -413,6 +413,4 @@
+ mod _ {processor : Processor} {host : Host processor} {source : Source}
+-    {layouts : Layouts host source} (first : Process processor) (it : IsStart host layouts first)
+-    (from_boot : (now : Process processor)
+-      → HasBooted (can_boot it) now
+-      → FollowsSource host source now) where
++    {layouts : Layouts host source} (first : Process processor)
++    (it : IsStart host layouts first) where
+   abbrev boot : MayBoot host
+@@ -448,3 +446,3 @@
+ 
+-  always : (Holds : Process processor → Type 0)
++  pub always : (Holds : Process processor → Type 0)
+       → ((now : Process processor) (bound : Bound (Outcome host))
+@@ -453,3 +451,3 @@
+       → ((origin : Process processor)
+-          → FollowsSource host source origin
++          → HasBooted boot origin
+           → (labels : List Label) (now : Process processor) → ProcessSteps host origin labels now
+@@ -462,3 +460,3 @@
+     | is_past (has_begun origin labels booted steps) ↦
+-        afterward origin (from_boot origin booted) labels now steps is_alive
++        afterward origin booted labels now steps is_alive
+     | is_past (has_failed has_ended _) ↦ absurd (none-ne-some _ (sym is_alive ∙ has_ended))
+@@ -468,7 +466,9 @@
+ 
+-  pub follows_from_start : FollowsSource host source first
+-  follows_from_start = record {
++  pub follows_from_start :
++      ((now : Process processor) → HasBooted boot now → FollowsSource host source now)
++      → FollowsSource host source first
++  follows_from_start from_boot = record {
+     is_sound =
+         always (λ now. (id : ThreadId) → IsSound host now id) (booting_is_sound boot)
+-          λ _ follows. follows.is_sound;
++          λ origin booted. (from_boot origin booted).is_sound;
+     is_needed =
+@@ -476,3 +476,3 @@
+           (λ now bound booting. asks_for_needs boot now bound booting source)
+-          λ _ follows. follows.is_needed;
++          λ origin booted. (from_boot origin booted).is_needed;
+     is_explained = λ _ now path seen looks.
+--- a/compiler/backend/refinement/threads/src/Proofs/Steps/Forward.antt
++++ b/compiler/backend/refinement/threads/src/Proofs/Steps/Forward.antt
+@@ -19,2 +19,3 @@
+ from RattleMemory.Memory use Memory, ThreadId
++from RattleThreads.Apart use AreApart
+ from RattleThreads.Buffers use assigned
+@@ -34,2 +35,3 @@
+ from RattleThreads.Proofs.Steps.Accounts use Excuses, asks_no_more
++from RattleThreads.Proofs.Steps.Apart use core_is_apart, really_apart
+ from RattleThreads.Proofs.Steps.Background use delays_are_well_founded
+@@ -182,2 +184,11 @@
+ 
++    pub related_is_apart : {state : State} {used : Usage}
++        → IsRelated now old delays state used
++        → now.ended ≡ none
++        → AreApart given.build.host now
++    related_is_apart (both_ended status _ _ _ has_ended _ _) goes_on =
++        absurd (none-ne-some status (sym goes_on ∙ has_ended))
++    related_is_apart (both_run _ _ has) _ =
++        really_apart given.build.host now old.will_retry has.clean (core_is_apart given has.core)
++
+     related_is_needed : {state : State} {used : Usage}
+@@ -397,2 +408,3 @@
+       is_sound = λ now foresight _ _ delays. related_is_sound now foresight delays;
++      is_apart = λ now foresight _ _ delays. related_is_apart now foresight delays;
+       is_needed = λ now foresight _ _ delays. related_is_needed now foresight delays;
+--- a/compiler/backend/refinement/threads/src/Proofs/Steps.antt
++++ b/compiler/backend/refinement/threads/src/Proofs/Steps.antt
+@@ -34,2 +34,3 @@
+ pub mod Sound
++pub mod Apart
+ pub mod Needed
+--- a/compiler/backend/refinement/threads/src/Proofs/Theorem.antt
++++ b/compiler/backend/refinement/threads/src/Proofs/Theorem.antt
+@@ -18,3 +18,3 @@
+ from RattleThreads.Build use Build, Region, source_in
+-from RattleThreads.Machine use Process, ready
++from RattleThreads.Machine use Host, Process, ready
+ use RattleThreads.Proofs.Endless.Explain
+@@ -27,2 +27,4 @@
+ from RattleThreads.Proofs.Solo.Beginning use follows_from_start
++from RattleThreads.Proofs.Solo.Boot use can_boot
++from RattleThreads.Proofs.Solo.Booting use HasBooted
+ from RattleThreads.Proofs.Solo.Obeys use has_protocol
+@@ -30,3 +32,3 @@
+ from RattleThreads.Proofs.Steps.Invariant use IsSetUp, Premises
+-from RattleThreads.Start use IsNew, IsPrepared
++from RattleThreads.Start use IsNew, IsPrepared, IsStart, Layouts
+ from RattleThreads.Theorem use IsLinked, ThreadsAreCorrect
+@@ -118,5 +120,10 @@
+ 
+-pub threads_are_correct : ThreadsAreCorrect
+-threads_are_correct processor host source layouts first linked it safe =
+-    follows_from_start first it λ now booted.
++pub goes_forward :
++    {processor : Processor} {host : Host processor} {source : Source}
++    (layouts : Layouts host source) (first : Process processor)
++    → ((place : layouts.Place) → IsLinked (layouts.build place))
++    → (it : IsStart host layouts first) → IsSafe source
++    → (now : Process processor) → HasBooted (can_boot it) now
++    → Forward host source now
++goes_forward {host} {source} layouts first linked it safe now booted =
+       let (place, has_pages, placement, statics, is_initial, prepared) = booted.holds in
+@@ -159,3 +166,2 @@
+             (ap (converted cache) booted.is_ready) prepared) in
+-      Explain.follows_source (
+         rehosted host cache build.host.image pages (layouts.has_same_code place) now view
+@@ -163,2 +169,7 @@
+             grind_qf only ((claimed address).1, ap (λ own. in_range own address) has_pages))
+-          inner)
++          inner
++
++pub threads_are_correct : ThreadsAreCorrect
++threads_are_correct _ _ _ layouts first linked it safe =
++    follows_from_start first it λ now booted.
++      Explain.follows_source (goes_forward layouts first linked it safe now booted)
+--- a/compiler/backend/refinement/threads/src/Proofs.antt
++++ b/compiler/backend/refinement/threads/src/Proofs.antt
+@@ -19 +19,2 @@
+ pub mod Theorem
++pub mod Apart

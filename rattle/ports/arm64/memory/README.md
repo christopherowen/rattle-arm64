@@ -125,9 +125,9 @@ This is a theorem about accesses to memory, and not yet about programs.
 
 - **The steps of `RattleThreads.Machine`.** A run here has only what its threads do to memory. That machine also asks
   for rights, and for what the processor does with its registers, and it has the system calls.
-- **That no two threads clash.** If each byte of a plain access is one that the thread has the plain right to write, no
-  other thread has a right to it at that step. Rattle's proof knows that, but neither its machine nor its theorem says
-  so.
+- **That no two threads clash.** The port proves it for a program whose MIR is safe, in all states of its machine until
+  the program ends (`pieces_never_clash`). `NeverClash` here is about a `Program`, so it still has to be shown from
+  that.
 - **That a program's `needs` are what Arm says.** `HasNeeds` and `IsEnough` have to be shown for real instructions, with
   their registers and flags. They can't be left out. Take two threads that each load with `ldr`, and store to the
   other's place only if they got 1. No store buffer ever gives 1. Without `needs` ARM64 would: each store would be the

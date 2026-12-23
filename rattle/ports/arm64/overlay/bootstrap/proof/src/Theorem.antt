@@ -15,10 +15,13 @@ from Prim.Native.Nat use suc, zero, ℕ, ◌<◌
 from Rattle.linux.specs.Claim use MeetsClaim
 from Rattle.linux.specs.Executable use IsCompiledFrom
 from Rattle.linux.specs.Lemmas.Claim use executable_meets_claim
+from RattleBehavior.Locals use LocalsNeed
 from RattleDenotation.Program use Program
 from RattleGuarantees.Crates use CrateCode, link
 from RattleGuarantees.Guarantee use Claim
 from RattleGuarantees.Verified use IsVerified
+from RattleInstances.Declaring use declaring
+from RattleInstances.Program use no_instances
 from RattleLanguage.Limits use CompilationConfig
 from RattleLanguage.Syntax use StaticId
 from RattleLanguage.Target use aarch64
@@ -33,7 +36,7 @@ from RattleMiniProof.Link use pieces_are_linked
 from RattleMiniProof.Link.Claim use ArePieces, file_from
 from RattleMiniProof.Link.Quick use piece_has_bytes
 from RattleMiniProof.Theorem.Checks use code_is_defined, main_fits
-from RattleMiniProof.Theorem.Executable use linked_is_executable
+from RattleMiniProof.Theorem.Executable use NeverClashes, given, linked_is_executable, linked_never_clashes
 from native.List use get_or, length
 from std.Bool use Bool, false, true
 from std.List use List
@@ -101,6 +104,17 @@ mod _ (source : Source) (ids : List StaticId) (hints : Hints) where
         has_signature = main_fits source ids (places hints) complete;
         is_executable = linked_is_executable source ids hints complete is_for_arm64 linked;
       }
+
+  -- No two of its threads clash. Store buffers don't need this, and ARM64's memory will.
+  pub pieces_never_clash : (pieces : List (List ℕ))
+      → source.declarations.target ≡ aarch64
+      → AreComputed pieces
+      → (locals_size : ℕ) × LocalsNeed source.declarations locals_size
+        × NeverClashes (declaring (given source ids) no_instances) (file_from pieces) locals_size
+  pieces_never_clash pieces is_for_arm64 computed =
+      let complete = (first_piece _ (computed.each 0 (omega only (computed.count, has_first)))).0 in
+      linked_never_clashes source ids hints complete is_for_arm64
+        (pieces_are_linked hints _ _ pieces (are_linked pieces computed))
 
   -- What is proved of the MIR holds of the executable.
   pub pieces_meet_claim {κ μ} :

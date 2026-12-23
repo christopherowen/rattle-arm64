@@ -6,14 +6,22 @@
 -- What the linker makes is an executable of the program.
 
 from Prim.Native.Nat use ℕ
-from Rattle.linux.specs.Executable use IsExecutableOf
+from Rattle.assembler.specs.Arm64.Processor use arm_chip
+from Rattle.assembler.specs.Running use Abi, processor_of
+from Rattle.link.specs.Loading use IsLoaded, ProcessImage
+from Rattle.linux.specs.Executable use IsExecutableOf, IsFirst, IsHostOf, launched
+from Rattle.linux.specs.Inputs use HasInputs
 use RattleBehavior.Behavior
+from RattleBehavior.Locals use LocalsNeed
 from RattleDenotation.Operations use call
+use RattleInstances.Behavior as Instances
+from RattleInstances.Behavior use IsSafe
 from RattleInstances.Declaring use declaring
 from RattleInstances.Program use no_instances
 from RattleLanguage.Syntax use StaticId, Ty, u8
 from RattleLanguage.Target use aarch64
 from RattleLanguage.Types use scalar
+from RattleLinuxInputs.Inputs use Inputs
 from RattleMini.Linker.Directory use Hints, places
 from RattleMini.Program use
     define, first_local, is_complete, main_callee, program_of, runtime_or_nothing, usual_config
@@ -21,9 +29,25 @@ from RattleMini.Source use Source
 from RattleMiniProof.Link.Claim use IsLinked
 use RattleMiniProof.Theorem.Locals
 use RattleMiniProof.Theorem.Started
+from RattleThreads.Apart use StaysApart
+from RattleThreads.Machine use Host, Process
+from RattleThreads.Runs use FollowsSource
 from std.Bool use true
 from std.List use List, []
 from std.Path use ◌≡◌
+
+-- As `IsExecutableOf.follows`, and no two threads clash.
+abbrev pub NeverClashes : Instances.Source → (bytes : List ℕ) (locals_size : ℕ) → Type 1
+NeverClashes source bytes locals_size =
+    (process : ProcessImage) (stack_limit : ℕ) (inputs : Inputs)
+    → IsLoaded bytes process
+    → HasInputs process inputs
+    → (abi : Abi arm_chip) × (host : Host (processor_of arm_chip abi))
+      × IsHostOf process stack_limit host
+      × ((first : Process (processor_of arm_chip abi))
+          → IsFirst process first
+          → IsSafe (launched inputs locals_size source)
+          → FollowsSource host (launched inputs locals_size source) first × StaysApart host first)
 
 mod _ (source : Source) (ids : List StaticId) where
   abbrev pub given : Behavior.Source
@@ -32,6 +56,29 @@ mod _ (source : Source) (ids : List StaticId) where
     main = call (main_callee source) [] (scalar (Ty.int u8));
     config = usual_config;
   }
+
+  pub linked_never_clashes : (hints : Hints) {bytes : List ℕ}
+      → is_complete source ids (places hints) ≡ true
+      → source.declarations.target ≡ aarch64
+      → IsLinked hints
+          (runtime_or_nothing source ids (places hints) hints.sizes.locals (first_local hints))
+          (define source ids (places hints))
+          bytes
+      → (locals_size : ℕ) × LocalsNeed source.declarations locals_size
+        × NeverClashes (declaring given no_instances) bytes locals_size
+  linked_never_clashes hints complete is_for_arm64 linked =
+      let (size, has_size, _, _) = Locals.has_size source ids hints complete linked in
+      (size, has_size,
+        λ process stack_limit inputs loaded has_inputs. (_,
+          Started.host source ids hints complete is_for_arm64 linked process loaded stack_limit
+            inputs has_inputs,
+          Started.is_host source ids hints complete is_for_arm64 linked process loaded stack_limit
+            inputs has_inputs,
+          λ first it is_safe.
+            (Started.follows source ids hints complete is_for_arm64 linked process loaded
+                stack_limit inputs has_inputs first it is_safe,
+              Started.stays_apart source ids hints complete is_for_arm64 linked process loaded
+                stack_limit inputs has_inputs first it is_safe)))
 
   pub linked_is_executable : (hints : Hints) {bytes : List ℕ}
       → is_complete source ids (places hints) ≡ true
@@ -42,17 +89,12 @@ mod _ (source : Source) (ids : List StaticId) where
           bytes
       → IsExecutableOf (declaring given no_instances) bytes
   linked_is_executable hints complete is_for_arm64 linked =
-      let (size, has_size, _, _) = Locals.has_size source ids hints complete linked in
+      let (size, has_size, runs) = linked_never_clashes hints complete is_for_arm64 linked in
       record {
         is_executable = linked.is_executable;
         locals_size = size;
         has_locals = has_size;
         follows = λ process stack_limit inputs loaded has_inputs.
-            (_,
-              Started.host source ids hints complete is_for_arm64 linked process loaded stack_limit inputs
-                has_inputs,
-              Started.is_host source ids hints complete is_for_arm64 linked process loaded stack_limit
-                inputs has_inputs,
-              Started.follows source ids hints complete is_for_arm64 linked process loaded stack_limit
-                inputs has_inputs);
+            let (abi, host, is_host, both) = runs process stack_limit inputs loaded has_inputs in
+            (abi, host, is_host, λ first it is_safe. (both first it is_safe).0);
       }

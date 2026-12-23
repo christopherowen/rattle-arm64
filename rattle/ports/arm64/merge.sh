@@ -59,6 +59,8 @@ cp "$here/tests/plain_accesses.py" "$out.new/bootstrap/"
 echo '"$here/plain_accesses.py" "$output" >&2 || { rm "$output"; exit 1; }' >> "$out.new/bootstrap/assemble.sh"
 python3 -I "$here/shared.py" "$rattle" "$out.new"
 cp -R "$here/overlay/." "$out.new/"
+# Rattle's proof about threads says that no two of them clash, too.
+patch --silent --fuzz=0 --strip=1 --directory="$out.new" < "$here/apart.patch"
 # No library names one that isn't here.
 python3 -I - "$out.new" <<'PY'
 import json, pathlib, sys
