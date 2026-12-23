@@ -19,7 +19,7 @@ from Rattle.linux.specs.Effects use no_sources
 from Rattle.linux.specs.Lemmas.Following use asking_step, visible_step
 from Rattle.linux.specs.Lemmas.Small use at, decoding, image_of, these
 from Rattle.linux.specs.Lemmas.Taken use ordinary_next
-from Rattle.linux.specs.Lemmas.Turn use ordinary, own_of, turn_at, word_at
+from Rattle.linux.specs.Lemmas.Turn use Own, next_turn, ordinary, own_of, taken_next, word_at
 from Rattle.linux.specs.Lemmas.Walk use End, Thread, asks, moved, used_at, walk
 from RattleFunction.Processor use Image
 from std.Bool use false, true
@@ -51,13 +51,14 @@ done = [ Arm.ldr (zeros 131072), Arm.str (zeros 131080), Arm.ldr (zeros 131080),
 end : End
 end = walk image 5 start 0 done
 
-is_there : (counter : ℕ) (i : Instruction)
-    → counter % 4 ≡ 0
-    → fetched (code_text image) 4 counter ≡ some (encode i)
+is_there : (own : Own) (i : Instruction)
+    → own.counter % 4 ≡ 0
+    → fetched (code_text image) 4 own.counter ≡ some (encode i)
     → decode (encode i) ≡ some i
     → is_call i ≡ false
-    → turn_at image counter ≡ some (ordinary i)
-is_there counter i whole is_word = ordinary_next image counter (encode i) i whole is_word
+    → next_turn image own ≡ some (ordinary i)
+is_there own i whole is_word is_it no_call =
+    taken_next (ordinary_next image own.counter (encode i) i whole is_word is_it no_call) refl
 
 -- Where it is, and what it has, before each of them.
 after : (n : ℕ) → Instruction → Arm.Instruction → Thread → Thread
@@ -79,13 +80,16 @@ abbrev stores_it : Request
 stores_it = stores (word_at 131088 8 (last.own.register 3))
 
 goes_there : end ≡ asks (ordinary (store bits64 3 4 0)) stores_it last
-unfolding end image_of fetched decoding second third fourth last after zeros turn_at at these
+unfolding end image_of fetched decoding second third fourth last after zeros at these
 goes_there =
-    visible_step {now = start} (is_there 65536 (load bits64 1 0 0) refl refl refl refl) _ _ refl
-    ∙ visible_step {now = second} (is_there 65540 (store bits64 1 2 0) refl refl refl refl) _ _ refl
-    ∙ visible_step {now = third} (is_there 65544 (load bits64 3 2 0) refl refl refl refl) _ _ refl
-    ∙ visible_step {now = fourth} (is_there 65548 (load bits64 5 0 0) refl refl refl refl) _ _ refl
-    ∙ asking_step {now = last} (is_there 65552 (store bits64 3 4 0) refl refl refl refl) refl
+    visible_step {now = start} (is_there start.own (load bits64 1 0 0) refl refl refl refl) _ _ refl
+    ∙ visible_step {now = second} (is_there second.own (store bits64 1 2 0) refl refl refl refl) _ _
+        refl
+    ∙ visible_step {now = third} (is_there third.own (load bits64 3 2 0) refl refl refl refl) _ _
+        refl
+    ∙ visible_step {now = fourth} (is_there fourth.own (load bits64 5 0 0) refl refl refl refl) _ _
+        refl
+    ∙ asking_step {now = last} (is_there last.own (store bits64 3 4 0) refl refl refl refl) refl
 
 needs_both :
     (used_at end for_value 2 ≡ true)

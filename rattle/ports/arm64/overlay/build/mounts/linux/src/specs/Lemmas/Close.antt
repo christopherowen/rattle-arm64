@@ -21,7 +21,9 @@ from Rattle.assembler.specs.Words use wrap
 from Rattle.linux.specs.Effects use Loads, all_of, flags, flow_of, gives_flags, takes_carry
 from Rattle.linux.specs.Lemmas.Bytes use word_bytes, word_length
 from Rattle.linux.specs.Lemmas.Turn use
-    IsRight, Own, Turn, asked, compared, flow_at, ordinary, place_of, sharing, went, word_at
+    IsRight, Own, Turn, asked, compared, flow_at, next_turn, ordinary, place_of, sharing, went,
+    word_at
+from RattleFunction.Processor use Image
 from RattleLanguage.Options use any
 from RattleLists.Cases use both_true, same_some
 from native.Bool use eqb, ltb
@@ -79,6 +81,7 @@ mod _ (Same : (m : ℕ) → Type 0) where
     pub registers : (r : ℕ) → ¬ (r ≡ flags) → AreIn (table r) → one.register r ≡ other.register r
     pub same_flags : AreIn (table flags) → one.flags ≡ other.flags
     pub counter : one.counter ≡ other.counter
+    pub last : one.last ≡ other.last
 
   mod _ {table : ℕ → Loads} {one other : Own} (close : AreClose table one other) where
     first_in : (r : ℕ) (rest : List ℕ) → AreIn (all_of table (r ∷ rest)) → AreIn (table r)
@@ -138,7 +141,7 @@ mod _ (Same : (m : ℕ) → Type 0) where
     is_brought taken brings all m it = all m (grind_qf only it)
 
     -- Most give one register.
-    gives_one : (rd : ℕ) (from : Loads) (v w c d : ℕ)
+    gives_one : (rd : ℕ) (from : Loads) (v w c d word : ℕ)
         → ¬ (rd ≡ flags)
         → c ≡ d
         → (AreIn from → v ≡ w)
@@ -148,25 +151,31 @@ mod _ (Same : (m : ℕ) → Type 0) where
               register = λ r. cond (eqb r rd) v (one.register r);
               flags = one.flags;
               counter = c;
+              last = word;
             })
             (record {
               register = λ r. cond (eqb r rd) w (other.register r);
               flags = other.flags;
               counter = d;
+              last = word;
             })
-    gives_one rd from v w c d is_one same_counter same = record {
+    gives_one rd from v w c d word is_one same_counter same = record {
       registers = set_one rd [] from v w (λ _ _. refl) same;
       same_flags = flags_kept rd is_one from;
       counter = same_counter;
+      last = refl;
     }
 
-    gives_none : (c d : ℕ)
+    gives_none : (c d word : ℕ)
         → c ≡ d
-        → AreClose table (record one { counter = c }) (record other { counter = d })
-    gives_none c d same = record {
+        → AreClose table
+            (record one { counter = c; last = word })
+            (record other { counter = d; last = word })
+    gives_none c d word same = record {
       registers = close.registers;
       same_flags = close.same_flags;
       counter = same;
+      last = refl;
     }
 
     next_one : one.counter + 4 ≡ other.counter + 4
@@ -191,18 +200,24 @@ mod _ (Same : (m : ℕ) → Type 0) where
     is_float v small = grind only small
 
     -- A comparison gives the flags.
-    gives_flags_only : (from : Loads) (f g : Flags)
+    gives_flags_only : (from : Loads) (f g : Flags) (word : ℕ)
         → (AreIn from → f ≡ g)
         → AreClose
             (λ r. cond (any (eqb r) [ flags ]) from (table r))
-            (record { register = one.register; flags = f; counter = one.counter + 4 })
-            (record { register = other.register; flags = g; counter = other.counter + 4 })
-    gives_flags_only from f g same = record {
+            (record { register = one.register; flags = f; counter = one.counter + 4; last = word })
+            (record {
+              register = other.register;
+              flags = g;
+              counter = other.counter + 4;
+              last = word;
+            })
+    gives_flags_only from f g word same = record {
       registers = λ r is_one all.
           let differ : eqb r flags ≡ false = grind only is_one in
           close.registers r is_one λ m it. all m (rw differ it);
       same_flags = same;
       counter = next_one;
+      last = refl;
     }
 
     three_close : (op : Three) (rd rn rm : ℕ)
@@ -220,6 +235,7 @@ mod _ (Same : (m : ℕ) → Type 0) where
               rw same (rw (n, m) refl);
       same_flags = by_flags (gives_flags op) refl;
       counter = next_one;
+      last = refl;
     }
       where
         carry : List ℕ
@@ -279,115 +295,118 @@ mod _ (Same : (m : ℕ) → Type 0) where
         three_close op rd rn rm right brings bytes other_bytes
     instruction_close (two op rd rn) right steers brings bytes other_bytes same_bytes =
         let (is_d, is_n) = both_true (ltb rd 31) _ right in
-        gives_one rd _ _ _ _ _ (is_general rd is_d) next_one
+        gives_one rd _ _ _ _ _ _ (is_general rd is_d) next_one
           λ all. let (same, _) = is_taken [ rn ] brings (is_general rn is_n, tt) all in rw same refl
     instruction_close (msub rd rn rm ra) right steers brings bytes other_bytes same_bytes =
         let (is_d, rest) = both_true (ltb rd 31) _ right in
         let (is_n, more) = both_true (ltb rn 31) _ rest in
         let (is_m, is_a) = both_true (ltb rm 31) _ more in
-        gives_one rd _ _ _ _ _ (is_general rd is_d) next_one λ all.
+        gives_one rd _ _ _ _ _ _ (is_general rd is_d) next_one λ all.
           let (n, (m, (a, _))) =
             is_taken [ rn, rm, ra ] brings
               (is_general rn is_n, (is_general rm is_m, (is_general ra is_a, tt))) all in
           rw (n, m, a) refl
     instruction_close (cmp rn rm) right steers brings bytes other_bytes same_bytes =
         let (is_n, is_m) = both_true (ltb rn 31) _ right in
-        gives_flags_only _ _ _ λ all.
+        gives_flags_only _ _ _ _ λ all.
           let (n, (m, _)) =
             is_taken [ rn, rm ] brings (is_general rn is_n, (is_general rm is_m, tt)) all in
           rw (n, m) refl
     instruction_close (cset c rd) right steers brings bytes other_bytes same_bytes =
-        gives_one rd _ _ _ _ _ (is_general rd right) next_one λ all.
+        gives_one rd _ _ _ _ _ _ (is_general rd right) next_one λ all.
           let same : one.flags ≡ other.flags = close.same_flags λ m it. all m (rw it refl) in
           rw same refl
     instruction_close (movz rd _ _) right steers brings bytes other_bytes same_bytes =
-        gives_one rd _ _ _ _ _ (is_general rd (both_true (ltb rd 31) _ right).0) next_one λ _. refl
+        gives_one rd _ _ _ _ _ _ (is_general rd (both_true (ltb rd 31) _ right).0) next_one
+          λ _. refl
     instruction_close (movk rd _ _) right steers brings bytes other_bytes same_bytes =
         let is_d = is_general rd (both_true (ltb rd 31) _ right).0 in
-        gives_one rd _ _ _ _ _ is_d next_one
+        gives_one rd _ _ _ _ _ _ is_d next_one
           λ all. let (same, _) = is_taken [ rd ] brings (is_d, tt) all in rw same refl
     instruction_close (add_imm rd rn _) right steers brings bytes other_bytes same_bytes =
         let (is_d, rest) = both_true (ltb rd 32) _ right in
         let (is_n, _) = both_true (ltb rn 32) _ rest in
-        gives_one rd _ _ _ _ _ (is_base rd is_d) next_one
+        gives_one rd _ _ _ _ _ _ (is_base rd is_d) next_one
           λ all. let (same, _) = is_taken [ rn ] brings (is_base rn is_n, tt) all in rw same refl
     instruction_close (sub_imm rd rn _) right steers brings bytes other_bytes same_bytes =
         let (is_d, rest) = both_true (ltb rd 32) _ right in
         let (is_n, _) = both_true (ltb rn 32) _ rest in
-        gives_one rd _ _ _ _ _ (is_base rd is_d) next_one
+        gives_one rd _ _ _ _ _ _ (is_base rd is_d) next_one
           λ all. let (same, _) = is_taken [ rn ] brings (is_base rn is_n, tt) all in rw same refl
     instruction_close (load _ rt rn _) right steers brings bytes other_bytes same_bytes =
         let (is_t, rest) = both_true (ltb rt 31) _ right in
         let (same, _) = are_same [ rn ] (is_base rn (both_true (ltb rn 32) _ rest).0, tt) steers in
-        gives_one rt _ _ _ _ _ (is_general rt is_t) next_one
+        gives_one rt _ _ _ _ _ _ (is_general rt is_t) next_one
           λ all. rw (same, same_bytes (is_brought [] brings all)) refl
     instruction_close (load_under rt rn _) right steers brings bytes other_bytes same_bytes =
         let (is_t, rest) = both_true (ltb rt 31) _ right in
         let (same, _) = are_same [ rn ] (is_base rn (both_true (ltb rn 32) _ rest).0, tt) steers in
-        gives_one rt _ _ _ _ _ (is_general rt is_t) next_one
+        gives_one rt _ _ _ _ _ _ (is_general rt is_t) next_one
           λ all. rw (same, same_bytes (is_brought [] brings all)) refl
     instruction_close (ldapr _ rt rn) right steers brings bytes other_bytes same_bytes =
         let (is_t, is_n) = both_true (ltb rt 31) _ right in
         let (same, _) = are_same [ rn ] (is_general rn is_n, tt) steers in
-        gives_one rt _ _ _ _ _ (is_general rt is_t) next_one
+        gives_one rt _ _ _ _ _ _ (is_general rt is_t) next_one
           λ all. rw (same, same_bytes (is_brought [] brings all)) refl
     instruction_close (call _) right steers brings bytes other_bytes same_bytes =
-        gives_one 30 _ _ _ _ _ omega (rw close.counter refl) λ _. next_word
+        gives_one 30 _ _ _ _ _ _ omega (rw close.counter refl) λ _. next_word
     instruction_close (call_to rn) right steers brings bytes other_bytes same_bytes =
         let (same, _) = are_same [ rn ] (is_general rn right, tt) steers in
-        gives_one 30 _ _ _ _ _ omega same λ _. next_word
+        gives_one 30 _ _ _ _ _ _ omega same λ _. next_word
     instruction_close (jump_if c _) right steers brings bytes other_bytes same_bytes =
         let same : one.flags ≡ other.flags = close.same_flags (first_in flags [] steers) in
-        gives_none _ _ (rw (same, close.counter) refl)
+        gives_none _ _ _ (rw (same, close.counter) refl)
     instruction_close (cbz rt _) right steers brings bytes other_bytes same_bytes =
         let (same, _) =
           are_same [ rt ] (is_general rt (both_true (ltb rt 31) _ right).0, tt) steers in
-        gives_none _ _ (rw (same, close.counter) refl)
+        gives_none _ _ _ (rw (same, close.counter) refl)
     instruction_close (cbnz rt _) right steers brings bytes other_bytes same_bytes =
         let (same, _) =
           are_same [ rt ] (is_general rt (both_true (ltb rt 31) _ right).0, tt) steers in
-        gives_none _ _ (rw (same, close.counter) refl)
+        gives_none _ _ _ (rw (same, close.counter) refl)
     instruction_close (jump_to rn) right steers brings bytes other_bytes same_bytes =
-        let (same, _) = are_same [ rn ] (is_general rn right, tt) steers in gives_none _ _ same
+        let (same, _) = are_same [ rn ] (is_general rn right, tt) steers in gives_none _ _ _ same
     instruction_close (ret rn) right steers brings bytes other_bytes same_bytes =
-        let (same, _) = are_same [ rn ] (is_general rn right, tt) steers in gives_none _ _ same
+        let (same, _) = are_same [ rn ] (is_general rn right, tt) steers in gives_none _ _ _ same
     instruction_close (jump _) right steers brings bytes other_bytes same_bytes =
-        gives_none _ _ (rw close.counter refl)
+        gives_none _ _ _ (rw close.counter refl)
     instruction_close (float _ _ vd vn vm) right steers brings bytes other_bytes same_bytes =
         let (is_d, rest) = both_true (ltb vd 32) _ right in
         let (is_n, is_m) = both_true (ltb vn 32) _ rest in
-        gives_one (in_float vd) _ _ _ _ _ (is_float vd is_d) next_one λ all.
+        gives_one (in_float vd) _ _ _ _ _ _ (is_float vd is_d) next_one λ all.
           let (n, (m, _)) =
             is_taken [ in_float vn, in_float vm ] brings (is_float vn is_n, (is_float vm is_m, tt))
               all in
           rw (n, m) refl
     instruction_close (fcmp _ vn vm) right steers brings bytes other_bytes same_bytes =
         let (is_n, is_m) = both_true (ltb vn 32) _ right in
-        gives_flags_only _ _ _ λ all.
+        gives_flags_only _ _ _ _ λ all.
           let (n, (m, _)) =
             is_taken [ in_float vn, in_float vm ] brings (is_float vn is_n, (is_float vm is_m, tt))
               all in
           rw (n, m) refl
     instruction_close (fcvt _ vd vn) right steers brings bytes other_bytes same_bytes =
         let (is_d, is_n) = both_true (ltb vd 32) _ right in
-        gives_one (in_float vd) _ _ _ _ _ (is_float vd is_d) next_one λ all.
+        gives_one (in_float vd) _ _ _ _ _ _ (is_float vd is_d) next_one λ all.
           let (same, _) = is_taken [ in_float vn ] brings (is_float vn is_n, tt) all in rw same refl
     instruction_close (fmov_to vd rn) right steers brings bytes other_bytes same_bytes =
         let (is_d, is_n) = both_true (ltb vd 32) _ right in
-        gives_one (in_float vd) _ _ _ _ _ (is_float vd is_d) next_one
+        gives_one (in_float vd) _ _ _ _ _ _ (is_float vd is_d) next_one
           λ all. let (same, _) = is_taken [ rn ] brings (is_general rn is_n, tt) all in rw same refl
     instruction_close (fmov_from rd vn) right steers brings bytes other_bytes same_bytes =
         let (is_d, is_n) = both_true (ltb rd 31) _ right in
-        gives_one rd _ _ _ _ _ (is_general rd is_d) next_one λ all.
+        gives_one rd _ _ _ _ _ _ (is_general rd is_d) next_one λ all.
           let (same, _) = is_taken [ in_float vn ] brings (is_float vn is_n, tt) all in rw same refl
     instruction_close (store _ _ _ _) right steers brings bytes other_bytes same_bytes =
-        gives_none _ _ next_one
+        gives_none _ _ _ next_one
     instruction_close (store_under _ _ _) right steers brings bytes other_bytes same_bytes =
-        gives_none _ _ next_one
+        gives_none _ _ _ next_one
     instruction_close (stlr _ _ _) right steers brings bytes other_bytes same_bytes =
-        gives_none _ _ next_one
-    instruction_close dmb right steers brings bytes other_bytes same_bytes = gives_none _ _ next_one
-    instruction_close svc right steers brings bytes other_bytes same_bytes = gives_none _ _ next_one
+        gives_none _ _ _ next_one
+    instruction_close dmb right steers brings bytes other_bytes same_bytes =
+        gives_none _ _ _ next_one
+    instruction_close svc right steers brings bytes other_bytes same_bytes =
+        gives_none _ _ _ next_one
 
     atomic_close : (i : Atomic)
         → fits_atomic i ≡ true
@@ -400,7 +419,7 @@ mod _ (Same : (m : ℕ) → Type 0) where
     atomic_close i right steers brings bytes other_bytes same_bytes =
         let (is_old, is_n) = are_general i right in
         let (same, _) = are_same [ i.rn ] (is_n, tt) steers in
-        gives_one (gets_old i) _ _ _ _ _ is_old next_one
+        gives_one (gets_old i) _ _ _ _ _ _ is_old next_one
           λ all. rw (same, same_bytes (is_brought [] brings all)) refl
 
     -- ## The next turn
@@ -570,3 +589,10 @@ mod _ (Same : (m : ℕ) → Type 0) where
         by_instruction (stlr _ _ _) never = absurd (cc only never)
         by_instruction dmb never = absurd (cc only never)
         by_instruction _ _ = refl
+
+  -- The two go on with the same instruction.
+  pub next_same : {table : ℕ → Loads} {one other : Own} (image : Image)
+      → AreClose table one other
+      → next_turn image one ≡ next_turn image other
+  unfolding next_turn
+  next_same image close = rw (close.counter, close.last) refl

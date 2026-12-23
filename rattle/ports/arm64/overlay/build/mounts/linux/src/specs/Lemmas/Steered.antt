@@ -1,0 +1,110 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- New for ARM64.
+
+-- A thread's last instruction was a `cbz` on a register. So whatever that comes from has steered the thread, and a
+-- `casal` that is ready compares with nothing else.
+
+use ArmMemory.Arm as Arm
+from Prim.Native.Nat use ℕ, ◌%◌, ◌/◌, ◌<◌
+from Rattle.assembler.specs.Arm64.Atomics use Sharing, casal, ldaddal, ldar, swpal
+from Rattle.assembler.specs.Arm64.Decoding use checked, decode, from_fields, guess, pick
+from Rattle.assembler.specs.Arm64.Instructions use cbz, encode, fits
+from Rattle.assembler.specs.Lemmas.Atomics use is_no_atomic
+from Rattle.linux.specs.Effects use Sources, all_of, no_sources, sources_after
+from Rattle.linux.specs.Lemmas.Turn use
+    IsRight, Own, Turn, compared, flow_at, is_decoded, is_ready, is_right, ordinary, sharing,
+    turn_at, went_with, word_of
+from RattleFunction.Processor use Image
+from RattleLists.Cases use same_some
+from native.Bool use eqb, eqb-eq-true_iff
+from std.Bool use true
+from std.Option use Option, none, some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+abbrev pub IsSteered : (last : ℕ) → Sources → Type 0
+IsSteered last was =
+    (r : ℕ)
+    → r < 31
+    → last ≡ encode (cbz r 1)
+    → (m : ℕ) → was.register r m ≡ true
+    → was.way m ≡ true
+
+-- The word of a `cbz` to the next instruction is no other instruction's.
+decodes_branch : (r : ℕ) → r < 31 → decode (encode (cbz r 1)) ≡ some (cbz r 1)
+unfolding decode checked guess from_fields pick
+decodes_branch r small =
+    let word = encode (cbz r 1) in
+    let top : word / 0x200000 ≡ 0x5A0 = omega only small in
+    let rm : word / 0x10000 % 32 ≡ 0 = omega only small in
+    let mid : word / 0x400 % 64 ≡ 0 = omega only small in
+    let rn : word / 0x20 % 32 ≡ 1 = omega only small in
+    let rd : word % 32 ≡ r = omega only small in
+    let right : fits (cbz r 1) ≡ true = grind_qf only small in
+    let itself : eqb word word ≡ true = (eqb-eq-true_iff word word).1 refl in
+    rw (top, rm, mid, rn, rd) (rw (right, itself) refl)
+
+is_branch : {image : Image} {counter : ℕ} (turn : Turn) (r : ℕ)
+    → r < 31
+    → turn_at image counter ≡ some turn
+    → word_of turn ≡ encode (cbz r 1)
+    → turn ≡ ordinary (cbz r 1)
+is_branch {image} {counter} (ordinary i) r small is_next same =
+    ap ordinary (
+      same_some
+        (sym (is_decoded image counter i is_next) ∙ ap decode same ∙ decodes_branch r small))
+is_branch {image} {counter} (sharing i) r small is_next same =
+    let right : fits (cbz r 1) ≡ true = grind_qf only small in
+    absurd (is_no_atomic (cbz r 1) i right (is_right image counter (sharing i) is_next) same)
+
+-- After each of its turns.
+steered_after :
+    {image : Image} {counter : ℕ} (turn : Turn) (n : ℕ) (it : Option Arm.Instruction)
+    (was : Sources)
+    → turn_at image counter ≡ some turn
+    → IsSteered (word_of turn) (sources_after n (flow_at turn) it was)
+steered_after turn n it was is_next r small same m has =
+    let is_it = is_branch turn r small is_next same in
+    let its = rw is_it at has in rw is_it (grind_qf only its)
+
+pub still_steered :
+    {image : Image} {counter : ℕ} {own : Own} (turn : Turn) (n : ℕ) (it : Option Arm.Instruction)
+    (was : Sources)
+    → turn_at image counter ≡ some turn
+    → IsSteered (went_with turn own it).last (sources_after n (flow_at turn) it was)
+still_steered {own = own} turn n it was is_next =
+    rw (is_last turn it) (steered_after turn n it was is_next)
+  where
+    is_last :
+        (turn : Turn) (it : Option Arm.Instruction) → (went_with turn own it).last ≡ word_of turn
+    is_last (ordinary _) none = refl
+    is_last (ordinary _) (some _) = refl
+    is_last (sharing _) none = refl
+    is_last (sharing _) (some _) = refl
+
+-- What it compares with is in the way.
+pub steered_for : {last : ℕ} (turn : Turn) (was : Sources)
+    → IsRight turn
+    → is_ready turn last ≡ true
+    → IsSteered last was
+    → (m : ℕ) → all_of was.register (compared turn) m ≡ true
+    → was.way m ≡ true
+steered_for (ordinary _) _ _ _ _ _ never = absurd (cc only never)
+steered_for {last} (sharing i) was right ready steered m it = by_sharing i.does right ready it
+  where
+    by_sharing : (does : Sharing)
+        → let turn = sharing (record i { does = does }) in
+          IsRight turn
+          → is_ready turn last ≡ true
+          → all_of was.register (compared turn) m ≡ true
+          → was.way m ≡ true
+    by_sharing casal right ready it =
+        steered i.rs (grind_qf only right) ((eqb-eq-true_iff _ _).0 ready) m (grind_qf only it)
+    by_sharing ldar _ _ never = absurd (cc only never)
+    by_sharing swpal _ _ never = absurd (cc only never)
+    by_sharing ldaddal _ _ never = absurd (cc only never)
+
+-- A thread starts with nothing that comes from a load.
+pub starts_steered : (last : ℕ) → IsSteered last no_sources
+starts_steered last r _ _ m never = absurd (cc only never)

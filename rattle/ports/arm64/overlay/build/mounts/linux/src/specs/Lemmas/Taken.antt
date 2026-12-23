@@ -14,7 +14,7 @@ from Rattle.assembler.specs.Arm64.Atomics use
     Atomic, Sharing, casal, encode_atomic, fits_atomic, ldaddal, ldar, performed, swpal
 from Rattle.assembler.specs.Arm64.Decoding use decode
 from Rattle.assembler.specs.Arm64.Instructions use
-    Instruction, dmb, ldapr, load, load_under, stlr, store, store_under
+    Instruction, dmb, encode, ldapr, load, load_under, stlr, store, store_under
 from Rattle.assembler.specs.Arm64.Machine use
     Around, Core, at_under, at_units, byte_count, execute, fetch, fetched, is_call, may_run, next,
     step
@@ -47,16 +47,16 @@ not_true : (test : Bool) → not test ≡ true → test ≡ false
 not_true true never = absurd (cc only never)
 not_true false _ = refl
 
-record IsStep (around : Around) (pc : ℕ) (s : Core) (i : Instruction) (after : ℕ) (t : Core)
+pub record IsStep (around : Around) (pc : ℕ) (s : Core) (i : Instruction) (after : ℕ) (t : Core)
     : Type 0 where
   pub word : ℕ
   pub is_word : fetched around.text 4 pc ≡ some word
   pub is_it : decode word ≡ some i
-  no_call : is_call i ≡ false
+  pub no_call : is_call i ≡ false
   goes_to : next i pc s ≡ after
   pub becomes : execute i pc s ≡ t
 
-is_step : (around : Around) (pc : ℕ) (s : Core) (i : Instruction) (after : ℕ) (t : Core)
+pub is_step : (around : Around) (pc : ℕ) (s : Core) (i : Instruction) (after : ℕ) (t : Core)
     → fetch around pc ≡ some i
     → step around pc s ≡ some (after, t)
     → IsStep around pc s i after t
@@ -125,7 +125,7 @@ ordinary_next image counter word i whole is_word is_it no_call =
             ((eqb-eq-true_iff _ _).0 same ∙ sym same_too))
     by_test false _ = rw (is_it, no_call) refl
 
-sharing_next : (image : Image) (counter : ℕ) (i : Atomic)
+pub sharing_next : (image : Image) (counter : ℕ) (i : Atomic)
     → counter % 4 ≡ 0
     → fits_atomic i ≡ true
     → fetched (code_text image) 4 counter ≡ some (encode_atomic i)
@@ -136,13 +136,15 @@ sharing_next image counter i whole right is_word =
     let itself : eqb (encode_atomic i) (encode_atomic i) ≡ true = (eqb-eq-true_iff _ _).1 refl in
     rw (level, is_word, decodes i right, right, itself) refl
 
-came_to : {after : Cpu Registers} {pc pc' : ℕ} {t t' : Core}
+came_to : {after : Cpu Registers} {pc pc' word : ℕ} {t t' : Core}
     → Is after pc t
     → t ≡ t'
     → pc ≡ pc'
-    → own_of after.registers ≡ record { register = t'.register; flags = t'.flags; counter = pc' }
-came_to is_after same same_place =
-    rw (is_after.register, is_after.flags, is_after.is_at, same, same_place) refl
+    → after.registers.last ≡ word
+    → own_of after.registers
+      ≡ record { register = t'.register; flags = t'.flags; counter = pc'; last = word }
+came_to is_after same same_place is_last =
+    rw (is_after.register, is_after.flags, is_after.is_at, same, same_place, is_last) refl
 
 -- ## An ordinary instruction
 
@@ -151,7 +153,12 @@ mod _ (own : Own) (bytes : ℕ → ℕ) where
   ordinary_went : (i : Instruction) (t : Core)
       → let s = core_of own bytes in
         let after = execute i own.counter s in
-        record { register = after.register; flags = after.flags; counter = next i own.counter s }
+        record {
+          register = after.register;
+          flags = after.flags;
+          counter = next i own.counter s;
+          last = encode i;
+        }
         ≡ went_with (ordinary i) own (done_by i s t)
   ordinary_went (load size rt rn units) t =
       rw (loads_found (byte_count size) (at_units size rn units (core_of own bytes)) bytes) refl
@@ -203,7 +210,12 @@ mod _ (i : Atomic) (own : Own) (bytes : ℕ → ℕ) where
   sharing_went : (t : Core) (it : Arm.Instruction)
       → IsDoneBy i (core_of own bytes) t it
       → let after = performed i (core_of own bytes) in
-        record { register = after.register; flags = after.flags; counter = own.counter + 4 }
+        record {
+          register = after.register;
+          flags = after.flags;
+          counter = own.counter + 4;
+          last = encode_atomic i;
+        }
         ≡ went_with (sharing i) own (some it)
   sharing_went t it is_done = rw (bytes_are i.does t it is_done, loads_found count start bytes) refl
     where
@@ -285,7 +297,7 @@ pub is_turn :
     {image : Image} {before after : Cpu Registers} {flow : Flow} {it : Option Arm.Instruction}
     → Does image before after flow it
     → IsTurn image before.registers after.registers flow it
-is_turn {image} {before} {after} (plainly i is_it (after_it, t, goes, is_after, _)) =
+is_turn {image} {before} {after} (plainly i is_it (after_it, t, goes, is_after, is_last)) =
     let pc = counter_in before.registers in
     let own = own_of before.registers in
     let step =
@@ -300,10 +312,11 @@ is_turn {image} {before} {after} (plainly i is_it (after_it, t, goes, is_after, 
             (is_after.bytes ∙ ap (λ (t : Core). t.bytes) (sym step.becomes));
       is_after =
           came_to is_after (sym step.becomes) (sym step.goes_to)
+            (same_some (sym is_last ∙ step.is_word) ∙ sym (is_encoded step.word i step.is_it).1)
           ∙ ordinary_went own before.bytes i (core_in after);
     }
 is_turn {image} {before} {after}
-      (atomically i it is_next whole (j, is_next_too, is_after, _) is_done) =
+      (atomically i it is_next whole (j, is_next_too, is_after, is_last) is_done) =
     let pc = counter_in before.registers in
     let own = own_of before.registers in
     let same : j ≡ i =
@@ -318,5 +331,6 @@ is_turn {image} {before} {after}
       has_flow = refl;
       is_asked = sharing_asked i own before.bytes i.does (core_in after) it is_after.bytes is_done;
       is_after =
-          came_to is_after refl refl ∙ sharing_went i own before.bytes (core_in after) it is_done;
+          came_to is_after refl refl (same_some (sym is_last ∙ is_next.is_word))
+          ∙ sharing_went i own before.bytes (core_in after) it is_done;
     }

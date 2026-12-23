@@ -25,9 +25,13 @@ pub mod Reports
 pub mod Operands
 pub mod Settled
 pub mod Small
+pub mod Steered
+pub mod Story
 pub mod Stretch
 pub mod SystemCalls
 pub mod Taken
+pub mod Tasks
+pub mod Tested
 pub mod Traces
 pub mod Transfers
 pub mod Turn

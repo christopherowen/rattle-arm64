@@ -13,6 +13,7 @@ from ArmMemory.Arm use
 from ArmMemory.Needs use
     NeedsRead, ReadsOwn, Use, Uses, UsesAt, by_memory, directly, for_value, for_way
 from ArmMemory.Program use history
+from ArmMemory.Proofs.First use is_read
 from ArmMemory.Runs use is_plain
 from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌
 from Rattle.linux.specs.Effects use
@@ -159,13 +160,14 @@ mod _ (x : Execution) (allowed : IsAllowed x) (uses : Uses) (id : ThreadId) wher
         → NeedsRead uses x for_value w k
         → IsIn was.way k n
 
-  -- `uses` has no more than this instruction takes.
+  -- `uses` has no more than this instruction takes, but for loads that a fence puts before it anyway.
   pub record IsUsed (n : ℕ) (flow : Flow) (was : Sources) : Type 0 where
     pub by_way : (m : ℕ)
         → x.thread m ≡ id
         → m < n
+        → Exists x (read m)
         → uses id (history x id n) for_way (length (history x id m)) ≡ true
-        → (was.way m || all_of was.register flow.steers m) ≡ true
+        → IsIn (λ m. was.way m || all_of was.register flow.steers m) m n
     pub by_value : (m : ℕ)
         → x.thread m ≡ id
         → m < n
@@ -239,15 +241,22 @@ mod _ (x : Execution) (allowed : IsAllowed x) (uses : Uses) (id : ThreadId) wher
         is_fence = it.is_fence;
       }
 
-  -- Loads that have all of their own have what an instruction needs, if they have what it uses.
-  with_all : {why : Use} {n k : ℕ} (loads : Loads)
-      → IsClosed n loads
-      → ((m : ℕ) → UsesAt uses x why n m → loads m ≡ true)
+  does_read : (m w : ℕ) → ReadsOwn x m w → Exists x (read m)
+  does_read m w (_, (address, ((value, (h, reads)), _))) = (h, is_read m (x.does m) reads)
+
+  -- Loads that have all of their own have what an instruction needs, if they have what it uses. `Counts` says which it is
+  -- enough to look at.
+  with_all : (Counts : (m : ℕ) → Type 0)
+      → ((m w : ℕ) → ReadsOwn x m w → Counts m)
+      → {why : Use} {n k : ℕ} (loads : Loads) → IsClosed n loads
+      → ((m : ℕ) → UsesAt uses x why n m → Counts m → IsIn loads m n)
+      → Counts k
       → NeedsRead uses x why n k
       → IsIn loads k n
-  with_all {k = k} loads _ has (directly it) = inl (has k it)
-  with_all {k = k} loads closed has (by_memory {m = m} {w = w} first from then) =
-      elim (with_all loads closed has first) [
+  with_all _ _ {k = k} loads _ has counts (directly it) = has k it counts
+  with_all Counts read_counts {k = k} loads closed has _
+        (by_memory {m = m} {w = w} first from then) =
+      elim (with_all Counts read_counts loads closed has (read_counts m w from) first) [
         | inl it ↦ closed m w k it from then
         | inr it ↦ inr (still_behind from then it)
       ]
@@ -291,8 +300,9 @@ mod _ (x : Execution) (allowed : IsAllowed x) (uses : Uses) (id : ThreadId) wher
     pub is_stored :
         {k : ℕ} → NeedsRead uses x for_value n k → IsIn (all_of was.register flow.stored) k n
     is_stored =
-        with_all (all_of was.register flow.stored) (registers_closed flow.stored)
-          λ k it. used.by_value k (it.0 ∙ own) it.1 (as_own own it)
+        with_all (λ _. Unit) (λ _ _ _. tt) (all_of was.register flow.stored)
+          (registers_closed flow.stored)
+          (λ k it _. inl (used.by_value k (it.0 ∙ own) it.1 (as_own own it))) tt
 
     -- What the load gets from its own thread is what stands there in `memory`.
     by_own_store : {w k : ℕ}
@@ -401,13 +411,15 @@ mod _ (x : Execution) (allowed : IsAllowed x) (uses : Uses) (id : ThreadId) wher
 
     -- What it does with memory, and all that this needs.
     is_on_its_way : {k : ℕ}
+        → Exists x (read k)
         → NeedsRead uses x for_way n k
         → IsIn (λ m. was.way m || all_of was.register flow.steers m) k n
     is_on_its_way =
-        with_all (λ m. was.way m || all_of was.register flow.steers m)
+        with_all (λ m. Exists x (read m)) does_read
+          (λ m. was.way m || all_of was.register flow.steers m)
           (either_closed was.way (all_of was.register flow.steers) (tracked.are_closed way)
             (registers_closed flow.steers))
-          λ k it. used.by_way k (it.0 ∙ own) it.1 (as_own own it)
+          λ k it reads. used.by_way k (it.0 ∙ own) it.1 reads (as_own own it)
 
     comes_before : {m : ℕ}
         → Exists x (read m)
@@ -428,7 +440,7 @@ mod _ (x : Execution) (allowed : IsAllowed x) (uses : Uses) (id : ThreadId) wher
     waits_for_all waits = record {
       waits = λ why m h k needs.
           let (same, less) = is_earlier needs in
-          comes_before h k (same ∙ own) less (by_use why needs);
+          comes_before h k (same ∙ own) less (by_use why h needs);
       waits_after = λ l w m h k same less is_ordered from needs.
           let (same_too, less_too) = is_earlier needs in
           comes_before h k (same_too ∙ from.0 ∙ same ∙ own) (omega (less_too, is_older from, less))
@@ -443,12 +455,14 @@ mod _ (x : Execution) (allowed : IsAllowed x) (uses : Uses) (id : ThreadId) wher
         enough loads {m} all (inl it) = inl (waits m (all it))
         enough loads all (inr it) = inr it
 
-        by_use :
-            (why : Use) {m : ℕ} → NeedsRead uses x why n m → (x.needs n m ≡ true) ⊎ IsBehind m n
-        by_use for_way needs =
+        by_use : (why : Use) {m : ℕ}
+            → Exists x (read m)
+            → NeedsRead uses x why n m
+            → (x.needs n m ≡ true) ⊎ IsBehind m n
+        by_use for_way h needs =
             enough (λ m. was.way m || all_of was.register flow.steers m) (λ e. grind_qf only e)
-              (is_on_its_way needs)
-        by_use for_value needs =
+              (is_on_its_way h needs)
+        by_use for_value _ needs =
             enough (all_of was.register flow.stored) (λ e. grind_qf only e) (is_stored needs)
 
   -- ## Where nothing of this is done

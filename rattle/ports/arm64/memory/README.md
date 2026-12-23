@@ -131,9 +131,9 @@ This is a theorem about accesses to memory, and not yet about programs.
   that.
 - **That a program's `needs` are what Arm says, across a system call.** For real instructions, with their registers and
   flags, the port proves `HasNeeds` and `IsEnough` for threads that make no calls (`Lemmas/Settled.antt`, beside
-  `Parallel.antt`), if what each `casal` compares with has steered its thread before. Its parts hold between two calls
-  too. The two can't be left out. Take two threads that each load with `ldr`, and store to the other's place only if
-  they got 1. No store buffer ever gives 1. Without `needs` ARM64 would: each store would be the reason for the other.
+  `Parallel.antt`). Its parts hold between two calls too. The two can't be left out. Take two threads that each load with
+  `ldr`, and store to the other's place only if they got 1. No store buffer ever gives 1. Without `needs` ARM64 would:
+  each store would be the reason for the other.
 - Runs that never end.
 
 ## How it was checked

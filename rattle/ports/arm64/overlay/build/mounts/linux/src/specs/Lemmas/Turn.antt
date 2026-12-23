@@ -13,34 +13,40 @@ from ArmMemory.Program use
     updates
 from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌
 from Rattle.assembler.specs.Arm64.Atomics use
-    Atomic, casal, encode_atomic, fits_atomic, ldaddal, ldar, performed, swpal
+    Atomic, casal, encode_atomic, fits_atomic, has_tested, ldaddal, ldar, performed, swpal
 from Rattle.assembler.specs.Arm64.Decoding use checked, decode, guess
 from Rattle.assembler.specs.Arm64.Instructions use
     Instruction, dmb, encode, fits, ldapr, load, load_under, stlr, store, store_under
 from Rattle.assembler.specs.Arm64.Machine use
     Core, Flags, at_under, at_units, byte_count, execute, fetched, is_call, next
-from Rattle.assembler.specs.Arm64.Processor use
-    IsNext, Registers, code_text, counter_in, register_in
+from Rattle.assembler.specs.Arm64.Processor use Registers, code_text, counter_in, register_in
 from Rattle.assembler.specs.Lemmas.Atomics use decoded
 from Rattle.assembler.specs.Words use load as number_at
 from Rattle.linux.specs.Effects use Flow, flow_by, flow_of
 from Rattle.linux.specs.Lemmas.Bytes use found, word_bytes
+from Rattle.linux.specs.Lemmas.Kernel use is_trap, plain_no_trap, shares_no_trap
 from RattleFunction.Processor use Image
 from RattleLists.Cases use both_true, same_some
 from native.Bool use eqb, eqb-eq-true_iff
 from std.Bool use Bool, cond, false, true, ◌&&◌
 from std.List use List, [], ◌∷◌
 from std.Option use Option, none, some
-from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+from std.Path use refl, subst, sym, ◌≡◌
 
--- What only the thread itself can see. `counter` is where its next instruction is.
+-- What only the thread itself can see. `counter` is where its next instruction is, and `last` the word of its last one.
 pub record Own : Type 0 where
   pub register : (r : ℕ) → ℕ
   pub flags : Flags
   pub counter : ℕ
+  pub last : ℕ
 
 abbrev pub own_of : Registers → Own
-own_of it = record { register = register_in it; flags = it.flags; counter = counter_in it }
+own_of it = record {
+  register = register_in it;
+  flags = it.flags;
+  counter = counter_in it;
+  last = it.last;
+}
 
 abbrev pub core_of : Own → (bytes : ℕ → ℕ) → Core
 core_of own bytes = record { register = own.register; flags = own.flags; bytes = bytes }
@@ -63,12 +69,22 @@ turn_at image counter =
     cond (eqb (counter % 4) 0)
       (elim (fetched (code_text image) 4 counter) [ none ↦ none | some word ↦ turn_of word ]) none
 
+abbrev pub is_ready : Turn → (last : ℕ) → Bool
+is_ready (ordinary _) _ = true
+is_ready (sharing i) last = has_tested i last
+
+-- What the thread does next by itself. Not a `casal` without its `cbz`: the processor of the proofs doesn't run one.
+unfoldable pub next_turn : Image → Own → Option Turn
+next_turn image own = elim (turn_at image own.counter) [
+  | none ↦ none
+  | some turn ↦ cond (is_ready turn own.last) (some turn) none
+]
+
 abbrev pub flow_at : Turn → Flow
 flow_at (ordinary i) = flow_of i
 flow_at (sharing i) = flow_by i
 
--- `ArmMemory.Needs` wants what a `casal` compares with in the way. `Effects.antt` has it there only
--- if it steered the thread before, or if an ordered load gave it.
+-- `ArmMemory.Needs` wants this in the way. The `cbz` has put it there (`Steered.antt`).
 abbrev pub compared : Turn → List ℕ
 compared (sharing i) = elim i.does [ casal ↦ [ i.rs ] | _ ↦ [] ]
 compared (ordinary _) = []
@@ -119,14 +135,28 @@ asked (ordinary i) own =
 
 -- ## What it does
 
+abbrev pub word_of : Turn → ℕ
+word_of (ordinary i) = encode i
+word_of (sharing i) = encode_atomic i
+
 abbrev pub went : Turn → Own → (bytes : ℕ → ℕ) → Own
 went (ordinary i) own bytes =
     let s = core_of own bytes in
     let t = execute i own.counter s in
-    record { register = t.register; flags = t.flags; counter = next i own.counter s }
+    record {
+      register = t.register;
+      flags = t.flags;
+      counter = next i own.counter s;
+      last = encode i;
+    }
 went (sharing i) own bytes =
     let t = performed i (core_of own bytes) in
-    record { register = t.register; flags = t.flags; counter = own.counter + 4 }
+    record {
+      register = t.register;
+      flags = t.flags;
+      counter = own.counter + 4;
+      last = encode_atomic i;
+    }
 
 -- It rests on memory only by what its instruction read.
 abbrev pub went_with : Turn → Own → Option Arm.Instruction → Own
@@ -225,12 +255,46 @@ is_fetched image counter turn is_it = by_place (eqb (counter % 4) 0) is_it
     by_place true it = by_word (fetched (code_text image) 4 counter) refl it
     by_place false never = absurd (cc only never)
 
-pub is_next_of : {image : Image} {registers : Registers} (i : Atomic)
-    → turn_at image (counter_in registers) ≡ some (sharing i)
-    → IsNext image i registers
-is_next_of {image} {registers} i is_it =
-    let it = is_fetched image (counter_in registers) (sharing i) is_it in
-    record { fits = it.is_it.0; is_word = it.is_word ∙ ap some (sym it.is_it.1) }
+pub record IsTaken (image : Image) (own : Own) (turn : Turn) : Type 0 where
+  pub is_there : turn_at image own.counter ≡ some turn
+  pub is_ready_for : is_ready turn own.last ≡ true
+
+pub is_taken : (image : Image) (own : Own) (turn : Turn)
+    → next_turn image own ≡ some turn
+    → IsTaken image own turn
+unfolding next_turn
+is_taken image own turn is_next = by_turn (turn_at image own.counter) refl is_next
+  where
+    by_turn : (found : Option Turn)
+        → turn_at image own.counter ≡ found
+        → elim found [ none ↦ none | some turn ↦ cond (is_ready turn own.last) (some turn) none ]
+          ≡ some turn
+        → IsTaken image own turn
+    by_turn none _ never = absurd (cc only never)
+    by_turn (some other) is_there it = by_test (is_ready other own.last) refl it
+      where
+        by_test : (test : Bool)
+            → is_ready other own.last ≡ test
+            → cond test (some other) none ≡ some turn
+            → IsTaken image own turn
+        by_test false _ never = absurd (cc only never)
+        by_test true ready it =
+            subst (IsTaken image own) (same_some it)
+              (record { is_there = is_there; is_ready_for = ready })
+
+pub taken_next : {image : Image} {own : Own} {turn : Turn}
+    → turn_at image own.counter ≡ some turn
+    → is_ready turn own.last ≡ true
+    → next_turn image own ≡ some turn
+unfolding next_turn
+taken_next is_there ready = rw (is_there, ready) refl
+
+pub refused_next : {image : Image} {own : Own} {turn : Turn}
+    → turn_at image own.counter ≡ some turn
+    → is_ready turn own.last ≡ false
+    → next_turn image own ≡ none
+unfolding next_turn
+refused_next is_there ready = rw (is_there, ready) refl
 
 -- Its operands are the numbers of registers.
 abbrev pub IsRight : Turn → Type 0
@@ -242,3 +306,26 @@ pub is_right :
 is_right image counter (sharing i) is_it = (is_fetched image counter (sharing i) is_it).is_it.0
 is_right image counter (ordinary i) is_it =
     let it = is_fetched image counter (ordinary i) is_it in (is_encoded it.word i it.is_it.0).0
+
+pub is_decoded : (image : Image) (counter : ℕ) (i : Instruction)
+    → turn_at image counter ≡ some (ordinary i)
+    → decode (encode i) ≡ some i
+is_decoded image counter i is_it =
+    let it = is_fetched image counter (ordinary i) is_it in
+    let found = it.is_it.0 in
+    subst (λ word. decode word ≡ some i) (sym (is_encoded it.word i found).1) found
+
+pub no_trap : (image : Image) (counter : ℕ) (turn : Turn)
+    → turn_at image counter ≡ some turn
+    → is_trap image counter ≡ false
+no_trap image counter (ordinary i) is_it =
+    let it = is_fetched image counter (ordinary i) is_it in
+    rw it.is_word (plain_no_trap it.word i it.is_it.0)
+no_trap image counter (sharing i) is_it =
+    let it = is_fetched image counter (sharing i) is_it in
+    rw (it.is_word, ← it.is_it.1) (shares_no_trap i it.is_it.0)
+
+-- It stands at a `casal` without its `cbz`.
+abbrev pub IsUntested : Image → Own → Type 0
+IsUntested image own =
+    (turn : Turn) × (turn_at image own.counter ≡ some turn) × (is_ready turn own.last ≡ false)

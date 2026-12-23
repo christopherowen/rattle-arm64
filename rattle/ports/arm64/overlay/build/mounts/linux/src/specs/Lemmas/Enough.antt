@@ -3,12 +3,13 @@
 --
 -- New for ARM64.
 
--- The walk leaves out no load that a thread's way or its stores rest on: `ArmMemory.Needs.IsEnough`.
+-- The walk leaves out no load that a thread's way or its stores rest on.
 
 use ArmMemory.Arm as Arm
 from ArmMemory.Arm use are_bytes
-from ArmMemory.Needs use IsEnough, IsSameWay, Uses, bytes_read, for_value, for_way, read_at
-from ArmMemory.Program use Program, Request, stores, stores_release
+from ArmMemory.Needs use IsSameWay, bytes_read, for_value, for_way, read_at
+from ArmMemory.Program use
+    Request, compares, fences, loads, loads_acquire, loads_pc, stores, stores_release, updates
 from Prim.Native.Nat use suc, zero, ℕ, ◌+◌
 from Rattle.assembler.specs.Arm64.Atomics use Sharing, casal, ldaddal, ldar, swpal
 from Rattle.assembler.specs.Arm64.Instructions use
@@ -17,23 +18,24 @@ from Rattle.assembler.specs.Arm64.Machine use byte_count
 from Rattle.linux.specs.Effects use all_of, loaded
 from Rattle.linux.specs.Lemmas.Bytes use found, word_has_bytes
 from Rattle.linux.specs.Lemmas.Close use
-    AreClose, AreIn, asks_alike, asks_neither, same_place, turn_close
+    AreClose, AreIn, asks_alike, asks_neither, next_same, same_place, turn_close
 from Rattle.linux.specs.Lemmas.Following use
     asking_step, silent_step, stopping_step, tired_step, visible_step
+from Rattle.linux.specs.Lemmas.Kernel use is_trap
+from Rattle.linux.specs.Lemmas.Steered use IsSteered, steered_for, still_steered
 from Rattle.linux.specs.Lemmas.Turn use
-    Own, Turn, asked, asked_by, compared, flow_at, is_right, ordinary, place_of, sharing, turn_at
+    Own, Turn, asked, asked_by, compared, flow_at, is_right, is_taken, next_turn, ordinary,
+    place_of, sharing
 from Rattle.linux.specs.Lemmas.Walk use
     End, Thread, asks, moved, stops, tires, used_at, value_at, walk
 from RattleFunction.Processor use Image
 from RattleLists.Cases use same_some
-from RattleMemory.Memory use ThreadId
 from native.Bool use eqb, eqb-eq-true_iff
 from native.List use get_elem?, length
-from std.Bool use true
+from std.Bool use Bool, cond, false, true
 from std.List use List, [], ◌++◌, ◌∷◌
-from std.Logic use inl, inr
 from std.Option use Option, none, some
-from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+from std.Path use refl, subst, sym, ◌∙◌, ◌≡◌
 
 -- ## What a store has is bytes
 
@@ -46,14 +48,26 @@ abbrev pub AsksBytes : End → Type 0
 AsksBytes (asks _ r _) = HasBytes r
 AsksBytes _ = Unit {0}
 
-abbrev pub request_at : End → Option Request
-request_at (asks _ r _) = some r
-request_at _ = none
+-- Where it stops, it asks for what it is told to. But at a trap, what it loaded last needn't be what the execution has,
+-- and then what it did there says nothing. Linux only does a `dmb ish` there.
+abbrev pub request_at : Image → (told : Option Request) → End → Option Request
+request_at _ _ (asks _ r _) = some r
+request_at image told (stops now _ _) = cond (is_trap image now.own.counter) (some fences) told
+request_at _ _ tires = none
 
-has_bytes : (e : End) (r : Request) → AsksBytes e → request_at e ≡ some r → HasBytes r
-has_bytes (asks _ s _) r it is_r = subst HasBytes (same_some is_r) it
-has_bytes (stops _ _ _) r _ never = absurd (cc only never)
-has_bytes tires r _ never = absurd (cc only never)
+pub has_bytes : (image : Image) (told : Option Request) (e : End) (r : Request)
+    → ((r : Request) → told ≡ some r → HasBytes r)
+    → AsksBytes e
+    → request_at image told e ≡ some r
+    → HasBytes r
+has_bytes _ _ (asks _ s _) r _ it is_r = subst HasBytes (same_some is_r) it
+has_bytes image told (stops now _ _) r told_bytes _ is_r =
+    by_test (is_trap image now.own.counter) is_r
+  where
+    by_test : (test : Bool) → cond test (some fences) told ≡ some r → HasBytes r
+    by_test true is_fence = subst HasBytes (same_some is_fence) tt
+    by_test false is_told = told_bytes r is_told
+has_bytes _ _ tires r _ _ never = absurd (cc only never)
 
 turn_bytes : (turn : Turn) (own : Own) (r : Request) → asked turn own ≡ some r → HasBytes r
 turn_bytes turn own r is_asked =
@@ -81,33 +95,32 @@ turn_bytes turn own r is_asked =
 mod _ {image : Image} where
   -- What its next step in the walk can be.
   data Stands (now : Thread) : List Arm.Instruction → Type 0 where
-    is_stopped :
-        {done : List Arm.Instruction} → turn_at image now.own.counter ≡ none → Stands now done
+    is_stopped : {done : List Arm.Instruction} → next_turn image now.own ≡ none → Stands now done
     is_silent : {done : List Arm.Instruction} (turn : Turn)
-        → turn_at image now.own.counter ≡ some turn
+        → next_turn image now.own ≡ some turn
         → asked turn now.own ≡ none
         → Stands now done
     is_seen : {it : Arm.Instruction} {rest : List Arm.Instruction} (turn : Turn) (r : Request)
-        → turn_at image now.own.counter ≡ some turn
+        → next_turn image now.own ≡ some turn
         → asked turn now.own ≡ some r
         → Stands now (it ∷ rest)
     is_asking : (turn : Turn) (r : Request)
-        → turn_at image now.own.counter ≡ some turn
+        → next_turn image now.own ≡ some turn
         → asked turn now.own ≡ some r
         → Stands now []
 
   stands : (now : Thread) (done : List Arm.Instruction) → Stands now done
-  stands now done = by_turn (turn_at image now.own.counter) refl
+  stands now done = by_turn (next_turn image now.own) refl
     where
       by_request : (turn : Turn)
-          → turn_at image now.own.counter ≡ some turn
+          → next_turn image now.own ≡ some turn
           → (r : Option Request) → asked turn now.own ≡ r
           → (done : List Arm.Instruction) → Stands now done
       by_request turn is_next none is_asked _ = is_silent turn is_next is_asked
       by_request turn is_next (some r) is_asked [] = is_asking turn r is_next is_asked
       by_request turn is_next (some r) is_asked (_ ∷ _) = is_seen turn r is_next is_asked
 
-      by_turn : (turn : Option Turn) → turn_at image now.own.counter ≡ turn → Stands now done
+      by_turn : (turn : Option Turn) → next_turn image now.own ≡ turn → Stands now done
       by_turn none is_none = is_stopped is_none
       by_turn (some turn) is_next = by_request turn is_next (asked turn now.own) refl done
 
@@ -246,34 +259,40 @@ mod _ (one other : List Arm.Instruction) where
   mod _ {image : Image} where
     alike : (fuel : ℕ) (now next : Thread) (n : ℕ) (rest rest' : List Arm.Instruction)
         → Stands {image = image} now rest
+        → IsSteered now.own.last now.sources
         → AreClose Same now.sources.register now.own next.own
         → AreLeft n rest rest'
         → AreIn Same (used_at (walk image fuel now n rest) for_way)
         → EndAlike (walk image fuel now n rest) (walk image fuel next n rest')
-    alike zero now next n rest rest' _ _ _ _ =
+    alike zero now next n rest rest' _ _ _ _ _ =
         rw (tired_step image now n rest, tired_step image next n rest') tt
-    alike (suc fuel) now next n rest rest' (is_stopped is_none) close left same =
+    alike (suc fuel) now next n rest rest' (is_stopped is_none) _ close left same =
         rw (stopping_step {image = image} {now = now} fuel n rest is_none,
             stopping_step {image = image} {now = next} fuel n rest'
-              (rw (sym close.counter) is_none))
+              (sym (next_same Same image close) ∙ is_none))
           (close, refl, left)
-    alike (suc fuel) now next n rest rest' (is_silent turn is_next is_asked) close left same =
+    alike (suc fuel) now next n rest rest' (is_silent turn is_next is_asked) steered close left
+          same =
         let (then, then') : Thread × Thread = (moved n turn none now, moved n turn none next) in
         let step =
           silent_step {image = image} {fuel = fuel} {now = now} {n = n} is_next rest is_asked in
         let step' =
           silent_step {image = image} {fuel = fuel} {now = next} {n = n}
-            (rw (sym close.counter) is_next) rest' (asks_neither Same close turn is_asked) in
+            (sym (next_same Same image close) ∙ is_next) rest'
+            (asks_neither Same close turn is_asked) in
         let still = rw step at same in
         let steers : AreIn Same (all_of now.sources.register (flow_at turn).steers) =
           λ m it. still m (way_grows fuel then n rest m (grind_qf only it)) in
+        let taken = is_taken image now.own turn is_next in
         let next_close =
-          turn_close Same close turn (is_right image now.own.counter turn is_next) steers
+          turn_close Same close turn (is_right image now.own.counter turn taken.is_there) steers
             (loaded n (flow_at turn) none now.sources) (λ _. 0) (λ _. 0) λ _. refl in
         rw (step, step')
-          (alike fuel then then' n rest rest' (stands then rest) next_close left still)
-    alike (suc fuel) now next n (i ∷ rest) (i' ∷ rest') (is_seen turn r is_next is_asked) close left
-          same =
+          (alike fuel then then' n rest rest' (stands then rest)
+            (still_steered {own = now.own} turn n none now.sources taken.is_there) next_close left
+            still)
+    alike (suc fuel) now next n (i ∷ rest) (i' ∷ rest') (is_seen turn r is_next is_asked) steered
+          close left same =
         let (then, then') : Thread × Thread =
           (moved n turn (some i) now, moved n turn (some i') next) in
         let step =
@@ -281,13 +300,16 @@ mod _ (one other : List Arm.Instruction) where
         let still = rw step at same in
         let steers : AreIn Same (all_of now.sources.register (flow_at turn).steers) =
           λ m it. still m (way_grows fuel then (suc n) rest m (grind_qf only it)) in
-        let expects : AreIn Same (all_of now.sources.register (compared turn)) =
-          λ m it. still m (way_grows fuel then (suc n) rest m (grind_qf only it)) in
-        let right = is_right image now.own.counter turn is_next in
+        let taken = is_taken image now.own turn is_next in
+        let right = is_right image now.own.counter turn taken.is_there in
+        let ready = taken.is_ready_for in
+        let expects : AreIn Same (all_of now.sources.register (compared turn)) = λ m it.
+          let its = steered_for turn now.sources right ready steered m it in
+          still m (way_grows fuel then (suc n) rest m (grind_qf only its)) in
         let its = asks_alike Same close turn r right steers expects is_asked in
         let step' =
           visible_step {image = image} {fuel = fuel} {now = next} {n = n}
-            (rw (sym close.counter) is_next) i' rest' its.is_asked in
+            (sym (next_same Same image close) ∙ is_next) i' rest' its.is_asked in
         let brings = loaded n (flow_at turn) (some i) now.sources in
         let (start, start') : ℕ × ℕ = (place_of turn now.own, place_of turn next.own) in
         let next_close =
@@ -297,94 +319,74 @@ mod _ (one other : List Arm.Instruction) where
               all n
                 let is_it : eqb n n ≡ true = (eqb-eq-true_iff n n).1 refl in grind_qf only is_it) in
         rw (step, step')
-          (alike fuel then then' (suc n) rest rest' (stands then rest) next_close (fewer_left left)
-            still)
-    alike (suc fuel) now next n (_ ∷ _) [] (is_seen _ _ _ _) _ left _ =
+          (alike fuel then then' (suc n) rest rest' (stands then rest)
+            (still_steered {own = now.own} turn n (some i) now.sources taken.is_there) next_close
+            (fewer_left left) still)
+    alike (suc fuel) now next n (_ ∷ _) [] (is_seen _ _ _ _) _ _ left _ =
         absurd (omega left.same_length)
-    alike (suc fuel) now next n [] [] (is_asking turn r is_next is_asked) close left same =
+    alike (suc fuel) now next n [] [] (is_asking turn r is_next is_asked) steered close left same =
         let step = asking_step {image = image} {fuel = fuel} {now = now} {n = n} is_next is_asked in
         let needed = rw step at same in
+        let taken = is_taken image now.own turn is_next in
+        let right = is_right image now.own.counter turn taken.is_there in
+        let ready = taken.is_ready_for in
         let its =
-          asks_alike Same close turn r (is_right image now.own.counter turn is_next)
-            (λ m it. needed m (grind_qf only it)) (λ m it. needed m (grind_qf only it)) is_asked in
+          asks_alike Same close turn r right (λ m it. needed m (grind_qf only it))
+            (λ m it.
+              let its = steered_for turn now.sources right ready steered m it in
+              needed m (grind_qf only its))
+            is_asked in
         rw (step,
             asking_step {image = image} {fuel = fuel} {now = next} {n = n}
-              (rw (sym close.counter) is_next) its.is_asked)
+              (sym (next_same Same image close) ∙ is_next) its.is_asked)
           (its.same_way, its.same_value)
-    alike (suc fuel) now next n [] (_ ∷ _) (is_asking _ _ _ _) _ left _ =
+    alike (suc fuel) now next n [] (_ ∷ _) (is_asking _ _ _ _) _ _ left _ =
         absurd (omega left.same_length)
 
     -- The two threads start alike, and what `one` needed for its way was the same in both.
     pub ends_alike : (fuel : ℕ) (now next : Thread) (n : ℕ) (rest rest' : List Arm.Instruction)
+        → IsSteered now.own.last now.sources
         → AreClose Same now.sources.register now.own next.own
         → AreLeft n rest rest'
         → AreIn Same (used_at (walk image fuel now n rest) for_way)
         → EndAlike (walk image fuel now n rest) (walk image fuel next n rest')
     ends_alike fuel now next n rest rest' = alike fuel now next n rest rest' (stands now rest)
 
-pub record AsksSame (one other : List Arm.Instruction) (e f : End) (r : Request) : Type 0 where
+same_request : (r : Request) → IsSameWay r r
+same_request (loads _ _) = (refl, refl)
+same_request (loads_pc _ _) = (refl, refl)
+same_request (loads_acquire _ _) = (refl, refl)
+same_request (stores _) = (refl, refl)
+same_request (stores_release _) = (refl, refl)
+same_request (updates _ _ _) = (refl, refl)
+same_request (compares _ _) = (refl, refl, refl)
+same_request fences = tt
+
+pub record AsksSame (image : Image) (one other : List Arm.Instruction) (told : Option Request)
+    (e f : End) (r : Request) : Type 0 where
   pub other_request : Request
-  pub is_asked : request_at f ≡ some other_request
+  pub is_asked : request_at image told f ≡ some other_request
   pub same_way : IsSameWay r other_request
   pub same_value : AreIn (Same one other) (used_at e for_value) → other_request ≡ r
 
-pub asks_same : (one other : List Arm.Instruction) (e f : End) {r : Request}
+pub asks_same :
+    (image : Image) (one other : List Arm.Instruction) (told : Option Request) (e f : End)
+    {r : Request}
     → EndAlike one other e f
-    → request_at e ≡ some r
-    → AsksSame one other e f r
-asks_same one other (asks turn r now) (asks turn' s now') it is_r =
+    → request_at image told e ≡ some r
+    → AsksSame image one other told e f r
+asks_same image one other told (asks turn r now) (asks turn' s now') it is_r =
     let same : r ≡ _ = same_some is_r in
-    subst (AsksSame one other (asks turn r now) (asks turn' s now')) same
+    subst (AsksSame image one other told (asks turn r now) (asks turn' s now')) same
       (record { other_request = s; is_asked = refl; same_way = it.0; same_value = it.1 })
-asks_same one other (asks _ _ _) (stops _ _ _) never _ = absurd never
-asks_same one other (asks _ _ _) tires never _ = absurd never
-asks_same one other (stops _ _ _) _ _ never = absurd (cc only never)
-asks_same one other tires _ _ never = absurd (cc only never)
-
--- ## A program without calls
-
-mod _ (image : Image) (from : ThreadId → Thread) (fuel : ThreadId → ℕ) where
-  abbrev pub end_at : ThreadId → List Arm.Instruction → End
-  end_at t done = walk image (fuel t) (from t) 0 done
-
-  abbrev pub program : Program
-  program t done = request_at (end_at t done)
-
-  abbrev pub uses : Uses
-  uses t done why m = used_at (end_at t done) why m
-
-  pub is_enough : IsEnough program uses
-  is_enough = record {
-    same_way = λ t one other r _ _ same_length same is_r.
-        let it =
-          asks_same one other (end_at t one) (end_at t other)
-            (both_end t one other same_length same) is_r in
-        (it.other_request, it.is_asked, it.same_way);
-    same_value = λ t one other r _ _ same_length same same_value is_r.
-        let it =
-          asks_same one other (end_at t one) (end_at t other)
-            (both_end t one other same_length same) is_r in
-        it.is_asked ∙ ap some (it.same_value same_value);
-    stays = λ t before i r m _ _ used. way_stays (fuel t) (from t) 0 before [ i ] m used;
-    stores_bytes = λ t before new _ is_r.
-        let it = asks_bytes {image = image} (fuel t) (from t) 0 before in
-        elim is_r [
-          | inl is_r ↦ has_bytes (end_at t before) (stores new) it is_r
-          | inr is_r ↦ has_bytes (end_at t before) (stores_release new) it is_r
-        ];
-  }
-    where
-      both_end : (t : ThreadId) (one other : List Arm.Instruction)
-          → length one ≡ length other
-          → ((m : ℕ) → uses t one for_way m ≡ true → read_at one m ≡ read_at other m)
-          → EndAlike one other (end_at t one) (end_at t other)
-      both_end t one other same_length same =
-          let itself : AreClose (Same one other) (from t).sources.register (from t).own
-              (from t).own =
-            record { registers = λ _ _ _. refl; same_flags = λ _. refl; counter = refl } in
-          let left : AreLeft one other 0 one other = record {
-            of_one = λ i. let same : 0 + i ≡ i = omega in rw same refl;
-            of_other = λ i. let same : 0 + i ≡ i = omega in rw same refl;
-            same_length = same_length;
-          } in
-          ends_alike one other (fuel t) (from t) (from t) 0 one other itself left same
+asks_same image one other told (stops now _ _) (stops now' _ _) {r} (close, _, _) is_r = record {
+  other_request = r;
+  is_asked = rw (sym close.counter) is_r;
+  same_way = same_request r;
+  same_value = λ _. refl;
+}
+asks_same image one other told (asks _ _ _) (stops _ _ _) never _ = absurd never
+asks_same image one other told (asks _ _ _) tires never _ = absurd never
+asks_same image one other told (stops _ _ _) (asks _ _ _) never _ = absurd never
+asks_same image one other told (stops _ _ _) tires never _ = absurd never
+asks_same image one other told tires _ _ never = absurd (cc only never)

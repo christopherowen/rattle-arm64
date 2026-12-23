@@ -3,21 +3,18 @@
 --
 -- New for ARM64.
 
--- What a thread does between two calls is a program of `ArmMemory.Program`, and it says which loads each of its stores
--- waits for.
---
--- A thread starts with any registers, and with any loads for what they come from. `Waiting.antt` says what has to
--- hold of those. So a call can stand between two such stretches, and what Linux does in it isn't said here.
+-- What a thread does by itself, by its registers and by what it loads. It goes on until its next call, or until a
+-- `casal` without its `cbz`. `Story.antt` says how it goes on from there.
 
 use ArmMemory.Arm as Arm
 from ArmMemory.Arm use Execution
 from ArmMemory.Needs use Use, for_value, for_way
 from ArmMemory.Program use Request
 from Prim.Native.Nat use suc, zero, ℕ
-from Rattle.assembler.specs.Arm64.Atomics use Atomic, casal
-from Rattle.assembler.specs.Arm64.Processor use IsNext, Registers
-from Rattle.linux.specs.Effects use Does, Flow, Loads, Sources, all_of, sources_after, waited_for
-from Rattle.linux.specs.Lemmas.Turn use Own, Turn, asked, compared, flow_at, turn_at, went_with
+from Rattle.assembler.specs.Arm64.Processor use Registers
+from Rattle.linux.specs.Effects use
+    Does, Flow, Loads, Sources, all_of, no_sources, sources_after, waited_for
+from Rattle.linux.specs.Lemmas.Turn use Own, Turn, asked, flow_at, next_turn, went_with
 from RattleFunction.Processor use Cpu, Image
 from RattleMemory.Memory use ThreadId
 from std.Bool use false, true, ◌||◌
@@ -32,27 +29,26 @@ pub record Thread : Type 0 where
   pub own : Own
   pub sources : Sources
 
-abbrev pub followed : (n : ℕ) → Turn → Option Arm.Instruction → Sources → Sources
-followed n turn it was =
-    let next = sources_after n (flow_at turn) it was in
-    record next { way = λ m. next.way m || all_of was.register (compared turn) m }
+-- No register that a thread starts with comes from a load. After a call that isn't so, but there it doesn't matter.
+abbrev pub begun : Own → Thread
+begun own = record { own = own; sources = no_sources }
 
 abbrev pub moved : (n : ℕ) → Turn → Option Arm.Instruction → Thread → Thread
 moved n turn it now = record {
   own = went_with turn now.own it;
-  sources = followed n turn it now.sources;
+  sources = sources_after n (flow_at turn) it now.sources;
 }
 
 pub data End : Type 0 where
   asks : Turn → Request → Thread → End  -- it is about to ask for this
-  -- It is at a call, or at nothing known, and `rest` is what comes then.
+  -- It does nothing more by itself, and `rest` is what comes then.
   stops : Thread → (n : ℕ) (rest : List Arm.Instruction) → End
   tires : End  -- it has done as many instructions as it may
 
 -- It goes on until it has done all of these, and is about to do one more that other threads can see.
 unfoldable pub walk : Image → (fuel : ℕ) → Thread → (n : ℕ) → List Arm.Instruction → End
 walk _ zero _ _ _ = tires
-walk image (suc fuel) now n done = elim (turn_at image now.own.counter) [
+walk image (suc fuel) now n done = elim (next_turn image now.own) [
   | none ↦ stops now n done
   | some turn ↦ elim (asked turn now.own) [
     | none ↦ walk image fuel (moved n turn none now) n done
@@ -65,9 +61,7 @@ walk image (suc fuel) now n done = elim (turn_at image now.own.counter) [
 
 -- What its next instruction needs: for where the thread goes up to there, and for what it stores.
 abbrev pub way_at : Turn → Sources → Loads
-way_at turn was m =
-    was.way m
-    || (all_of was.register (flow_at turn).steers m || all_of was.register (compared turn) m)
+way_at turn was m = was.way m || all_of was.register (flow_at turn).steers m
 
 abbrev pub value_at : Turn → Sources → Loads
 value_at turn was = all_of was.register (flow_at turn).stored
@@ -81,17 +75,8 @@ used_at tires _ = λ _. true  -- nothing is known of where it is
 
 -- ## In an execution
 
--- What a thread is about to compare with has already steered it.
-abbrev pub HasSteered : Image → Registers → Sources → Type 0
-HasSteered image registers was =
-    (i : Atomic)
-    → IsNext image i registers
-    → i.does ≡ casal
-    → (m : ℕ) → was.register i.rs m ≡ true
-    → was.way m ≡ true
-
 -- What thread `id` does by itself, from the `first`-th instruction of the execution on, up to the `n`-th. It is as in
--- `Parallel.antt`, with a count of all that it did. And `HasSteered` is asked at each `casal`, not only at the last.
+-- `Parallel.antt`, with a count of all that it did. `Does` lets it do any `casal`.
 mod _ (image : Image) (x : Execution) (id : ThreadId) (first : ℕ) (start : Registers)
     (sources : Sources) where
   pub data Goes : (n count : ℕ) → Registers → Sources → Type 0 where
@@ -112,5 +97,4 @@ mod _ (image : Image) (x : Execution) (id : ThreadId) (first : ℕ) (start : Reg
         → x.thread n ≡ id
         → x.does n ≡ it
         → ((m : ℕ) → waited_for n flow (some it) was m ≡ true → x.needs n m ≡ true)
-        → HasSteered image before.registers was
         → Goes (suc n) (suc count) after.registers (sources_after n flow (some it) was)

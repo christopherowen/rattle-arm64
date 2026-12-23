@@ -38,7 +38,7 @@ mod _ (x : Execution) (t : ThreadId) where
     | no f ↦ omega (ap length (other_step n f))
   ]
 
-  length_grows : (m n : ℕ) → m ≤ n → length (history x t m) ≤ length (history x t n)
+  pub length_grows : (m n : ℕ) → m ≤ n → length (history x t m) ≤ length (history x t n)
   length_grows m zero h =
       let same : m ≡ 0 = omega h in omega (ap (λ n. length (history x t n)) same)
   length_grows m (suc n) h = elim (ℕ_discrete m (suc n)) [
