@@ -67,9 +67,8 @@ executable that Rattle's own compiler makes of the source. `cat` is Rattle's own
 - `greets`, which prints its arguments and a variable: the same in 12 cases, such as none, empty strings, bytes that
   aren't UTF-8, 2,000 arguments, one of 100 KB, and a closed output. Its claim gives the exit status for every
   list of arguments and environment.
-- `picks`, which panics with a message if it has too many arguments: the same statuses in 4 cases. **The message
-  itself hasn't been seen on ARM64:** this QEMU has no `pwritev2` (number 287) and refuses the call. Its registers
-  were right.
+- `picks`, which panics with a message if it has too many arguments: the same statuses in 4 cases. Its message
+  is missing here, because this QEMU has no `pwritev2` (number 287) and refuses the call. The registers were right.
 - `calls`, which uses files, lists of buffers and a TCP connection to itself: the same. It makes 25 different
   calls. The others in the list above, `clock_gettime` and `ppoll` among them, are proved from the table in
   `Kernel.antt` but haven't been run.
@@ -79,13 +78,18 @@ executable that Rattle's own compiler makes of the source. `cat` is Rattle's own
 - 9,568 instructions, each on random or extreme operands, against the model: no difference
   (`tests/compare_with_arm.py`).
 
-On an Apple processor, under Linux 6.18 with pages of 4 KiB, an earlier version ran: the small programs but the one
-with atomics, and 4,856 instructions, with no difference. With a stack limit of 512 KiB, the first program stopped
-as an overflow does. The start code and the runtime have changed since.
+On an Apple M5, in a virtual machine with Linux 6.8 and pages of 4 KiB, also with the code as it is now:
 
-Not yet run: the present start code on a real ARM64 kernel (QEMU lays out the arguments itself), and any kernel with
-pages of 64 KiB, which is what the theorem is about. What `Inputs.antt` says of the arguments' layout, which Linux has
-in code for all processors, was compared with 200 starts on an x86-64 kernel (7.0): no difference.
+- The same 5 programs, and the first with a stack limit of 512 KiB, where it stops as an overflow does.
+- A panic's message, which `pwritev2` prints.
+- 15,500 starts with fixed and random arguments and variables. Their count, lists and strings were as `Inputs.antt`
+  says (`tests/check_inputs.py`), and so were those of 200 starts on an x86-64 kernel (7.0).
+- 4,484 instructions against the model, atomics among them: no difference.
+
+On real kernels in an emulated computer, one of them with pages of 64 KiB, which is what the theorem is about: the 5
+small programs, and `greets`, `picks`, `calls` and `cat`, all as on x86-64 ([`tests/machine`](tests/machine/README.md)).
+
+Not yet run: programs that Rattle's compiler made on an ARM64 processor, and `check_inputs.py` with pages of 64 KiB.
 
 ## What it can't compile
 
@@ -110,7 +114,7 @@ still runs then, but nothing is proved about it. `std::env::consts::ARCH` still 
 A mistake in one of these could make the theorem say less than it seems to.
 
 - `overlay/build/mounts/assembler/src/specs/Arm64`: what each instruction does. Compared with a processor
-  as above, but for the atomics and `dmb`: those were compared with GNU's assembler and QEMU, one thread at a time.
+  as above, one thread at a time, but only the encodings of `br`, `blr`, `ret`, `bl` and `svc`.
 - `overlay/build/mounts/linux/src/specs/Kernel.antt`: what Linux does at each call, for pages of 64 KiB.
   Nothing compares this file with a kernel, but for the programs above. The numbers and the flags agree with the
   header files of Linux 6.8 for both processors. In it:
