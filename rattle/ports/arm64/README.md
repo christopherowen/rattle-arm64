@@ -71,8 +71,7 @@ executable that Rattle's own compiler makes of the source. `cat` is Rattle's own
 - `picks`, which panics with a message if it has too many arguments: the same statuses in 4 cases. Its message
   is missing here, because this QEMU has no `pwritev2` (number 287) and refuses the call. The registers were right.
 - `calls`, which uses files, lists of buffers and a TCP connection to itself: the same. It makes 25 different
-  calls. The others in the list above, `clock_gettime` and `ppoll` among them, are proved from the table in
-  `Kernel.antt` but haven't been run, except for `pipe2` and `fcntl`.
+  calls.
 - 5 small programs, which are MIR written by hand (`tests/programs/Small.antt`). One uses system calls, recursion, a
   thread local, a static and pages; one copies its input; one runs out of stack; one panics;
   one uses atomics. All end as they should.
@@ -88,6 +87,9 @@ On an Apple M5, in a virtual machine with Linux 6.8 and pages of 4 KiB, also wit
 - 15,500 starts with fixed and random arguments and variables. Their count, lists and strings were as `Inputs.antt`
   says (`tests/check_inputs.py`), and so were those of 200 starts on an x86-64 kernel (7.0).
 - 4,484 instructions against the model, atomics among them: no difference.
+- All 93 system calls, in 360 requests of which some fail (`tests/compare_calls.py`). Linux got the same number and
+  arguments as from C, and gave the same results and bytes. Where an answer is different each time, as that of
+  `clock_gettime`, the test looks at a part of it instead. The kernels of `tests/machine`, below, gave the same.
 
 On real kernels in an emulated computer, one of them with pages of 64 KiB, which is what the theorem is about: the 5
 small programs, and `greets`, `picks`, `calls` and `cat`, all as on x86-64 ([`tests/machine`](tests/machine/README.md)).

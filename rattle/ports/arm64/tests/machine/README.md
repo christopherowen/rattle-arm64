@@ -13,6 +13,8 @@ docker run --rm --network none -v "$PROGRAMS:/programs:ro" arm64-machine boot.sh
 What ran so far, with 4 KiB on 6.8.0-163-generic and with 64 KiB on 7.0.0-1019-nvidia-64k:
 
 - The small programs `all_parts`, `overflows`, `panics`, `atomics` and `copies` ended as `run_programs.sh` expects.
+- `python3 compare_calls.py .` in the folder that `run_programs.sh TREE WORK any_call` makes: all 93 system calls did
+  the same as from C.
 - `cases.py` with what Rattle's compiler and this backend made of `greets`, `picks`, `calls` and `cat`: the same as the
   x86-64 programs on an x86-64 kernel, in all cases. `picks` panics in four of them, and its message was there too.
 
