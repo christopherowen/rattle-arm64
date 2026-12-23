@@ -201,7 +201,7 @@ pub finds_lists : (ram : ℕ → ℕ) (sp strings : ℕ) (inputs : Inputs)
         (sp + 8)
     → HoldsEach 1 ram (input_bytes inputs) strings
     → 0 < strings
-    → (strings + length (input_bytes inputs) + 65536 ≤ 2 ^ 48)
+    → (strings + length (input_bytes inputs) ≤ 2 ^ 48)
       × (length inputs.arguments < 2 ^ 48)
     → HasLists ram sp strings inputs
 finds_lists ram sp strings inputs possible has_name holds_count hold_lists hold_strings is_above is_low =

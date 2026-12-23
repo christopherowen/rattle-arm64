@@ -16,8 +16,9 @@ What ran so far, with 4 KiB on 6.8.0-163-generic and with 64 KiB on 7.0.0-1019-n
 - `cases.py` with what Rattle's compiler and this backend made of `greets`, `picks`, `calls` and `cat`: the same as the
   x86-64 programs on an x86-64 kernel, in all cases. `picks` panics in four of them, and its message was there too.
 - `reports` printed its line, `all_parts` with `ulimit -s 512` ended with status 133, and `check_inputs.py` passed with
-  500 starts. These and the small programs also ran on 6.8.0-163-generic-64k. On x86-64, `run_programs.sh TREE WORK
-  reports inputs` leaves both executables in WORK, though its own checks of them fail there.
+  500 starts. `last_pages` got pages in the last 64 KiB below `2 ^ 48`. These and the small programs also ran on
+  6.8.0-163-generic-64k. On x86-64, `run_programs.sh TREE WORK reports inputs last_pages` leaves the executables in WORK,
+  though its own checks of them fail there.
 
 The last item ran on an ARM64 computer, with the image built there.
 

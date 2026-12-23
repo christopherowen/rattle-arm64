@@ -209,7 +209,7 @@ mod _ {linked : Linked} (this : Activation linked) (goal : Goal (runner_of this.
       × (stack_pointer this + this.plan.size ≡ frame_pointer this)
       × (frame_pointer this + 16 ≤ arguments_top this)
       × (arguments_top this ≤ end_of this.host.setting.stack)
-      × (frame_pointer this + 16 < 2 ^ 48)
+      × (frame_pointer this + 16 ≤ 2 ^ 48)
       × (64 ≤ this.plan.homes_end)
       × (this.plan.homes_end ≤ scope.top)
       × (scope.top ≤ this.plan.size)

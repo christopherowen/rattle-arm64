@@ -8,8 +8,9 @@
 # A new folder in WORK gets each program's files. The executable is its `program`.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd) tree=$(realpath "$1") work=$(realpath "$2"); shift 2
-# The last two need Linux itself: QEMU lays out the arguments, and 8.2 has no `pwritev2` for a panic's message.
-if [ "$(uname -m)" = aarch64 ]; then run=() native=(reports inputs); else run=(qemu-aarch64) native=(); fi
+# The last three need Linux itself: QEMU lays out the arguments, 8.2 has no `pwritev2` for a panic's message, and
+# on x86-64 it has no pages near 2^48.
+if [ "$(uname -m)" = aarch64 ]; then run=() native=(reports inputs last_pages); else run=(qemu-aarch64) native=(); fi
 [ $# -gt 0 ] || set -- all_parts overflows panics copies atomics descriptors "${native[@]}"
 
 build() {
@@ -50,6 +51,7 @@ for name; do
     descriptors) check descriptors 0 '' < /dev/null ;;
     copies) printf 'sparkle!' | check copies 0 'sparkle!' ;;
     reports) (run=(errors_of); check reports 132 hello < /dev/null) ;;
+    last_pages) check last_pages 48 '' < /dev/null ;;
     inputs) "$here/check_inputs.py" "$work/inputs/program" ;;
   esac || failed=1
 done 2>&1

@@ -5,7 +5,7 @@
 
 -- Adding an array of scalars to MIR's first memory, and what its bytes stand for.
 
-from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌
+from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
 from Rattle.linux.specs.Inputs use HoldsEach
 from Rattle.x64_refinement.specs.Convention use word_bytes
 from RattleBehavior.Proofs.Arrays use array_layout, has_array_layout
@@ -85,7 +85,7 @@ pub record Array : Type 0 where
   pub constants : List Constant
   pub is_scalar : (target : Target) → concrete_type target [] element ≡ some (scalar element)
   pub has_layout : scalar_layout aarch64 element ≡ some one
-  pub is_low : (0 < start) × (start + length constants * one.size < 2 ^ 48)
+  pub is_low : (0 < start) × (start + length constants * one.size ≤ 2 ^ 48)
   pub is_aligned : start % one.align ≡ 0
 
 mod _ (it : Array) where

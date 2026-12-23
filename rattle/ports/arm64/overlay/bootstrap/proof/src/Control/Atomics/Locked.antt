@@ -12,7 +12,7 @@ use Rattle.assembler.specs.Arm64.Machine as Arm
 from Rattle.assembler.specs.Instructions use Bits16, Bits32, Bits64, Bits8, Width
 from Rattle.assembler.specs.Lemmas.Bytes use load-lt, stored_writes
 from Rattle.assembler.specs.Lemmas.Running use From, Goal
-from Rattle.assembler.specs.Loaded use IsUserAddress, Linked
+from Rattle.assembler.specs.Loaded use Linked
 from Rattle.assembler.specs.Machine use Core
 from Rattle.assembler.specs.Words use byte_count, load, stored
 from Rattle.x64_refinement.specs.Convention use word_bytes
@@ -21,10 +21,10 @@ from RattleDenotation.Expressions use Locals
 from RattleDenotation.Operations use
     AtomicAnswer, AtomicOp, atomic, atomic_load, atomic_store, compare_exchange, on_world, swap,
     update_if
-from RattleFunction.Agreement use Encodes, IsWellFormed, has_byte, is_outside_mir
+from RattleFunction.Agreement use Encodes, IsWellFormed, has_byte
 from RattleFunction.Operations use IsAtomic, IsShared, at_builtin, atomic_access
 from RattleFunction.Processor use Encoding, Setting, updates
-from RattleFunction.Proofs.Blocks use any_at, by_test
+from RattleFunction.Proofs.Blocks use by_test
 from RattleFunction.Proofs.Frame use
     Grows, grows_reflexive, grows_transitive, stays_encoded, stays_public
 from RattleFunction.Proofs.Moves use
@@ -211,24 +211,15 @@ mod _ (Describes : Provenance → Type 0) (memory : Memory) (w : Width) (registe
 mod _ {linked : Linked} {this : Activation linked} {scope : Scope this} {locals : Locals}
     {shared : Memory} {bytes : ℕ → ℕ} (frame : IsFrame this scope locals shared bytes)
     (well_formed : IsWellFormed this.host.setting shared bytes) (pointer : Pointer)
-    (is_shared : IsShared shared pointer) (size : ℕ) (is_word : (0 < size) × (size ≤ 8)) where
+    (is_shared : IsShared shared pointer) (size : ℕ) (has_bytes : 0 < size) where
   pub old_bytes : (old : Bytes)
       → load_bytes shared pointer size size ≡ done old
       → (pointer.address % size ≡ 0)
-        × IsUserAddress (pointer.address + size)
         × Spells (Encodes (Described this) shared) size old (load size pointer.address bytes)
   old_bytes old loaded =
       let (_, is_aligned, _) = bind_done (require (eqb (pointer.address % size) 0)) _ loaded in
       let found = loaded_from shared pointer size size old is_shared loaded in
-      let (first_id, first, _, has_first, starts, _) = found 0 is_word.0 in
-      let is_mapped = well_formed.is_mapped (pointer.address + 0) (
-        ap
-          (λ b.
-            b
-            || in_range this.host.setting.stack (pointer.address + 0)
-            || is_outside_mir this.host.setting (pointer.address + 0))
-          (any_at (has_byte (pointer.address + 0)) shared first_id first has_first starts)) in
-      (grind_qf only (was_required _ is_aligned), omega only (is_mapped.1, is_word),
+      (grind_qf only (was_required _ is_aligned),
         λ i inside.
           let (id, part, _, has_part, covers, is_byte) = found i inside in
           let is_small : bytes (pointer.address + i) % 256 ≡ bytes (pointer.address + i) =
@@ -264,7 +255,7 @@ mod _ {linked : Linked} {this : Activation linked} {scope : Scope this} {locals 
           (stored_writes size pointer.address word bytes).keeps a (grind_qf only outside) in
       let (in_frame, grows, covers) =
         frame_after_store frame.is_laid_out.in_frame well_formed pointer size size new memory
-          changed is_shared is_word.0 stores
+          changed is_shared has_bytes stores
           (λ a inside.
             let place : (a - pointer.address < size)
                 × (a ≡ pointer.address + (a - pointer.address)) =
@@ -274,7 +265,7 @@ mod _ {linked : Linked} {this : Activation linked} {scope : Scope this} {locals 
               (spells _ place.0))
           elsewhere in
       let same_private =
-        store_keeps_private this.host.setting shared pointer size size new memory is_word.0
+        store_keeps_private this.host.setting shared pointer size size new memory has_bytes
           stores in
       let before = is_hidden frame.is_laid_out well_formed in
       let hidden : IsHidden scope memory = record {
@@ -292,7 +283,7 @@ mod _ {linked : Linked} {this : Activation linked} {scope : Scope this} {locals 
               absurd (grind_qf only (is_covered, hidden.ours a (inl is_own))))
             (elsewhere a))
 
-pub has_word_size : (w : Width) → (8 % byte_count w ≡ 0) × ((0 < byte_count w) × (byte_count w ≤ 8))
+pub has_word_size : (w : Width) → (8 % byte_count w ≡ 0) × (0 < byte_count w)
 has_word_size Bits8 = (refl, omega)
 has_word_size _ = (refl, omega)
 
@@ -359,7 +350,7 @@ mod _ {linked : Linked} {this : Activation linked} {goal : Goal (runner_of this.
             let is_shared =
               public_is_shared (Described this) before pointer
                 (stays_public (Described this) advances _ has_pointer.1) in
-            let (is_aligned, _, spells) =
+            let (is_aligned, spells) =
               old_bytes frame well_formed pointer is_shared count (has_word_size w).1 old loaded in
             let word = load count pointer.address bytes in
             let (advanced, hidden, new_frame) =

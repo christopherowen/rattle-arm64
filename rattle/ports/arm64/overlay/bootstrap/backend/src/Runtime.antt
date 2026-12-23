@@ -36,7 +36,7 @@ abbrev pub reserve : ℕ
 reserve = 4112
 
 -- What the main thread claims. Linux lets a stack have 8 MiB, with the arguments and environment.
--- The first 64 KiB below them stay unused, as a thread's stack may not end in the last page of all.
+-- The first 64 KiB below them stay unused.
 abbrev pub main_stack : ℕ
 main_stack = 0x40_0000
 
