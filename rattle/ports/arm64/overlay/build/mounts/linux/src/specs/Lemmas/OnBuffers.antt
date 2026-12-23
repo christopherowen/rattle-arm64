@@ -1,0 +1,273 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- New for ARM64.
+
+-- If the threads of an execution go on as `Moves.antt` says, and it has a run on store buffers with everything done and
+-- all stores in memory, then `RattleThreads.Machine` gets to where its threads are. The execution has to start with the
+-- memory of the process and have its fences in the order of their numbers (`Fits`). The process has to start as Linux
+-- starts one, and the machine to be sound in each state that it reaches (`IsRight`). Memory is the same, but for new pages
+-- whose call hasn't returned yet.
+
+from ArmMemory.Arm use
+    Execution, Instruction, casal_fails, dmb_ish, ldapr, ldar, ldr, stlr, str, swaps
+from ArmMemory.Runs use Run, acts, begins, lands
+from Prim.Native.Nat use suc, zero, ℕ, ◌<◌, ◌≤◌
+from Rattle.assembler.specs.Arm64.Processor use arm_chip
+from Rattle.assembler.specs.Running use Abi, processor_of
+from Rattle.linux.specs.Lemmas.Along use acts_along, fence_along, lands_along, stays, subst2
+from Rattle.linux.specs.Lemmas.Beside use
+    Fits, IsInKernel, IsRight, IsSameTask, IsThere, Shared, shared_of
+from Rattle.linux.specs.Lemmas.Between use
+    IsAsleep, IsUp, NoFence, NoneOf, goes_quietly, is_awake, keeps_shared, only_rests,
+    quietly_asleep, up_or_down
+from Rattle.linux.specs.Lemmas.Calls use catches_up, same_down
+from Rattle.linux.specs.Lemmas.Carries use Reached
+from Rattle.linux.specs.Lemmas.Chain use GoesTo, at, at_end, quietly_then
+from Rattle.linux.specs.Lemmas.Fences use IsFine
+from Rattle.linux.specs.Lemmas.Goes use is_awake_or
+from Rattle.linux.specs.Lemmas.Moves use Comes, Threads
+from Rattle.linux.specs.Lemmas.Places use Placed, Stands, is_fine_there, stands_first
+from Rattle.linux.specs.Lemmas.Stands use
+    HasMemory, IsAt, IsBeside, answered_rests, has_entered, has_looked, is_same, others_beside
+from RattleMemory.Memory use ThreadId
+from RattleThreads.Buffers use Buffered, Patch, no_patch
+from RattleThreads.Machine use Host, Label, Process, Task, absent, entered, in_kernel
+from RattleThreads.Runs use ProcessSteps
+from native.Decide use dec_lt, ℕ_discrete
+from std.Bool use Bool, false, true
+from std.List use List, []
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use none
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+mod _ {abi : Abi arm_chip} {host : Host (processor_of arm_chip abi)}
+    {first : Process (processor_of arm_chip abi)} (right : IsRight host first) {x : Execution}
+    {last : Threads host} (comes : Comes host x first x.count last) where
+  is_fence_or : (it : Instruction) → (it ≡ dmb_ish) ⊎ ¬ (it ≡ dmb_ish)
+  is_fence_or dmb_ish = inl refl
+  is_fence_or (ldr _) = inr λ never. cc only never
+  is_fence_or (ldapr _) = inr λ never. cc only never
+  is_fence_or (ldar _) = inr λ never. cc only never
+  is_fence_or (str _) = inr λ never. cc only never
+  is_fence_or (stlr _) = inr λ never. cc only never
+  is_fence_or (swaps _ _) = inr λ never. cc only never
+  is_fence_or (casal_fails _) = inr λ never. cc only never
+
+  follows : {is_done : ℕ → Bool} {memory : Buffered}
+      → Fits host first x
+      → Run x is_done memory
+      → Stands right comes is_done memory
+  follows fits begins = stands_first right comes fits.has_memory
+  follows fits (acts n run below undone before can) =
+      let now = follows fits run in
+      elim (is_fence_or (x.does n)) [
+        | inl is_fence ↦
+            fence_along right comes now n below undone before can is_fence fits.in_order
+        | inr no_fence ↦ acts_along right comes now n below undone before can no_fence
+      ]
+  follows fits (lands id oldest rest run is_oldest) =
+      lands_along right comes (follows fits run) id oldest rest is_oldest
+
+  is_there : {own task : Task (processor_of arm_chip abi)} {seen : Patch}
+      → IsAt host own task seen
+      → (IsAsleep own → ¬ (is_awake task ≡ true))
+      → IsSameTask own task ⊎ IsInKernel host own task
+  is_there (is_same same) _ = inl same
+  is_there (has_entered {registers} {service} bytes is_own asks _ is_found) _ = inr (record {
+    registers = registers;
+    service = service;
+    bytes = bytes;
+    is_ready = refl;
+    asks = asks;
+    is_it = is_own ∙ ap (λ found. in_kernel registers found entered) (sym is_found);
+  })
+  is_there (has_looked is_own) awake =
+      absurd (awake (record { registers = _; service = _; may_retry = _; is_it = is_own }) refl)
+
+  -- ## All is done
+
+  mod _ {is_done : ℕ → Bool} {memory : Buffered}
+      (all_done : (n : ℕ) → n < x.count → is_done n ≡ true)
+      (all_landed : (id : ThreadId) → memory.buffers id ≡ []) where
+    -- The first `threads` threads have also done what doesn't show.
+    record Nearly (threads : ℕ) : Type 0 where
+      pub mine : Process (processor_of arm_chip abi)
+      pub reached : Reached right mine
+      pub same : shared_of mine ≡ shared_of last.process
+      pub has : HasMemory mine.tasks mine.memory memory
+      pub placed :
+          (id : ThreadId) → threads ≤ id → Placed right comes is_done mine memory x.count id
+      pub are_there : (id : ThreadId)
+          → id < threads
+          → IsBeside host
+              (mine.tasks id)
+              mine.memory memory id
+              (last.process.tasks id)
+              (last.seen id)
+            × (IsAsleep (mine.tasks id) → ¬ (is_awake (last.process.tasks id) ≡ true))
+
+    is_last : at comes x.count ≡ last
+    is_last = at_end comes x.count omega
+
+    none_left :
+        {mine : Process (processor_of arm_chip abi)} {fence : ℕ} {id : ThreadId}
+        (its : Placed right comes is_done mine memory fence id)
+        → NoneOf x id its.place x.count
+    none_left its m above below is_by = cc only (all_done m below, its.not_yet m above below is_by)
+
+    goes_to_last :
+        {mine : Process (processor_of arm_chip abi)} {id : ThreadId}
+        (its : Placed right comes is_done mine memory x.count id)
+        → GoesTo host id (at comes its.place) last × (IsUp (at comes its.place) id → IsUp last id)
+    goes_to_last {id = id} its =
+        subst
+          (λ last.
+            GoesTo host id (at comes its.place) last
+            × (IsUp (at comes its.place) id → IsUp last id))
+          is_last
+          (goes_quietly right.start right.runs comes id its.place x.count its.is_within
+            (none_left its)
+            (elim (up_or_down (at comes its.place) id) [
+              | inl up ↦ inl up
+              | inr down ↦ inr (its.down_near down).0
+            ]))
+
+    nearly_first : Stands right comes is_done memory → Nearly 0
+    nearly_first now =
+        let no_fence : NoFence x now.fence x.count = λ m above below is_fence.
+          cc only (all_done m below, now.fences_left m above below is_fence) in
+        record {
+          mine = now.mine;
+          reached = now.reached;
+          same =
+              now.same
+              ∙ sym (
+                  keeps_shared right.start right.runs comes now.fence x.count now.is_within
+                    no_fence)
+              ∙ ap (λ (now : Threads host). shared_of now.process) is_last;
+          has = now.has;
+          placed = λ id _.
+              let its = now.placed id in
+              stays right comes its (λ _ _. refl) now.is_within
+                (λ down.
+                  (λ m above below. elim (dec_lt m now.fence) [
+                    | yes early ↦ (its.down_near down).0 m above early
+                    | no late ↦ no_fence m (omega late) below
+                  ],
+                    λ m above short. absurd (omega (above, short, its.is_within))))
+                refl (λ empty. empty) its.beside;
+          are_there = λ _ never. absurd (omega never);
+        }
+
+    one_more : (threads : ℕ) → Nearly threads → Nearly (suc threads)
+    one_more id now =
+        let its = now.placed id omega in
+        let (goes, _) = goes_to_last its in
+        let all = quietly_then host its.quiet goes in
+        let runs : now.mine.ended ≡ none =
+          ap (λ (it : Shared). it.ended) now.same
+          ∙ (subst (IsFine host) is_last (is_fine_there right comes x.count)).runs in
+        let (one, _, slept) =
+          catches_up right x all now.reached runs now.has id its.beside (λ _. all_landed id)
+            its.is_fine in
+        let awake_too : IsAsleep (one.later.tasks id)
+            → ¬ (is_awake (last.process.tasks id) ≡ true) =
+          λ sleeps_now awake. elim (is_awake_or its.task) [
+            | inl awake_first ↦
+                let (short, is_by, _) = its.within (slept sleeps_now) awake_first in
+                none_left its its.place omega short is_by
+            | inr asleep_now ↦
+                let still : is_awake (last.process.tasks id) ≡ false =
+                  quietly_asleep {x = x} right.start right.runs all asleep_now in
+                cc only (awake, still)
+          ] in
+        record {
+          mine = one.later;
+          reached = one.reached;
+          same = one.same ∙ now.same;
+          has = one.has_memory;
+          placed = λ other above.
+              let others = now.placed other (omega above) in
+              let apart : ¬ (other ≡ id) = λ is_it. omega (is_it, above) in
+              stays right comes others (λ _ _. refl) omega others.down_near
+                (one.is_step.same_tasks other apart) (λ empty. empty)
+                (others_beside one.is_step other apart others.beside);
+          are_there = λ other short. elim (ℕ_discrete other id) [
+            | yes is_it ↦
+                subst
+                  (λ id.
+                    IsBeside host (one.later.tasks id) one.later.memory memory id
+                      (last.process.tasks id) (last.seen id)
+                    × (IsAsleep (one.later.tasks id) → ¬ (is_awake (last.process.tasks id) ≡ true)))
+                  (sym is_it) (one.beside, awake_too)
+            | no apart ↦
+                let (beside, awake) = now.are_there other (omega (short, apart)) in
+                (others_beside one.is_step other apart beside,
+                  subst (λ own. IsAsleep own → ¬ (is_awake (last.process.tasks other) ≡ true))
+                    (sym (one.is_step.same_tasks other apart)) awake)
+          ];
+        }
+
+    all_there : Stands right comes is_done memory → (threads : ℕ) → Nearly threads
+    all_there now zero = nearly_first now
+    all_there now (suc threads) = one_more threads (all_there now threads)
+
+    -- No thread, neither here nor there.
+    is_nobody : {mine : Process (processor_of arm_chip abi)} (id : ThreadId)
+        → last.process.task_count ≤ id
+        → Placed right comes is_done mine memory x.count id
+        → IsSameTask (mine.tasks id) (last.process.tasks id)
+    is_nobody {mine} id beyond its =
+        let (goes, still_up) = goes_to_last its in
+        let is_absent : last.process.tasks id ≡ absent =
+          ((subst (IsFine host) is_last (is_fine_there right comes x.count)).is_absent id
+            beyond).0 in
+        let gone : its.task ≡ absent = elim (up_or_down (at comes its.place) id) [
+          | inl up ↦ absurd (omega ((still_up up).0, beyond))
+          | inr (inl far) ↦ its.beyond far
+          | inr (inr asleep_now) ↦
+              let (same_task, _) = only_rests goes (inr asleep_now) in
+              absurd (cc only (is_absent, same_task, asleep_now.is_it))
+        ] in
+        let is_own = same_down its.beside.is_at (inl gone) ∙ gone in
+        subst2 IsSameTask (sym is_own) (sym is_absent) refl
+
+  pub gets_there : {is_done : ℕ → Bool} {memory : Buffered}
+      → Fits host first x
+      → Run x is_done memory
+      → ((n : ℕ) → n < x.count → is_done n ≡ true)
+      → ((id : ThreadId) → memory.buffers id ≡ [])
+      → (labels : List Label) × (mine : Process (processor_of arm_chip abi)) × ProcessSteps host
+          first labels mine
+        × IsThere host last memory mine
+  gets_there {is_done} {memory} fits run all_done all_landed =
+      let now = all_there all_done all_landed (follows fits run) last.process.task_count in
+      let (labels, steps) = now.reached in
+      (labels, now.mine, steps,
+        record {
+          same = now.same;
+          same_tasks = λ id. elim (dec_lt id last.process.task_count) [
+            | yes short ↦
+                let (beside, awake) = now.are_there id short in is_there beside.is_at awake
+            | no far ↦
+                inl (is_nobody all_done all_landed id (omega far) (now.placed id (omega far)))
+          ];
+          keeps = λ id. elim (dec_lt id last.process.task_count) [
+            | yes short ↦ (now.are_there id short).0.keeps
+            | no far ↦ λ address _ is_it _.
+                let nothing : last.seen id ≡ no_patch =
+                  ((subst (IsFine host) (is_last {memory = memory} all_done all_landed)
+                      (is_fine_there right comes x.count)).is_absent
+                    id (omega far)).1 in
+                absurd (cc only (ap (λ (seen : Patch). seen address) nothing, is_it))
+          ];
+          has_landed = λ id. elim (now.has.same_buffers id) [
+            | inl same ↦ same ∙ all_landed id
+            | inr (answers, _) ↦ now.has.rests_empty id (answered_rests _ answers)
+          ];
+          same_ram = λ address nobody. elim (now.has.same_ram address) [
+            | inl same ↦ same
+            | inr (id, new) ↦ absurd (cc only (new, nobody id))
+          ];
+        })

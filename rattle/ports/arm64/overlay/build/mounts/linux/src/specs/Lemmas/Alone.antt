@@ -51,7 +51,7 @@ mod _ (bytes : ℕ → ℕ) where
   how_many _ zero = refl
   how_many start (suc size) = ap suc (how_many (suc start) size)
 
-  all_bytes : AreBytes bytes → (start size : ℕ) → are_bytes (bytes_in bytes start size) ≡ true
+  pub all_bytes : AreBytes bytes → (start size : ℕ) → are_bytes (bytes_in bytes start size) ≡ true
   all_bytes _ _ zero = refl
   all_bytes are start (suc size) = grind_qf only (are start, all_bytes are (suc start) size)
 
@@ -104,7 +104,7 @@ mod _ (bytes : ℕ → ℕ) (are : AreBytes bytes) (start : ℕ) where
       by_place true same = cc only same
       by_place false never = absurd (cc only never)
 
-  leaves : (size word : ℕ)
+  pub leaves : (size word : ℕ)
       → let after = stored size start word bytes in
         patched (patch_of (span_of after start size)) bytes ≡ after
   leaves size word = λ k address. at address k

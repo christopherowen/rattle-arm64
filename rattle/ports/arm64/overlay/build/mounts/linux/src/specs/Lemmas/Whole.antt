@@ -1,0 +1,297 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- New for ARM64.
+
+-- The executions of a process (`Parallel.antt`) go on as `Moves.antt` says. So `RattleThreads.Machine` gets to where
+-- their threads are, if they have a run on store buffers with everything done and all stores in memory. The process has to
+-- start as Linux starts one, and the machine to be sound in each state that it reaches (`IsRight`). A process that ends
+-- does so in one more step of the machine.
+
+from ArmMemory.Arm use Execution
+from ArmMemory.Runs use Run
+from Prim.Native.Nat use suc, ℕ, ◌<◌
+from Rattle.assembler.specs.Arm64.Processor use Registers, arm_chip
+from Rattle.assembler.specs.Running use Abi, processor_of
+from Rattle.linux.specs.Lemmas.Along use subst2
+from Rattle.linux.specs.Lemmas.Beside use
+    IsInKernel, IsRight, IsSameTask, IsThere, Keeps, Shared, shared_of
+from Rattle.linux.specs.Lemmas.Calls use same_call
+from Rattle.linux.specs.Lemmas.Carries use Reached, reach
+from Rattle.linux.specs.Lemmas.Fences use holds_seen
+use Rattle.linux.specs.Lemmas.Moves as Moves
+from Rattle.linux.specs.Lemmas.Moves use Comes, Move, Threads, by_itself, pauses
+from Rattle.linux.specs.Lemmas.OnBuffers use gets_there
+from Rattle.linux.specs.Lemmas.Served use same_phase
+from Rattle.linux.specs.Parallel use
+    IsAlike, IsRun, Reaches, State, Step, begins, enters, goes_on, leaves, loads, resumes, runs,
+    serves, sleeps, stores
+from RattleBehavior.Behavior use Status
+from RattleMemory.Memory use ThreadId
+from RattleThreads.Buffers use Buffered, assigned, patched
+from RattleThreads.Kernel use Service, ends_process
+from RattleThreads.Machine use
+    Host, KernelStep, Phase, Process, Task, by_kernel, ends, entered, in_kernel, is_new, with_task
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, true
+from std.List use []
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+assigned_same : {A : Type 0} (table : ThreadId → A) (id : ThreadId) {value : A}
+    → table id ≡ value
+    → assigned table id value ≡ table
+assigned_same table id {value} is_it = λ k other. by_place other (eqb other id) refl k
+  where
+    by_place : (other : ThreadId) (is_own : Bool)
+        → eqb other id ≡ is_own
+        → cond is_own value (table other) ≡ table other
+    by_place other true here = let same : id ≡ other = grind only here in sym is_it ∙ ap table same
+    by_place _ false _ = refl
+
+mod _ {abi : Abi arm_chip} {host : Host (processor_of arm_chip abi)} where
+  abbrev pub threads_of : State host → Threads host
+  threads_of now = record { process = now.process; seen = now.seen }
+
+  -- ## The step that ends a process
+
+  record IsEnd (now after : Process (processor_of arm_chip abi)) (service : Service)
+      (phase next : Phase) : Type 0 where
+    pub status : Status
+    pub is_service : service ≡ ends_process status
+    pub is_first : phase ≡ entered
+    pub is_next : next ≡ entered
+    pub is_after : after ≡ record now { ended = some status }
+
+  goes_or_ends :
+      {now : Process (processor_of arm_chip abi)} {id : ThreadId} {registers : Registers}
+      {service : Service} {phase next : Phase} {after : Process (processor_of arm_chip abi)}
+      → KernelStep host now id registers service phase next after
+      → (after.ended ≡ now.ended) ⊎ IsEnd now after service phase next
+  goes_or_ends (ends {status}) = inr (record {
+    status = status;
+    is_service = refl;
+    is_first = refl;
+    is_next = refl;
+    is_after = refl;
+  })
+  goes_or_ends _ = inl refl
+
+  mod _ {x : Execution} where
+    -- ## Until then
+
+    same_threads :
+        {process : Process (processor_of arm_chip abi)} (now : State host) (id : ThreadId)
+        {task : Task (processor_of arm_chip abi)}
+        → process.tasks id ≡ task
+        → ◌≡◌ {A = Threads host}
+            (record {
+              process = with_task process id task;
+              seen = assigned now.seen id (now.seen id);
+            })
+            (record { process = process; seen = now.seen })
+    same_threads {process} now id is_task = λ k. record {
+      process = record process { tasks = assigned_same process.tasks id is_task k };
+      seen = assigned_same now.seen id refl k;
+    }
+
+    moves : {n : ℕ} {now : State host} {id : ThreadId} {later : ℕ} {next : State host}
+        → Step host x n now id later next
+        → next.process.ended ≡ none
+        → Move host x n (threads_of now) id later (threads_of next)
+    moves {n} {now = now} {id = id} (runs {after = after} {it = none} is_task asks does _) _ =
+        subst
+          (λ seen. Move host x n (threads_of now) id n (record {
+            process = with_task now.process id (Task.ready after.registers);
+            seen = seen;
+          }))
+          (assigned_same now.seen id refl) (by_itself is_task refl (Moves.computes asks does))
+    moves {n} {now = now} {id = id} (runs {after = after} {it = some _} is_task asks does shows) _ =
+        subst
+          (λ seen. Move host x n (threads_of now) id (suc n) (record {
+            process = with_task now.process id (Task.ready after.registers);
+            seen = seen;
+          }))
+          (assigned_same now.seen id refl) (by_itself is_task refl (Moves.shows asks does shows.0))
+    moves {n} {now = now} {id = id} (loads {address = address} {value = value} is_task may is_by)
+          _ =
+        subst
+          (λ tasks. Move host x n (threads_of now) id (suc n) (record {
+            process = record now.process { tasks = tasks };
+            seen = assigned now.seen id (assigned (now.seen id) address (some value));
+          }))
+          (assigned_same now.process.tasks id is_task)
+          (by_itself is_task refl (Moves.loads may is_by))
+    moves {n} {now = now} {id = id} (stores {address = address} {value = value} is_task may is_by)
+          _ =
+        subst
+          (λ tasks. Move host x n (threads_of now) id (suc n) (record {
+            process = record now.process { tasks = tasks };
+            seen = assigned now.seen id (assigned (now.seen id) address (some value));
+          }))
+          (assigned_same now.process.tasks id is_task)
+          (by_itself is_task refl (Moves.stores may is_by))
+    moves {n} {now = now} {id = id} (enters {registers} {found = found} is_task asks finds) _ =
+        subst
+          (λ seen. Move host x n (threads_of now) id n (record {
+            process = with_task now.process id (in_kernel registers found entered);
+            seen = seen;
+          }))
+          (assigned_same now.seen id refl) (by_itself is_task refl (Moves.enters asks finds))
+    moves (serves is_task steps awake is_by) runs_on =
+        Moves.serves is_task steps awake runs_on is_by
+    moves {n} {now = now} {id = id} {next = next} (sleeps bytes is_task is_word one two three) _ =
+        subst
+          (λ seen.
+            Move host x n (threads_of now) id (suc (suc (suc n)))
+              (record { process = next.process; seen = seen }))
+          (assigned_same now.seen id refl)
+          (by_itself is_task refl (Moves.sleeps bytes is_word one two three))
+    moves (resumes is_task goes zeros) _ = by_itself is_task refl (Moves.resumes goes zeros)
+    moves {n} {now = now} {id = id} {next = next} (leaves is_task) _ =
+        subst
+          (λ seen.
+            Move host x n (threads_of now) id n (record { process = next.process; seen = seen }))
+          (assigned_same now.seen id refl) (by_itself is_task refl Moves.leaves)
+
+    pub comes : {first : Process (processor_of arm_chip abi)} {n : ℕ} {now : State host}
+        → Reaches host x first n now
+        → now.process.ended ≡ none
+        → Comes host x first n (threads_of now)
+    comes begins _ = Moves.begins
+    comes (goes_on id before runs_yet step) runs_on =
+        Moves.goes_on id (comes before runs_yet) (moves step runs_on)
+
+  -- ## All of it
+
+  -- In a call that hasn't done anything yet, the machine's thread is there too.
+  is_in_call : {registers : Registers} {service : Service} (mine : Task (processor_of arm_chip abi))
+      → IsSameTask mine (in_kernel registers service entered)
+      → mine ≡ in_kernel registers service entered
+  is_in_call {service = service} mine same =
+      let it = same_call mine same in
+      it.is_it ∙ ap (in_kernel _ service) (same_phase service it.now entered (inr refl) it.is_alike)
+
+  mod _ {first : Process (processor_of arm_chip abi)} (right : IsRight host first) {x : Execution}
+      {memory : Buffered} where
+    abbrev pub IsReached : Threads host → Type 0
+    IsReached now =
+        (mine : Process (processor_of arm_chip abi)) × Reached right mine
+        × IsThere host now memory mine
+
+    ends_too :
+        {now : State host} {id : ThreadId} {registers : Registers} {service : Service}
+        {phase next : Phase} {after : Process (processor_of arm_chip abi)} {status : Status}
+        → now.process.tasks id ≡ in_kernel registers service phase
+        → now.process.ended ≡ none
+        → service ≡ ends_process status
+        → phase ≡ entered
+        → next ≡ entered
+        → after.tasks ≡ now.process.tasks
+        → shared_of after ≡ record (shared_of now.process) { ended = some status }
+        → IsReached (threads_of now)
+        → IsReached (record {
+          process = with_task after id (in_kernel registers service next);
+          seen = now.seen;
+        })
+    ends_too {now} {id} {registers} {service} {next = next} {after} {status} is_task runs_yet
+          is_service is_first is_next same_tasks same (mine, reached, there) =
+        let is_there : now.process.tasks id ≡ in_kernel registers (ends_process status) entered =
+          is_task ∙ cc only (is_service, is_first) in
+        let is_last : ◌≡◌ {A = Task (processor_of arm_chip abi)} (in_kernel registers service next)
+            (in_kernel registers (ends_process status) entered) =
+          cc only (is_service, is_next) in
+        let is_mine : mine.tasks id ≡ in_kernel registers (ends_process status) entered =
+          elim (there.same_tasks id) [
+            | inl one ↦ is_in_call (mine.tasks id) (subst (IsSameTask (mine.tasks id)) is_there one)
+            | inr early ↦ absurd (cc only (is_there, early.is_ready))
+          ] in
+        let still = assigned_same mine.tasks id is_mine in
+        let as_before : ◌≡◌ {A = ThreadId → Task (processor_of arm_chip abi)}
+            (assigned after.tasks id (in_kernel registers service next)) now.process.tasks =
+          rw (same_tasks, is_last) (assigned_same now.process.tasks id is_there) in
+        (with_task (record mine { ended = some status }) id
+            (in_kernel registers (ends_process status) entered),
+          reach right reached (ap (λ (it : Shared). it.ended) there.same ∙ runs_yet)
+            (by_kernel is_mine ends),
+          record {
+            same = ap (λ (it : Shared). record it { ended = some status }) there.same ∙ sym same;
+            same_tasks = λ other.
+                subst2 (λ own task. IsSameTask own task ⊎ IsInKernel host own task)
+                  (ap (λ (tasks : ThreadId → Task (processor_of arm_chip abi)). tasks other)
+                    (sym still))
+                  (ap (λ (tasks : ThreadId → Task (processor_of arm_chip abi)). tasks other)
+                    (sym as_before))
+                  (there.same_tasks other);
+            keeps = λ other.
+                subst (λ tasks. Keeps (tasks other) mine.memory other (now.seen other)) (sym still)
+                  (there.keeps other);
+            has_landed = there.has_landed;
+            same_ram = λ address nobody.
+                there.same_ram address
+                  λ other. ap (λ tasks. is_new (tasks other) address) (sym still) ∙ nobody other;
+          })
+
+    -- The machine gets to where all that the process has done until now has its threads, with all stores in memory.
+    pub gets_to : {now : State host} {is_done : ℕ → Bool}
+        → IsRun host x first now
+        → Run x is_done memory
+        → ((n : ℕ) → n < x.count → is_done n ≡ true)
+        → ((id : ThreadId) → memory.buffers id ≡ [])
+        → IsReached (threads_of now)
+    gets_to {now} its run all_done all_landed = by_end its.reaches refl now.process.ended refl
+      where
+        reached : {last : Threads host} → Comes host x first x.count last → IsReached last
+        reached goes =
+            let (labels, mine, steps, there) =
+              gets_there right goes
+                (record { has_memory = its.has_memory; in_order = its.in_order }) run all_done
+                all_landed in
+            (mine, (labels, steps), there)
+
+        by_step :
+            {id : ThreadId} {n : ℕ} {now : State host} {later : ℕ} {next : State host}
+            {status : Status}
+            → Reaches host x first n now
+            → now.process.ended ≡ none
+            → Step host x n now id later next
+            → later ≡ x.count
+            → next.process.ended ≡ some status
+            → IsReached (threads_of next)
+        by_step _ runs_yet (runs _ _ _ _) _ never = absurd (cc only (runs_yet, never))
+        by_step _ runs_yet (loads _ _ _) _ never = absurd (cc only (runs_yet, never))
+        by_step _ runs_yet (stores _ _ _) _ never = absurd (cc only (runs_yet, never))
+        by_step _ runs_yet (enters _ _ _) _ never = absurd (cc only (runs_yet, never))
+        by_step _ runs_yet (sleeps _ _ _ _ _ _) _ never = absurd (cc only (runs_yet, never))
+        by_step _ runs_yet (resumes _ _ _) _ never = absurd (cc only (runs_yet, never))
+        by_step _ runs_yet (leaves _) _ never = absurd (cc only (runs_yet, never))
+        by_step {id} {now = now} before runs_yet
+              (serves {service = service} {next = next} is_task steps _ is_by) is_all is_ended =
+            let seen = now.seen id in
+            let (_, into, alike, step) = steps (patched seen λ _. 0) (holds_seen seen) in
+            elim (goes_or_ends step) [
+              | inl goes ↦ absurd (cc only (goes, runs_yet, is_ended))
+              | inr it ↦
+                  let stops : Comes host x first x.count (threads_of now) =
+                    subst (λ n. Comes host x first n (threads_of now)) is_all
+                      (subst (Comes host x first _) (same_threads {x = x} now id is_task) (
+                        Moves.goes_on id (comes before runs_yet)
+                          (by_itself is_task refl (pauses is_by)))) in
+                  ends_too {now = now} is_task runs_yet it.is_service it.is_first
+                    (sym (subst (λ into. IsAlike service into next) it.is_next alike))
+                    (ap (λ (it : Process (processor_of arm_chip abi)). it.tasks) it.is_after)
+                    (ap (λ (it : Process (processor_of arm_chip abi)). shared_of it) it.is_after)
+                    (reached stops)
+            ]
+
+        by_end : {n : ℕ} {now : State host}
+            → Reaches host x first n now
+            → n ≡ x.count
+            → (ended : Option Status) → now.process.ended ≡ ended
+            → IsReached (threads_of now)
+        by_end {now = now} goes is_all none runs_on =
+            reached (subst (λ n. Comes host x first n (threads_of now)) is_all (comes goes runs_on))
+        by_end begins _ (some _) never = absurd (cc only (right.runs, never))
+        by_end (goes_on _ before runs_yet step) is_all (some _) is_ended =
+            by_step before runs_yet step is_all is_ended

@@ -1,0 +1,257 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- New for ARM64.
+
+-- The machine does what a thread of an execution does.
+
+use ArmMemory.Arm as Arm
+from Prim.Native.Nat use ℕ
+from Rattle.assembler.specs.Arm64.Processor use Registers, arm_chip
+from Rattle.assembler.specs.Running use Abi, processor_of
+from Rattle.linux.specs.Effects use Does, Flow
+from Rattle.linux.specs.Lemmas.Beside use IsRight, Keeps, shared_of
+from Rattle.linux.specs.Lemmas.Elsewhere use goes_in, last_by
+from Rattle.linux.specs.Lemmas.Stands use
+    HasMemory, IsBeside, IsStepOf, NobodyNew, Tasks, both_act, is_action, is_same, same_view
+from Rattle.linux.specs.Lemmas.Turns use at_other, at_own
+from RattleFunction.Processor use Cpu, Rights, atomic, plain, reads, updates, writes
+from RattleLanguage.Options use is_some
+from RattleMemory.Memory use ThreadId
+from RattleThreads.Buffers use
+    Action, Buffered, CanAct, Holds, IsLocked, IsWithin, Log, Patch, Permits, after_action,
+    assigned, lets_read, lets_write, loads, locks, read_by, stores, written_by
+from RattleThreads.Machine use
+    Host, Label, MayRetire, Process, ProcessStep, Task, begins, by_user, executing, is_new, ready,
+    retires, with_action, with_task
+from RattleThreads.Runs use ProcessSteps, is_answered, is_pinned, stays, then_steps
+from native.Bool use eqb
+from native.Decide use ℕ_discrete
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- What an action uses is within its rights.
+permits_read : (rights : Rights) (action : Action)
+    → Permits rights action
+    → IsWithin (read_by action) (lets_read rights)
+permits_read (plain _ _) _ permits = permits.0
+permits_read (atomic (reads _)) (loads _) covers = λ address is_it. sym (covers address) ∙ is_it
+permits_read (atomic (writes _)) (stores _) _ = λ _ never. absurd (cc only never)
+permits_read (atomic (updates _)) (locks _ _) (covers, _) =
+    λ address is_it. sym (covers address) ∙ is_it
+permits_read (atomic (reads _)) (stores _) never = absurd never
+permits_read (atomic (reads _)) (locks _ _) never = absurd never
+permits_read (atomic (writes _)) (loads _) never = absurd never
+permits_read (atomic (writes _)) (locks _ _) never = absurd never
+permits_read (atomic (updates _)) (loads _) never = absurd never
+permits_read (atomic (updates _)) (stores _) never = absurd never
+
+permits_written : (rights : Rights) (action : Action)
+    → Permits rights action
+    → IsWithin (written_by action) (lets_write rights)
+permits_written (plain _ _) _ permits = permits.1
+permits_written (atomic (reads _)) (loads _) _ = λ _ never. absurd (cc only never)
+permits_written (atomic (writes _)) (stores _) (covers, _) =
+    λ address is_it. sym (covers address) ∙ is_it
+permits_written (atomic (updates _)) (locks _ _) (_, covers) =
+    λ address is_it. sym (covers address) ∙ is_it
+permits_written (atomic (reads _)) (stores _) never = absurd never
+permits_written (atomic (reads _)) (locks _ _) never = absurd never
+permits_written (atomic (writes _)) (loads _) never = absurd never
+permits_written (atomic (writes _)) (locks _ _) never = absurd never
+permits_written (atomic (updates _)) (loads _) never = absurd never
+permits_written (atomic (updates _)) (stores _) never = absurd never
+
+or_true : (one : Bool) {other : Bool} → other ≡ true → one || other ≡ true
+or_true true _ = refl
+or_true false is_it = is_it
+
+assigned_twice : {A : Type 0} (table : ThreadId → A) (id : ThreadId) (one two : A)
+    → assigned (assigned table id one) id two ≡ assigned table id two
+assigned_twice table id one two = λ k other. by_place other (eqb other id) k
+  where
+    by_place : (other : ThreadId) (is_own : Bool)
+        → cond is_own two (cond is_own one (table other)) ≡ cond is_own two (table other)
+    by_place _ true = refl
+    by_place _ false = refl
+
+one_more :
+    {abi : Abi arm_chip} {host : Host (processor_of arm_chip abi)}
+    {one now next : Process (processor_of arm_chip abi)} {labels : List Label} {id : ThreadId}
+    {label : Label}
+    → ProcessSteps host one labels now
+    → now.ended ≡ none
+    → ProcessStep host now id label next
+    → ProcessSteps host one (labels ++ [ label ]) next
+one_more stays runs step = then_steps _ runs step stays
+one_more (then_steps own runs_first earlier rest) runs step =
+    then_steps own runs_first earlier (one_more rest runs step)
+
+mod _ {abi : Abi arm_chip} {host : Host (processor_of arm_chip abi)}
+    {first : Process (processor_of arm_chip abi)} (right : IsRight host first) where
+  abbrev pub Reached : Process (processor_of arm_chip abi) → Type 0
+  Reached now = (labels : List Label) × ProcessSteps host first labels now
+
+  pub reach : {now next : Process (processor_of arm_chip abi)} {id : ThreadId} {label : Label}
+      → Reached now
+      → now.ended ≡ none
+      → ProcessStep host now id label next
+      → Reached next
+  reach (labels, steps) runs step = (labels ++ [ _ ], one_more steps runs step)
+
+  -- The machine after its thread `id` has done what the execution's has, with the run's memory before and after.
+  pub record Carried (id : ThreadId) (mine : Process (processor_of arm_chip abi))
+      (theirs after : Buffered) (task : Task (processor_of arm_chip abi)) (seen : Patch)
+      : Type 0 where
+    pub later : Process (processor_of arm_chip abi)
+    pub reached : Reached later
+    pub same : shared_of later ≡ shared_of mine
+    pub has_memory : HasMemory later.tasks later.memory after
+    pub is_step : IsStepOf id mine.tasks later.tasks mine.memory later.memory theirs after
+    pub beside : IsBeside host (later.tasks id) later.memory after id task seen
+
+  mod _ {mine : Process (processor_of arm_chip abi)} {theirs : Buffered} (reached : Reached mine)
+      (runs : mine.ended ≡ none) (has : HasMemory mine.tasks mine.memory theirs)
+      (id : ThreadId) where
+    pub own_buffer :
+        is_answered (mine.tasks id) ≡ false → mine.memory.buffers id ≡ theirs.buffers id
+    own_buffer waits_now = elim (has.same_buffers id) [
+      | inl same ↦ same
+      | inr (never, _) ↦ absurd (cc only (never, waits_now))
+    ]
+
+    -- ## An instruction
+
+    pub runs_one :
+        {before after : Cpu Registers} {flow : Flow} {it : Option Arm.Instruction} {seen : Patch}
+        → mine.tasks id ≡ ready before.registers
+        → host.kernel.service_at before.registers ≡ none
+        → Does host.image before after flow it
+        → CanAct theirs id (last_by it)
+        → Keeps {abi = abi} (ready before.registers) mine.memory id seen
+        → Carried id mine theirs (after_action theirs id (last_by it)) (ready after.registers) seen
+    runs_one {before} {after} {it = it} {seen} is_ready asks does can keeps =
+        let start = before.registers in
+        let last = last_by it in
+        let begun : Process (processor_of arm_chip abi) =
+          record (with_task mine id (executing start [])) {
+            stable = assigned mine.stable id mine.mapped;
+          } in
+        let is_begun = at_own mine.tasks id (executing start []) in
+        let reached_begun : Reached begun = reach reached runs (by_user is_ready (begins asks)) in
+        let sound = right.is_sound reached_begun.0 begun reached_begun.1 runs id in
+        let its = sound.instruction start [] is_begun in
+        let rights = its.0 in
+        let may = its.2 in
+        let permits = (goes_in does rights its.1 may.has_bytes may.may_run).0 in
+        let own_not_new : (address : ℕ) → is_new (mine.tasks id) address ≡ false =
+          λ address. ap (λ task. is_new task address) is_ready in
+        let nobody : (address : ℕ)
+            → lets_read rights address || lets_write rights address ≡ true
+            → NobodyNew mine.tasks address =
+          λ address used other.
+            by_place other address (own_not_new address)
+              (λ apart new. its.6 address used other (
+                ap (λ task. is_new task address)
+                  (at_other mine.tasks id (executing start []) other apart)
+                ∙ new))
+              (ℕ_discrete other id) in
+        let waits_now : is_answered (mine.tasks id) ≡ false = ap is_answered is_ready in
+        let can_too : CanAct mine.memory id last = record {
+          finds = λ address value is_it.
+              same_view has id waits_now address (
+                nobody address (rw (permits_read rights last permits address (rw is_it refl)) refl))
+              ∙ can.finds address value is_it;
+          writes_bytes = can.writes_bytes;
+          is_drained = λ locked. own_buffer waits_now ∙ can.is_drained locked;
+        } in
+        let retire : MayRetire host (begun.stable id) start [] last after.registers =
+          λ rights bytes may.
+            let goes = goes_in does rights bytes may.has_bytes may.may_run in
+            (goes.0, λ (finds, _). goes.1 finds) in
+        let next = ready after.registers in
+        let done : Process (processor_of arm_chip abi) =
+          with_task (with_action begun id last) id next in
+        let later : Process (processor_of arm_chip abi) = record done {
+          tasks = assigned mine.tasks id next;
+        } in
+        let written_alone : (address : ℕ)
+            → is_some (written_by last address) ≡ true
+            → NobodyNew mine.tasks address =
+          λ address is_it. nobody address (
+            or_true (lets_read rights address)
+              (permits_written rights last permits address is_it)) in
+        record {
+          later = later;
+          reached =
+              subst (λ (tasks : Tasks abi). Reached (record done { tasks = tasks }))
+                (assigned_twice mine.tasks id (executing start []) next)
+                (reach reached_begun runs
+                  (by_user is_begun (retires last after.registers can_too retire)));
+          same = refl;
+          has_memory =
+              both_act has id next waits_now refl last can.writes_bytes written_alone
+                λ never. absurd (cc only never);
+          is_step =
+              is_action has id next waits_now refl last written_alone
+                λ other apart address n pinned is_it locked.
+                  unseen last sound.update start after.registers is_begun can_too retire other apart
+                    address n
+                    (ap (λ task. is_pinned task address)
+                        (at_other mine.tasks id (executing start []) other apart)
+                      ∙ pinned)
+                    is_it locked;
+          beside =
+              subst
+                (λ own. IsBeside host own later.memory (after_action theirs id last) id next seen)
+                (sym (at_own mine.tasks id next))
+                (record {
+                  is_at = is_same refl;
+                  keeps = λ address value is_it waits.
+                      absurd (cc only (keeps address value is_it waits).0);
+                  is_zeroed = λ _ never. absurd (cc only never);
+                });
+        }
+      where
+        unseen : {tasks : Tasks abi} {mapped : ℕ → Bool} (last : Action)
+            → ((start registers : Registers) (log : Log) (old new : Patch)
+                → tasks id ≡ executing start log
+                → CanAct mine.memory id (locks old new)
+                → MayRetire host mapped start log (locks old new) registers
+                → (other : ThreadId) (address : ℕ)
+                → is_some (new address) && is_pinned (tasks other) address ≡ true
+                → (other ≡ id) ⊎ Holds mine.memory.ram new)
+            → (start registers : Registers) → tasks id ≡ executing start []
+            → CanAct mine.memory id last
+            → MayRetire host mapped start [] last registers
+            → (other : ThreadId) → ¬ (other ≡ id)
+            → (address n : ℕ) → is_pinned (tasks other) address ≡ true
+            → written_by last address ≡ some n
+            → IsLocked last
+            → mine.memory.ram address ≡ n
+        unseen (loads _) _ _ _ _ _ _ _ _ _ _ _ _ never = absurd never
+        unseen (stores _) _ _ _ _ _ _ _ _ _ _ _ _ never = absurd never
+        unseen (locks old new) update start registers is_begun can retire other apart address n
+              pinned is_it _ =
+            elim (update start registers [] old new is_begun can retire other address
+              (rw (is_it, pinned) refl)) [
+                | inl is_own ↦ absurd (apart is_own)
+                | inr holds ↦ holds address n is_it
+              ]
+
+        by_place : (other address : ℕ)
+            → is_new (mine.tasks id) address ≡ false
+            → (¬ (other ≡ id) → is_new (mine.tasks other) address ≡ true → other ≡ id)
+            → Dec (other ≡ id)
+            → is_new (mine.tasks other) address ≡ false
+        by_place other address not_own _ (yes is_own) =
+            ap (λ other. is_new (mine.tasks other) address) is_own ∙ not_own
+        by_place other address _ delivered (no apart) =
+            by_test (is_new (mine.tasks other) address) (delivered apart)
+          where
+            by_test : (test : Bool) → (test ≡ true → other ≡ id) → test ≡ false
+            by_test false _ = refl
+            by_test true is_own = absurd (apart (is_own refl))

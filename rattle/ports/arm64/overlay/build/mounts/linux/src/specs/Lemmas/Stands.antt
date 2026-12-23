@@ -1,0 +1,534 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- New for ARM64.
+
+-- How the machine's threads and memory stand beside those of an execution, and which steps keep them there.
+
+from Prim.Native.Nat use ℕ, ◌<◌
+from Rattle.assembler.specs.Arm64.Processor use Registers, arm_chip
+from Rattle.assembler.specs.Running use Abi, processor_of
+from Rattle.linux.specs.Lemmas.Beside use IsSameTask, Keeps
+from Rattle.linux.specs.Lemmas.Turns use at_other, at_own
+from RattleLanguage.Bytes use Range
+from RattleLanguage.Options use any, is_some
+from RattleMemory.Memory use ThreadId
+from RattleThreads.Buffers use
+    Action, Buffered, Holds, IsLocked, Patch, Store, after_action, assigned, loads, locks, patched,
+    seen_by, stores, through, written_by
+from RattleThreads.Kernel use Service, found_in, waits
+from RattleThreads.Machine use
+    Host, Task, abandoned, answered, asking, asleep, copying, entered, executing, holding,
+    in_kernel, is_new, ready, withdrawn, working
+from RattleThreads.Runs use is_answered, is_buffered, is_pinned
+from native.Decide use ℕ_discrete
+from std.Bool use Bool, false, true, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## Views of memory
+
+pub through_at : (buffer : List Store) (one other : ℕ → ℕ) (address : ℕ)
+    → one address ≡ other address
+    → through buffer one address ≡ through buffer other address
+through_at [] _ _ _ same = same
+through_at (oldest ∷ rest) one other address same =
+    through_at rest (patched oldest.patch one) (patched oldest.patch other) address
+      (by_byte (oldest.patch address))
+  where
+    by_byte : (byte : Option ℕ)
+        → elim byte [ some n ↦ n | none ↦ one address ]
+          ≡ elim byte [ some n ↦ n | none ↦ other address ]
+    by_byte (some _) = refl
+    by_byte none = same
+
+pub through_last : (buffer : List Store) (last : Store) (ram : ℕ → ℕ)
+    → through (buffer ++ [ last ]) ram ≡ patched last.patch (through buffer ram)
+through_last [] _ _ = refl
+through_last (oldest ∷ rest) last ram = through_last rest last (patched oldest.patch ram)
+
+-- ## The two memories
+
+-- What only an execution has to store, since the machine's new pages are 0 at once.
+abbrev pub AreZeros : (area : ℕ → Bool) → List Store → Type 0
+AreZeros _ [] = Unit
+AreZeros area (oldest ∷ rest) =
+    ((address value : ℕ) → oldest.patch address ≡ some value → (area address ≡ true) × (value ≡ 0))
+    × AreZeros area rest
+
+abbrev pub AreSmall : List Store → Type 0
+AreSmall [] = Unit
+AreSmall (oldest ∷ rest) =
+    ((address value : ℕ) → oldest.patch address ≡ some value → value < 256) × AreSmall rest
+
+abbrev pub Tasks : Abi arm_chip → Type 0
+Tasks abi = ThreadId → Task (processor_of arm_chip abi)
+
+small_last : (buffer : List Store) (last : Store)
+    → AreSmall buffer
+    → ((address value : ℕ) → last.patch address ≡ some value → value < 256)
+    → AreSmall (buffer ++ [ last ])
+small_last [] _ _ small = (small, tt)
+small_last (_ ∷ rest) last (first_small, are) small = (first_small, small_last rest last are small)
+
+none_last : (buffer : List Store) (last : Store) (address : ℕ)
+    → any (λ (it : Store). is_some (it.patch address)) buffer ≡ false
+    → is_some (last.patch address) ≡ false
+    → any (λ (it : Store). is_some (it.patch address)) (buffer ++ [ last ]) ≡ false
+none_last [] last address _ last_none = rw last_none refl
+none_last (oldest ∷ rest) last address none_yet last_none =
+    by_first (is_some (oldest.patch address))
+      (λ rest_none. none_last rest last address rest_none last_none) none_yet
+  where
+    by_first : (first : Bool) {before after : Bool}
+        → (before ≡ false → after ≡ false)
+        → first || before ≡ false
+        → first || after ≡ false
+    by_first true _ never = never
+    by_first false again none_yet = again none_yet
+
+mod _ {abi : Abi arm_chip} where
+  -- A thread that sleeps, or whose call is over.
+  abbrev pub is_resting : Task (processor_of arm_chip abi) → Bool
+  is_resting (in_kernel _ _ (asleep _)) = true
+  is_resting (in_kernel _ _ (answered _)) = true
+  is_resting _ = false
+
+  pub answered_rests :
+      (task : Task (processor_of arm_chip abi)) → is_answered task ≡ true → is_resting task ≡ true
+  answered_rests (in_kernel _ _ (answered _)) _ = refl
+  answered_rests (in_kernel _ _ (asleep _)) _ = refl
+  answered_rests (in_kernel _ _ entered) never = never
+  answered_rests (in_kernel _ _ working) never = never
+  answered_rests (in_kernel _ _ (holding _)) never = never
+  answered_rests (in_kernel _ _ (asking _)) never = never
+  answered_rests (in_kernel _ _ (copying _ _)) never = never
+  answered_rests (in_kernel _ _ abandoned) never = never
+  answered_rests (in_kernel _ _ withdrawn) never = never
+  answered_rests (ready _) never = never
+  answered_rests (executing _ _) never = never
+  answered_rests RattleThreads.Machine.absent never = never
+
+  -- `theirs` is a run's memory, and the tasks are the machine's.
+  pub record HasMemory (tasks : Tasks abi) (mine theirs : Buffered) : Type 0 where
+    pub same_buffers : (id : ThreadId)
+        → (mine.buffers id ≡ theirs.buffers id)
+          ⊎ ((is_answered (tasks id) ≡ true) × AreZeros (is_new (tasks id)) (theirs.buffers id))
+    pub rests_empty : (id : ThreadId) → is_resting (tasks id) ≡ true → mine.buffers id ≡ []
+    pub same_ram : (address : ℕ)
+        → (mine.ram address ≡ theirs.ram address)
+          ⊎ ((id : ThreadId) × (is_new (tasks id) address ≡ true))
+    pub new_is_zero :
+        (id : ThreadId) (address : ℕ) → is_new (tasks id) address ≡ true → mine.ram address ≡ 0
+    pub new_unbuffered : (id other : ThreadId) (address : ℕ)
+        → is_new (tasks id) address ≡ true
+        → is_buffered mine other address ≡ false
+    pub are : (address : ℕ) → mine.ram address < 256
+    pub are_small : (id : ThreadId) → AreSmall (mine.buffers id)
+
+  abbrev pub NobodyNew : Tasks abi → (address : ℕ) → Type 0
+  NobodyNew tasks address = (id : ThreadId) → is_new (tasks id) address ≡ false
+
+  -- ## One thread
+
+  -- A new page is 0 for the thread, once Linux has stored that.
+  abbrev pub IsZeroed :
+      (own : Task (processor_of arm_chip abi)) (theirs : Buffered) (id : ThreadId) → Patch → Type 0
+  IsZeroed own theirs id seen =
+      (address : ℕ)
+      → is_new own address ≡ true
+      → seen address ≡ some 0
+      → (theirs.ram address ≡ 0) ⊎ (is_buffered theirs id address ≡ true)
+
+  pub data IsAt (host : Host (processor_of arm_chip abi)) (own : Task (processor_of arm_chip abi))
+      : (task : Task (processor_of arm_chip abi)) (seen : Patch) → Type 0 where
+    is_same : {task : Task (processor_of arm_chip abi)} {seen : Patch}
+        → IsSameTask own task
+        → IsAt host own task seen
+    -- It enters the kernel as soon as Linux loads anything for the call.
+    has_entered : {registers : Registers} {service found : Service} {seen : Patch} (bytes : ℕ → ℕ)
+        → own ≡ in_kernel registers found entered
+        → host.kernel.service_at registers ≡ some service
+        → Holds bytes seen
+        → found_in bytes service ≡ found
+        → IsAt host own (ready registers) seen
+    -- It sleeps as soon as Linux has looked at the word.
+    has_looked :
+        {registers : Registers} {address expected : ℕ} {timeout : Option Range} {seen : Patch}
+        → own ≡ in_kernel registers (waits address expected timeout) (asleep true)
+        → IsAt host own (in_kernel registers (waits address expected timeout) entered) seen
+
+  pub record IsBeside (host : Host (processor_of arm_chip abi))
+      (own : Task (processor_of arm_chip abi)) (mine theirs : Buffered) (id : ThreadId)
+      (task : Task (processor_of arm_chip abi)) (seen : Patch) : Type 0 where
+    pub is_at : IsAt host own task seen
+    pub keeps : Keeps own mine id seen
+    pub is_zeroed : IsZeroed own theirs id seen
+
+  -- Thread `own` has done something, or Linux for it.
+  pub record IsStepOf (own : ThreadId) (tasks after_tasks : Tasks abi)
+      (mine later theirs after : Buffered) : Type 0 where
+    pub same_tasks : (id : ThreadId) → ¬ (id ≡ own) → after_tasks id ≡ tasks id
+    pub same_views : (id : ThreadId)
+        → ¬ (id ≡ own)
+        → (address : ℕ) → is_pinned (tasks id) address ≡ true
+        → seen_by later id address ≡ seen_by mine id address
+    pub same_zeros : (id : ThreadId)
+        → ¬ (id ≡ own)
+        → (address : ℕ) → is_new (tasks id) address ≡ true
+        → (theirs.ram address ≡ 0) ⊎ (is_buffered theirs id address ≡ true)
+        → (after.ram address ≡ 0) ⊎ (is_buffered after id address ≡ true)
+    pub same_buffers : (id : ThreadId) → ¬ (id ≡ own) → after.buffers id ≡ theirs.buffers id
+
+  pub others_beside :
+      {host : Host (processor_of arm_chip abi)} {own : ThreadId} {tasks after_tasks : Tasks abi}
+      {mine later theirs after : Buffered}
+      → IsStepOf own tasks after_tasks mine later theirs after
+      → (id : ThreadId) → ¬ (id ≡ own)
+      → {task : Task (processor_of arm_chip abi)} {seen : Patch}
+      → IsBeside host (tasks id) mine theirs id task seen
+      → IsBeside host (after_tasks id) later after id task seen
+  others_beside {host} step id apart {task} {seen} beside =
+      let same = step.same_tasks id apart in
+      record {
+        is_at = subst (λ own. IsAt host own task seen) (sym same) beside.is_at;
+        keeps = λ address value is_it waits_now.
+            let (pinned, holds) =
+              beside.keeps address value is_it (ap is_answered (sym same) ∙ waits_now) in
+            (ap (λ own. is_pinned own address) same ∙ pinned,
+              step.same_views id apart address pinned ∙ holds);
+        is_zeroed = λ address new is_it.
+            let was_new = ap (λ own. is_new own address) (sym same) ∙ new in
+            step.same_zeros id apart address was_new (beside.is_zeroed address was_new is_it);
+      }
+
+  pub steps_then :
+      {own : ThreadId} {tasks after_tasks last_tasks : Tasks abi}
+      {mine later last theirs after final : Buffered}
+      → IsStepOf own tasks after_tasks mine later theirs after
+      → IsStepOf own after_tasks last_tasks later last after final
+      → IsStepOf own tasks last_tasks mine last theirs final
+  steps_then one two = record {
+    same_tasks = λ id apart. two.same_tasks id apart ∙ one.same_tasks id apart;
+    same_views = λ id apart address pinned.
+        two.same_views id apart address
+          (ap (λ own. is_pinned own address) (one.same_tasks id apart) ∙ pinned)
+        ∙ one.same_views id apart address pinned;
+    same_zeros = λ id apart address new zero.
+        two.same_zeros id apart address
+          (ap (λ own. is_new own address) (one.same_tasks id apart) ∙ new)
+          (one.same_zeros id apart address new zero);
+    same_buffers = λ id apart. two.same_buffers id apart ∙ one.same_buffers id apart;
+  }
+
+  -- Nothing is stored.
+  pub no_step :
+      (own : ThreadId) (tasks : Tasks abi) (next : Task (processor_of arm_chip abi))
+      (mine theirs : Buffered)
+      → IsStepOf own tasks (assigned tasks own next) mine mine theirs theirs
+  no_step own tasks next _ _ = record {
+    same_tasks = λ id apart. at_other tasks own next id apart;
+    same_views = λ _ _ _ _. refl;
+    same_zeros = λ _ _ _ _ zero. zero;
+    same_buffers = λ _ _. refl;
+  }
+
+  -- What a thread sees is the same where no page is new.
+  pub same_view : {tasks : Tasks abi} {mine theirs : Buffered}
+      → HasMemory tasks mine theirs
+      → (id : ThreadId) → is_answered (tasks id) ≡ false
+      → (address : ℕ) → NobodyNew tasks address
+      → seen_by mine id address ≡ seen_by theirs id address
+  same_view {mine = mine} {theirs = theirs} has id waits_now address nobody =
+      through_at (mine.buffers id) mine.ram theirs.ram address (elim (has.same_ram address) [
+        | inl same ↦ same
+        | inr (other, new) ↦ absurd (cc only (new, nobody other))
+      ])
+      ∙ ap (λ buffer. through buffer theirs.ram address)
+          (elim (has.same_buffers id) [
+            | inl same ↦ same
+            | inr (answered_now, _) ↦ absurd (cc only (answered_now, waits_now))
+          ])
+
+  pub not_new : (task : Task (processor_of arm_chip abi))
+      → is_answered task ≡ false
+      → (address : ℕ) → is_new task address ≡ false
+  not_new (ready _) _ _ = refl
+  not_new (executing _ _) _ _ = refl
+  not_new RattleThreads.Machine.absent _ _ = refl
+  not_new (in_kernel _ _ (answered _)) never _ = absurd (cc only never)
+  not_new (in_kernel _ _ entered) _ _ = refl
+  not_new (in_kernel _ _ working) _ _ = refl
+  not_new (in_kernel _ _ (asleep _)) _ _ = refl
+  not_new (in_kernel _ _ (holding _)) _ _ = refl
+  not_new (in_kernel _ _ (asking _)) _ _ = refl
+  not_new (in_kernel _ _ (copying _ _)) _ _ = refl
+  not_new (in_kernel _ _ abandoned) _ _ = refl
+  not_new (in_kernel _ _ withdrawn) _ _ = refl
+
+  -- ## An action
+
+  -- Both memories take the same action of a thread that isn't at a new page.
+  mod _ {tasks : Tasks abi} {mine theirs : Buffered} (has : HasMemory tasks mine theirs)
+      (id : ThreadId) (next : Task (processor_of arm_chip abi))
+      (waits_now : is_answered (tasks id) ≡ false) (waits_then : is_answered next ≡ false) where
+    abbrev after_tasks : Tasks abi
+    after_tasks = assigned tasks id next
+
+    was_new : (other : ThreadId) (address : ℕ)
+        → is_new (after_tasks other) address ≡ true
+        → is_new (tasks other) address ≡ true
+    was_new other address new = by_own (ℕ_discrete other id)
+      where
+        by_own : Dec (other ≡ id) → is_new (tasks other) address ≡ true
+        by_own (yes is_own) = absurd (
+            cc only (
+              sym new
+              ∙ ap (λ other. is_new (after_tasks other) address) is_own
+              ∙ ap (λ task. is_new task address) (at_own tasks id next)
+              ∙ not_new next waits_then address))
+        by_own (no apart) =
+            ap (λ task. is_new task address) (sym (at_other tasks id next other apart)) ∙ new
+
+    still_new : (other : ThreadId) (address : ℕ)
+        → is_new (tasks other) address ≡ true
+        → is_new (after_tasks other) address ≡ true
+    still_new other address new = by_own (ℕ_discrete other id)
+      where
+        by_own : Dec (other ≡ id) → is_new (after_tasks other) address ≡ true
+        by_own (yes is_own) = absurd (
+            cc only (
+              sym new
+              ∙ ap (λ other. is_new (tasks other) address) is_own
+              ∙ not_new (tasks id) waits_now address))
+        by_own (no apart) =
+            ap (λ task. is_new task address) (at_other tasks id next other apart) ∙ new
+
+    others_answer :
+        (other : ThreadId) → is_answered (tasks other) ≡ true → after_tasks other ≡ tasks other
+    others_answer other answered_now = at_other tasks id next other λ is_own.
+        cc only (sym answered_now ∙ ap (λ other. is_answered (tasks other)) is_own ∙ waits_now)
+
+    same_own_buffer : mine.buffers id ≡ theirs.buffers id
+    same_own_buffer = elim (has.same_buffers id) [
+      | inl same ↦ same
+      | inr (never, _) ↦ absurd (cc only (never, waits_now))
+    ]
+
+    buffers_then : (other : ThreadId)
+        → (mine.buffers other ≡ theirs.buffers other)
+          ⊎ ((is_answered (after_tasks other) ≡ true)
+              × AreZeros (is_new (after_tasks other)) (theirs.buffers other))
+    buffers_then other = elim (has.same_buffers other) [
+      | inl same ↦ inl same
+      | inr (answered_now, zeros) ↦ inr (
+          subst (λ task. (is_answered task ≡ true) × AreZeros (is_new task) (theirs.buffers other))
+            (sym (others_answer other answered_now)) (answered_now, zeros))
+    ]
+
+    ram_then : (address : ℕ)
+        → (mine.ram address ≡ theirs.ram address)
+          ⊎ ((other : ThreadId) × (is_new (after_tasks other) address ≡ true))
+    ram_then address = elim (has.same_ram address) [
+      | inl same ↦ inl same
+      | inr (other, new) ↦ inr (other, still_new other address new)
+    ]
+
+    rests_then : (buffers : ThreadId → List Store)
+        → ((other : ThreadId) → ¬ (other ≡ id) → buffers other ≡ mine.buffers other)
+        → (is_resting next ≡ true → buffers id ≡ [])
+        → (other : ThreadId) → is_resting (after_tasks other) ≡ true
+        → buffers other ≡ []
+    rests_then buffers others own other rests = elim (ℕ_discrete other id) [
+      | yes is_own ↦
+          ap buffers is_own
+          ∙ own (
+              ap is_resting (sym (at_own tasks id next))
+              ∙ ap (λ other. is_resting (after_tasks other)) (sym is_own)
+              ∙ rests)
+      | no apart ↦
+          others other apart
+          ∙ has.rests_empty other (ap is_resting (sym (at_other tasks id next other apart)) ∙ rests)
+    ]
+
+    by_own_buffer : (it : Store) (other : ThreadId)
+        → Dec (other ≡ id)
+        → (assigned mine.buffers id (mine.buffers id ++ [ it ]) other
+            ≡ assigned theirs.buffers id (theirs.buffers id ++ [ it ]) other)
+          ⊎ ((is_answered (after_tasks other) ≡ true)
+              × AreZeros
+                  (is_new (after_tasks other))
+                  (assigned theirs.buffers id (theirs.buffers id ++ [ it ]) other))
+    by_own_buffer it other (yes is_own) = inl (
+        ap (assigned mine.buffers id (mine.buffers id ++ [ it ])) is_own
+        ∙ at_own mine.buffers id _
+        ∙ ap (λ buffer. buffer ++ [ it ]) same_own_buffer
+        ∙ sym (at_own theirs.buffers id _)
+        ∙ ap (assigned theirs.buffers id (theirs.buffers id ++ [ it ])) (sym is_own))
+    by_own_buffer it other (no apart) =
+        rw (at_other mine.buffers id (mine.buffers id ++ [ it ]) other apart,
+            at_other theirs.buffers id (theirs.buffers id ++ [ it ]) other apart)
+          (buffers_then other)
+
+    unbuffered_then : (it : Store)
+        → ((address : ℕ) → is_some (it.patch address) ≡ true → NobodyNew tasks address)
+        → (other own : ThreadId) (address : ℕ) → is_new (after_tasks other) address ≡ true
+        → Dec (own ≡ id)
+        → any
+            (λ (it : Store). is_some (it.patch address))
+            (assigned mine.buffers id (mine.buffers id ++ [ it ]) own)
+          ≡ false
+    unbuffered_then it nobody other own address new (yes is_own) =
+        ap
+          (λ own.
+            any (λ (it : Store). is_some (it.patch address))
+              (assigned mine.buffers id (mine.buffers id ++ [ it ]) own))
+          is_own
+        ∙ ap (any λ (it : Store). is_some (it.patch address)) (at_own mine.buffers id _)
+        ∙ none_last (mine.buffers id) it address
+            (has.new_unbuffered other id address (was_new other address new))
+            (by_test (is_some (it.patch address)) λ is_it. nobody address is_it other)
+      where
+        by_test :
+            (test : Bool) → (test ≡ true → is_new (tasks other) address ≡ false) → test ≡ false
+        by_test false _ = refl
+        by_test true never = absurd (cc only (never refl, was_new other address new))
+    unbuffered_then it _ other own address new (no apart) =
+        ap (any λ (it : Store). is_some (it.patch address)) (at_other mine.buffers id _ own apart)
+        ∙ has.new_unbuffered other own address (was_new other address new)
+
+    small_then : (it : Store)
+        → ((address n : ℕ) → it.patch address ≡ some n → n < 256)
+        → (other : ThreadId) → Dec (other ≡ id)
+        → AreSmall (assigned mine.buffers id (mine.buffers id ++ [ it ]) other)
+    small_then it are_bytes other (yes is_own) =
+        subst AreSmall
+          (sym (
+            ap (assigned mine.buffers id (mine.buffers id ++ [ it ])) is_own
+            ∙ at_own mine.buffers id _))
+          (small_last (mine.buffers id) it (has.are_small id) are_bytes)
+    small_then it _ other (no apart) =
+        subst AreSmall (sym (at_other mine.buffers id _ other apart)) (has.are_small other)
+
+    by_byte : {address : ℕ} (byte : Option ℕ)
+        → (mine.ram address ≡ theirs.ram address)
+          ⊎ ((other : ThreadId) × (is_new (after_tasks other) address ≡ true))
+        → (elim byte [ some n ↦ n | none ↦ mine.ram address ]
+            ≡ elim byte [ some n ↦ n | none ↦ theirs.ram address ])
+          ⊎ ((other : ThreadId) × (is_new (after_tasks other) address ≡ true))
+    by_byte (some _) _ = inl refl
+    by_byte none same = same
+
+    unwritten : (new : Patch)
+        → ((address : ℕ) → is_some (new address) ≡ true → NobodyNew tasks address)
+        → (address : ℕ) (other : ThreadId) → is_new (tasks other) address ≡ true
+        → (byte : Option ℕ) → new address ≡ byte
+        → elim byte [ some n ↦ n | none ↦ mine.ram address ] ≡ mine.ram address
+    unwritten new nobody address other was (some _) is_it =
+        absurd (cc only (was, nobody address (rw is_it refl) other))
+    unwritten _ _ _ _ _ none _ = refl
+
+    bytes_then : (new : Patch)
+        → ((address n : ℕ) → new address ≡ some n → n < 256)
+        → (address : ℕ) (byte : Option ℕ) → new address ≡ byte
+        → elim byte [ some n ↦ n | none ↦ mine.ram address ] < 256
+    bytes_then _ are_bytes address (some n) is_it = are_bytes address n is_it
+    bytes_then _ _ address none _ = has.are address
+
+    pub both_act : (action : Action)
+        → ((address n : ℕ) → written_by action address ≡ some n → n < 256)
+        → ((address : ℕ) → is_some (written_by action address) ≡ true → NobodyNew tasks address)
+        → (is_resting next ≡ true → (after_action mine id action).buffers id ≡ [])
+        → HasMemory after_tasks (after_action mine id action) (after_action theirs id action)
+    both_act (loads _) _ _ rests = record {
+      same_buffers = buffers_then;
+      rests_empty = rests_then mine.buffers (λ _ _. refl) rests;
+      same_ram = ram_then;
+      new_is_zero = λ other address new. has.new_is_zero other address (was_new other address new);
+      new_unbuffered =
+          λ other own address new. has.new_unbuffered other own address (was_new other address new);
+      are = has.are;
+      are_small = has.are_small;
+    }
+    both_act (stores it) are_bytes nobody rests = record {
+      same_buffers = λ other. by_own_buffer it other (ℕ_discrete other id);
+      rests_empty =
+          rests_then (assigned mine.buffers id (mine.buffers id ++ [ it ]))
+            (at_other mine.buffers id _) rests;
+      same_ram = ram_then;
+      new_is_zero = λ other address new. has.new_is_zero other address (was_new other address new);
+      new_unbuffered = λ other own address new.
+          unbuffered_then it nobody other own address new (ℕ_discrete own id);
+      are = has.are;
+      are_small = λ other. small_then it are_bytes other (ℕ_discrete other id);
+    }
+    both_act (locks _ new) are_bytes nobody rests = record {
+      same_buffers = buffers_then;
+      rests_empty = rests_then mine.buffers (λ _ _. refl) rests;
+      same_ram = λ address. by_byte (new address) (ram_then address);
+      new_is_zero = λ other address new_page.
+          let was = was_new other address new_page in
+          unwritten new nobody address other was (new address) refl
+          ∙ has.new_is_zero other address was;
+      new_unbuffered =
+          λ other own address new. has.new_unbuffered other own address (was_new other address new);
+      are = λ address. bytes_then new are_bytes address (new address) refl;
+      are_small = has.are_small;
+    }
+
+    -- And no call of another thread sees it.
+    pub is_action : (action : Action)
+        → ((address : ℕ) → is_some (written_by action address) ≡ true → NobodyNew tasks address)
+        → ((other : ThreadId)
+            → ¬ (other ≡ id)
+            → (address n : ℕ) → is_pinned (tasks other) address ≡ true
+            → written_by action address ≡ some n
+            → IsLocked action
+            → mine.ram address ≡ n)
+        → IsStepOf id tasks after_tasks mine
+            (after_action mine id action)
+            theirs
+            (after_action theirs id action)
+    is_action (loads _) _ _ = no_step id tasks next mine theirs
+    is_action (stores it) _ _ = record {
+      same_tasks = λ other apart. at_other tasks id next other apart;
+      same_views = λ other apart address _.
+          ap (λ buffer. through buffer mine.ram address) (at_other mine.buffers id _ other apart);
+      same_zeros = λ other apart address _ zero. elim zero [
+        | inl in_ram ↦ inl in_ram
+        | inr buffered ↦ inr (
+            ap (any λ (it : Store). is_some (it.patch address))
+              (at_other theirs.buffers id _ other apart)
+            ∙ buffered)
+      ];
+      same_buffers = λ other apart. at_other theirs.buffers id _ other apart;
+    }
+    is_action (locks _ new) nobody unseen = record {
+      same_tasks = λ other apart. at_other tasks id next other apart;
+      same_views = λ other apart address pinned.
+          through_at (mine.buffers other) (patched new mine.ram) mine.ram address (
+            seen_same address (new address) refl
+              λ n is_it. unseen other apart address n pinned is_it tt);
+      same_zeros = λ other _ address is_new_page zero. elim zero [
+        | inl in_ram ↦ inl (theirs_same address other is_new_page (new address) refl ∙ in_ram)
+        | inr buffered ↦ inr buffered
+      ];
+      same_buffers = λ _ _. refl;
+    }
+      where
+        seen_same : (address : ℕ) (byte : Option ℕ)
+            → new address ≡ byte
+            → ((n : ℕ) → new address ≡ some n → mine.ram address ≡ n)
+            → elim byte [ some n ↦ n | none ↦ mine.ram address ] ≡ mine.ram address
+        seen_same _ none _ _ = refl
+        seen_same address (some n) is_it same = sym (same n is_it)
+
+        theirs_same : (address : ℕ) (other : ThreadId)
+            → is_new (tasks other) address ≡ true
+            → (byte : Option ℕ) → new address ≡ byte
+            → elim byte [ some n ↦ n | none ↦ theirs.ram address ] ≡ theirs.ram address
+        theirs_same address other new_page (some _) is_it =
+            absurd (cc only (new_page, nobody address (rw is_it refl) other))
+        theirs_same _ _ _ none _ = refl

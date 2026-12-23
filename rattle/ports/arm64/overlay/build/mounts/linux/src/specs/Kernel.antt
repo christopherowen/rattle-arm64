@@ -187,7 +187,7 @@ service_of image (some next) register =
 abbrev pub dmb_word : ℕ  -- `dmb ish`, a full barrier
 dmb_word = 0xD503_3BBF
 
-abbrev is_word : (word : ℕ) → Option ℕ → Bool
+abbrev pub is_word : (word : ℕ) → Option ℕ → Bool
 is_word _ none = false
 is_word word (some found) = eqb found word
 

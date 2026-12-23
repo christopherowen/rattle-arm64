@@ -3,7 +3,9 @@
 --
 -- New for ARM64.
 
--- Where a thread is at a part of a run, by the program of the whole run (`Settled.antt`).
+-- Where a thread is after the first `n` instructions of a run, by the program of the whole run (`Settled.antt`). The
+-- program has to begin the thread's stretches as the run does up to there. A part that leaves out instructions of other
+-- threads (`IsPart`) isn't one of these.
 
 use ArmMemory.Arm as Arm
 from ArmMemory.Arm use Execution, is_one_access

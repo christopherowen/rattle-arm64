@@ -48,10 +48,10 @@ look at it for another thread's wait. ARM64's memory will need that ("Threads").
 | The start code: from the first instruction to `main`, with its stack claimed, and the arguments and environment where `std::env` reads them | `overlay/bootstrap/proof/src/{Starting,Data/Given.antt,Theorem/Started.antt}` |
 | The theorem about whole programs, with ARM64's pages | Rattle's own `compiler/backend/refinement/threads` |
 
-The seven libraries that `merge.sh` changes have 343 files with 5,644 declarations, and Rattle's library
+The seven libraries that `merge.sh` changes have 362 files with 6,020 declarations, and Rattle's library
 about whole programs has 131 files with 2,575. Many of them are Rattle's own, which `merge.sh` and
 `shared.py` change only in their numbers, target or imports, in a few lines about where a function's frame
-has its locals, and for `pieces_never_clash`; 201 files are in `overlay/`. All of them were checked from nothing,
+has its locals, and for `pieces_never_clash`; 220 files are in `overlay/`. All of them were checked from nothing,
 without AnTT's cache.
 
 The system calls are those of Rattle's standard library that mean the same on both processors:
@@ -349,8 +349,10 @@ about each function keeps them out of storage that MIR hasn't written since then
   trap, that is only a `dmb ish`. The one that ends a call puts all that the thread loaded before it ahead of its later
   stores (`Lemmas/Called.antt`). A `casal` without its `cbz` ends the walk through the thread's instructions, as a call
   does, so nothing has to be known of it first. `Lemmas/Tested.antt` has `steers_first` for such a process, if the
-  machine is sound and gets to where the threads of the execution are. That it gets there isn't shown yet. "A process on
-  ARM64" says what the executions of a program are.
+  machine is sound and gets to where the threads of the execution are. It does get there (`gets_to` in
+  `Lemmas/Whole.antt`), if the machine is sound in each state that it reaches (`IsRight`), and the execution has a run on
+  store buffers with everything done and all stores in memory. Memory is then the same, but for new pages whose call
+  hasn't returned yet. "A process on ARM64" says what the executions of a program are.
 
 A `casal` that fails needs no fence after it in stage 1. It changes nothing, but it still reads with acquire, and such a
 read waits for an older `stlr`: SB and R are forbidden with it. After a plain `str` they are allowed. Stage 2 needs no

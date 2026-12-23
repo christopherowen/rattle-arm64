@@ -1,0 +1,95 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- New for ARM64.
+
+-- What an answer of Linux does to the other threads.
+
+from Prim.Native.Nat use ℕ
+from Rattle.assembler.specs.Arm64.Processor use arm_chip
+from Rattle.assembler.specs.Running use Abi, processor_of
+from Rattle.linux.specs.Lemmas.Beside use Keeps
+from Rattle.linux.specs.Lemmas.Between use IsAsleep, is_awake
+from Rattle.linux.specs.Lemmas.Places use same_again
+from Rattle.linux.specs.Lemmas.Served use Touches, begins_it, is_asleep, leaves_be, wakes_it
+from Rattle.linux.specs.Lemmas.Stands use IsBeside, is_same
+from RattleIntegers.Integer use pos
+from RattleMemory.Memory use ThreadId
+from RattleThreads.Buffers use Buffered, Patch, seen_by
+from RattleThreads.Kernel use waits
+from RattleThreads.Machine use Host, Task, absent, answered, in_kernel, is_new, woken_up
+from RattleThreads.Runs use is_answered, is_pinned
+from std.Bool use Bool, false, true
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+mod _ {abi : Abi arm_chip} where
+  -- A thread that is awake is left alone.
+  pub untouched : {is_next : Bool} {was after own later : Task (processor_of arm_chip abi)}
+      → Touches is_next was after own later
+      → is_awake was ≡ true
+      → is_next ≡ false
+      → later ≡ own
+  untouched leaves_be _ _ = refl
+  untouched (wakes_it address sleeps_now) awake _ =
+      let it = is_asleep address _ sleeps_now in absurd (cc only (awake, ap is_awake it.is_it))
+  untouched (begins_it is_it) _ never = absurd (cc only (is_it, never))
+
+  mod _ {host : Host (processor_of arm_chip abi)} {mine later theirs : Buffered} {id : ThreadId}
+      {own : Task (processor_of arm_chip abi)}
+      (same_views : (address : ℕ)
+        → is_pinned own address ≡ true
+        → seen_by later id address ≡ seen_by mine id address) where
+    -- Its memory is as it was.
+    pub still_beside : {own_then task : Task (processor_of arm_chip abi)} {seen : Patch}
+        → own_then ≡ own
+        → IsBeside host own mine theirs id task seen
+        → IsBeside host own_then later theirs id task seen
+    still_beside {task = task} {seen} same beside =
+        subst (λ own. IsBeside host own later theirs id task seen) (sym same)
+          (record {
+            is_at = beside.is_at;
+            keeps = λ address value seen_it waits_now.
+                let (pinned, holds) = beside.keeps address value seen_it waits_now in
+                (pinned, same_views address pinned ∙ holds);
+            is_zeroed = beside.is_zeroed;
+          })
+
+    -- One that is down is woken, or begins, or is left alone.
+    pub touched :
+        {is_next : Bool} {was after own_then : Task (processor_of arm_chip abi)} {seen : Patch}
+        → Touches is_next was after own own_then
+        → own ≡ was
+        → (was ≡ absent) ⊎ IsAsleep was
+        → (is_next ≡ true → was ≡ absent)
+        → IsBeside host own mine theirs id was seen
+        → IsBeside host own_then later theirs id after seen
+          × (IsAsleep own_then → ¬ (is_awake after ≡ true))
+    touched leaves_be same down _ beside = (still_beside refl beside,
+        λ sleeps_now awake. elim down [
+          | inl gone ↦ cc only (same, gone, sleeps_now.is_it)
+          | inr it ↦ cc only (awake, ap is_awake it.is_it)
+        ])
+    touched (wakes_it {task} address sleeps_at_it) _ _ _ _ =
+        let it = is_asleep address task sleeps_at_it in
+        let woken : woken_up task
+            ≡ in_kernel it.registers (waits it.start it.expected it.timeout) (answered (pos 0)) =
+          ap woken_up it.is_it in
+        (record {
+          is_at = is_same (same_again (woken_up task));
+          keeps = λ _ _ _ waits_now. absurd (cc only (waits_now, ap is_answered woken));
+          is_zeroed = λ address new. absurd (cc only (new, ap (λ task. is_new task address) woken));
+        },
+          λ never. absurd (cc only (never.is_it, woken)))
+    touched {seen = seen} (begins_it {child = child} is_it) same _ is_absent beside =
+        let is_own : own ≡ absent = same ∙ is_absent is_it in
+        (record {
+          is_at = is_same refl;
+          keeps = λ address value seen_it _.
+              let (never, _) =
+                subst (λ own. Keeps own mine id seen) is_own beside.keeps address value seen_it
+                  refl in
+              absurd (cc only never);
+          is_zeroed = λ _ never. absurd (cc only never);
+        },
+          λ never. absurd (cc only never.is_it))

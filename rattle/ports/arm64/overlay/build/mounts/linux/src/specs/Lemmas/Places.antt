@@ -1,0 +1,277 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- New for ARM64.
+
+-- Along the run of an execution, each thread of the machine stands at its own place in the execution. Only the fences
+-- keep them together.
+
+from ArmMemory.Arm use Execution, dmb_ish
+from Prim.Native.Nat use suc, ℕ, ◌<◌, ◌≤◌
+from Rattle.assembler.specs.Arm64.Processor use arm_chip
+from Rattle.assembler.specs.Running use Abi, processor_of
+from Rattle.linux.specs.Lemmas.Beside use IsRight, IsSameTask, Shared, shared_of
+from Rattle.linux.specs.Lemmas.Between use
+    IsAsleep, IsDown, IsUp, NoFence, NoneOf, awaits_until, down_awaits, down_rests, first_is_fence,
+    goes_quietly, is_awake, keeps_shared, meets_first, up_or_down, up_until
+from Rattle.linux.specs.Lemmas.Carries use Reached
+from Rattle.linux.specs.Lemmas.Chain use GoesTo, Quietly, at, comes_at, move_of, starts_there
+from Rattle.linux.specs.Lemmas.Fences use Awaits, AwaitsFence, IsFine, IsFineTask, fine
+from Rattle.linux.specs.Lemmas.Goes use HasLooked
+from Rattle.linux.specs.Lemmas.Moves use Comes, Threads, begins
+from Rattle.linux.specs.Lemmas.Served use alike_again
+from Rattle.linux.specs.Lemmas.Stands use AreSmall, HasMemory, IsBeside, is_same, not_new
+from RattleMemory.Memory use ThreadId
+from RattleThreads.Buffers use Buffered, Patch, no_patch
+from RattleThreads.Machine use Host, Process, Task, absent, executing, in_kernel, ready
+from RattleThreads.Runs use is_answered, stays
+from native.Decide use dec_lt
+from std.Bool use Bool, false, true
+from std.List use []
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use none
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub same_again :
+    {abi : Abi arm_chip} (task : Task (processor_of arm_chip abi)) → IsSameTask task task
+same_again (ready _) = refl
+same_again (executing _ _) = refl
+same_again RattleThreads.Machine.absent = refl
+same_again (in_kernel _ service phase) = (refl, refl, alike_again service phase)
+
+mod _ {abi : Abi arm_chip} {host : Host (processor_of arm_chip abi)}
+    {first : Process (processor_of arm_chip abi)} (right : IsRight host first) {x : Execution}
+    {last : Threads host} (comes : Comes host x first x.count last) where
+  abbrev pub there : ℕ → Threads host
+  there = at comes
+
+  -- `fence` is the place right after the last fence that is done, and 0 before the first.
+  pub record Placed (is_done : ℕ → Bool) (mine : Process (processor_of arm_chip abi))
+      (theirs : Buffered) (fence : ℕ) (id : ThreadId) : Type 0 where
+    pub place : ℕ
+    pub is_within : place ≤ x.count
+    pub done_before : (m : ℕ) → m < place → x.thread m ≡ id → is_done m ≡ true
+    pub not_yet : (m : ℕ) → place ≤ m → m < x.count → x.thread m ≡ id → is_done m ≡ false
+    -- It is at most ahead by what it did itself.
+    pub is_near : (place ≤ fence) ⊎ ((e : ℕ) × (place ≡ suc e) × (x.thread e ≡ id))
+    -- The machine is there, or has yet to do what doesn't show.
+    pub task : Task (processor_of arm_chip abi)
+    pub seen : Patch
+    pub is_fine : IsFineTask host task
+    pub quiet : Quietly host task seen ((there place).process.tasks id) ((there place).seen id)
+    pub beside : IsBeside host (mine.tasks id) mine.memory theirs id task seen
+    -- If another thread can wake or begin it, then no fence lies between.
+    pub down_near : IsDown (there place) id → NoFence x place fence × NoFence x fence place
+    pub beyond : (there place).process.task_count ≤ id → task ≡ absent
+    -- Between the instructions of a wait.
+    pub drained :
+        (e : ℕ) → place ≡ suc e → x.thread e ≡ id → x.does e ≡ dmb_ish → theirs.buffers id ≡ []
+    pub looked : (e : ℕ)
+        → place ≡ suc e
+        → x.thread e ≡ id
+        → HasLooked ((there e).process.tasks id) (mine.tasks id) (x.does e)
+    -- The machine's thread sleeps first only where the second fence of its wait comes next.
+    pub within :
+        IsAsleep (mine.tasks id)
+        → is_awake task ≡ true
+        → (place < x.count) × (x.thread place ≡ id) × (suc (suc (move_of comes place)) ≡ place)
+
+  pub record Stands (is_done : ℕ → Bool) (theirs : Buffered) : Type 0 where
+    pub fence : ℕ
+    pub is_within : fence ≤ x.count
+    pub fences_done : (m : ℕ) → m < fence → x.does m ≡ dmb_ish → is_done m ≡ true
+    pub fences_left : (m : ℕ) → fence ≤ m → m < x.count → x.does m ≡ dmb_ish → is_done m ≡ false
+    pub mine : Process (processor_of arm_chip abi)
+    pub reached : Reached right mine
+    pub same : shared_of mine ≡ shared_of (there fence).process
+    pub has : HasMemory mine.tasks mine.memory theirs
+    pub placed : (id : ThreadId) → Placed is_done mine theirs fence id
+
+  pub is_fine_there : (m : ℕ) → IsFine host (there m)
+  is_fine_there m = fine right.start right.runs (comes_at comes m).2
+
+  pub still_runs :
+      {is_done : ℕ → Bool} {theirs : Buffered} (now : Stands is_done theirs) → now.mine.ended ≡ none
+  still_runs now = ap (λ (it : Shared). it.ended) now.same ∙ (is_fine_there now.fence).runs
+
+  -- ## It begins
+
+  pub stands_first :
+      ((address : ℕ) → x.start address ≡ first.memory.ram address)
+      → Stands (λ _. false) (record { ram = x.start; buffers = λ _. [] })
+  stands_first has_memory =
+      let (goes, same) = starts_there comes in
+      let ready_first : (id : ThreadId) → is_answered (first.tasks id) ≡ false =
+        λ id. by_task (first.tasks id) (right.start.is_ready id) in
+      record {
+        fence = 0;
+        is_within = omega;
+        fences_done = λ _ never. absurd (omega never);
+        fences_left = λ _ _ _ _. refl;
+        mine = first;
+        reached = ([], stays);
+        same = sym same;
+        has = record {
+          same_buffers = λ id. inl (right.is_empty id);
+          rests_empty = λ id _. right.is_empty id;
+          same_ram = λ address. inl (sym (has_memory address));
+          new_is_zero = λ id address new.
+              absurd (cc only (new, not_new (first.tasks id) (ready_first id) address));
+          new_unbuffered = λ id _ address new.
+              absurd (cc only (new, not_new (first.tasks id) (ready_first id) address));
+          are = right.start.are;
+          are_small = λ id. subst AreSmall (sym (right.is_empty id)) tt;
+        };
+        placed = λ id. record {
+          place = 0;
+          is_within = omega;
+          done_before = λ _ never. absurd (omega never);
+          not_yet = λ _ _ _ _. refl;
+          is_near = inl omega;
+          task = first.tasks id;
+          seen = no_patch;
+          is_fine = (fine {x = x} right.start right.runs begins).is_fine id;
+          quiet = goes id;
+          beside = record {
+            is_at = is_same (same_again (first.tasks id));
+            keeps = λ _ _ never. absurd (cc only never);
+            is_zeroed = λ _ _ never. absurd (cc only never);
+          };
+          down_near = λ _. (λ _ _ never. absurd (omega never), λ _ _ never. absurd (omega never));
+          beyond = λ far.
+              right.start.is_absent id (omega (far, ap (λ (it : Shared). it.task_count) same));
+          drained = λ _ never. absurd (omega never);
+          looked = λ _ never. absurd (omega never);
+          within = λ sleeps_now _. absurd (
+              subst (λ task. elim task [ ready _ ↦ Unit | absent ↦ Unit | _ ↦ ⊥ ]) sleeps_now.is_it
+                (right.start.is_ready id));
+        };
+      }
+    where
+      by_task : (task : Task (processor_of arm_chip abi))
+          → elim task [ ready _ ↦ Unit | absent ↦ Unit | _ ↦ ⊥ ]
+          → is_answered task ≡ false
+      by_task (ready _) _ = refl
+      by_task RattleThreads.Machine.absent _ = refl
+      by_task (executing _ _) _ = refl
+      by_task (in_kernel _ _ _) never = absurd never
+
+  -- ## From its place to its next instruction
+
+  mod _ {is_done : ℕ → Bool} {mine : Process (processor_of arm_chip abi)} {theirs : Buffered}
+      {fence : ℕ} {id : ThreadId} (its : Placed is_done mine theirs fence id) (n : ℕ)
+      (below : n < x.count) (is_its : x.thread n ≡ id) (undone : is_done n ≡ false)
+      (before : (m : ℕ) → m < n → x.thread m ≡ id → is_done m ≡ true) where
+    pub not_past : its.place ≤ n
+    not_past = elim (dec_lt n its.place) [
+      | yes past ↦ absurd (cc only (its.done_before n past is_its, undone))
+      | no early ↦ omega early
+    ]
+
+    pub none_between : NoneOf x id its.place n
+    none_between k above short is_by =
+        cc only (its.not_yet k above (omega (short, below)) is_by, before k short is_by)
+
+    -- To an instruction that isn't a fence.
+    pub goes_to :
+        ¬ (x.does n ≡ dmb_ish)
+        → GoesTo host id (there its.place) (there n)
+          × ¬ AwaitsFence host ((there n).process.tasks id)
+    goes_to no_fence =
+        let late : ¬ Awaits host (there n) id = λ awaits.
+          no_fence (first_is_fence right.start right.runs comes id n below is_its awaits) in
+        (elim (up_or_down (there its.place) id) [
+          | inl up ↦
+              (goes_quietly right.start right.runs comes id its.place n not_past none_between
+                (inl up)).0
+          | inr down ↦ absurd (late (
+                awaits_until right.start right.runs comes id its.place n not_past none_between
+                  (down_awaits {now = there its.place} id down)))
+        ],
+          λ awaits. late (inr awaits))
+
+    -- To a fence.
+    pub goes_to_fence : fence ≤ n → NoFence x fence n → GoesTo host id (there its.place) (there n)
+    goes_to_fence reached no_fence =
+        (goes_quietly right.start right.runs comes id its.place n not_past none_between
+          (elim (up_or_down (there its.place) id) [
+            | inl up ↦ inl up
+            | inr down ↦ inr λ k above short. elim (dec_lt k fence) [
+              | yes early ↦ (its.down_near down).0 k above early
+              | no late ↦ no_fence k (omega late) short
+            ]
+          ])).0
+
+  -- ## At a fence of another thread
+
+  mod _ {is_done : ℕ → Bool} {mine : Process (processor_of arm_chip abi)} {theirs : Buffered}
+      {fence : ℕ} {id : ThreadId} (its : Placed is_done mine theirs fence id) (n : ℕ)
+      (below : n < x.count) (not_its : ¬ (x.thread n ≡ id)) (is_fence : x.does n ≡ dmb_ish)
+      (reached : fence ≤ n) (no_fence : NoFence x fence n)
+      (fences_done : (m : ℕ) → m < fence → x.does m ≡ dmb_ish → is_done m ≡ true)
+      (fences_left : (m : ℕ)
+        → fence ≤ m
+        → m < x.count
+        → x.does m ≡ dmb_ish
+        → is_done m ≡ false) where
+    -- The fence doesn't touch it.
+    pub up_then : IsUp (there its.place) id → IsUp (there n) id
+    up_then up = elim (dec_lt n its.place) [
+      | no early ↦
+          up_until right.start right.runs comes id its.place n n (omega early) omega below is_fence
+            (λ k above short is_by fence_too. elim (dec_lt k fence) [
+              | yes old ↦
+                  cc only
+                    (fences_done k old fence_too, its.not_yet k above (omega (short, below)) is_by)
+              | no late ↦ no_fence k (omega late) short fence_too
+            ])
+            up
+      | yes past ↦ elim its.is_near [
+        | inl near ↦ absurd (omega (near, past, reached))
+        | inr (e, is_last, is_by) ↦ elim (up_or_down (there n) id) [
+          | inl up_there ↦ up_there
+          | inr down ↦
+              let (k, above, short, its_own, fence_too) =
+                meets_first right.start right.runs comes id n e (omega (past, is_last))
+                  (omega (is_last, its.is_within)) is_by (down_awaits {now = there n} id down) in
+              absurd (
+                cc only (its.done_before k (omega (short, is_last)) its_own,
+                  fences_left k (omega (reached, above)) (omega (short, is_last, its.is_within))
+                    fence_too))
+        ]
+      ]
+    ]
+
+    -- It is where the fence can touch it.
+    pub down_then :
+        IsDown (there its.place) id
+        → (its.place ≤ n)
+          × ((there n).process.tasks id ≡ (there its.place).process.tasks id)
+          × ((there n).seen id ≡ (there its.place).seen id)
+          × IsDown (there n) id
+          × NoneOf x id its.place n
+    down_then down =
+        let early : its.place ≤ n = elim (dec_lt n its.place) [
+          | yes past ↦ absurd ((its.down_near down).1 n reached past is_fence)
+          | no early ↦ omega early
+        ] in
+        let none : NoFence x its.place n = λ k above short. elim (dec_lt k fence) [
+          | yes old ↦ (its.down_near down).0 k above old
+          | no late ↦ no_fence k (omega late) short
+        ] in
+        let without : NoneOf x id its.place n = λ k above short is_by.
+          let (g, above_g, short_g, _, fence_too) =
+            meets_first right.start right.runs comes id its.place k above (omega (short, below))
+              is_by (down_awaits {now = there its.place} id down) in
+          none g above_g (omega (short_g, short)) fence_too in
+        let goes =
+          (goes_quietly right.start right.runs comes id its.place n early without (inr none)).0 in
+        let (same_task, same_seen) =
+          down_rests {next = there n} (is_fine_there its.place) id down goes in
+        let same_shared = keeps_shared right.start right.runs comes its.place n early none in
+        (early, same_task, same_seen,
+          elim down [
+            | inl beyond ↦ inl (omega (beyond, ap (λ (it : Shared). it.task_count) same_shared))
+            | inr asleep_now ↦ inr (subst IsAsleep (sym same_task) asleep_now)
+          ],
+          without)

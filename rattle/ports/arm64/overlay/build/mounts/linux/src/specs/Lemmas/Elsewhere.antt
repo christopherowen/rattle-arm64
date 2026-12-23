@@ -1,0 +1,558 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- New for ARM64.
+
+-- An instruction does the same in any memory that has the bytes that it read. So it is one step of
+-- `RattleThreads.Machine`, which asks for all such memories.
+
+use ArmMemory.Arm as Arm
+from ArmMemory.Arm use Span, casal_fails, patch_of, swaps
+from ArmMemory.Runs use action_of
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌^◌
+from Rattle.assembler.specs.Arm64.Atomics use
+    Atomic, Sharing, access_by, casal, encode_atomic, gets_old, ldaddal, ldar, performed, swpal
+from Rattle.assembler.specs.Arm64.Decoding use decode
+from Rattle.assembler.specs.Arm64.Instructions use
+    Instruction, Size, bits64, ldapr, load, load_under, stlr, store, store_under
+use Rattle.assembler.specs.Arm64.Machine as Machine
+from Rattle.assembler.specs.Arm64.Machine use
+    Around, Core, access_of, all_from, at_under, at_units, byte_count, execute, fetch, fetched,
+    is_aligned, is_allowed, is_call, may_run, next, set_register, step
+from Rattle.assembler.specs.Arm64.Processor use
+    Is, IsNext, IsWord, MayRun, Registers, Step, around, code_text, core_in, counter_in, register_in
+from Rattle.assembler.specs.Lemmas.Atomics use is_no_atomic, same_atomic
+from Rattle.assembler.specs.Words use load as number_at, stored
+from Rattle.linux.specs.Effects use
+    Does, Flow, IsDoneBy, anywhere, atomically, done_by, plainly, span_of
+from Rattle.linux.specs.Lemmas.Alone use
+    AreBytes, IsDone, all_bytes, at_span, does_its_access, leaves
+from Rattle.linux.specs.Lemmas.Bytes use finds_stored, found, loads_found, puts_back
+from Rattle.linux.specs.Lemmas.Complete use same_bytes
+from Rattle.linux.specs.Lemmas.Turn use Own, core_of, is_encoded, own_of
+from RattleFunction.Processor use Access, Cpu, Image, Rights, atomic, plain
+from RattleLanguage.Bytes use in_range, range
+from RattleLanguage.Options use is_some
+from RattleLists.Cases use both_true, same_some
+from RattleThreads.Buffers use
+    Action, Covers, Holds, IsWithin, Permits, loads, no_patch, patched, read_by, written_by
+from RattleThreads.Kernel use bytes_in
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, not, true
+from std.Logic use inl, inr
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- An instruction with no access ends with an empty one.
+abbrev pub last_by : Option Arm.Instruction → Action
+last_by none = loads no_patch
+last_by (some it) = action_of it
+
+-- ## What it has the right to
+
+within_range : (test : ℕ → Bool) (count start address : ℕ)
+    → all_from test count start ≡ true
+    → in_range (range start count) address ≡ true
+    → test address ≡ true
+unfolding all_from
+within_range _ zero _ _ _ never = absurd (grind_qf only never)
+within_range test (suc count) start address all inside =
+    let (first, rest) = both_true (test start) _ all in
+    by_place (eqb address start) refl first (within_range test count (start + 1) address rest)
+  where
+    by_place : (is_first : Bool)
+        → eqb address start ≡ is_first
+        → test start ≡ true
+        → (in_range (range (start + 1) count) address ≡ true → test address ≡ true)
+        → test address ≡ true
+    by_place true here first _ =
+        let same : start ≡ address = grind only here in subst (λ a. test a ≡ true) same first
+    by_place false other _ later = later (grind_qf only (inside, other))
+
+mod _ (test : ℕ → Bool) (bytes : ℕ → ℕ) (start count : ℕ) where
+  span_within :
+      all_from test count start ≡ true → IsWithin (patch_of (span_of bytes start count)) test
+  span_within all address is_there = within_range test count start address all (by_place _ refl)
+    where
+      by_place : (inside : Bool) → in_range (range start count) address ≡ inside → inside ≡ true
+      by_place true _ = refl
+      by_place false outside =
+          absurd (cc only (rw (at_span bytes start count address, outside) at is_there))
+
+no_within : (test : ℕ → Bool) → IsWithin no_patch test
+no_within _ _ never = absurd (cc only never)
+
+abbrev IsPermitted : (readable writable : ℕ → Bool) → Action → Type 0
+IsPermitted readable writable action =
+    IsWithin (read_by action) readable × IsWithin (written_by action) writable
+
+-- ## An ordinary instruction
+
+-- It may run with some bytes in memory, and does with others.
+mod _ (image : Image) (readable writable : ℕ → Bool) (own : Own) (here bytes : ℕ → ℕ)
+    (t : Core) where
+  is_permitted : (i : Instruction)
+      → may_run (around image readable writable) i (core_of own here) ≡ true
+      → IsPermitted readable writable (last_by (done_by i (core_of own bytes) t))
+  is_permitted i may =
+      by_access i
+        (both_true (is_aligned i (core_of own here)) _ (both_true (not (is_call i)) _ may).1).1
+    where
+      owns_it : (size : Size) (start : ℕ)
+          → is_allowed (around image readable writable) (Machine.owns start (byte_count size))
+            ≡ true
+          → IsPermitted readable writable (loads (patch_of (span_of bytes start (byte_count size))))
+      owns_it size start allowed =
+          let both = (both_true (eqb (start % byte_count size) 0) _ allowed).1 in
+          (span_within readable bytes start (byte_count size)
+              (both_true (all_from readable (byte_count size) start) _ both).0,
+            no_within writable)
+
+      stores_it : (size : Size) (start : ℕ)
+          → is_allowed (around image readable writable) (Machine.writes start (byte_count size))
+            ≡ true
+          → IsPermitted readable writable
+              (action_of (Arm.str (span_of t.bytes start (byte_count size))))
+      stores_it size start allowed = (no_within readable,
+          span_within writable t.bytes start (byte_count size)
+            (both_true (eqb (start % byte_count size) 0) _ allowed).1)
+
+      by_access : (i : Instruction)
+          → is_allowed (around image readable writable) (access_of i (core_of own here)) ≡ true
+          → IsPermitted readable writable (last_by (done_by i (core_of own bytes) t))
+      by_access (load size _ _ _) = owns_it size _
+      by_access (load_under _ _ _) = owns_it bits64 _
+      by_access (ldapr size _ rn) = λ allowed.
+          (span_within readable bytes _ (byte_count size)
+              (both_true (eqb (own.register rn % byte_count size) 0) _ allowed).1,
+            no_within writable)
+      by_access (store size _ _ _) = stores_it size _
+      by_access (store_under _ _ _) = stores_it bits64 _
+      by_access (stlr size _ _) = stores_it size _
+      by_access _ = λ _. (no_within readable, no_within writable)
+
+-- ## What it does with the same bytes
+
+same_span : (a b : ℕ → ℕ) (start count : ℕ)
+    → Holds b (patch_of (span_of a start count))
+    → bytes_in a start count ≡ bytes_in b start count
+same_span a b start count holds = same_bytes a b start count λ address inside.
+    sym (holds address (a address) (at_span a start count address ∙ rw inside refl))
+
+mod _ (a b : ℕ → ℕ) (start count : ℕ) (same : bytes_in a start count ≡ bytes_in b start count) where
+  same_number : number_at count start a ≡ number_at count start b
+  same_number =
+      sym (loads_found count start a)
+      ∙ ap (λ bytes. number_at count start (found start bytes)) same
+      ∙ loads_found count start b
+
+same_stored : (a b : ℕ → ℕ) (start count word : ℕ)
+    → span_of (stored count start word a) start count
+      ≡ span_of (stored count start word b) start count
+same_stored a b start count word =
+    ap (λ bytes. record { start = start; bytes = bytes })
+      (finds_stored count start word a ∙ sym (finds_stored count start word b))
+
+mod _ (own : Own) (a b : ℕ → ℕ) where
+  record GoesAlike (i : Instruction) : Type 0 where
+    pub same_access :
+        done_by i (core_of own a) (execute i own.counter (core_of own a))
+        ≡ done_by i (core_of own b) (execute i own.counter (core_of own b))
+    pub same_registers :
+        (execute i own.counter (core_of own a)).register
+        ≡ (execute i own.counter (core_of own b)).register
+    pub same_flags :
+        (execute i own.counter (core_of own a)).flags
+        ≡ (execute i own.counter (core_of own b)).flags
+    pub same_next : next i own.counter (core_of own a) ≡ next i own.counter (core_of own b)
+
+  goes_alike : (i : Instruction)
+      → Holds b
+          (read_by (last_by (done_by i (core_of own a) (execute i own.counter (core_of own a)))))
+      → GoesAlike i
+  goes_alike (load size rt rn units) holds =
+      let start = at_units size rn units (core_of own a) in
+      let same = same_span a b start (byte_count size) holds in
+      record {
+        same_access = ap (λ bytes. some (Arm.ldr (record { start = start; bytes = bytes }))) same;
+        same_registers =
+            ap (λ n. (set_register rt n (core_of own a)).register)
+              (same_number a b start (byte_count size) same);
+        same_flags = refl;
+        same_next = refl;
+      }
+  goes_alike (load_under rt rn under) holds =
+      let start = at_under rn under (core_of own a) in
+      let same = same_span a b start 8 holds in
+      record {
+        same_access = ap (λ bytes. some (Arm.ldr (record { start = start; bytes = bytes }))) same;
+        same_registers =
+            ap (λ n. (set_register rt n (core_of own a)).register) (same_number a b start 8 same);
+        same_flags = refl;
+        same_next = refl;
+      }
+  goes_alike (ldapr size rt rn) holds =
+      let start = own.register rn in
+      let same = same_span a b start (byte_count size) holds in
+      record {
+        same_access = ap (λ bytes. some (Arm.ldapr (record { start = start; bytes = bytes }))) same;
+        same_registers =
+            ap (λ n. (set_register rt n (core_of own a)).register)
+              (same_number a b start (byte_count size) same);
+        same_flags = refl;
+        same_next = refl;
+      }
+  goes_alike (store size rt rn units) _ = record {
+    same_access =
+        ap (λ it. some (Arm.str it)) (same_stored a b _ (byte_count size) (own.register rt));
+    same_registers = refl;
+    same_flags = refl;
+    same_next = refl;
+  }
+  goes_alike (store_under rt rn under) _ = record {
+    same_access = ap (λ it. some (Arm.str it)) (same_stored a b _ 8 (own.register rt));
+    same_registers = refl;
+    same_flags = refl;
+    same_next = refl;
+  }
+  goes_alike (stlr size rt rn) _ = record {
+    same_access =
+        ap (λ it. some (Arm.stlr it)) (same_stored a b _ (byte_count size) (own.register rt));
+    same_registers = refl;
+    same_flags = refl;
+    same_next = refl;
+  }
+  goes_alike _ _ = record {
+    same_access = refl;
+    same_registers = refl;
+    same_flags = refl;
+    same_next = refl;
+  }
+
+-- ## So it takes one step
+
+-- What memory is like after it.
+leaves_so : (it : Option Arm.Instruction) (before after : ℕ → ℕ)
+    → IsDone before after it
+    → patched (written_by (last_by it)) before ≡ after
+leaves_so none _ _ same = same
+leaves_so (some (Arm.ldr _)) _ _ (_, _, same) = same
+leaves_so (some (Arm.ldapr _)) _ _ (_, _, same) = same
+leaves_so (some (Arm.ldar _)) _ _ (_, _, same) = same
+leaves_so (some (Arm.str _)) _ _ (_, _, same) = same
+leaves_so (some (Arm.stlr _)) _ _ (_, _, same) = same
+leaves_so (some (swaps _ _)) _ _ (_, _, same) = same
+leaves_so (some (casal_fails old)) before _ (_, holds, same) =
+    (λ k address. puts_back address (patch_of old address) refl k) ∙ same
+  where
+    puts_back : (address : ℕ) (it : Option ℕ)
+        → patch_of old address ≡ it
+        → elim it [ some n ↦ n | none ↦ before address ] ≡ before address
+    puts_back _ none _ = refl
+    puts_back address (some n) is_it = sym (holds address n is_it)
+leaves_so (some Arm.dmb_ish) _ _ (_, _, same) = same
+
+record Gone (near : Around) (pc : ℕ) (s : Core) (i : Instruction) (after : ℕ) (t : Core)
+    : Type 0 where
+  pub may : may_run near i s ≡ true
+  pub is_next : next i pc s ≡ after
+  pub is_after : execute i pc s ≡ t
+
+gone : (near : Around) (pc : ℕ) (s : Core) (i : Instruction) (after : ℕ) (t : Core)
+    → fetch near pc ≡ some i
+    → step near pc s ≡ some (after, t)
+    → Gone near pc s i after t
+unfolding step
+gone near pc s i after t is_it goes = by_right (may_run near i s) refl (rw is_it at goes)
+  where
+    by_right : (may : Bool)
+        → may_run near i s ≡ may
+        → let gone : ℕ × Core = (next i pc s, execute i pc s) in
+          elim may [ true ↦ some gone | false ↦ none ] ≡ some (after, t) → Gone near pc s i after t
+    by_right false _ never = absurd (cc only never)
+    by_right true may goes = record {
+      may = may;
+      is_next = ap (λ (it : ℕ × Core). it.0) (same_some {A = ℕ × Core} goes);
+      is_after = ap (λ (it : ℕ × Core). it.1) (same_some {A = ℕ × Core} goes);
+    }
+
+by_bytes : (i : Instruction) (s t u : Core) → t.bytes ≡ u.bytes → done_by i s t ≡ done_by i s u
+by_bytes (store size _ rn units) s _ _ same =
+    ap (λ bytes. some (Arm.str (span_of bytes (at_units size rn units s) (byte_count size)))) same
+by_bytes (store_under _ rn under) s _ _ same =
+    ap (λ bytes. some (Arm.str (span_of bytes (at_under rn under s) 8))) same
+by_bytes (stlr size _ rn) s _ _ same =
+    ap (λ bytes. some (Arm.stlr (span_of bytes (s.register rn) (byte_count size)))) same
+by_bytes _ _ _ _ _ = refl
+
+-- What it may do with these rights, and what it then does in this memory.
+abbrev pub GoesIn : Image → (before after : Registers) → Action → Rights → (bytes : ℕ → ℕ) → Type 0
+GoesIn image before after last rights bytes =
+    Permits rights last
+    × (Holds bytes (read_by last)
+        → Step image rights (record { registers = before; bytes = bytes })
+            (record { registers = after; bytes = patched (written_by last) bytes }))
+
+mod _ (image : Image) {before after : Cpu Registers} (bytes : ℕ → ℕ) (are : AreBytes bytes) where
+  abbrev there : Cpu Registers
+  there = record { registers = before.registers; bytes = bytes }
+
+  goes_ordinary : (readable writable : ℕ → Bool) (i : Instruction) {next : ℕ} {t : Core}
+      → fetch (around image anywhere anywhere) (counter_in before.registers) ≡ some i
+      → step (around image anywhere anywhere) (counter_in before.registers) (core_in before)
+        ≡ some (next, t)
+      → Is after next t
+      → IsWord image after.registers.last before.registers
+      → MayRun image (plain readable writable) there
+      → GoesIn image before.registers after.registers
+          (last_by (done_by i (core_in before) (core_in after)))
+          (plain readable writable)
+          bytes
+  unfolding step fetch
+  goes_ordinary readable writable i is_it goes is_after word (_, _, goes_there, _) =
+      let own = own_of before.registers in
+      let pc = own.counter in
+      let one = gone (around image anywhere anywhere) pc (core_in before) i _ _ is_it goes in
+      let other = gone (around image readable writable) pc (core_in there) i _ _ is_it goes_there in
+      let t = execute i pc (core_of own bytes) in
+      let is_done : done_by i (core_in before) (core_in after)
+          ≡ done_by i (core_in before) (execute i pc (core_in before)) =
+        by_bytes i (core_in before) (core_in after) _
+          (is_after.bytes ∙ ap (λ (it : Core). it.bytes) (sym one.is_after)) in
+      (is_permitted image readable writable own bytes before.bytes (core_in after) i other.may,
+        λ holds.
+          let alike = goes_alike own before.bytes bytes i (
+            subst (λ (it : Option Arm.Instruction). Holds bytes (read_by (last_by it))) is_done
+              holds) in
+          let leaves = leaves_so (done_by i (core_of own bytes) t) bytes t.bytes (
+            does_its_access image readable writable pc (core_of own bytes) are t i other.may
+              refl) in
+          (next i pc (core_of own bytes), t, rw (is_it, other.may) refl,
+            record {
+              is_at = is_after.is_at ∙ sym one.is_next ∙ alike.same_next;
+              register =
+                  is_after.register
+                  ∙ ap (λ (it : Core). it.register) (sym one.is_after)
+                  ∙ alike.same_registers;
+              flags =
+                  is_after.flags
+                  ∙ ap (λ (it : Core). it.flags) (sym one.is_after)
+                  ∙ alike.same_flags;
+              bytes =
+                  ap (λ (it : Option Arm.Instruction). patched (written_by (last_by it)) bytes)
+                    (is_done ∙ alike.same_access)
+                  ∙ leaves;
+            },
+            word))
+
+-- ## An atomic one
+
+covers : (bytes : ℕ → ℕ) (start count : ℕ)
+    → Covers (patch_of (span_of bytes start count)) (range start count)
+covers bytes start count address = rw (at_span bytes start count address) (by_place _)
+  where
+    by_place : (inside : Bool) → is_some (cond inside (some (bytes address)) none) ≡ inside
+    by_place true = refl
+    by_place false = refl
+
+record GoesAlikeToo (i : Atomic) (own : Own) (a b : ℕ → ℕ) (it : Arm.Instruction) : Type 0 where
+  pub permits : Permits (atomic (access_by i own.register)) (action_of it)
+  pub same_old :
+      Holds b (read_by (action_of it))
+      → bytes_in a (own.register i.rn) (byte_count i.size)
+        ≡ bytes_in b (own.register i.rn) (byte_count i.size)
+  pub leaves_same :
+      Holds b (read_by (action_of it))
+      → patched (written_by (action_of it)) b ≡ (performed i (core_of own b)).bytes
+
+goes_alike_too : (i : Atomic) (own : Own) (a b : ℕ → ℕ) (t : Core)
+    → AreBytes b
+    → t.bytes ≡ (performed i (core_of own a)).bytes
+    → (it : Arm.Instruction) → IsDoneBy i (core_of own a) t it
+    → GoesAlikeToo i own a b it
+goes_alike_too i own a b t are is_after it is_done = by_sharing i.does is_after is_done
+  where
+    start : ℕ
+    start = own.register i.rn
+
+    count : ℕ
+    count = byte_count i.size
+
+    now : ℕ
+    now = number_at count start b
+
+    old : Span
+    old = span_of a start count
+
+    is_old : (last : Action)
+        → read_by last ≡ patch_of old
+        → Holds b (read_by last)
+        → bytes_in a start count ≡ bytes_in b start count
+    is_old last same holds = same_span a b start count (subst (Holds b) same holds)
+
+    -- Each stores a word that comes from what was there.
+    by_swap : (word : ℕ → ℕ)
+        → t.bytes ≡ stored count start (word (number_at count start a)) a
+        → Holds b (patch_of old)
+        → patched (patch_of (span_of t.bytes start count)) b ≡ stored count start (word now) b
+    by_swap word same holds =
+        let is_same = same_number a b start count (same_span a b start count holds) in
+        ap (λ (new : Span). patched (patch_of new) b)
+          (ap (λ (bytes : ℕ → ℕ). span_of bytes start count) same
+            ∙ same_stored a b start count (word (number_at count start a))
+            ∙ ap (λ n. span_of (stored count start (word n) b) start count) is_same)
+        ∙ leaves b are start count (word now)
+
+    swaps_it : (does : Sharing) (word : ℕ → ℕ)
+        → (Permits
+            (atomic (access_by (record i { does = does }) own.register))
+            (action_of (swaps old (span_of t.bytes start count))))
+        → t.bytes ≡ stored count start (word (number_at count start a)) a
+        → (performed (record i { does = does }) (core_of own b)).bytes
+          ≡ stored count start (word now) b
+        → it ≡ swaps old (span_of t.bytes start count)
+        → GoesAlikeToo (record i { does = does }) own a b it
+    swaps_it does word permits same goes is_it =
+        subst (GoesAlikeToo (record i { does = does }) own a b) (sym is_it) (record {
+          permits = permits;
+          same_old = same_span a b start count;
+          leaves_same = λ holds. by_swap word same holds ∙ sym goes;
+        })
+
+    both : (bytes : ℕ → ℕ)
+        → Covers (patch_of old) (range start count)
+          × Covers (patch_of (span_of bytes start count)) (range start count)
+    both bytes = (covers a start count, covers bytes start count)
+
+    by_sharing : (does : Sharing)
+        → let j = record i { does = does } in
+          t.bytes ≡ (performed j (core_of own a)).bytes
+          → IsDoneBy j (core_of own a) t it
+          → GoesAlikeToo j own a b it
+    by_sharing ldar same is_it =
+        subst (GoesAlikeToo (record i { does = ldar }) own a b) (sym is_it) (record {
+          permits = covers a start count;
+          same_old = same_span a b start count;
+          leaves_same = λ _. refl;
+        })
+    by_sharing swpal same is_it =
+        swaps_it swpal (λ _. own.register i.rs) (both t.bytes) same refl is_it
+    by_sharing ldaddal same is_it =
+        swaps_it ldaddal (λ old. old + own.register i.rs) (both t.bytes) same refl is_it
+    by_sharing casal same (inl is_it) =
+        swaps_it casal
+          (λ old. cond (eqb old (own.register i.rs % 256 ^ count)) (own.register i.rt) old)
+          (both t.bytes) same refl is_it
+    by_sharing casal same (inr (fails, is_it)) =
+        subst (GoesAlikeToo (record i { does = casal }) own a b) (sym is_it) (record {
+          permits = (covers a start count, covers a start count);
+          same_old = same_span a b start count;
+          leaves_same = λ holds.
+              let is_same = same_span a b start count holds in
+              let failed : eqb now (own.register i.rs % 256 ^ count) ≡ false =
+                grind_qf only (rw (same_number a b start count is_same) at fails) in
+              let put_back : bytes_in (stored count start now b) start count
+                  ≡ bytes_in a start count =
+                finds_stored count start now b
+                ∙ puts_back count start b (all_bytes b are start count)
+                ∙ sym is_same in
+              ap (λ bytes. patched (patch_of (record { start = start; bytes = bytes })) b)
+                (sym put_back)
+              ∙ leaves b are start count now
+              ∙ rw failed refl;
+        })
+
+mod _ (image : Image) {before after : Cpu Registers} (bytes : ℕ → ℕ) (are : AreBytes bytes) where
+  goes_atomic : (access : Access) (i : Atomic) (it : Arm.Instruction)
+      → IsNext image i before.registers
+      → Step image (atomic (access_by i (register_in before.registers))) before after
+      → IsDoneBy i (core_in before) (core_in after) it
+      → MayRun image (atomic access) (record { registers = before.registers; bytes = bytes })
+      → GoesIn image before.registers after.registers (action_of it) (atomic access) bytes
+  goes_atomic access i it is_next (j, is_next_too, is_after, word) is_done may =
+      let own = own_of before.registers in
+      let is_i : j ≡ i =
+        same_atomic j i is_next_too.fits is_next.fits
+          (same_some (sym is_next_too.is_word ∙ is_next.is_word)) in
+      let is_i_too : may.0 ≡ i =
+        same_atomic may.0 i may.1.fits is_next.fits
+          (same_some (sym may.1.is_word ∙ is_next.is_word)) in
+      let is_after : Is after (counter_in before.registers + 4) (performed i (core_in before)) =
+        subst (λ i. Is after (counter_in before.registers + 4) (performed i (core_in before))) is_i
+          is_after in
+      let alike =
+        goes_alike_too i own before.bytes bytes (core_in after) are is_after.bytes it is_done in
+      (subst (λ access. Permits (atomic access) (action_of it))
+          (ap (λ i. access_by i own.register) (sym is_i_too) ∙ sym may.2) alike.permits,
+        λ holds. (i, is_next,
+          record {
+            is_at = is_after.is_at;
+            register =
+                is_after.register
+                ∙ ap (λ n r. cond (eqb r (gets_old i)) n (own.register r))
+                    (same_number before.bytes bytes (own.register i.rn) (byte_count i.size)
+                      (alike.same_old holds));
+            flags = is_after.flags;
+            bytes = alike.leaves_same holds;
+          },
+          word))
+
+-- No word is an ordinary instruction and an atomic one.
+is_one_kind : (image : Image) (near : Around) (registers : Registers) (i : Instruction) (j : Atomic)
+    → near.text ≡ code_text image
+    → fetch near (counter_in registers) ≡ some i
+    → ¬ IsNext image j registers
+unfolding fetch
+is_one_kind image near registers i j same is_it is_next =
+    let word = ap (λ text. fetched text 4 (counter_in registers)) same ∙ is_next.is_word in
+    let (fits, is_word) =
+      is_encoded _ i (decodes_so (eqb (counter_in registers % 4) 0) (rw word at is_it)) in
+    is_no_atomic i j fits is_next.fits (sym is_word)
+  where
+    decodes_so : (whole : Bool)
+        → elim whole [ false ↦ none | true ↦ decode (encode_atomic j) ] ≡ some i
+        → decode (encode_atomic j) ≡ some i
+    decodes_so true is_i = is_i
+    decodes_so false never = absurd (cc only never)
+
+-- An instruction that ran with other bytes in memory may do so with these.
+pub goes_in :
+    {image : Image} {before after : Cpu Registers} {flow : Flow} {it : Option Arm.Instruction}
+    → Does image before after flow it
+    → (rights : Rights) (bytes : ℕ → ℕ) → AreBytes bytes
+    → MayRun image rights (record { registers = before.registers; bytes = bytes })
+    → GoesIn image before.registers after.registers (last_by it) rights bytes
+unfolding fetch step
+goes_in {image} {before} {after} (plainly i is_it (_, _, goes, is_after, word))
+      (plain readable writable) bytes are may =
+    goes_ordinary image {before = before} {after = after} bytes are readable writable i is_it goes
+      is_after word may
+goes_in {image} {before} {after} (atomically i it is_next _ goes is_done) (atomic access) bytes are
+      may =
+    goes_atomic image {before = before} {after = after} bytes are access i it is_next goes is_done
+      may
+goes_in {image} {before} (plainly i is_it _) (atomic _) _ _ may =
+    absurd
+      (is_one_kind image (around image anywhere anywhere) before.registers i may.0 refl is_it may.1)
+goes_in {image} {before} (atomically i _ is_next _ _ _) (plain readable writable) bytes _
+      (_, _, goes, _) =
+    absurd
+      (by_fetch (fetch (around image readable writable) (counter_in before.registers)) refl goes)
+  where
+    by_fetch : (it : Option Instruction) {goal : ℕ × Core}
+        → fetch (around image readable writable) (counter_in before.registers) ≡ it
+        → elim it [
+          | none ↦ none
+          | some i ↦
+              let s = core_in (record { registers = before.registers; bytes = bytes }) in
+              elim (may_run (around image readable writable) i s) [
+                | true ↦ some (next i (counter_in before.registers) s,
+                    execute i (counter_in before.registers) s)
+                | false ↦ none
+              ]
+        ]
+          ≡ some goal
+        → ⊥
+    by_fetch none _ never = absurd (cc only never)
+    by_fetch (some j) is_j _ =
+        is_one_kind image (around image readable writable) before.registers j i refl is_j is_next
