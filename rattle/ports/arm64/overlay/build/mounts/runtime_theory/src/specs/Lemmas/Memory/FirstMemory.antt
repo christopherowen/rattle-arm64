@@ -164,7 +164,7 @@ mod _ (mapped : Mapped) where
 
   text_fits :
       (mapped.process.stack_pointer < start)
-      × (start + length characters * 1 + 65536 ≤ 2 ^ 48)
+      × (start + length characters * 1 ≤ 2 ^ 48)
       × (start + length characters * 1 ≤ end_of (inputs_range mapped))
   text_fits =
       omega only (strings_are_above mapped, length-map (text mapped) (scalar_constant (Ty.int u8)))

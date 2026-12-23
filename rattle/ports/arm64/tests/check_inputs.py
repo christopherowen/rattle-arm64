@@ -23,7 +23,7 @@ def addresses_from(first, texts):
     return addresses
 
 def is_as_stated(arguments, environment, found, memory):
-    """All of `HasInputs` but `are_low`, which the README says that a few starts don't meet."""
+    """Whether all is as `HasInputs` has it."""
     arguments = [it + b'\0' for it in arguments]
     variables = [name + b'=' + value + b'\0' for name, value in environment.items()]
     strings, argv = found[0], found[3]
@@ -34,7 +34,7 @@ def is_as_stated(arguments, environment, found, memory):
     return (
         found == (strings, middle, strings + len(texts), argv, envp, end, len(arguments))
         and argv % 16 == 8  # the stack pointer is 8 below
-        and end <= strings
+        and end <= strings and strings + len(texts) <= 2 ** 48
         and memory.startswith(struct.pack(f'<{len(lists)}Q', *lists))
         and memory[strings - argv:] == texts
     )

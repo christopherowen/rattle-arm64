@@ -99,7 +99,7 @@ mod _ (mapped : Mapped) where
 
   pub present_is_low : (address : ℕ)
       → is_present mapped address ≡ true
-      → (65536 ≤ address) × (address + 65536 < 2 ^ 48)
+      → (65536 ≤ address) × (address < 2 ^ 48)
   present_is_low address present =
       let bounds = mapped.program.has_bounds in
       by_test (in_range (locals_range mapped) address)

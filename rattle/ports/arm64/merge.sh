@@ -17,10 +17,11 @@ while read -r folder; do
 done < "$here/folders"
 while read -r path; do rm -r "${out:?}.new/$path"; done < "$here/removed"
 
-# Addresses have 48 bits.
+# Addresses have 48 bits, and Linux gives a program the last page too. On x86-64 it stops a page earlier.
 (cd "$out.new" && grep -rlE --include='*.antt' 'x86_64|2 \^ 47|is_for_x86' \
   bootstrap build/mounts/{assembler,x64_refinement} compiler/backend/refinement/{behavior,function,threads}/src |
-  xargs sed -i 's/\bx86_64\b/aarch64/g; s/2 ^ 47/2 ^ 48/g; s/is_for_x86/is_for_arm64/g')
+  xargs sed -i 's/\bx86_64\b/aarch64/g; s/is_for_x86/is_for_arm64/g
+    s/ + \(4096\|aarch64\.page_size\) \(<\|≤\) 2 ^ 47/ \2 2 ^ 47/g; s/2 ^ 47/2 ^ 48/g')
 # Pages have 64 KiB.
 (cd "$out.new/compiler/backend/refinement" && grep -rlE --include='*.antt' '\b(4095|4096|8192)\b' {behavior,threads}/src |
   xargs sed -i 's/\b4096\b/65536/g; s/\b4095\b/65535/g; s/\b8192\b/131072/g')

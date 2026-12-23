@@ -46,9 +46,8 @@ pub record HasInputs (process : ProcessImage) (inputs : Inputs) : Type 0 where
       process.stack_pointer + 8
         + 8 * (length inputs.arguments + 1 + (length inputs.environment + 1))
       ≤ strings
-  -- Linux moves the stack down from 2^48 by a random number of pages, of up to 1 GiB in all. This
-  -- leaves out a start with less than 64 KiB above the strings, as when that is turned off.
-  pub are_low : strings + length (input_bytes inputs) + 65536 ≤ 2 ^ 48
+  -- The stack is at the top of user space, and they may reach into its very last page.
+  pub are_low : strings + length (input_bytes inputs) ≤ 2 ^ 48
   -- All of it is in the stack's one mapping.
   pub are_readable : (address : ℕ)
       → process.stack_pointer ≤ address

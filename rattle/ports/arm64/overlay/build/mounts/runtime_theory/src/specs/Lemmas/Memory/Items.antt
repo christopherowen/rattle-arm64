@@ -331,7 +331,7 @@ mod _ (mapped : Mapped) where
       omega only (mapped.program.is_small, mapped.start.is_high, mapped.program.has_bounds.in_user_space)
 
   pub strings_are_above : (mapped.process.stack_pointer < strings_start)
-      × (strings_start + length text + 65536 ≤ 2 ^ 48)
+      × (strings_start + length text ≤ 2 ^ 48)
   strings_are_above =
       let it = mapped.start.has_inputs in omega only (it.are_above, it.are_low)
 

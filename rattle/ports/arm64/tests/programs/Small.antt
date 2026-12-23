@@ -3,14 +3,15 @@
 
 -- Small programs, as MIR written by hand. `tests/run_programs.sh` compiles and runs them.
 
-from Prim.Native.Nat use ℕ, ◌-◌, ◌^◌
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌^◌
 from RattleLanguage.Syntax use
     Body, Constants, Function, Operand, Place, Statement, Static, StaticId, ThreadLocal, Ty, abort,
-    add, address_of, aggregate_constant, array, assign, atomic_load, atomic_store, binary, bool,
-    call, compare_exchange, cond, constant, copy, deref, eq, fence, fetch, function, further, i32,
-    int, intrinsic, isize, load, map_pages, next_constant, no_constants, raw_pointer, remap_pages,
-    return, scalar_constant, seq_cst, skip, static_pointer, store, strict, sub, swap, system_call,
-    thread_local_pointer, u64, u8, unit, unmap_pages, user_abort, usize, wrapping, ◌⨾◌
+    add, address_of, aggregate_constant, array, assign, atomic_load, atomic_store, binary, block,
+    bool, call, compare_exchange, cond, constant, copy, deref, eq, exit, fence, fetch, function,
+    further, i32, int, intrinsic, isize, load, loop, lt, map_pages, next_constant, no_constants,
+    raw_pointer, remap_pages, return, scalar_constant, seq_cst, skip, static_pointer, store, strict,
+    sub, swap, system_call, thread_local_pointer, u64, u8, unit, unmap_pages, user_abort, usize,
+    wrapping, ◌⨾◌
 from RattleLanguage.Target use aarch64
 from RattleMini.Source use Source
 from native.Bool use eqb
@@ -231,3 +232,27 @@ inputs =
 
     found : (index : ℕ) → Ty → Place
     found index type = further (deref (copy 5) type) (constant usize index)
+
+-- Maps ever smaller pieces, from 2^30 to 2^16 bytes, until one has bytes in the last 64 KiB below 2^48. It
+-- ends with what it stored there, or with 1 if Linux never gives any. In about 1 start of 16,384 the stack is there.
+abbrev pub last_pages : Source
+last_pages = with_main (pieces 15)
+  where
+    pieces : (sizes : ℕ) → Body
+    pieces zero = return (constant (int u8) 1) ⨾ skip
+    pieces (suc smaller) =
+        let size = 2 ^ (smaller + 16) in
+        let last = further (deref (copy 2) (int u8)) (constant isize (size - 1)) in
+        block
+          (loop
+            (assign 2 (intrinsic map_pages [ constant usize size ])
+              ⨾ assign 1 (binary eq raw_pointer (copy 2) (constant raw_pointer 0))
+              ⨾ cond (copy 1) (exit 1 ⨾ skip) skip
+              ⨾ assign 1
+                  (binary lt raw_pointer (constant raw_pointer (2 ^ 48 - 65536 - size)) (copy 2))
+              ⨾ cond (copy 1)
+                  (store last (constant (int u8) 48) ⨾ assign 7 (load last) ⨾ return (copy 7) ⨾ skip)
+                  skip
+              ⨾ skip)
+          ⨾ skip)
+        ⨾ pieces smaller

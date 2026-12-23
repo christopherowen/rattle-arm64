@@ -88,13 +88,16 @@ On an Apple M5, in a virtual machine with Linux 6.8 and pages of 4 KiB, also wit
 - 15,500 starts with fixed and random arguments and variables. Their count, lists and strings were as `Inputs.antt`
   says (`tests/check_inputs.py`), and so were those of 200 starts on an x86-64 kernel (7.0).
 - 4,484 instructions against the model, atomics among them: no difference.
+- `last_pages`, a small program that asks for pages until some lie in the last 64 KiB below `2 ^ 48`, and uses them.
 
 On real kernels in an emulated computer, with pages of 64 KiB, which is what the theorem is about, and of 4 KiB
 ([`tests/machine`](tests/machine/README.md)):
 
 - `greets`, `picks`, `calls` and `cat`: the same as on x86-64.
-- The same 5 small programs, the first with a stack limit of 512 KiB, and a panic's message: all as on the M5.
-- `check_inputs.py`: it passed 500 starts on each of three kernels.
+- The same 5 small programs, the first with a stack limit of 512 KiB, a panic's message, and `last_pages`: all as on the
+  M5.
+- `check_inputs.py`: it passed 500 starts on each of three kernels, and 500 more with the stack at the very top, as when
+  Linux doesn't place it at random.
 
 Not yet run: programs that Rattle's compiler made on an ARM64 processor.
 
@@ -114,11 +117,7 @@ Not yet run: programs that Rattle's compiler made on an ARM64 processor.
 A function that needs one of these is replaced by one that reports a stack overflow, which the
 theorem allows. `assemble.sh` lists such functions in `stubs`, so look there before you rely on a program.
 
-The theorem also leaves out a start with less than 64 KiB between the strings and the end of the stack's addresses.
-That is about 1 start in 16,384, with pages of 4 KiB and of 64 KiB, and every start if the stack isn't placed at random.
-The program still runs then, but nothing is proved about it. The same goes for a run in which Linux maps the last 64 KiB
-below `2 ^ 48`. The machine says that it never does, as on x86-64, where `mmap` stops a page earlier. On ARM64, a program
-that kept asking for pages got these too. `std::env::consts::ARCH` still says `x86_64`.
+`std::env::consts::ARCH` still says `x86_64`.
 
 ## What is trusted
 
@@ -146,9 +145,9 @@ A mistake in one of these could make the theorem say less than it seems to.
   address.
 - `overlay/build/mounts/linux/src/specs/{Executable,Claim}.antt`: the statement, now for all inputs. It assumes that a
   probe within 8 MiB of the stack pointer grows the stack, or is refused.
-- `RattleThreads.Machine`, the semantics of MIR, and AnTT, as on x86-64. The machine orders memory as x86-64 does.
-  ARM64 allows more, so this holds only because no program here starts a thread. AnTT computes with native numbers,
-  characters and strings here, as Rattle's own project files have it.
+- `RattleThreads.Machine`, the semantics of MIR, and AnTT, as on x86-64, but for the size of pages and where addresses
+  end. The machine orders memory as x86-64 does. ARM64 allows more, so this holds only because no program here starts a
+  thread. AnTT computes with native numbers, characters and strings here, as Rattle's own project files have it.
 
 ## Threads: a design
 
@@ -252,8 +251,10 @@ The compiler also writes an x86-64 executable. Don't use that one: its verdict i
 
 ## Differences from x86-64
 
-- Pages have 64 KiB, and user addresses have 48 bits. The stack's shadow is `2 ^ 14` times as large as
-  the stack, where x86-64 has `2 ^ 15`, so that it still ends below `2 ^ 64`.
+- Pages have 64 KiB, and user addresses have 48 bits. Linux uses the last page below `2 ^ 48` too, for the arguments and
+  for `mmap`. On x86-64 it stops a page earlier, so `merge.sh` changes the machine's bounds.
+- The stack's shadow is `2 ^ 14` times as large as the stack, where x86-64 has `2 ^ 15`, so that it still ends below
+  `2 ^ 64`.
 - The executable is loaded at a fixed address, `0x400000`, so the linker fills in all pointers, and the
   start code has none to fill in. The file still has Rattle's list of pointers, which nothing reads.
 - A program finds its arguments and environment through addresses that the start code stores, as on x86-64.
