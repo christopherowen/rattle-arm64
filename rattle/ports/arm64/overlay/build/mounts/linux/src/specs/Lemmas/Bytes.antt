@@ -49,7 +49,7 @@ same_bytes_in one other start (suc size) same =
       refl
 
 -- What is loaded from there is these bytes again.
-finds_again :
+pub finds_again :
     (start : ℕ) (bytes : List ℕ) → bytes_in (found start bytes) start (length bytes) ≡ bytes
 unfolding found
 finds_again start [] = refl

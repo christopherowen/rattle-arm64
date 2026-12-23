@@ -18,7 +18,7 @@ from Rattle.assembler.specs.Arm64.Decoding use checked, decode, guess
 from Rattle.assembler.specs.Arm64.Instructions use
     Instruction, dmb, encode, fits, ldapr, load, load_under, stlr, store, store_under
 from Rattle.assembler.specs.Arm64.Machine use
-    Core, Flags, at_under, at_units, byte_count, execute, fetched, is_call, next
+    Core, Flags, at_under, at_units, byte_count, execute, fetched, is_aligned, is_call, next
 from Rattle.assembler.specs.Arm64.Processor use Registers, code_text, counter_in, register_in
 from Rattle.assembler.specs.Lemmas.Atomics use decoded
 from Rattle.assembler.specs.Words use load as number_at
@@ -79,6 +79,12 @@ next_turn image own = elim (turn_at image own.counter) [
   | none ↦ none
   | some turn ↦ cond (is_ready turn own.last) (some turn) none
 ]
+
+-- `sp` is a multiple of 16 where an address starts there, and it goes on to a whole word.
+abbrev pub can_go : Turn → Own → Bool
+can_go (ordinary i) own =
+    let s = core_of own λ _. 0 in is_aligned i s && eqb (next i own.counter s % 4) 0
+can_go (sharing _) _ = true
 
 abbrev pub flow_at : Turn → Flow
 flow_at (ordinary i) = flow_of i
@@ -324,6 +330,16 @@ no_trap image counter (ordinary i) is_it =
 no_trap image counter (sharing i) is_it =
     let it = is_fetched image counter (sharing i) is_it in
     rw (it.is_word, ← it.is_it.1) (shares_no_trap i it.is_it.0)
+
+pub stops_at_trap :
+    (image : Image) (own : Own) → is_trap image own.counter ≡ true → next_turn image own ≡ none
+stops_at_trap image own is_there = by_turn (next_turn image own) refl
+  where
+    by_turn : (it : Option Turn) → next_turn image own ≡ it → next_turn image own ≡ none
+    by_turn none is_none = is_none
+    by_turn (some turn) is_next =
+        let found = (is_taken image own turn is_next).is_there in
+        absurd (cc only (is_there, no_trap image own.counter turn found))
 
 -- It stands at a `casal` without its `cbz`.
 abbrev pub IsUntested : Image → Own → Type 0

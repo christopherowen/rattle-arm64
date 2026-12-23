@@ -48,10 +48,10 @@ look at it for another thread's wait. ARM64's memory will need that ("Threads").
 | The start code: from the first instruction to `main`, with its stack claimed, and the arguments and environment where `std::env` reads them | `overlay/bootstrap/proof/src/{Starting,Data/Given.antt,Theorem/Started.antt}` |
 | The theorem about whole programs, with ARM64's pages | Rattle's own `compiler/backend/refinement/threads` |
 
-The seven libraries that `merge.sh` changes have 341 files with 5,560 declarations, and Rattle's library
+The seven libraries that `merge.sh` changes have 343 files with 5,644 declarations, and Rattle's library
 about whole programs has 131 files with 2,575. Many of them are Rattle's own, which `merge.sh` and
 `shared.py` change only in their numbers, target or imports, in a few lines about where a function's frame
-has its locals, and for `pieces_never_clash`; 199 files are in `overlay/`. All of them were checked from nothing,
+has its locals, and for `pieces_never_clash`; 201 files are in `overlay/`. All of them were checked from nothing,
 without AnTT's cache.
 
 The system calls are those of Rattle's standard library that mean the same on both processors:

@@ -133,7 +133,7 @@ mod _ {image : Image} {x : Execution} {id : ThreadId} {first : ℕ} {start : Reg
         has_stopped {count} it h =
             let is_end = ends_left it h in
             record {
-              done = it.done;
+              done = it.before ++ it.rest;
               is_done = it.is_done;
               asks_for_it = λ told becomes.
                   let (turn, is_there, _) = it.why in

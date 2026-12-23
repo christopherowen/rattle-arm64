@@ -40,7 +40,7 @@ from native.Bool use eqb, eqb-eq-true_iff
 from native.Decide use ℕ_discrete
 from native.List use length, length-append
 from std.Bool use cond, false, true
-from std.List use [], append-nil, ◌∷◌
+from std.List use [], append-nil, ◌++◌, ◌∷◌
 from std.Logic use inl, inr, ◌⊎◌
 from std.Option use Option, none, some
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
@@ -276,7 +276,8 @@ mod _ {image : Image} {x : Execution} {allowed : IsAllowed x} {story : ThreadId 
     has_stopped long agrees =
         let since = it.since in
         let longer =
-          ap length it.left.is_done ∙ length-append (history x id since.first) it.left.done in
+          ap length it.left.is_done
+          ∙ length-append (history x id since.first) (it.left.before ++ it.left.rest) in
         let told = is_told since agrees (omega only longer) in
         end_there story told it.left.is_done ∙ ends_left it.left (omega (it.is_within, long))
 
@@ -411,9 +412,9 @@ mod _ {image : Image} {x : Execution} {allowed : IsAllowed x} {story : ThreadId 
   }
     where
       longer : number_of x id it.since.first ≤ number_of x id n
-      longer =
-          omega
-            (ap length it.left.is_done ∙ length-append (history x id it.since.first) it.left.done)
+      longer = omega (
+          ap length it.left.is_done
+          ∙ length-append (history x id it.since.first) (it.left.before ++ it.left.rest))
 
   pub starts_new : {starts : (k : ℕ) → Option Own} {n : ℕ} {was : Sources}
       → ((k : ℕ) → starts k ≡ none)

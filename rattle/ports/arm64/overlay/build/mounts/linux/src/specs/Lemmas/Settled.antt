@@ -54,20 +54,41 @@ from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
 mod _ {abi : Abi arm_chip} where
   -- It goes on by itself now, and didn't before.
-  abbrev started : (before after : Task (processor_of arm_chip abi)) → Option Own
+  abbrev pub started : (before after : Task (processor_of arm_chip abi)) → Option Own
   started (ready _) _ = none
   started _ (ready registers) = some (own_of registers)
   started _ _ = none
 
-  not_started : (task : Task (processor_of arm_chip abi)) → started task task ≡ none
+  pub not_started : (task : Task (processor_of arm_chip abi)) → started task task ≡ none
   not_started (ready _) = refl
   not_started (executing _ _) = refl
   not_started (in_kernel _ _ _) = refl
   not_started absent = refl
 
-abbrev from_there : Option Own → (at : ℕ) (starts : (k : ℕ) → Option Own) (k : ℕ) → Option Own
+abbrev pub from_there : Option Own → (at : ℕ) (starts : (k : ℕ) → Option Own) (k : ℕ) → Option Own
 from_there none _ starts = starts
 from_there it at starts = assigned starts at it
+
+pub kept : (it : Option Own) (at : ℕ) (starts : (k : ℕ) → Option Own) (k : ℕ)
+    → k < at
+    → from_there it at starts k ≡ starts k
+kept none _ _ _ _ = refl
+kept (some own) at starts k less = at_other starts at (some own) k (omega less)
+
+pub grows :
+    {abi : Abi arm_chip} {host : Host (processor_of arm_chip abi)} {x : Execution} {n : ℕ}
+    {own : ThreadId} {later : ℕ} {now next : State host}
+    → Step host x n now own later next
+    → n ≤ later
+grows (runs {it = none} _ _ _ _) = omega
+grows (runs {it = some _} _ _ _ _) = omega
+grows (loads _ _ _) = omega
+grows (stores _ _ _) = omega
+grows (enters _ _ _) = omega
+grows (serves _ _ _ _) = omega
+grows (sleeps _ _ _ _ _ _) = omega
+grows (resumes _ _ _) = omega
+grows (leaves _) = omega
 
 mod _ {abi : Abi arm_chip} {host : Host (processor_of arm_chip abi)} {x : Execution}
     {first : Process (processor_of arm_chip abi)} where
@@ -96,7 +117,7 @@ mod _ {abi : Abi arm_chip} (host : Host (processor_of arm_chip abi))
     (story : ThreadId → Story) where
   -- ## Where each thread is
 
-  abbrev Stands : (id : ThreadId) (starts : (k : ℕ) → Option Own) (limit n : ℕ)
+  abbrev pub Stands : (id : ThreadId) (starts : (k : ℕ) → Option Own) (limit n : ℕ)
       → Sources
       → Task (processor_of arm_chip abi)
       → Type 0
@@ -221,7 +242,7 @@ mod _ {abi : Abi arm_chip} (host : Host (processor_of arm_chip abi))
         is_linux asks
 
   -- One that asks for nothing goes by itself.
-  by_itself :
+  pub by_itself :
       {id : ThreadId} {starts : (k : ℕ) → Option Own} {limit n : ℕ} {was : Sources}
       {registers : Registers}
       → Stands id starts limit n was (ready registers)
@@ -232,7 +253,7 @@ mod _ {abi : Abi arm_chip} (host : Host (processor_of arm_chip abi))
 
   -- ## Linux's instructions
 
-  enters_on :
+  pub enters_on :
       {id : ThreadId} {starts : (k : ℕ) → Option Own} {limit n : ℕ} {was : Sources}
       {registers : Registers} {service : Service}
       → host.kernel.service_at registers ≡ some service
@@ -339,19 +360,6 @@ mod _ {abi : Abi arm_chip} (host : Host (processor_of arm_chip abi))
           → now.process.task_count ≤ id
           → IsNew id (starts_of reached id) n (now.sources id) (now.process.tasks id)
       pub are_right : (m : ℕ) → m < n → Right m
-
-    grows : {n : ℕ} {own : ThreadId} {later : ℕ} {now next : State host}
-        → Step host x n now own later next
-        → n ≤ later
-    grows (runs {it = none} _ _ _ _) = omega
-    grows (runs {it = some _} _ _ _ _) = omega
-    grows (loads _ _ _) = omega
-    grows (stores _ _ _) = omega
-    grows (enters _ _ _) = omega
-    grows (serves _ _ _ _) = omega
-    grows (sleeps _ _ _ _ _ _) = omega
-    grows (resumes _ _ _) = omega
-    grows (leaves _) = omega
 
     -- What a step of thread `own` changes.
     record Acts {n : ℕ} {now : State host} (before : Reaches host x first n now) (own : ThreadId)
@@ -485,7 +493,7 @@ mod _ {abi : Abi arm_chip} (host : Host (processor_of arm_chip abi))
           count_grows = omega only same_count;
         }
 
-    stands_at :
+    pub stands_at :
         {n : ℕ} {now : State host} {before : Reaches host x first n now} {own : ThreadId}
         {task : Task (processor_of arm_chip abi)}
         → Holds before
@@ -644,12 +652,6 @@ mod _ {abi : Abi arm_chip} (host : Host (processor_of arm_chip abi))
       begins_well id absent _ = tt
       begins_well id (executing _ _) never = absurd never
       begins_well id (in_kernel _ _ _) never = absurd never
-
-      kept : (it : Option Own) (at : ℕ) (starts : (k : ℕ) → Option Own) (k : ℕ)
-          → k < at
-          → from_there it at starts k ≡ starts k
-      kept none _ _ _ _ = refl
-      kept (some own) at starts k less = at_other starts at (some own) k (omega less)
 
       pub holds : {n : ℕ} {now : State host} (reached : Reaches host x first n now)
           → IsStart host first

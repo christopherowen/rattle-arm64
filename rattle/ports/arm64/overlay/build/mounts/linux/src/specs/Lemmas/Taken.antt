@@ -52,8 +52,9 @@ pub record IsStep (around : Around) (pc : ℕ) (s : Core) (i : Instruction) (aft
   pub word : ℕ
   pub is_word : fetched around.text 4 pc ≡ some word
   pub is_it : decode word ≡ some i
+  pub may : may_run around i s ≡ true
   pub no_call : is_call i ≡ false
-  goes_to : next i pc s ≡ after
+  pub goes_to : next i pc s ≡ after
   pub becomes : execute i pc s ≡ t
 
 pub is_step : (around : Around) (pc : ℕ) (s : Core) (i : Instruction) (after : ℕ) (t : Core)
@@ -66,15 +67,16 @@ is_step around pc s i after t is_it goes = by_place (eqb (pc % 4) 0) is_it
     by_right : (word : ℕ)
         → fetched around.text 4 pc ≡ some word
         → decode word ≡ some i
-        → (may : Bool) → may_run around i s ≡ may
+        → (test : Bool) → may_run around i s ≡ test
         → let gone : ℕ × Core = (next i pc s, execute i pc s) in
-          elim may [ true ↦ some gone | false ↦ none ] ≡ some (after, t)
+          elim test [ true ↦ some gone | false ↦ none ] ≡ some (after, t)
           → IsStep around pc s i after t
     by_right word is_word is_i false _ never = absurd (cc only never)
     by_right word is_word is_i true may goes = record {
       word = word;
       is_word = is_word;
       is_it = is_i;
+      may = may;
       no_call = not_true (is_call i) (both_true (not (is_call i)) _ may).0;
       goes_to = ap (λ (it : ℕ × Core). it.0) (same_some {A = ℕ × Core} goes);
       becomes = ap (λ (it : ℕ × Core). it.1) (same_some {A = ℕ × Core} goes);
@@ -168,7 +170,7 @@ mod _ (own : Own) (bytes : ℕ → ℕ) where
       rw (loads_found (byte_count size) (own.register rn) bytes) refl
   ordinary_went _ _ = refl
 
-  is_stored : (start count word : ℕ) (after : ℕ → ℕ)
+  pub is_stored : (start count word : ℕ) (after : ℕ → ℕ)
       → after ≡ stored count start word bytes
       → span_of after start count ≡ word_at start count word
   is_stored start count word after same = rw (same, finds_stored count start word bytes) refl

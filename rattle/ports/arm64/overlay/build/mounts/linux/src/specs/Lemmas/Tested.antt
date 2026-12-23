@@ -13,7 +13,7 @@ from ArmMemory.Arm use Execution
 from Prim.Native.Nat use ℕ, ◌%◌, ◌/◌
 from Rattle.assembler.specs.Arm64.Atomics use Atomic, casal, encode_atomic, sharing_top
 from Rattle.assembler.specs.Arm64.Instructions use Instruction
-from Rattle.assembler.specs.Arm64.Machine use Around, Core, fetch, step
+from Rattle.assembler.specs.Arm64.Machine use Around, Core, fetch, is_aligned, is_call, next, step
 from Rattle.assembler.specs.Arm64.Processor use
     IsNext, MayRun, Registers, arm_chip, around, core_in, counter_in
 from Rattle.assembler.specs.Lemmas.Atomics use has_top
@@ -27,14 +27,15 @@ from Rattle.linux.specs.Lemmas.Tasks use
     Changed, HasReturn, IsAtFence, IsChild, by_test, changes, filled, has_return, is_same,
     is_started, is_woken, keeps_return, some_bytes
 from Rattle.linux.specs.Lemmas.Turn use
-    Own, Turn, flow_at, is_ready, is_taken, next_turn, own_of, sharing, taken_next, turn_at
+    Own, Turn, can_go, flow_at, is_ready, is_taken, next_turn, ordinary, own_of, sharing,
+    taken_next, turn_at
 from Rattle.linux.specs.Parallel use
     Reaches, State, Step, begins, enters, goes_on, leaves, loads, resumes, runs, serves, sleeps,
     stores
 from RattleBehavior.Behavior use Status
 from RattleFunction.Processor use Cpu, Image, Rights, atomic, plain
 from RattleIntegers.Integer use ℤ
-from RattleLists.Cases use same_some
+from RattleLists.Cases use both_true, same_some
 from RattleMemory.Memory use ThreadId
 from RattleThreads.Buffers use assigned
 from RattleThreads.Kernel use Kernel, Service
@@ -44,7 +45,7 @@ from RattleThreads.Machine use
     by_kernel, by_user, entered, executing, flushes, flushes_early, in_kernel, ready
 from RattleThreads.Runs use IsSound, ProcessSteps, stays, then_steps
 from native.Bool use eqb, eqb-eq-true_iff
-from std.Bool use Bool, cond, false, true
+from std.Bool use Bool, cond, false, not, true
 from std.List use List, [], ◌++◌, ◌∷◌
 from std.Logic use inl, inr, ◌⊎◌
 from std.Option use Option, none, some
@@ -62,19 +63,29 @@ steps_by own pc s after t goes = by_fetch (fetch own pc) refl
     by_fetch none is_none = absurd (cc only (rw is_none at goes))
     by_fetch (some i) is_it = (i, is_step own pc s i after t is_it goes)
 
--- What the processor may run, `walk` takes.
+-- What the processor may run, `walk` takes, and it can go on from there.
 pub may_run_next : (image : Image) (rights : Rights) (cpu : Cpu Registers)
     → MayRun image rights cpu
     → (turn : Turn) × (next_turn image (own_of cpu.registers) ≡ some turn)
-may_run_next image (plain readable writable) cpu (after, t, goes, _) =
+      × (can_go turn (own_of cpu.registers) ≡ true)
+may_run_next image (plain readable writable) cpu (after, t, goes, level) =
     let pc = counter_in cpu.registers in
     let (i, it) = steps_by (around image readable writable) pc (core_in cpu) after t goes in
     let whole : pc % 4 ≡ 0 = omega in
-    (_, taken_next (ordinary_next image pc it.word i whole it.is_word it.is_it it.no_call) refl)
+    (_, taken_next (ordinary_next image pc it.word i whole it.is_word it.is_it it.no_call) refl,
+      goes_on i
+        (both_true (is_aligned i (core_in cpu)) _ (both_true (not (is_call i)) _ it.may).1).0
+        (rw it.goes_to level))
+  where
+    goes_on : (i : Instruction)
+        → is_aligned i (core_in cpu) ≡ true
+        → next i (counter_in cpu.registers) (core_in cpu) % 4 ≡ 0
+        → can_go (ordinary i) (own_of cpu.registers) ≡ true
+    goes_on _ aligned level = grind_qf only (aligned, level)
 may_run_next image (atomic _) cpu (i, is_next, _, _, tested) =
     let pc = counter_in cpu.registers in
     let whole : pc % 4 ≡ 0 = omega in
-    (_, taken_next (sharing_next image pc i whole is_next.fits is_next.is_word) tested)
+    (_, taken_next (sharing_next image pc i whole is_next.fits is_next.is_word) tested, refl)
 
 -- ## In all that a process does
 
@@ -244,7 +255,7 @@ mod _ {abi : Abi arm_chip} (host : Host (processor_of arm_chip abi))
 
       is_ready_for : is_ready (sharing i) own.last ≡ true
       is_ready_for =
-          let (turn, takes) = may_run_next host.image can.rights _ can.may_run in
+          let (turn, takes, _) = may_run_next host.image can.rights _ can.may_run in
           let taken = is_taken host.image own turn takes in
           let same : turn ≡ sharing i = same_some (sym taken.is_there ∙ is_there) in
           subst (λ (turn : Turn). is_ready turn own.last ≡ true) same taken.is_ready_for

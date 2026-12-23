@@ -125,7 +125,7 @@ mod _ (bytes : ℕ → ℕ) (are : AreBytes bytes) (start : ℕ) where
 
 -- ## Ordinary instructions
 
-all_anywhere : (count start : ℕ) → all_from anywhere count start ≡ true
+pub all_anywhere : (count start : ℕ) → all_from anywhere count start ≡ true
 unfolding all_from
 all_anywhere zero _ = refl
 all_anywhere (suc count) start = all_anywhere count (start + 1)

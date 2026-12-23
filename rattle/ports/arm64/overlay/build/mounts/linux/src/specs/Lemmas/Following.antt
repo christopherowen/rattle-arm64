@@ -190,19 +190,19 @@ mod _ {image : Image} {x : Execution} {id : ThreadId} {first : ℕ} {start : Reg
         → walk image (count + fuel) (begun (own_of start)) (number_of x id first) (done ++ rest)
           ≡ walk image fuel thread (number_of x id n) rest
 
-  -- Or it stopped before.
+  -- Or it stopped before, and `rest` is what came then.
   pub record IsLeft (Why : Own → Type 0) (n count : ℕ) (was : Sources) : Type 0 where
-    pub done : List Arm.Instruction
-    pub is_done : history x id n ≡ history x id first ++ done
+    pub before : List Arm.Instruction
+    pub rest : List Arm.Instruction
+    pub is_done : history x id n ≡ history x id first ++ (before ++ rest)
     pub thread : Thread
     pub at : ℕ
-    pub rest : List Arm.Instruction
     pub way_below :
         (m : ℕ) → x.thread m ≡ id → thread.sources.way (number_of x id m) ≡ true → was.way m ≡ true
     pub why : Why thread.own
     pub stops_there : (fuel : ℕ) (more : List Arm.Instruction)
-        → walk image (count + fuel) (begun (own_of start)) (number_of x id first) (done ++ more)
-          ≡ stops thread at (rest ++ more)
+        → walk image (count + fuel) (begun (own_of start)) (number_of x id first) (before ++ more)
+          ≡ stops thread at more
 
   pub still_left : {Why : Own → Type 0} {n later count count' : ℕ} {was now : Sources}
       → IsLeft Why n count was
@@ -211,32 +211,32 @@ mod _ {image : Image} {x : Execution} {id : ThreadId} {first : ℕ} {start : Reg
       → ((m : ℕ) → was.way m ≡ true → now.way m ≡ true)
       → IsLeft Why later count' now
   still_left {count = count} {count' = count'} it more is_more h grows = record {
-    done = it.done ++ more;
-    is_done = is_more ∙ rw it.is_done (append_assoc (history x id first) it.done more);
+    before = it.before;
+    rest = it.rest ++ more;
+    is_done =
+        is_more
+        ∙ rw (it.is_done, append_assoc (history x id first) (it.before ++ it.rest) more,
+              append_assoc it.before it.rest more)
+            refl;
     thread = it.thread;
     at = it.at;
-    rest = it.rest ++ more;
     way_below = λ m own its. grows m (it.way_below m own its);
     why = it.why;
     stops_there = λ fuel others.
         let same : count' + fuel ≡ count + (count' - count + fuel) = omega only h in
-        rw (same, append_assoc it.done more others, append_assoc it.rest more others)
-          (it.stops_there (count' - count + fuel) (more ++ others));
+        rw same (it.stops_there (count' - count + fuel) others);
   }
 
   pub ends_left :
       {Why : Own → Type 0} {n count fuel : ℕ} {was : Sources} (it : IsLeft Why n count was)
       → count ≤ fuel
-      → walk image fuel (begun (own_of start)) (number_of x id first) it.done
+      → walk image fuel (begun (own_of start)) (number_of x id first) (it.before ++ it.rest)
         ≡ stops it.thread it.at it.rest
   ends_left {count = count} {fuel = fuel} it h =
-      let from = begun (own_of start) in
       let same : fuel ≡ count + (fuel - count) = omega only h in
-      ap (λ n. walk image n from (number_of x id first) it.done) same
-      ∙ ap (walk image (count + (fuel - count)) from (number_of x id first))
-          (sym (append-nil it.done))
-      ∙ it.stops_there (fuel - count) []
-      ∙ ap (stops it.thread it.at) (append-nil it.rest)
+      ap (λ n. walk image n (begun (own_of start)) (number_of x id first) (it.before ++ it.rest))
+        same
+      ∙ it.stops_there (fuel - count) it.rest
 
   -- For another reason.
   pub left_for : {Why Other : Own → Type 0} {n count : ℕ} {was : Sources}
@@ -244,11 +244,11 @@ mod _ {image : Image} {x : Execution} {id : ThreadId} {first : ℕ} {start : Reg
       → IsLeft Why n count was
       → IsLeft Other n count was
   left_for other it = record {
-    done = it.done;
+    before = it.before;
+    rest = it.rest;
     is_done = it.is_done;
     thread = it.thread;
     at = it.at;
-    rest = it.rest;
     way_below = it.way_below;
     why = other it.thread.own it.why;
     stops_there = it.stops_there;
@@ -261,11 +261,11 @@ mod _ {image : Image} {x : Execution} {id : ThreadId} {first : ℕ} {start : Reg
       → Why it.thread.own
       → IsLeft Why n (suc count) was
   left_here {n = n} {count = count} it is_none why = record {
-    done = it.done;
-    is_done = it.is_done;
+    before = it.done;
+    rest = [];
+    is_done = it.is_done ∙ rw (append-nil it.done) refl;
     thread = it.thread;
     at = number_of x id n;
-    rest = [];
     way_below = λ m own. it.are_below way m own;
     why = why;
     stops_there = λ fuel more.

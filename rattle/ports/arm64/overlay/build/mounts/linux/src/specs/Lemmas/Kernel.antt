@@ -11,18 +11,19 @@ from Rattle.assembler.specs.Arm64.Atomics use
 from Rattle.assembler.specs.Arm64.Decoding use
     by_top, checked, condition_with, decode, float_with, from_fields, guess, mapped, or_else, other_float,
     pick, size_with, three_with, two_with
-from Rattle.assembler.specs.Arm64.Instructions use Instruction, svc
+from Rattle.assembler.specs.Arm64.Instructions use Instruction, dmb, svc
 from Rattle.assembler.specs.Arm64.Machine use
     Around, Core, execute, fetch, fetched, may_run, next, step
 from Rattle.assembler.specs.Arm64.Processor use
     IsNext, MayRun, Registers, around, code_text, core_in, counter_in, register_in
 from Rattle.assembler.specs.Lemmas.Atomics use has_top
-from Rattle.linux.specs.Kernel use brk_word, called_at, service_of, svc_word, udf_word
+from Rattle.linux.specs.Kernel use brk_word, called_at, dmb_word, service_of, svc_word, udf_word
 from RattleFunction.Processor use Cpu, Image, Rights, atomic, plain
 from RattleLists.Cases use by_test
 from RattleThreads.Kernel use Service
 from native.Bool use eqb
 from std.Bool use Bool, cond, false, true, ◌||◌
+from std.Logic use inl, inr, ◌⊎◌
 from std.Option use Option, none, some
 from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
 
@@ -40,6 +41,11 @@ decodes_brk : decode brk_word ≡ none
 unfolding decode checked guess from_fields by_top pick mapped or_else condition_with size_with two_with
     three_with float_with other_float
 decodes_brk = refl
+
+pub decodes_dmb : decode dmb_word ≡ some dmb
+unfolding decode checked guess from_fields by_top pick mapped or_else condition_with size_with two_with
+    three_with
+decodes_dmb = refl
 
 mod _ (own : Around) (pc : ℕ) (s : Core) where
   abbrev after : Option Instruction → Option (ℕ × Core)
@@ -169,6 +175,24 @@ plain_no_trap word i is_it =
           absurd (cc only (sym is_it ∙ ap decode is_known ∙ is_none)))
         λ other. other in
     rw (differs udf_word decodes_udf, differs brk_word decodes_brk) refl
+
+-- All else that asks for a service has a fence right before it.
+pub has_fence : (image : Image) (registers : Registers) {service : Service}
+    → called_at image registers ≡ some service
+    → (is_trap image (counter_in registers) ≡ true) ⊎ (registers.last ≡ dmb_word)
+has_fence image registers asks =
+    by_word (fetched (code_text image) 4 (counter_in registers)) refl
+  where
+    by_word : (word : Option ℕ)
+        → fetched (code_text image) 4 (counter_in registers) ≡ word
+        → (is_trap image (counter_in registers) ≡ true) ⊎ (registers.last ≡ dmb_word)
+    by_word none is_word = absurd (cc only (rw is_word at asks))
+    by_word (some word) is_word =
+        by_test (eqb word svc_word)
+          (λ same. inr (grind_qf only (rw is_word at asks, same)))
+          λ not_svc. by_test (eqb word udf_word || eqb word brk_word)
+            (λ there. inl (rw is_word there))
+            λ other. absurd (grind_qf only (rw is_word at asks, not_svc, other))
 
 mod _ (image : Image) (cpu : Cpu Registers) where
   abbrev here : Option ℕ

@@ -1,0 +1,690 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- New for ARM64.
+
+-- A thread does what the walk says. Where a list of instructions is what the walk asked for, one after the other, and
+-- each is a single access, the thread's registers come to where the walk does. Or it gets stuck before, or the walk runs
+-- out of fuel, and then the rest of the list is left (`HasPassed.rest`).
+
+use ArmMemory.Arm as Arm
+from ArmMemory.Arm use Span, are_bytes, casal_fails, is_one_access, is_single, str, swaps
+from ArmMemory.Program use Becomes, Request
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌
+from Rattle.assembler.specs.Arm64.Atomics use
+    Atomic, Sharing, casal, encode_atomic, gets_old, ldaddal, ldar, performed, swpal
+from Rattle.assembler.specs.Arm64.Instructions use
+    Instruction, Size, add_imm, bits16, bits32, bits64, bits8, call, call_to, cset, dmb, fcvt,
+    float, fmov_from, fmov_to, ldapr, load, load_under, movk, movz, msub, stlr, store, store_under,
+    sub_imm, three, two
+from Rattle.assembler.specs.Arm64.Machine use
+    Around, Core, access_of, all_from, byte_count, execute, in_float, is_aligned, is_allowed,
+    may_run, next
+from Rattle.assembler.specs.Arm64.Processor use
+    IsNext, MayRun, Registers, around, core_in, counter_in, register_in
+from Rattle.assembler.specs.Lemmas.Bytes use load-lt
+from Rattle.assembler.specs.Words use load as number_at, stored, wrap
+from Rattle.linux.specs.Effects use
+    Does, Flow, IsDoneBy, anywhere, atomically, done_by, flow_of, span_of
+from Rattle.linux.specs.Kernel use called_at, dmb_word
+from Rattle.linux.specs.Lemmas.Alone use all_anywhere
+from Rattle.linux.specs.Lemmas.Bytes use
+    are_its_bytes, finds_again, found, is_its_number, puts_back, word_bytes, word_length
+from Rattle.linux.specs.Lemmas.Called use calls_stop
+from Rattle.linux.specs.Lemmas.Following use
+    asking_step, silent_step, stopping_step, tired_step, visible_step
+from Rattle.linux.specs.Lemmas.Kernel use decodes_dmb
+from Rattle.linux.specs.Lemmas.Small use is_step, shows_it
+from Rattle.linux.specs.Lemmas.Taken use is_stored, is_turn
+from Rattle.linux.specs.Lemmas.Tasks use IsAtFence
+from Rattle.linux.specs.Lemmas.Tested use may_run_next
+from Rattle.linux.specs.Lemmas.Turn use
+    Own, Turn, asked, asked_by, can_go, core_of, flow_at, is_fetched, is_taken, next_turn, ordinary,
+    own_of, place_of, sharing, turn_at, went_with, word_at
+from Rattle.linux.specs.Lemmas.Walk use End, Thread, asks, moved, stops, tires, walk
+from RattleFunction.Processor use Cpu, Image, Rights, plain
+from RattleLists.Cases use by_test, same_some
+from RattleThreads.Kernel use Service, bytes_in
+from native.Bool use eqb, eqb-eq-true_iff
+from native.List use length
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, fun_ext, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## Registers are words
+
+abbrev AreWords : ((r : ℕ) → ℕ) → Type 0
+AreWords register = (r : ℕ) → register r % 2 ^ 64 ≡ register r
+
+abbrev With : (r word : ℕ) → ((r : ℕ) → ℕ) → (r : ℕ) → ℕ
+With r word register other = cond (eqb other r) word (register other)
+
+with_word : (r word : ℕ) (register : (r : ℕ) → ℕ)
+    → word < 2 ^ 64
+    → AreWords register
+    → AreWords (With r word register)
+with_word r word register small are other = by_test (eqb other r)
+  where
+    by_test :
+        (test : Bool) → cond test word (register other) % 2 ^ 64 ≡ cond test word (register other)
+    by_test true = omega only small
+    by_test false = are other
+
+with_wrapped : (r word : ℕ) (register : (r : ℕ) → ℕ)
+    → AreWords register
+    → AreWords (With r (wrap word) register)
+with_wrapped r word register = with_word r (wrap word) register omega
+
+still_words :
+    (i : Instruction) (pc : ℕ) (s : Core) → AreWords s.register → AreWords (execute i pc s).register
+still_words (three _ rd _ _) _ s are = with_wrapped rd _ s.register are
+still_words (two _ rd _) _ s are = with_wrapped rd _ s.register are
+still_words (msub rd _ _ _) _ s are = with_wrapped rd _ s.register are
+still_words (cset _ rd) _ s are = with_wrapped rd _ s.register are
+still_words (movz rd _ _) _ s are = with_wrapped rd _ s.register are
+still_words (movk rd _ _) _ s are = with_wrapped rd _ s.register are
+still_words (add_imm rd _ _) _ s are = with_wrapped rd _ s.register are
+still_words (sub_imm rd _ _) _ s are = with_wrapped rd _ s.register are
+still_words (load _ rt _ _) _ s are = with_wrapped rt _ s.register are
+still_words (load_under rt _ _) _ s are = with_wrapped rt _ s.register are
+still_words (ldapr _ rt _) _ s are = with_wrapped rt _ s.register are
+still_words (call _) pc s are = with_wrapped 30 (pc + 4) s.register are
+still_words (call_to _) pc s are = with_wrapped 30 (pc + 4) s.register are
+still_words (float _ _ vd _ _) _ s are = with_wrapped (in_float vd) _ s.register are
+still_words (fcvt _ vd _) _ s are = with_wrapped (in_float vd) _ s.register are
+still_words (fmov_to vd _) _ s are = with_wrapped (in_float vd) _ s.register are
+still_words (fmov_from rd _) _ s are = with_wrapped rd _ s.register are
+still_words _ _ _ are = are
+
+is_small :
+    (size : Size) (start : ℕ) (bytes : ℕ → ℕ) → number_at (byte_count size) start bytes < 2 ^ 64
+is_small bits8 start bytes = omega only (load-lt 1 start bytes)
+is_small bits16 start bytes = omega only (load-lt 2 start bytes)
+is_small bits32 start bytes = omega only (load-lt 4 start bytes)
+is_small bits64 start bytes = omega only (load-lt 8 start bytes)
+
+-- ## What memory has to have for it
+
+-- What it became, if it asks for this.
+abbrev Became : Option Request → Arm.Instruction → Type 0
+Became none _ = ⊥
+Became (some r) it = Becomes r it
+
+starts_level : {start count : ℕ} {bytes : List ℕ}
+    → length bytes ≡ count
+    → is_single (record { start = start; bytes = bytes }) ≡ true
+    → eqb (start % count) 0 ≡ true
+starts_level {start} {count} {bytes} has single =
+    let level : eqb (start % length bytes) 0 ≡ true = grind_qf only single in rw has at level
+
+one_allowed : {start : ℕ} (count : ℕ)
+    → eqb (start % count) 0 ≡ true
+    → eqb (start % count) 0 && all_from anywhere count start ≡ true
+one_allowed {start} count level = rw (level, all_anywhere count start) refl
+
+both_allowed : {start : ℕ} (count : ℕ)
+    → eqb (start % count) 0 ≡ true
+    → eqb (start % count) 0 && (all_from anywhere count start && all_from anywhere count start)
+      ≡ true
+both_allowed {start} count level = rw (level, all_anywhere count start) refl
+
+mod _ {image : Image} (now : Registers) where
+  abbrev own : Own
+  own = own_of now
+
+  abbrev near : Around
+  near = around image anywhere anywhere
+
+  finds_all : {start count : ℕ} {old : List ℕ}
+      → length old ≡ count
+      → span_of (found start old) start count ≡ record { start = start; bytes = old }
+  finds_all {start} {old = old} has = rw (← has, finds_again start old) refl
+
+  -- With these bytes, `i` is what other threads see as `it`.
+  record Finds (i : Instruction) (it : Arm.Instruction) : Type 0 where
+    bytes : ℕ → ℕ
+    is_done : let s = core_of own bytes in done_by i s (execute i own.counter s) ≡ some it
+    is_allowed_there : is_allowed near (access_of i (core_of own bytes)) ≡ true
+
+  finds : (i : Instruction) (it : Arm.Instruction)
+      → Became (asked (ordinary i) own) it
+      → is_one_access it ≡ true
+      → Finds i it
+  finds (load size rt rn units) it (old, has, is_it) one = record {
+    bytes = found (place_of (ordinary (load size rt rn units)) own) old;
+    is_done = ap (λ it. some (Arm.ldr it)) (finds_all has) ∙ ap some (sym is_it);
+    is_allowed_there = both_allowed (byte_count size) (starts_level has (rw is_it at one));
+  }
+  finds (load_under rt rn under) it (old, has, is_it) one = record {
+    bytes = found (place_of (ordinary (load_under rt rn under)) own) old;
+    is_done = ap (λ it. some (Arm.ldr it)) (finds_all has) ∙ ap some (sym is_it);
+    is_allowed_there = both_allowed 8 (starts_level has (rw is_it at one));
+  }
+  finds (ldapr size rt rn) it (old, has, is_it) one = record {
+    bytes = found (own.register rn) old;
+    is_done = ap (λ it. some (Arm.ldapr it)) (finds_all has) ∙ ap some (sym is_it);
+    is_allowed_there = one_allowed (byte_count size) (starts_level has (rw is_it at one));
+  }
+  finds (store size rt rn units) it is_it one = record {
+    bytes = λ _. 0;
+    is_done =
+        ap (λ it. some (str it))
+          (is_stored own (λ _. 0) (place_of (ordinary (store size rt rn units)) own)
+            (byte_count size) (own.register rt) _ refl)
+        ∙ ap some (sym is_it);
+    is_allowed_there =
+        one_allowed (byte_count size)
+          (starts_level (word_length (byte_count size) (own.register rt)) (rw is_it at one));
+  }
+  finds (store_under rt rn under) it is_it one = record {
+    bytes = λ _. 0;
+    is_done =
+        ap (λ it. some (str it))
+          (is_stored own (λ _. 0) (place_of (ordinary (store_under rt rn under)) own) 8
+            (own.register rt) _ refl)
+        ∙ ap some (sym is_it);
+    is_allowed_there =
+        one_allowed 8 (starts_level (word_length 8 (own.register rt)) (rw is_it at one));
+  }
+  finds (stlr size rt rn) it is_it one = record {
+    bytes = λ _. 0;
+    is_done =
+        ap (λ it. some (Arm.stlr it))
+          (is_stored own (λ _. 0) (own.register rn) (byte_count size) (own.register rt) _ refl)
+        ∙ ap some (sym is_it);
+    is_allowed_there =
+        one_allowed (byte_count size)
+          (starts_level (word_length (byte_count size) (own.register rt)) (rw is_it at one));
+  }
+  finds dmb it is_it _ = record {
+    bytes = λ _. 0;
+    is_done = ap some (sym is_it);
+    is_allowed_there = refl;
+  }
+  finds _ _ never _ = absurd never
+
+  -- It shows nothing.
+  silent : (i : Instruction) (bytes : ℕ → ℕ) (t : Core)
+      → asked (ordinary i) own ≡ none
+      → (done_by i (core_of own bytes) t ≡ none)
+        × (is_allowed near (access_of i (core_of own bytes)) ≡ true)
+  silent (load _ _ _ _) _ _ never = absurd (cc only never)
+  silent (load_under _ _ _) _ _ never = absurd (cc only never)
+  silent (ldapr _ _ _) _ _ never = absurd (cc only never)
+  silent (store _ _ _ _) _ _ never = absurd (cc only never)
+  silent (store_under _ _ _) _ _ never = absurd (cc only never)
+  silent (stlr _ _ _) _ _ never = absurd (cc only never)
+  silent dmb _ _ never = absurd (cc only never)
+  silent _ _ _ _ = (refl, refl)
+
+  -- ## An atomic one
+
+  mod _ (i : Atomic) where
+    abbrev start : ℕ
+    start = own.register i.rn
+
+    abbrev count : ℕ
+    count = byte_count i.size
+
+    -- With these bytes, it is what other threads see as `it`.
+    abbrev Swaps : Sharing → Arm.Instruction → Type 0
+    Swaps does it =
+        let i = record i { does = does } in
+        (bytes : ℕ → ℕ) × IsDoneBy i (core_of own bytes) (performed i (core_of own bytes)) it
+        × (eqb (start % count) 0 ≡ true)
+
+    swapped : {it : Arm.Instruction} (old : List ℕ) (word : ℕ)
+        → length old ≡ count
+        → it ≡ swaps (record { start = start; bytes = old }) (word_at start count word)
+        → is_one_access it ≡ true
+        → let bytes = found start old in
+          (it ≡ swaps
+              (span_of bytes start count)
+              (span_of (stored count start word bytes) start count))
+          × (eqb (start % count) 0 ≡ true)
+    swapped old word has is_it one =
+        let bytes = found start old in
+        let both = rw is_it at one in
+        let its : is_single (record { start = start; bytes = old }) ≡ true = grind_qf only both in
+        (is_it
+            ∙ ap (λ it. swaps it (word_at start count word)) (sym (finds_all has))
+            ∙ ap (swaps (span_of bytes start count))
+                (sym (is_stored own bytes start count word _ refl)),
+          starts_level has its)
+
+    compared_with : ℕ
+    compared_with = own.register i.rs % 256 ^ count
+
+    finds_other : {it : Arm.Instruction} (old : List ℕ)
+        → length old ≡ count
+        → ¬ (old ≡ word_bytes count (own.register i.rs))
+        → (it ≡ casal_fails (record { start = start; bytes = old }))
+          ⊎ (it ≡ swaps
+                (record { start = start; bytes = old })
+                (record { start = start; bytes = old }))
+        → is_one_access it ≡ true
+        → Swaps casal it
+    unfolding compared_with
+    finds_other {it} old has differ is_it one = (bytes, by_kind is_it, starts_level has single)
+      where
+        bytes : ℕ → ℕ
+        bytes = found start old
+
+        single : is_single (record { start = start; bytes = old }) ≡ true
+        single = elim is_it [
+          | inl it ↦ rw it at one
+          | inr it ↦ let both = rw it at one in grind_qf only both
+        ]
+
+        has_them : bytes_in bytes start count ≡ old
+        has_them = ap (λ (it : Span). it.bytes) (finds_all has)
+
+        are : are_bytes (bytes_in bytes start count) ≡ true
+        are = rw has_them (grind_qf only single)
+
+        other : eqb (number_at count start bytes) compared_with ≡ false
+        other =
+            by_test (eqb (number_at count start bytes) compared_with)
+              (λ same.
+                let equal = (eqb-eq-true_iff _ _).0 same in
+                absurd (differ
+                  (sym has_them ∙ are_its_bytes count start bytes are (own.register i.rs) equal)))
+              λ other. other
+
+        puts_it :
+            span_of (stored count start (number_at count start bytes) bytes) start count
+            ≡ record { start = start; bytes = old }
+        puts_it =
+            is_stored own bytes start count (number_at count start bytes) _ refl
+            ∙ rw (puts_back count start bytes are, has_them) refl
+
+        by_kind :
+            (it ≡ casal_fails (record { start = start; bytes = old }))
+              ⊎ (it ≡ swaps
+                    (record { start = start; bytes = old })
+                    (record { start = start; bytes = old }))
+            → let i = record i { does = casal } in
+              IsDoneBy i (core_of own bytes) (performed i (core_of own bytes)) it
+        by_kind (inl it) = inr (rw other refl, it ∙ ap casal_fails (sym (finds_all has)))
+        by_kind (inr it) = inl (rw (other, finds_all has, puts_it) it)
+
+    finds_shared : (does : Sharing) (it : Arm.Instruction)
+        → Becomes (asked_by (record i { does = does }) own) it
+        → is_one_access it ≡ true
+        → Swaps does it
+    finds_shared ldar it (old, has, is_it) one = (found start old,
+        is_it ∙ ap Arm.ldar (sym (finds_all has)), starts_level has (rw is_it at one))
+    finds_shared swpal it (old, has, is_it) one =
+        let (is_swap, level) = swapped old (own.register i.rs) has is_it one in
+        (found start old, is_swap, level)
+    finds_shared ldaddal it (old, has, is_it) one =
+        let word = number_at count start (found start old) + own.register i.rs in
+        let (is_swap, level) = swapped old word has is_it one in (found start old, is_swap, level)
+    finds_shared casal it (inl is_it) one =
+        let expected = word_bytes count (own.register i.rs) in
+        let bytes = found start expected in
+        let has = word_length count (own.register i.rs) in
+        let same : number_at count start bytes ≡ own.register i.rs % 256 ^ count =
+          is_its_number count start bytes (own.register i.rs)
+            (ap (λ (it : Span). it.bytes) (finds_all has)) in
+        let equal : eqb (number_at count start bytes) (own.register i.rs % 256 ^ count) ≡ true =
+          (eqb-eq-true_iff _ _).1 same in
+        let (is_swap, level) = swapped expected (own.register i.rt) has is_it one in
+        (bytes, inl (rw equal is_swap), level)
+    finds_shared casal it (inr (old, has, differ, is_it)) one =
+        finds_other old (has ∙ word_length count (own.register i.rs)) differ is_it one
+
+  -- ## What it does
+
+  abbrev registers_of : Core → (counter last : ℕ) → Registers
+  registers_of t counter last = record {
+    general = t.register;
+    flags = t.flags;
+    place = counter / 4;
+    last = last;
+  }
+
+  they_are_words : AreWords own.register
+  they_are_words _ = omega
+
+  abbrev with_bytes : (ℕ → ℕ) → Cpu Registers
+  with_bytes bytes = record { registers = now; bytes = bytes }
+
+  -- With these bytes, that is what the next instruction does.
+  pub record DoesIt (turn : Turn) (it : Option Arm.Instruction) : Type 0 where
+    pub bytes : ℕ → ℕ
+    pub after : Cpu Registers
+    pub does : Does image (with_bytes bytes) after (flow_at turn) it
+
+  -- None of this rests on memory.
+  goes_with : (i : Instruction) (bytes : ℕ → ℕ)
+      → can_go (ordinary i) own ≡ true
+      → (is_aligned i (core_of own bytes) ≡ true)
+        × (eqb (next i own.counter (core_of own bytes) % 4) 0 ≡ true)
+  goes_with _ _ can = (grind_qf only can, grind_qf only can)
+
+  plain_does : (i : Instruction) (it : Option Arm.Instruction) (bytes : ℕ → ℕ)
+      → turn_at image own.counter ≡ some (ordinary i)
+      → can_go (ordinary i) own ≡ true
+      → is_allowed near (access_of i (core_of own bytes)) ≡ true
+      → (let s = core_of own bytes in done_by i s (execute i own.counter s) ≡ it)
+      → DoesIt (ordinary i) it
+  plain_does i it bytes is_there can allowed is_done =
+      let s = core_of own bytes in
+      let t = execute i own.counter s in
+      let its = is_fetched image own.counter (ordinary i) is_there in
+      let (aligned, level) = goes_with i bytes can in
+      let to = next i own.counter s in
+      let may : may_run near i s ≡ true = rw (its.is_it.1, aligned, allowed) refl in
+      let after : Cpu Registers = record {
+        registers = registers_of t to its.word;
+        bytes = t.bytes;
+      } in
+      let words : register_in after.registers ≡ t.register =
+        fun_ext (still_words i own.counter s they_are_words) in
+      let same : core_in after ≡ t =
+        ap (λ (register : (r : ℕ) → ℕ). record t { register = register }) words in
+      let whole : to % 4 ≡ 0 = (eqb-eq-true_iff _ _).0 level in
+      let does : Does image (with_bytes bytes) after (flow_of i) (done_by i s (core_in after)) =
+        shows_it i its.word its.is_word its.is_it.0 may refl
+          (record { is_at = omega only whole; register = words; flags = refl; bytes = refl }) in
+      record {
+        bytes = bytes;
+        after = after;
+        does =
+            subst (Does image (with_bytes bytes) after (flow_of i))
+              (ap (done_by i s) same ∙ is_done) does;
+      }
+
+  shared_does : (i : Atomic) (it : Arm.Instruction)
+      → turn_at image own.counter ≡ some (sharing i)
+      → Becomes (asked_by i own) it
+      → is_one_access it ≡ true
+      → DoesIt (sharing i) (some it)
+  shared_does i it is_there became one =
+      let (bytes, is_done, level) = finds_shared i i.does it became one in
+      let its = is_fetched image own.counter (sharing i) is_there in
+      let t = performed i (core_of own bytes) in
+      let after : Cpu Registers = record {
+        registers = registers_of t (own.counter + 4) (encode_atomic i);
+        bytes = t.bytes;
+      } in
+      let is_next : IsNext image i now = record {
+        fits = its.is_it.0;
+        is_word = its.is_word ∙ ap (λ (n : ℕ). some n) (sym its.is_it.1);
+      } in
+      let words : register_in after.registers ≡ t.register = fun_ext (
+        with_word (gets_old i) (number_at (byte_count i.size) (own.register i.rn) bytes)
+          own.register (is_small i.size (own.register i.rn) bytes) they_are_words) in
+      record {
+        bytes = bytes;
+        after = after;
+        does =
+            atomically i it is_next ((eqb-eq-true_iff _ _).0 level) (i, is_next,
+                record { is_at = omega; register = words; flags = refl; bytes = refl },
+                is_next.is_word)
+              is_done;
+      }
+
+  -- What the thread asked for can come, and then it goes on.
+  pub does_it : (turn : Turn) (it : Arm.Instruction)
+      → turn_at image own.counter ≡ some turn
+      → can_go turn own ≡ true
+      → Became (asked turn own) it
+      → is_one_access it ≡ true
+      → DoesIt turn (some it)
+  does_it (ordinary i) it is_there can became one =
+      let found = finds i it became one in
+      plain_does i (some it) found.bytes is_there can found.is_allowed_there found.is_done
+  does_it (sharing i) it is_there _ became one = shared_does i it is_there became one
+
+  pub does_silently : (turn : Turn)
+      → turn_at image own.counter ≡ some turn
+      → can_go turn own ≡ true
+      → asked turn own ≡ none
+      → DoesIt turn none
+  does_silently (ordinary i) is_there can nothing =
+      let s = core_of own λ _. 0 in
+      let (is_none, allowed) = silent i (λ _. 0) (execute i own.counter s) nothing in
+      plain_does i none (λ _. 0) is_there can allowed is_none
+  does_silently (sharing _) _ _ never = absurd (cc only never)
+
+-- ## On its way
+
+-- By itself, from one state of its registers to another. Other threads see `done` of that.
+pub data Passes (image : Image) : Registers → List Arm.Instruction → Registers → Type 0 where
+  stays : {now : Registers} → Passes image now [] now
+  works :
+      {before after : Cpu Registers} {flow : Flow} {done : List Arm.Instruction} {last : Registers}
+      → called_at image before.registers ≡ none
+      → Does image before after flow none
+      → Passes image after.registers done last
+      → Passes image before.registers done last
+  shows :
+      {before after : Cpu Registers} {flow : Flow} {it : Arm.Instruction}
+      {done : List Arm.Instruction} {last : Registers}
+      → called_at image before.registers ≡ none
+      → Does image before after flow (some it)
+      → Passes image after.registers done last
+      → Passes image before.registers (it ∷ done) last
+
+-- It asks for no service, and the processor can't run what is next.
+pub record IsStuck (image : Image) (now : Registers) : Type 0 where
+  pub asks_nothing : called_at image now ≡ none
+  pub cannot_run : (rights : Rights) (bytes : ℕ → ℕ)
+      → ¬ MayRun image rights (record { registers = now; bytes = bytes })
+
+-- Where it is when it has done what it could of a list, by what the walk through the list says. `rest` is left of it.
+pub data Stands (image : Image) (now : Registers)
+    : (rest : List Arm.Instruction) → End → Type 0 where
+  -- It can do all that `r` may become. Where that would be no single access, that says nothing.
+  is_about : {turn : Turn} {r : Request} {last : Thread}
+      → last.own ≡ own_of now
+      → next_turn image (own_of now) ≡ some turn
+      → asked turn (own_of now) ≡ some r
+      → called_at image now ≡ none
+      → ((it : Arm.Instruction)
+          → Becomes r it
+          → is_one_access it ≡ true
+          → DoesIt {image = image} now turn (some it))
+      → Stands image now [] (asks turn r last)
+  is_calling : {last : Thread} {at : ℕ} {rest : List Arm.Instruction} {service : Service}
+      → last.own ≡ own_of now
+      → called_at image now ≡ some service
+      → Stands image now rest (stops last at rest)
+  -- The walk may still go on from there, as it doesn't look at where `sp` or a jump goes.
+  is_stuck : {rest : List Arm.Instruction} {e : End} → IsStuck image now → Stands image now rest e
+  is_tired : {rest : List Arm.Instruction} → Stands image now rest tires
+
+-- Each of `done` is what the walk asked for there.
+abbrev pub HaveBecome : Image → (fuel : ℕ) → Thread → (n : ℕ) → List Arm.Instruction → Type 0
+HaveBecome image fuel now n done =
+    (before after : List Arm.Instruction) (it : Arm.Instruction)
+    → done ≡ before ++ it ∷ after
+    → (turn : Turn) (r : Request) (last : Thread) → walk image fuel now n before ≡ asks turn r last
+    → Becomes r it × (is_one_access it ≡ true)
+
+pub record HasPassed (image : Image) (from : Registers) (done : List Arm.Instruction) (e : End)
+    : Type 0 where
+  pub went : List Arm.Instruction
+  pub rest : List Arm.Instruction
+  pub is_all : done ≡ went ++ rest
+  pub there : Registers
+  pub passes : Passes image from went there
+  pub stands : Stands image there rest e
+
+asks_nothing_there : (image : Image) (now : Registers) {turn : Turn}
+    → next_turn image (own_of now) ≡ some turn
+    → called_at image now ≡ none
+asks_nothing_there image now is_next = by_service (called_at image now) refl
+  where
+    by_service : (it : Option Service) → called_at image now ≡ it → called_at image now ≡ none
+    by_service none nothing = nothing
+    by_service (some service) calls = absurd (cc only (calls_stop image now calls, is_next))
+
+goes_there : {image : Image} (now : Registers) {turn : Turn} {it : Option Arm.Instruction}
+    → turn_at image (counter_in now) ≡ some turn
+    → (does : DoesIt {image = image} now turn it)
+    → went_with turn (own_of now) it ≡ own_of does.after.registers
+goes_there {image} now {turn} {it} is_there does =
+    let its = is_turn does.does in
+    let same : its.turn ≡ turn = same_some (sym its.is_next ∙ is_there) in
+    sym (its.is_after ∙ ap (λ turn. went_with turn (own_of now) it) same)
+
+-- A `dmb ish` can always run.
+pub stuck_no_fence :
+    (image : Image) (now : Registers) → IsStuck image now → ¬ IsAtFence image (counter_in now)
+stuck_no_fence image now stuck is_fence =
+    let cpu : Cpu Registers = record { registers = now; bytes = λ _. 0 } in
+    let goes =
+      is_step (around image anywhere anywhere) now.place (core_in cpu) dmb dmb_word is_fence
+        decodes_dmb refl in
+    let level : (counter_in now + 4) % 4 ≡ 0 = omega in
+    stuck.cannot_run (plain anywhere anywhere) (λ _. 0) (_, _, goes, level)
+
+mod _ {image : Image} where
+  has_nothing_left : {now : Registers} {done : List Arm.Instruction} {e : End}
+      → Stands image now done e
+      → HasPassed image now done e
+  has_nothing_left {now} {done} stands = record {
+    went = [];
+    rest = done;
+    is_all = refl;
+    there = now;
+    passes = stays;
+    stands = stands;
+  }
+
+  -- Nothing is next, or it can't go on from there.
+  gets_stuck : (now : Registers)
+      → called_at image now ≡ none
+      → ((turn : Turn)
+          → next_turn image (own_of now) ≡ some turn
+          → can_go turn (own_of now) ≡ false)
+      → IsStuck image now
+  gets_stuck now nothing never = record {
+    asks_nothing = nothing;
+    cannot_run = λ rights bytes may.
+        let (turn, is_next, can) =
+          may_run_next image rights (record { registers = now; bytes = bytes }) may in
+        cc only (can, never turn is_next);
+  }
+
+  -- What is to be shown, for each start.
+  abbrev pub EachPasses : (fuel : ℕ) → Type 0
+  EachPasses fuel =
+      (now : Thread) (n : ℕ) (done : List Arm.Instruction) (from : Registers)
+      → now.own ≡ own_of from
+      → HaveBecome image fuel now n done
+      → HasPassed image from done (walk image fuel now n done)
+
+  mod _ {fuel : ℕ} (later : EachPasses fuel) (now : Thread) (n : ℕ) (from : Registers)
+      (same : now.own ≡ own_of from) where
+    mod _ {turn : Turn} (is_next : next_turn image (own_of from) ≡ some turn) where
+      abbrev takes : next_turn image now.own ≡ some turn
+      takes = rw same is_next
+
+      abbrev is_there : turn_at image (counter_in from) ≡ some turn
+      is_there = (is_taken image (own_of from) turn is_next).is_there
+
+      goes_silently : (done : List Arm.Instruction)
+          → can_go turn (own_of from) ≡ true
+          → asked turn (own_of from) ≡ none
+          → HaveBecome image (suc fuel) now n done
+          → HasPassed image from done (walk image (suc fuel) now n done)
+      goes_silently done can nothing became =
+          let is_silent : asked turn now.own ≡ none = rw same nothing in
+          let it = does_silently from turn is_there can nothing in
+          let rest =
+            later (moved n turn none now) n done it.after.registers
+              (ap (λ own. went_with turn own none) same ∙ goes_there from is_there it)
+              λ before after other split its r last asks_it.
+                became before after other split its r last
+                  (silent_step {n = n} takes before is_silent ∙ asks_it) in
+          rw (silent_step {n = n} takes done is_silent) (record {
+            went = rest.went;
+            rest = rest.rest;
+            is_all = rest.is_all;
+            there = rest.there;
+            passes = works (asks_nothing_there image from is_next) it.does rest.passes;
+            stands = rest.stands;
+          })
+
+      goes_visibly : {r : Request} (it : Arm.Instruction) (done : List Arm.Instruction)
+          → can_go turn (own_of from) ≡ true
+          → asked turn (own_of from) ≡ some r
+          → HaveBecome image (suc fuel) now n (it ∷ done)
+          → HasPassed image from (it ∷ done) (walk image (suc fuel) now n (it ∷ done))
+      goes_visibly {r} it done can is_asked became =
+          let asks_it : asked turn now.own ≡ some r = rw same is_asked in
+          let (becomes, one) =
+            became [] done it refl turn r now (asking_step {n = n} takes asks_it) in
+          let does = does_it from turn it is_there can (rw is_asked becomes) one in
+          let rest =
+            later (moved n turn (some it) now) (suc n) done does.after.registers
+              (ap (λ own. went_with turn own (some it)) same ∙ goes_there from is_there does)
+              λ before after other split its r last asks_other.
+                became (it ∷ before) after other (ap (λ rest. it ∷ rest) split) its r last
+                  (visible_step {n = n} takes it before asks_it ∙ asks_other) in
+          rw (visible_step {n = n} takes it done asks_it) (record {
+            went = it ∷ rest.went;
+            rest = rest.rest;
+            is_all = ap (λ rest. it ∷ rest) rest.is_all;
+            there = rest.there;
+            passes = shows (asks_nothing_there image from is_next) does.does rest.passes;
+            stands = rest.stands;
+          })
+
+      goes_on : (done : List Arm.Instruction)
+          → HaveBecome image (suc fuel) now n done
+          → HasPassed image from done (walk image (suc fuel) now n done)
+      goes_on done became =
+          by_test (can_go turn (own_of from))
+            (λ can. by_request done can (asked turn (own_of from)) refl became)
+            λ stuck. has_nothing_left (is_stuck (
+                gets_stuck from (asks_nothing_there image from is_next) λ other is_other.
+                  let its : turn ≡ other = same_some (sym is_next ∙ is_other) in
+                  subst (λ turn. can_go turn (own_of from) ≡ false) its stuck))
+        where
+          by_request : (done : List Arm.Instruction)
+              → can_go turn (own_of from) ≡ true
+              → (it : Option Request) → asked turn (own_of from) ≡ it
+              → HaveBecome image (suc fuel) now n done
+              → HasPassed image from done (walk image (suc fuel) now n done)
+          by_request done can none nothing became = goes_silently done can nothing became
+          by_request (it ∷ done) can (some r) is_asked became =
+              goes_visibly it done can is_asked became
+          by_request [] can (some r) is_asked _ =
+              rw (asking_step {n = n} takes {r = r} (rw same is_asked)) (
+                has_nothing_left (
+                  is_about same is_next is_asked (asks_nothing_there image from is_next)
+                    λ it becomes one. does_it from turn it is_there can (rw is_asked becomes) one))
+
+    stops_there : (done : List Arm.Instruction)
+        → next_turn image (own_of from) ≡ none
+        → HasPassed image from done (walk image (suc fuel) now n done)
+    stops_there done is_none =
+        rw (stopping_step {now = now} fuel n done (rw same is_none))
+          (has_nothing_left (by_service (called_at image from) refl))
+      where
+        by_service : (it : Option Service)
+            → called_at image from ≡ it
+            → Stands image from done (stops now n done)
+        by_service (some service) calls = is_calling same calls
+        by_service none nothing =
+            is_stuck (gets_stuck from nothing λ _ is_next. absurd (cc only (is_none, is_next)))
+
+  pub passes : (fuel : ℕ) → EachPasses fuel
+  passes zero now n done from _ _ = rw (tired_step image now n done) (has_nothing_left is_tired)
+  passes (suc fuel) now n done from same became =
+      by_turn (next_turn image (own_of from)) refl
+        λ now n done from same became. passes fuel now n done from same became
+    where
+      by_turn : (it : Option Turn)
+          → next_turn image (own_of from) ≡ it
+          → EachPasses fuel
+          → HasPassed image from done (walk image (suc fuel) now n done)
+      by_turn none is_none later = stops_there later now n from same done is_none
+      by_turn (some turn) is_next later = goes_on later now n from same is_next done became

@@ -1,0 +1,490 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- New for ARM64.
+
+-- Where a thread is at a part of a run, by the program of the whole run (`Settled.antt`).
+
+use ArmMemory.Arm as Arm
+from ArmMemory.Arm use Execution, is_one_access
+from ArmMemory.Program use Becomes, Follows, history
+from ArmMemory.Proofs.Histories use
+    from_history, in_history, is_longer, length_grows, other_step, own_step
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.assembler.specs.Arm64.Processor use Registers, arm_chip
+from Rattle.assembler.specs.Running use Abi, processor_of
+from Rattle.linux.specs.Effects use Sources
+from Rattle.linux.specs.Lemmas.Called use Stops, Stretch
+from Rattle.linux.specs.Lemmas.Following use IsLeft, IsWalked, is_followed, number_of
+from Rattle.linux.specs.Lemmas.Passed use HaveBecome
+from Rattle.linux.specs.Lemmas.Settled use
+    Holds, by_itself, enters_on, grows, holds, its_program, kept, not_started, stands_at, started,
+    starts_of, steps_of, story_of
+from Rattle.linux.specs.Lemmas.Story use did_there, end_at, start_of, starts_at
+from Rattle.linux.specs.Lemmas.Tasks use
+    Changed, changes, count_grows, filled, is_same, is_started, is_woken, some_bytes
+from Rattle.linux.specs.Lemmas.Turn use IsUntested, own_of
+from Rattle.linux.specs.Lemmas.Turns use IsStart, at_other, at_own
+from Rattle.linux.specs.Lemmas.Walk use begun, walk
+from Rattle.linux.specs.Parallel use
+    IsRun, Reaches, State, Step, enters, goes_on, leaves, loads, resumes, runs, serves, sleeps,
+    stores
+from RattleLists.Cases use same_some
+from RattleMemory.Memory use ThreadId
+from RattleThreads.Buffers use assigned
+from RattleThreads.Kernel use Service
+from RattleThreads.Machine use Host, Process, Task, absent, entered, executing, in_kernel, ready
+from native.Decide use dec_lt, ℕ_discrete
+from native.List use
+    drop, drop-append_of_le, drop-length, get_elem?, length, length-append, take, take-append_of_le,
+    take-length
+from std.Bool use true
+from std.List use List, [], append_assoc, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+mod _ {abi : Abi arm_chip} where
+  -- It has no call that could return before its next instruction.
+  abbrev pub IsFar : Task (processor_of arm_chip abi) → Type 0
+  IsFar (in_kernel _ _ entered) = Unit {0}
+  IsFar (in_kernel _ _ _) = ⊥
+  IsFar _ = Unit {0}
+
+mod _ {abi : Abi arm_chip} {host : Host (processor_of arm_chip abi)} {x : Execution}
+    {first : Process (processor_of arm_chip abi)} where
+  pub data IsFirst {n : ℕ} {now : State host} (part : Reaches host x first n now)
+      : {last : ℕ} {then : State host} → Reaches host x first last then → Type 0 where
+    itself : IsFirst part part
+    further :
+        {last later : ℕ} {then next : State host} {whole : Reaches host x first last then}
+        {own : ThreadId} {going : then.process.ended ≡ none}
+        {step : Step host x last then own later next}
+        → IsFirst part whole
+        → IsFirst part (goes_on own whole going step)
+
+  record StaysFar (before after : Task (processor_of arm_chip abi)) : Type 0 where
+    far : IsFar after
+    no_start : started before after ≡ none
+
+  is_far : {task : Task (processor_of arm_chip abi)} → IsFar task → StaysFar task task
+  is_far {task} far = record { far = far; no_start = not_started task }
+
+  not_its : {n later : ℕ} (id : ThreadId)
+      → x.thread n ≡ id
+      → n < later
+      → ¬ (number_of x id later ≡ number_of x id n)
+  not_its id own more same = absurd (omega (is_longer x id own more, same))
+
+  -- Where only thread `own` changes.
+  far_by_own :
+      (tasks : ThreadId → Task (processor_of arm_chip abi)) (own id : ThreadId)
+      {before after : Task (processor_of arm_chip abi)}
+      → tasks own ≡ before
+      → (id ≡ own → IsFar before → StaysFar before after)
+      → IsFar (tasks id)
+      → StaysFar (tasks id) (assigned tasks own after id)
+  far_by_own tasks own id {before} {after} was as_own far = elim (ℕ_discrete id own) [
+    | yes same ↦
+        let its : tasks id ≡ before = ap tasks same ∙ was in
+        let then : assigned tasks own after id ≡ after =
+          ap (assigned tasks own after) same ∙ at_own tasks own after in
+        rw (then, its) (as_own same (rw its at far))
+    | no other ↦ rw (at_other tasks own after id other) (is_far far)
+  ]
+
+  stays_far : {n : ℕ} {own : ThreadId} {later : ℕ} {now next : State host} (id : ThreadId)
+      → Step host x n now own later next
+      → id < now.process.task_count
+      → number_of x id later ≡ number_of x id n
+      → IsFar (now.process.tasks id)
+      → StaysFar (now.process.tasks id) (next.process.tasks id)
+  stays_far {own = own} {now = now} id (runs is_ready _ _ _) _ _ far =
+      far_by_own now.process.tasks own id is_ready (λ _ _. record { far = tt; no_start = refl }) far
+  stays_far _ (loads _ _ _) _ _ far = is_far far
+  stays_far _ (stores _ _ _) _ _ far = is_far far
+  stays_far {own = own} {now = now} id (enters is_ready _ _) _ _ far =
+      far_by_own now.process.tasks own id is_ready (λ _ _. record { far = tt; no_start = refl }) far
+  stays_far {own = own} {now = now} id
+        (serves {registers} {service} {next = next} {after = after} is_there steps _ (mine, _)) low
+        same far =
+      let (_, _, _, step) = steps (filled (now.seen own)) (some_bytes (now.seen own)) in
+      let other : ¬ (id ≡ own) = λ its. not_its id (mine ∙ sym its) omega same in
+      rw (at_other after.tasks own (in_kernel registers service next) id other)
+        (by_change (changes step id) far)
+    where
+      by_change :
+          {Begins : Registers → Type 0} {count : ℕ} {before then : Task (processor_of arm_chip abi)}
+          → Changed Begins now.process.task_count count id before then
+          → IsFar before
+          → StaysFar before then
+      by_change is_same far = is_far far
+      by_change is_woken never = absurd never
+      by_change (is_started _ is_id _) _ = absurd (omega (is_id, low))
+  stays_far {own = own} {now = now} id (sleeps _ is_there _ (mine, _) _ _) _ same far =
+      far_by_own now.process.tasks own id is_there
+        (λ its _. absurd (not_its id (mine ∙ sym its) omega same)) far
+  stays_far {own = own} {now = now} id (resumes is_there _ _) _ _ far =
+      far_by_own now.process.tasks own id is_there (λ _ never. absurd never) far
+  stays_far {own = own} {now = now} id (leaves is_there) _ _ far =
+      far_by_own now.process.tasks own id is_there (λ _ _. record { far = tt; no_start = refl }) far
+
+  more_threads : {n : ℕ} {own : ThreadId} {later : ℕ} {now next : State host}
+      → Step host x n now own later next
+      → now.process.task_count ≤ next.process.task_count
+  more_threads {own = own} {now = now} (serves _ steps _ _) =
+      let (_, _, _, step) = steps (filled (now.seen own)) (some_bytes (now.seen own)) in
+      count_grows step
+  more_threads (runs _ _ _ _) = omega
+  more_threads (loads _ _ _) = omega
+  more_threads (stores _ _ _) = omega
+  more_threads (enters _ _ _) = omega
+  more_threads (sleeps _ _ _ _ _ _) = omega
+  more_threads (resumes _ _ _) = omega
+  more_threads (leaves _) = omega
+
+  -- ## From a part to the whole
+
+  mod _ {n : ℕ} {now : State host} {part : Reaches host x first n now} where
+    is_longer_run : {last : ℕ} {then : State host} {whole : Reaches host x first last then}
+        → IsFirst part whole
+        → n ≤ last
+    is_longer_run itself = omega
+    is_longer_run (further {step = step} it) = omega (is_longer_run it, grows step)
+
+    -- What begins after the part doesn't change what began before.
+    pub same_starts : {last : ℕ} {then : State host} {whole : Reaches host x first last then}
+        → IsFirst part whole
+        → (id : ThreadId) (k : ℕ) → k < number_of x id n
+        → starts_of whole id k ≡ starts_of part id k
+    unfolding starts_of
+    same_starts itself _ _ _ = refl
+    same_starts
+          (further {last = last} {later = later} {then = then} {next = next} {whole = whole}
+            {step = step} it)
+          id k less =
+        let longer = length_grows x id n later (omega (is_longer_run it, grows step)) in
+        kept (started (then.process.tasks id) (next.process.tasks id)) (number_of x id later)
+          (starts_of whole id) k (omega (less, longer))
+        ∙ same_starts it id k less
+
+    -- Nor does it for a thread that is on its own way, or at a call that hasn't begun.
+    record SameStarts (id : ThreadId) {last : ℕ} {then : State host}
+        (whole : Reaches host x first last then) : Type 0 where
+      same : (k : ℕ) → k ≤ number_of x id n → starts_of whole id k ≡ starts_of part id k
+      place :
+          (number_of x id n < number_of x id last)
+          ⊎ ((number_of x id last ≡ number_of x id n)
+              × IsFar (then.process.tasks id)
+              × id < then.process.task_count)
+
+    far_starts : {last : ℕ} {then : State host} {whole : Reaches host x first last then}
+        → IsFirst part whole
+        → (id : ThreadId) → IsFar (now.process.tasks id)
+        → id < now.process.task_count
+        → SameStarts id whole
+    unfolding starts_of
+    far_starts itself id far low = record { same = λ _ _. refl; place = inr (refl, far, low) }
+    far_starts
+          (further {last = last} {later = later} {then = then} {next = next} {whole = whole}
+            {own = own} {going = going} {step = step} it)
+          id far low =
+        let before = far_starts it id far low in
+        let longer = length_grows x id last later (grows step) in
+        let keeps = λ (k : ℕ) (less : k < number_of x id later).
+          kept (started (then.process.tasks id) (next.process.tasks id)) (number_of x id later)
+            (starts_of whole id) k less in
+        let passed : number_of x id n < number_of x id later
+            → SameStarts id (goes_on own whole going step) =
+          λ ahead. record {
+            same = λ k less. keeps k (omega (less, ahead)) ∙ before.same k less;
+            place = inl ahead;
+          } in
+        elim before.place [
+          | inl ahead ↦ passed (omega (ahead, longer))
+          | inr (as_many, still, low) ↦ elim (dec_lt (number_of x id n) (number_of x id later)) [
+            | yes ahead ↦ passed ahead
+            | no other ↦
+                let its : number_of x id later ≡ number_of x id last =
+                  omega (other, longer, as_many) in
+                let stays = stays_far id step low its still in
+                record {
+                  same = λ k less. rw stays.no_start (before.same k less);
+                  place = inr (its ∙ as_many, stays.far, omega (low, more_threads step));
+                }
+          ]
+        ]
+
+    fewer_steps : {last : ℕ} {then : State host} {whole : Reaches host x first last then}
+        → IsFirst part whole
+        → steps_of part ≤ steps_of whole
+    unfolding steps_of
+    fewer_steps itself = omega
+    fewer_steps (further it) = omega (fewer_steps it)
+
+  -- At an instruction of the step after it.
+  pub starts_in_step :
+      {n later last : ℕ} {now next then : State host} {part : Reaches host x first n now}
+      {whole : Reaches host x first last then} {own : ThreadId} {going : now.process.ended ≡ none}
+      {step : Step host x n now own later next}
+      → IsFirst (goes_on own part going step) whole
+      → (m : ℕ) → x.thread m ≡ own
+      → m < later
+      → (k : ℕ) → k ≤ number_of x own m
+      → starts_of whole own k ≡ starts_of part own k
+  unfolding starts_of
+  starts_in_step {later = later} {now = now} {next = next} {part = part} {own = own} it m mine less
+        k low =
+      let inside : k < number_of x own later = omega (low, is_longer x own mine less) in
+      same_starts it own k inside
+      ∙ kept (started (now.process.tasks own) (next.process.tasks own)) (number_of x own later)
+          (starts_of part own) k inside
+
+-- ## What a thread did up to one of its instructions
+
+after_them : (before after : List Arm.Instruction) (it : Arm.Instruction)
+    → get_elem? (before ++ it ∷ after) (length before) ≡ some it
+after_them [] _ _ = refl
+after_them (_ ∷ before) after it = after_them before after it
+
+mod _ (y : Execution) (id : ThreadId) where
+  takes_history : (m n : ℕ) → m ≤ n → take (number_of y id m) (history y id n) ≡ history y id m
+  takes_history m zero h = let same : m ≡ 0 = omega h in rw same (take-length (history y id 0))
+  takes_history m (suc n) h = elim (ℕ_discrete m (suc n)) [
+    | yes same ↦ rw same (take-length (history y id (suc n)))
+    | no differ ↦
+        let low : m ≤ n = omega (h, differ) in
+        elim (ℕ_discrete (y.thread n) id) [
+          | yes own ↦
+              rw (own_step y id n own) (
+                take-append_of_le (number_of y id m) (history y id n) [ y.does n ]
+                  (length_grows y id m n low))
+              ∙ takes_history m n low
+          | no other ↦ rw (other_step y id n other) (takes_history m n low)
+        ]
+  ]
+
+  record IsDoneAt (n : ℕ) (before : List Arm.Instruction) (it : Arm.Instruction) : Type 0 where
+    at : ℕ
+    is_inside : at < n
+    own : y.thread at ≡ id
+    came_before : history y id at ≡ before
+    is_it : y.does at ≡ it
+
+  is_done_at : (n : ℕ) (before after : List Arm.Instruction) (it : Arm.Instruction)
+      → history y id n ≡ before ++ it ∷ after
+      → IsDoneAt n before it
+  is_done_at n before after it split =
+      let inside : length before < number_of y id n =
+        omega (ap length split, length-append before (it ∷ after)) in
+      let (at, less, own, there) = from_history y id n (length before) inside in
+      record {
+        at = at;
+        is_inside = less;
+        own = own;
+        came_before =
+            sym (takes_history at n omega)
+            ∙ rw (there, split) (take-append_of_le (length before) before (it ∷ after) omega)
+            ∙ take-length before;
+        is_it = same_some (
+            sym (in_history y id n own less)
+            ∙ ap (get_elem? (history y id n)) there
+            ∙ ap (λ all. get_elem? all (length before)) split
+            ∙ after_them before after it);
+      }
+
+-- ## In a run
+
+mod _ {abi : Abi arm_chip} {host : Host (processor_of arm_chip abi)} {x : Execution}
+    {at_first : Process (processor_of arm_chip abi)} {last : State host}
+    (start : IsStart host at_first) (run : IsRun host x at_first last) where
+  -- The program of the run has thread `id` begin with `registers` after as many of its instructions as come before `first`,
+  -- and nowhere since, up to its `most`-th.
+  pub record Began (id : ThreadId) (most : ℕ) : Type 0 where
+    pub first : ℕ
+    pub registers : Registers
+    pub sources : Sources
+    pub starts : (k : ℕ)
+        → number_of x id first ≤ k
+        → k ≤ most
+        → start_of (starts_of run.reaches id) k
+          ≡ record { first = number_of x id first; own = some (own_of registers) }
+
+  -- So the program goes by the walk through what the thread did since. That may also be what it did in a part of `x`.
+  pub walks_since :
+      {id : ThreadId} {most : ℕ} (it : Began id most) (before done : List Arm.Instruction)
+      → length before ≡ number_of x id it.first
+      → length before + length done ≤ most
+      → end_at host.image (story_of run.reaches) id (before ++ done)
+        ≡ walk host.image
+            (story_of run.reaches id).fuel
+            (begun (own_of it.registers))
+            (number_of x id it.first)
+            done
+  walks_since {id} it before done same_length low =
+      let all : length (before ++ done) ≡ length before + length done = length-append before done in
+      let its_start =
+        it.starts (length (before ++ done)) (omega (all, same_length)) (omega (all, low)) in
+      let rest : drop (number_of x id it.first) (before ++ done) ≡ done =
+        rw (← same_length, drop-append_of_le (length before) before done omega, drop-length before)
+          refl in
+      rw (its_start, rest) refl
+
+  -- What a part `y` did since then is what the walk asked for (`Passed.passes`).
+  pub have_become : {id : ThreadId} {most : ℕ} (it : Began id most) (y : Execution)
+      → Follows (its_program start run) y
+      → ((m : ℕ) → m < y.count → is_one_access (y.does m) ≡ true)
+      → (n : ℕ) → n ≤ y.count
+      → (before done : List Arm.Instruction) → history y id n ≡ before ++ done
+      → length before ≡ number_of x id it.first
+      → number_of y id n ≤ suc most
+      → HaveBecome host.image
+          (story_of run.reaches id).fuel
+          (begun (own_of it.registers))
+          (number_of x id it.first)
+          done
+  have_become {id} {most = most_of} it y follows are_one n h before done is_done same_length low
+        so_far after i split turn r last asks_it =
+      let whole : history y id n ≡ (before ++ so_far) ++ i ∷ after =
+        is_done ∙ rw (split, append_assoc before so_far (i ∷ after)) refl in
+      let there = is_done_at y id n (before ++ so_far) after i whole in
+      let (its, asks, becomes) = follows there.at (omega (there.is_inside, h)) in
+      let few : length before + length so_far ≤ most_of = omega (low, ap length whole,
+        length-append (before ++ so_far) (i ∷ after), length-append before so_far) in
+      let its_end = walks_since it before so_far same_length few ∙ asks_it in
+      let asks : its_program start run id (before ++ so_far) ≡ some its =
+        rw (there.own, there.came_before) at asks in
+      let is_r : its ≡ r = same_some (sym asks ∙ rw its_end refl) in
+      (subst (λ r. Becomes r i) is_r (rw there.is_it at becomes),
+        rw (← there.is_it) (are_one there.at (omega (there.is_inside, h))))
+
+  -- It goes by itself since then, and so does the walk, or that has stopped at an untested `casal`.
+  pub record IsAlone (id : ThreadId) (n : ℕ) (now : Registers) : Type 0 where
+    pub began : Began id (number_of x id n)
+    pub count : ℕ
+    pub is_within : count ≤ (story_of run.reaches id).fuel
+    pub was : Sources
+    pub walked :
+        IsWalked {image = host.image} {x = x} {id = id} {first = began.first}
+          {start = began.registers} {sources = began.sources} n count now was
+        ⊎ IsLeft {image = host.image} {x = x} {id = id} {first = began.first}
+            {start = began.registers} {sources = began.sources}
+            (IsUntested host.image)
+            n count was
+
+  -- The walk has stopped at this call, or before. It stays there with all that the thread does in the call, also if that is
+  -- what a part of `x` did (`left.stops_there`).
+  pub record IsCalled (id : ThreadId) (n most : ℕ) (now : Registers) : Type 0 where
+    pub began : Began id most
+    pub count : ℕ
+    pub is_within : count ≤ (story_of run.reaches id).fuel
+    pub was : Sources
+    pub left :
+        IsLeft {image = host.image} {x = x} {id = id} {first = began.first}
+          {start = began.registers} {sources = began.sources}
+          (λ own. (own ≡ own_of now) ⊎ IsUntested host.image own)
+          n count was
+
+  abbrev pub IsAtCall : Registers → Task (processor_of arm_chip abi) → Type 0
+  IsAtCall now (ready registers) =
+      (registers ≡ now) × (service : Service) × (host.kernel.service_at registers ≡ some service)
+  IsAtCall now (in_kernel registers _ _) = registers ≡ now
+  IsAtCall _ _ = ⊥
+
+  mod _ {n : ℕ} {then : State host} {part : Reaches host x at_first n then}
+      (is_first : IsFirst part run.reaches) (id : ThreadId) where
+    holds_there : Holds host start.is_linux run.is_allowed (story_of run.reaches) part
+    holds_there =
+        holds host start.is_linux run.is_allowed (story_of run.reaches) (λ id m. did_there x id m)
+          part start (λ _. omega (fewer_steps is_first)) (same_starts is_first)
+          (is_longer_run is_first)
+
+    abbrev began :
+        {most : ℕ}
+        (since : Stretch host.image run.is_allowed (story_of run.reaches) id (starts_of part id))
+        → ((k : ℕ) → k ≤ most → starts_of run.reaches id k ≡ starts_of part id k)
+        → Began id most
+    began since same = record {
+      first = since.first;
+      registers = since.start;
+      sources = since.sources;
+      starts = λ k high low.
+          starts_at (starts_of run.reaches id) (number_of x id since.first) k
+            (same (number_of x id since.first) (omega (high, low)) ∙ since.starts_there) high
+            λ j more less. same j (omega (less, low)) ∙ since.nowhere_since j more;
+    }
+
+    -- Where the whole run has it begin, up to its next instruction. At one in a call, that is `starts_in_step`.
+    pub starts_there :
+        IsFar (then.process.tasks id)
+        → ¬ (then.process.tasks id ≡ absent)
+        → (k : ℕ) → k ≤ number_of x id n
+        → starts_of run.reaches id k ≡ starts_of part id k
+    starts_there far is_there =
+        let low : id < then.process.task_count = elim (dec_lt id then.process.task_count) [
+          | yes low ↦ low
+          | no high ↦ absurd (is_there (holds_there.are_new id (omega high)).is_absent)
+        ] in
+        (far_starts is_first id far low).same
+
+    pub is_alone : {registers : Registers}
+        → then.process.tasks id ≡ ready registers
+        → host.kernel.service_at registers ≡ none
+        → IsAlone id n registers
+    is_alone {registers} is_ready asks_nothing =
+        let goes =
+          by_itself host start.is_linux run.is_allowed (story_of run.reaches)
+            (stands_at host start.is_linux run.is_allowed (story_of run.reaches) holds_there
+              is_ready)
+            asks_nothing in
+        let same = starts_there (rw is_ready tt) λ never. cc only (is_ready, never) in
+        record {
+          began = began goes.since same;
+          count = goes.count;
+          is_within = omega (goes.is_within, fewer_steps is_first);
+          was = _;
+          walked = is_followed goes.goes;
+        }
+
+    pub is_called : {registers : Registers} (most : ℕ)
+        → IsAtCall registers (then.process.tasks id)
+        → ((k : ℕ) → k ≤ most → starts_of run.reaches id k ≡ starts_of part id k)
+        → IsCalled id n most registers
+    is_called {registers} most at_call same = by_task (then.process.tasks id) refl at_call
+      where
+        stopped : (limit : ℕ)
+            → Stops host.image run.is_allowed
+                (story_of run.reaches)
+                id
+                (starts_of part id)
+                limit n registers
+                (then.sources id)
+            → limit ≤ suc (steps_of part)
+            → IsCalled id n most registers
+        stopped _ it low = record {
+          began = began it.since same;
+          count = it.count;
+          is_within = omega (it.is_within, low, fewer_steps is_first);
+          was = _;
+          left = it.left;
+        }
+
+        by_task : (task : Task (processor_of arm_chip abi))
+            → then.process.tasks id ≡ task
+            → IsAtCall registers task
+            → IsCalled id n most registers
+        by_task (ready _) is_ready (its, _, asks) =
+            stopped (suc (steps_of part))
+              (rw (← its) (
+                enters_on host start.is_linux run.is_allowed (story_of run.reaches) asks (
+                  stands_at host start.is_linux run.is_allowed (story_of run.reaches) holds_there
+                    is_ready)))
+              omega
+        by_task (in_kernel _ _ _) is_there its =
+            stopped (steps_of part)
+              (rw (← its)
+                (stands_at host start.is_linux run.is_allowed (story_of run.reaches) holds_there
+                  is_there).0)
+              omega
+        by_task (executing _ _) _ never = absurd never
+        by_task absent _ never = absurd never
