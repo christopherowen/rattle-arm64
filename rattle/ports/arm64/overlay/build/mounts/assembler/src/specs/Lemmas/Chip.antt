@@ -13,15 +13,15 @@ from Rattle.assembler.specs.Arm64.Instructions use Instruction
 from Rattle.assembler.specs.Arm64.Machine use
     Around, Core, byte_count, execute, fetch, fetched, may_run, next, step
 from Rattle.assembler.specs.Arm64.Processor use
-    Is, IsNext, Registers, arm_chip, around, code_text, core_in
+    Is, IsNext, IsWord, Registers, Step, arm_chip, around, code_text, core_in
 from Rattle.assembler.specs.Follows use Follows, HasText, Shows
 from Rattle.assembler.specs.Lemmas.Atomics use same_atomic
 from Rattle.assembler.specs.Loaded use Text
-from RattleFunction.Processor use Cpu, Image
+from RattleFunction.Processor use Cpu, Image, Rights, atomic, plain
 from RattleLists.Cases use same_some
 from native.Bool use eqb
 from std.Bool use Bool, false, true
-from std.Option use Option, none, some
+from std.Option use Option, none, some, some-injective
 from std.Path use ap, refl, subst⁻¹, sym, ◌∙◌, ◌≡◌
 
 mod _ {image : Image} {text : Text} (has : HasText image text) where
@@ -140,6 +140,12 @@ shown_core {s} shows i = record {
   bytes = s.bytes;
 }
 
+did_last : {image : Image} (rights : Rights) (before after : Cpu Registers)
+    → Step image rights before after
+    → IsWord image after.registers.last before.registers
+did_last (plain _ _) _ _ went = went.4
+did_last (atomic _) _ _ went = went.3
+
 pub arm_follows : Follows arm_chip
 arm_follows = record {
   are_words = λ _ _. omega;
@@ -163,13 +169,18 @@ arm_follows = record {
             flags = its.flags ∙ ap (λ (it : ℕ × Core). it.1.flags) is_same;
           },
             its.bytes ∙ ap (λ (it : ℕ × Core). it.1.bytes) is_same));
-  exchanges = λ image text i access registers pc s has shows fits found is_access is_aligned.
+  shows_last = λ image text rights before after word has found went.
+      some-injective _ _
+        (sym (did_last rights before after went)
+          ∙ same_fetched {image = image} has 4 (4 * before.registers.place) word found);
+  exchanges = λ image text i access registers pc s has shows fits found is_access is_aligned tested.
       let word : fetched (code_text image) 4 (4 * registers.place) ≡ some (encode_atomic i) =
         ap (fetched (code_text image) 4) shows.is_at
         ∙ same_fetched {image = image} has 4 pc (encode_atomic i) found in
       ((i, record { fits = fits; is_word = word },
           is_access ∙ ap (λ (register : ℕ → ℕ). access_by i register) (sym shows.register),
-          ap (λ (register : ℕ → ℕ). register i.rn % byte_count i.size) shows.register ∙ is_aligned),
+          ap (λ (register : ℕ → ℕ). register i.rn % byte_count i.size) shows.register ∙ is_aligned,
+          tested),
         λ _ went.
           let (j, is_next, its, _) = went in
           let same : j ≡ i =

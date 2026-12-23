@@ -8,7 +8,7 @@
 from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
 from RattleMini.Arm64.Code use ahead, ahead_if, ahead_if_zero, behind, emit
 from Rattle.assembler.specs.Arm64.Instructions use Condition, Instruction, cbz, jump, jump_if
-from Rattle.assembler.specs.Arm64.Machine use Around, Core, holds, target
+from Rattle.assembler.specs.Arm64.Machine use Around, Core, holds, next, target
 from RattleMiniProof.Arm64.Running use From, Goal, emitted, step_to
 from RattleFunction.Proofs.Blocks use by_test
 from RattleMini.Code use given, size_of
@@ -68,6 +68,21 @@ mod _ {text : ℕ → Option ℕ} {from : ℕ} where
       → size_of (ahead_if_zero r distance) ≡ 4
   unfolding ahead_if_zero
   ahead_if_zero_size r distance at = (guarded _ (cbz r (distance / 4 + 1)) at).2
+
+  -- A branch to the next instruction goes there either way.
+  pub is_next_branch : (r : ℕ) (s : Core)
+      → At text (ahead_if_zero r 0) from
+      → from % 4 ≡ 0
+      → let to = past (ahead_if_zero r 0) from in
+        At text (emit (cbz r 1)) from × (next (cbz r 1) from s ≡ to) × (to % 4 ≡ 0)
+  unfolding ahead_if_zero
+  is_next_branch r s at whole =
+      let (_, own, size, low) = guarded _ (cbz r 1) at in
+      let there = forward 0x80000 0 from omega refl (omega only low) in
+      (own,
+        by_test (eqb (s.register r) 0) (λ yes. rw yes (there ∙ omega only size))
+          λ no. rw no (omega only size),
+        omega only (whole, size))
 
   pub behind_size : (distance : ℕ) → At text (behind distance) from → size_of (behind distance) ≡ 4
   unfolding behind

@@ -144,7 +144,7 @@ mod _ (image : Image) (cpu : Cpu Registers) where
               λ not_udf. by_test (eqb word brk_word)
                 (λ same. absurd (never brk_word same (rw decodes_brk refl)))
                 λ not_brk. rw (not_svc, not_udf, not_brk) refl
-  asks_for_nothing (atomic _) (i, is_next, _, _) =
+  asks_for_nothing (atomic _) (i, is_next, _, _, _) =
       let word = encode_atomic i in
       let is_top : word / 0x200000 % 512 ≡ sharing_top i.does = has_top i is_next.fits in
       let (not_udf, not_svc, not_brk) = tops i.does in

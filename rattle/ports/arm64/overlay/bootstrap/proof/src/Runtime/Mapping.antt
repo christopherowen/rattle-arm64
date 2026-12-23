@@ -248,7 +248,8 @@ mod _ {abi : Abi arm_chip} {build : Build (processor_of arm_chip abi)} (for_linu
                 ((take_slot, record { fits = refl; is_word = is_here },
                     ap (λ (n : ℕ). updates (range n 8)) (sym shown),
                     ap (λ (n : ℕ). n % 8) shown
-                      ∙ omega only (is_slot, there, has_slots.are_aligned)),
+                      ∙ omega only (is_slot, there, has_slots.are_aligned),
+                    refl),
                   λ after went.
                     let (i, is_next, its, _) = went in
                     let is_it : i ≡ take_slot =

@@ -48,7 +48,7 @@ look at it for another thread's wait. ARM64's memory will need that ("Threads").
 | The start code: from the first instruction to `main`, with its stack claimed, and the arguments and environment where `std::env` reads them | `overlay/bootstrap/proof/src/{Starting,Data/Given.antt,Theorem/Started.antt}` |
 | The theorem about whole programs, with ARM64's pages | Rattle's own `compiler/backend/refinement/threads` |
 
-The seven libraries that `merge.sh` changes have 336 files with 5,389 declarations, and Rattle's library
+The seven libraries that `merge.sh` changes have 336 files with 5,395 declarations, and Rattle's library
 about whole programs has 131 files with 2,575. Many of them are Rattle's own, which `merge.sh` and
 `shared.py` change only in their numbers, target or imports, in a few lines about where a function's frame
 has its locals, and for `pieces_never_clash`; 194 files are in `overlay/`. All of them were checked from nothing,
@@ -209,7 +209,7 @@ about time, so only the end of a run means something. A run can end anywhere. Th
 - if a call runs, what other threads did with its bytes has to come before a `dmb ish` that the caller did ahead of it
   (`hands_over`). That leaves out the word of a wait, bytes that both only read, and a swap that changes nothing;
 - what a `casal` compares with has to have steered its thread already, by a branch or by an ordered load
-  (`steers_first`). The port has a `cbz` before each `casal`;
+  (`steers_first`). The processor of the proofs runs a `casal` only right after a `cbz` on that;
 - where an `ldr` or `str` meets an access of another thread, an ordered access or a fence has to come between them
   (`is_settled`);
 - the claim has to hold, and the source has to allow what shows (`keeps`, `may_show`).
@@ -326,7 +326,7 @@ about each function keeps them out of storage that MIR hasn't written since then
   each call, and the second if the call returns.
 - A `casal` that fails lets a later `str` pass the `ldr` of its expected value, which no store buffer does. So a `cbz`
   on that value goes right before it, to the next instruction. herd7 shows both, but `tests/litmus` doesn't have these
-  programs. The theorem doesn't show this, but `plain_accesses.py` does.
+  programs. The processor of the proofs runs no `casal` without it, so by the theorem it is there.
 - The price, on an Apple M5: programs that sort, sieve, follow pointers, move structs and call themselves took 0.98 to
   1.03 times as long as before. Copies of 32 KiB took 1.7 times as long, and 10 times from or to an address that isn't a
   multiple of 8. A move to a higher address that overlaps goes from the end down, so it tests the ends and not the

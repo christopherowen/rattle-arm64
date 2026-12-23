@@ -10,7 +10,7 @@
 
 from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌^◌
 from Rattle.assembler.specs.Arm64.Atomics use
-    Atomic, access_by, encode_atomic, fits_atomic, performed
+    Atomic, access_by, encode_atomic, fits_atomic, has_tested, performed
 from Rattle.assembler.specs.Arm64.Machine use Around, Core, Flags, byte_count, fetched, step
 from Rattle.assembler.specs.Follows use Chip
 from RattleFunction.Processor use Cpu, Image, Rights, atomic, plain
@@ -73,6 +73,7 @@ MayRun image (atomic access) cpu =
     (i : Atomic) × IsNext image i cpu.registers
     × (access ≡ access_by i (register_in cpu.registers))
     × (register_in cpu.registers i.rn % byte_count i.size ≡ 0)
+    × (has_tested i cpu.registers.last ≡ true)
 
 abbrev pub Step : Image → Rights → (before after : Cpu Registers) → Type 0
 Step image (plain readable writable) before after =
@@ -94,4 +95,5 @@ arm_chip = record {
   Step = Step;
   register = register_in;
   flags = λ it. it.flags;
+  last = λ it. it.last;
 }

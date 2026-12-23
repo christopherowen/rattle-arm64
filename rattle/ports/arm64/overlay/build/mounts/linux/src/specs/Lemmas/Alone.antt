@@ -256,7 +256,7 @@ mod _ {image : Image} {before after : Cpu Registers} (are : AreBytes before.byte
       → MayRun image (atomic access) before
       → Step image (atomic access) before after
       → Shown
-  is_atomic (i, is_next, _, is_whole) (j, is_next_too, is_after, word) =
+  is_atomic (i, is_next, _, is_whole, _) (j, is_next_too, is_after, word) =
       let same : i ≡ j =
         same_atomic i j is_next.fits is_next_too.fits
           (same_some (sym is_next.is_word ∙ is_next_too.is_word)) in

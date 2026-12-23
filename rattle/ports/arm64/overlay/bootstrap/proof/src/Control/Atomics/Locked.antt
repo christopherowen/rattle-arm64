@@ -11,7 +11,7 @@ from Rattle.assembler.specs.Arm64.Atomics use
 use Rattle.assembler.specs.Arm64.Machine as Arm
 from Rattle.assembler.specs.Instructions use Bits16, Bits32, Bits64, Bits8, Width
 from Rattle.assembler.specs.Lemmas.Bytes use load-lt, stored_writes
-from Rattle.assembler.specs.Lemmas.Running use From, Goal
+from Rattle.assembler.specs.Lemmas.Running use Goal
 from Rattle.assembler.specs.Loaded use Linked
 from Rattle.assembler.specs.Machine use Core
 from Rattle.assembler.specs.Words use byte_count, load, stored
@@ -45,7 +45,7 @@ from RattleMiniProof.Activation.Accesses use IsHidden, afresh, is_hidden
 from RattleMiniProof.Activation.Changes use with_others_changes
 from RattleMiniProof.Activation.Trees use world_on
 from RattleMiniProof.Control.Atomics.Spelling use Spells, some_found, spelled_number
-from RattleMiniProof.Control.Atomics.Synchronizing use MatchesAtomic, go_atomic
+from RattleMiniProof.Control.Atomics.Synchronizing use FromTested, MatchesAtomic, go_atomic
 from RattleMiniProof.Control.Running use still_has_registers
 from RattleMiniProof.Host use runner_of
 use RattleMiniProof.Invariant
@@ -315,20 +315,20 @@ mod _ {linked : Linked} {this : Activation linked} {goal : Goal (runner_of this.
               after
               (past (emit_atomic (atomic_instruction o w)) from)
               t)
-      → From goal
+      → FromTested goal
           (world_on this scope.frames
             (at_builtin (on_world (atomic order o pointer size)) next this.site.callers)
             h)
-          from s
+          (atomic_instruction o w) from s
   run_atomic order o pointer size w next has_size code has_pointer has_operands rest =
       let count = byte_count w in
       let to = past (emit_atomic (atomic_instruction o w)) from in
       subst⁻¹
         (λ n.
-          From goal
+          FromTested goal
             (world_on this scope.frames
               (at_builtin (on_world (atomic order o pointer n)) next this.site.callers) h)
-            from s)
+            (atomic_instruction o w) from s)
         has_size
         (go_atomic h {s = s} ready.frame code _
           (atomic_access this.host.setting order o true (range pointer.address count))

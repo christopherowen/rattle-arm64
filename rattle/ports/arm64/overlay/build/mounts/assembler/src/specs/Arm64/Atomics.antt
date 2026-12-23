@@ -11,13 +11,14 @@
 -- x86-64, but only other threads could tell. This says what one thread sees.
 
 from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌^◌
-from Rattle.assembler.specs.Arm64.Instructions use Size, bits16, bits32, bits64, bits8, is_general
+from Rattle.assembler.specs.Arm64.Instructions use
+    Size, bits16, bits32, bits64, bits8, cbz, encode, is_general
 from Rattle.assembler.specs.Arm64.Machine use Core, byte_count
 from Rattle.assembler.specs.Words use load, stored
 from RattleFunction.Processor use Access, reads, updates
 from RattleLanguage.Bytes use range
 from native.Bool use eqb
-from std.Bool use Bool, cond, ◌&&◌
+from std.Bool use Bool, cond, true, ◌&&◌
 
 pub data Sharing : Type 0 where
   ldar : Sharing  -- `rt` gets what is there, and `rs` is 31
@@ -76,6 +77,12 @@ left_by i register old = elim i.does [
 
 abbrev pub gets_old : Atomic → ℕ
 gets_old i = elim i.does [ casal ↦ i.rs | _ ↦ i.rt ]
+
+-- A `casal` has to come right after a `cbz` on what it compares with. `last` is the word of the thread's last instruction.
+-- No processor asks for that. But a `casal` that fails may store nothing, and then Arm lets a later `str` pass the load of
+-- the expected value. Behind the branch it can't, wherever the branch goes.
+abbrev pub has_tested : Atomic → (last : ℕ) → Bool
+has_tested i last = elim i.does [ casal ↦ eqb last (encode (cbz i.rs 1)) | _ ↦ true ]
 
 -- The program counter moves to the next instruction.
 abbrev pub performed : Atomic → Core → Core

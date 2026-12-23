@@ -235,7 +235,7 @@ runs_plainly image (plain readable writable) cpu word is_word _ (_, _, goes, _) 
             → test ≡ true
         by_test true _ = refl
         by_test false never = absurd (cc only never)
-runs_plainly image (atomic access) cpu word is_word none_is (i, is_next, _, _) =
+runs_plainly image (atomic access) cpu word is_word none_is (i, is_next, _, _, _) =
     absurd (none_is i is_next.fits (same_some (sym is_next.is_word ∙ is_word)))
 
 -- ## Turns of a small process
