@@ -5,7 +5,7 @@ more than that. This folder says what ARM64's memory may do, and proves that ord
 store buffers don't. That is stage 1 of "Threads: a design" in the port's README. The port's theorem doesn't use it yet.
 
 ```bash
-antt check --no-cache src    # 464 declarations, 1 s
+antt check --no-cache src    # 674 declarations, 1 s
 ./compare.py                 # the model against herd7, 10 minutes
 ```
 
@@ -17,8 +17,9 @@ antt check --no-cache src    # 464 declarations, 1 s
 | `Runs.antt` | What each instruction does on store buffers, what a run is, and which `ldr` and `str` the theorem allows |
 | `Theorem.antt` | `is_buffered`, the theorem |
 | `Program.antt` | What a program is, which executions are its own, and when two of its threads clash |
-| `Settled.antt` | `is_settled_if_ordered`: when the plain accesses of a program are settled |
-| `Example.antt` | A small program for which all that this asks holds |
+| `Needs.antt` | What an instruction needs of what its thread loaded before, and which stores Arm lets wait for that |
+| `Settled.antt` | `is_settled` and `is_settled_if_ordered`: when the plain accesses of a program are settled |
+| `Example.antt` | A small program for which all that these ask holds |
 | `Proofs/` | The proofs, which need no trust |
 | `Litmus/` | All results of a small program in the model, for `compare.py` |
 
@@ -62,21 +63,47 @@ So no store ever comes before an older load, and no thread has to promise one.
 
 ## When plain accesses are settled
 
-`Settled.antt` gets this from the program. If on store buffers no two threads are ever about to clash, all plain accesses
-of the program's executions on ARM64 are settled. Two accesses clash if they are at the same byte, one is plain, and one
-stores.
+`Settled.antt` gets this from the program. If on store buffers no two threads are ever about to clash, all plain
+accesses of the program's executions on ARM64 are settled, as long as Arm orders what each store needs. Two accesses
+clash if they are at the same byte, one is plain, and one may store.
 
-`is_settled_if_ordered` has it for programs in which no thread does an `str` after an `ldr`, unless a `dmb ish` is
-between them. So it is if all the program's own loads are `ldapr`, or if all its stores are `stlr`.
+- `is_settled` has it for all programs. It needs Arm's rule that a store waits for the loads that it depends on.
+- `is_settled_if_ordered` needs nothing on dependencies. It is for programs in which no thread does an `str` after an
+  `ldr`, unless a `dmb ish` is between them. So it is if all the program's own loads are `ldapr`, or if all its stores
+  are `stlr`, and no system call stores after it loaded.
 
-- A system call's reads and writes are the thread's own, between two `dmb ish`. `kernel_orders` has the order in which the
-  kernel starts and wakes threads.
+`is_settled` asks for more:
+
+- `IsEnough`: two ways of a thread that loaded the same wherever its way needs it go on the same way, to the same
+  places. What they store is the same too if they loaded the same wherever that needs it. What a `casal` compares with
+  is part of the way.
+- `HasNeeds`: each `str` comes after the loads that its way and its value need. That is by registers and flags, and also
+  by way of what the thread stored and read back. If an ordered load read back what the thread stored, all later `str`
+  come after the loads which that store needed, whatever they need themselves.
+- Memory holds bytes at first.
+
+So **if a `casal` compares with what an `ldr` gave, something has to keep a later `str` behind that `ldr`.** A `casal`
+that fails may have no store that would wait. The port puts a branch right before each `casal`, and a `cbz` that goes to
+the next instruction either way is enough. A `dmb ish` before or after the `casal` would do as well. With none of these,
+plain accesses can be unsettled on ARM64 though no two threads clash on store buffers.
+
+What a program is leaves room for the kernel:
+
+- A system call's reads and writes are the thread's own `ldr` and `str`, between two `dmb ish`. `kernel_orders` has the
+  order in which the kernel starts and wakes threads. It also has to say when a call can only answer as it did after
+  another thread's call. So it is if one thread gets memory that another one gave back.
+- The word that a `futex` wait looks at is another matter, since other threads store there. A program here has that look
+  as one `ldapr`. That this is right is an assumption, and not shown: a wait with a time also reads the time between the
+  same two fences, and Linux may look at the word more than once.
 - What the kernel answers and what a new thread starts with are part of the program. So `NeverClash` only speaks of
   executions that are a *part* of the one at hand: what comes before a fence is the same there, and nothing is missing
   that the kernel put first.
 
-The proof takes two accesses that aren't settled, and the execution that stops right before both. That one is smaller, so
-all of it is settled already, and `is_buffered` gives its run. At the end of the run the two threads clash.
+The proof takes the first two accesses that meet though nothing was handed over between them, and the execution that
+stops right before both. In it, an `ldr` may have got too new a value from another thread. Neither access needs that, or
+it wouldn't be the first. So the `ldr` reads again, as early as its thread allows, and what comes from it is done again.
+The threads still go the same way. This execution is allowed and smaller, so all of it is settled already, and
+`is_buffered` gives its run. At the end of the run the two threads clash.
 
 ## What a program has to do for this
 
@@ -86,10 +113,11 @@ all of it is settled already, and `is_buffered` gives its run. At the end of the
    acquire.
 4. Its memory is what Linux gives a process: Normal, Inner and Outer Write-Back, and shared by all threads within what
    `ish` reaches.
-5. Its `ldr` and `str` are settled.
+5. Its `ldr` and `str` are settled. `is_settled` says what is enough for that: no two threads clash, and each `str`
+   comes after the loads that it needs. For the latter, the port has a branch before each `casal`.
 6. There is a `dmb ish` before and after each `svc`. The kernel orders what a thread did before `clone` before all that
-   the child does, and what a thread did before it wakes another before what that one does after its wait. For Linux
-   this is an assumption.
+   the child does, and what a thread did before it wakes another before what that one does after its wait. The same goes
+   for memory that one thread gives back and another one gets. For Linux this is an assumption.
 
 ## What is still missing
 
@@ -98,11 +126,12 @@ This is a theorem about accesses to memory, and not yet about programs.
 - **The steps of `RattleThreads.Machine`.** A run here has only what its threads do to memory. That machine also asks
   for rights, and for what the processor does with its registers, and it has the system calls.
 - **That no two threads clash.** If each byte of a plain access is one that the thread has the plain right to write, no
-  other thread has a right to it at that step. Rattle's proof knows that, but neither its machine nor its theorem says so.
-- **Programs that do an `str` after an `ldr`.** They need Arm's rule that a store waits for the loads that it depends on
-  (`needs`). Take two threads that each load with `ldr`, and store to the other's place only if they got 1. No store
-  buffer ever gives 1. Without that rule ARM64 would: each store would be the reason for the other. So `needs` has to
-  come from the program's registers. A model that has more in it than Arm's rules give would forbid too much.
+  other thread has a right to it at that step. Rattle's proof knows that, but neither its machine nor its theorem says
+  so.
+- **That a program's `needs` are what Arm says.** `HasNeeds` and `IsEnough` have to be shown for real instructions, with
+  their registers and flags. They can't be left out. Take two threads that each load with `ldr`, and store to the
+  other's place only if they got 1. No store buffer ever gives 1. Without `needs` ARM64 would: each store would be the
+  reason for the other.
 - Runs that never end.
 
 ## How it was checked
@@ -128,16 +157,16 @@ These are all sets of `compare.py 12000`, run in two parts, which took hours:
 | Random, with `ldr`, `str` and dependencies | 12,000 | 32,089 | 33,478 |
 
 No program lacks a result in the model. Where the model has more, one of the rules that it leaves out applies. The sets
-from "2 threads of 2" to "4 threads" have every such program, but for 8,313 of 44,985: 3,890 have four or more atomics,
-and 4,423 too many executions.
+from "2 threads of 2" to "4 threads" have every such program with two places, but for 8,313 of 44,985: 3,890 have four or
+more atomics, and 4,423 too many executions.
 
 Rules of Arm's that are left out can only show in programs with `ldr` or `str` on shared memory. Of the 73 tests that is
 `CoRR+ldr+str`, which the model allows and Arm doesn't. The other 72 are as `expected.txt` says.
 
-With each of the 19 rules taken out alone, the proof fails for 18, and the comparison for 15. The proof doesn't need the
-one on dependencies (`by_need`). The comparison doesn't notice `kernel_orders`, which herd7 knows nothing of, nor
-`has_accesses`, `gives` and `one_by_one`, as it only makes executions that keep to these three. Four rules too many were
-noticed as well. One of them, an `ldapr` that waits for an older `stlr`, makes the model too strict and leaves the proof
-as it is. Only the comparison notices that one.
+With each of the 19 rules taken out alone, the proof of `is_buffered` fails for 18, and the comparison for 15. That
+proof doesn't need the one on dependencies (`by_need`), but `is_settled` does. The comparison doesn't notice
+`kernel_orders`, which herd7 knows nothing of, nor `has_accesses`, `gives` and `one_by_one`, as it only makes executions
+that keep to these three. Four rules too many were noticed as well. One of them, an `ldapr` that waits for an older
+`stlr`, makes the model too strict and leaves the proof as it is. Only the comparison notices that one.
 
 What isn't covered: programs larger than these, accesses of four and eight bytes, and system calls.

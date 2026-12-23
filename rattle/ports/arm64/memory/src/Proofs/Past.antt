@@ -126,9 +126,12 @@ mod _ (x : Execution) where
         at_or_before (ends it.before) k (subst (λ n. IsUpTo (number it.taken) n) (sym same) it.to)
           (or_left (is_giving b (x.does (number b))) _ it.takes)
 
+    pub before_taken : {a : Effect} → Exists x a → number a ≡ m → Before x a it.taken
+    before_taken h e = then_before (to_given h e) it.before
+
     pub handed_before :
         {a b : Effect} → Exists x a → Exists x b → number a ≡ m → number b ≡ n → Before x a b
-    handed_before h k e f = before_then (then_before (to_given h e) it.before) (from_taken k f)
+    handed_before h k e f = before_then (before_taken h e) (from_taken k f)
 
     -- Then an ordered access or a fence is between the two, if one of them is plain.
     pub handed_apart : (a b : Effect)
@@ -153,7 +156,7 @@ mod _ (x : Execution) where
           then_before (to_given h e) it.before, last)
     ]
 
-  from_earlier : {k m n : ℕ} → IsUpTo k m → IsHanded m n → IsHanded k n
+  pub from_earlier : {k m n : ℕ} → IsUpTo k m → IsHanded m n → IsHanded k n
   from_earlier (same, h) it = record {
     given = it.given;
     taken = it.taken;
@@ -175,12 +178,9 @@ mod _ (x : Execution) where
     to = (it.to.0 ∙ same, omega (h, it.to.1));
   }
 
-  -- What is past of something past is past.
-  pub past_join : {k m n : ℕ} → IsPast k m → IsPast m n → IsPast k n
-  past_join (in_thread s h) (in_thread t g) = in_thread (s ∙ t) (omega (h, g))
-  past_join (in_thread s h) (from_other it) = from_other (from_earlier (s, omega h) it)
-  past_join (from_other it) (in_thread t g) = from_other (to_later it (t, omega g))
-  past_join (from_other it) (from_other next) = from_other (record {
+  pub handed_past : {k m n : ℕ} → IsHanded k m → IsPast m n → IsHanded k n
+  handed_past it (in_thread t g) = to_later it (t, omega g)
+  handed_past it (from_other next) = record {
     given = it.given;
     taken = next.taken;
     gives = it.gives;
@@ -194,7 +194,13 @@ mod _ (x : Execution) where
             next.before));
     from = it.from;
     to = next.to;
-  })
+  }
+
+  -- What is past of something past is past.
+  pub past_join : {k m n : ℕ} → IsPast k m → IsPast m n → IsPast k n
+  past_join (in_thread s h) (in_thread t g) = in_thread (s ∙ t) (omega (h, g))
+  past_join (in_thread s h) (from_other it) = from_other (from_earlier (s, omega h) it)
+  past_join (from_other it) next = from_other (handed_past it next)
 
   -- ## What hands something on
 

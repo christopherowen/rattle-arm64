@@ -1,0 +1,183 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The loads without which an instruction may not be done at all, or elsewhere. These are what its way needs, and what
+-- ordered loads before it got from stores of their own thread: a `casal` that finds something else may end otherwise.
+
+from ArmMemory.Arm use
+    Execution, Instruction, IsAllowed, Span, at_once, by_thread, is_kind, is_one_access,
+    keeps_order, read, str, write
+from ArmMemory.Needs use
+    HasNeeds, IsEnough, IsPath, NeedsRead, ReadsOwn, Use, Uses, by_memory, directly, for_value,
+    for_way, goes_on, starts
+from ArmMemory.Program use Follows, FollowsAt, Program, Request, history
+from ArmMemory.Proofs.First use AreNeeds, exists_load
+from ArmMemory.Proofs.Histories use other_step, own_step
+from ArmMemory.Runs use is_plain
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from RattleMemory.Memory use ThreadId
+from native.Decide use ℕ_discrete
+from native.List use length
+from std.Bool use false, true
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some
+from std.Path use refl, subst, sym, ◌∙◌, ◌≡◌
+
+mod _ {program : Program} where
+  -- What a thread did is a way for it to go.
+  pub path_of : (x : Execution) (t : ThreadId) (n : ℕ)
+      → ((m : ℕ)
+          → m < n
+          → x.thread m ≡ t
+          → FollowsAt program x m × (is_one_access (x.does m) ≡ true))
+      → IsPath program t (history x t n)
+  unfolding history
+  path_of x t zero _ = starts
+  path_of x t (suc n) follows =
+      let before = path_of x t n λ m h same. follows m omega same in
+      elim (ℕ_discrete (x.thread n) t) [
+        | no f ↦ subst (IsPath program t) (sym (other_step x t n f)) before
+        | yes same ↦
+            let ((r, is_r, becomes), one) = follows n omega same in
+            subst (IsPath program t) (sym (own_step x t n same)) (
+              goes_on before (subst (λ t. program t (history x t n) ≡ some r) same is_r) becomes
+                one)
+      ]
+
+mod _ {program : Program} {uses : Uses} (enough : IsEnough program uses) (x : Execution)
+    (allowed : IsAllowed x) (follows : Follows program x) where
+  -- Before an instruction of its thread, each thread is about to do something.
+  asks_before : (n k d : ℕ)
+      → n < x.count
+      → k + d ≡ n
+      → (r : Request) × (program (x.thread n) (history x (x.thread n) k) ≡ some r)
+  asks_before n k zero h e =
+      let same : k ≡ n = omega e in
+      let (r, is_r, _) = follows n h in
+      (r, subst (λ k. program (x.thread n) (history x (x.thread n) k) ≡ some r) (sym same) is_r)
+  asks_before n k (suc d) h e = elim (ℕ_discrete (x.thread k) (x.thread n)) [
+    | yes same ↦
+        let (r, is_r, _) = follows k (omega (e, h)) in
+        (r, subst (λ t. program t (history x t k) ≡ some r) same is_r)
+    | no f ↦
+        let (r, is_r) = asks_before n (suc k) d h (omega e) in
+        (r, subst (λ done. program (x.thread n) done ≡ some r) (other_step x (x.thread n) k f) is_r)
+  ]
+
+  uses_later : (n k j m : ℕ)
+      → n < x.count
+      → m ≤ k
+      → k ≤ n
+      → uses (x.thread n) (history x (x.thread n) m) for_way j ≡ true
+      → uses (x.thread n) (history x (x.thread n) k) for_way j ≡ true
+  uses_later n zero j m h low high it =
+      let same : m ≡ 0 = omega low in
+      subst (λ m. uses (x.thread n) (history x (x.thread n) m) for_way j ≡ true) same it
+  uses_later n (suc k) j m h low high it = elim (ℕ_discrete m (suc k)) [
+    | yes same ↦ subst (λ m. uses (x.thread n) (history x (x.thread n) m) for_way j ≡ true) same it
+    | no g ↦
+        let before = uses_later n k j m h (omega (low, g)) (omega high) it in
+        elim (ℕ_discrete (x.thread k) (x.thread n)) [
+          | no f ↦
+              subst (λ done. uses (x.thread n) done for_way j ≡ true)
+                (sym (other_step x (x.thread n) k f)) before
+          | yes same ↦
+              let step = own_step x (x.thread n) k same in
+              let (r, is_r) = asks_before n (suc k) (n - suc k) h (omega high) in
+              subst (λ done. uses (x.thread n) done for_way j ≡ true) (sym step)
+                (enough.stays (x.thread n) (history x (x.thread n) k) (x.does k) r j
+                  (subst (IsPath program (x.thread n)) step (
+                    path_of x (x.thread n) (suc k) λ m low _.
+                      let k : m < x.count = omega (low, high, h) in
+                      (follows m k, allowed.has_accesses m k)))
+                  (subst (λ done. program (x.thread n) done ≡ some r) step is_r) before)
+        ]
+  ]
+
+  pub own_is_older : {m w : ℕ} → ReadsOwn x m w → w < m
+  own_is_older {m} {w} (same, (address, from)) = allowed.coRW address w m from same
+
+  pub is_earlier_load :
+      {why : Use} {n m : ℕ} → NeedsRead uses x why n m → (x.thread m ≡ x.thread n) × m < n
+  is_earlier_load (directly it) = (it.0, it.1)
+  is_earlier_load (by_memory first own then) =
+      let (s, h) = is_earlier_load first in
+      let (t, k) = is_earlier_load then in (t ∙ own.0 ∙ s, omega (h, own_is_older own, k))
+
+  way_needs_later : {why : Use} {m n k : ℕ}
+      → n < x.count
+      → x.thread m ≡ x.thread n
+      → m < n
+      → why ≡ for_way
+      → NeedsRead uses x why m k
+      → NeedsRead uses x for_way n k
+  way_needs_later {m} {n} {k} h same less is_way (directly (s, g, it)) = directly (s ∙ same,
+      omega (g, less),
+      uses_later n n (length (history x (x.thread k) k)) m h (omega less) omega (
+        subst (λ t. uses t (history x t m) for_way (length (history x (x.thread k) k)) ≡ true) same
+          (subst
+            (λ why.
+              uses (x.thread m) (history x (x.thread m) m) why (length (history x (x.thread k) k))
+              ≡ true)
+            is_way it)))
+  way_needs_later h same less is_way (by_memory first own then) =
+      by_memory (way_needs_later h same less is_way first) own then
+
+  -- What an ordered load before `n` got from its own thread.
+  pub record IsHeld (n m : ℕ) : Type 0 where
+    pub load : ℕ
+    pub store : ℕ
+    pub same_thread : x.thread load ≡ x.thread n
+    pub is_older : load < n
+    pub is_ordered : is_plain (x.does load) ≡ false
+    pub own : ReadsOwn x load store
+    pub needs : NeedsRead uses x for_value store m
+
+  unfoldable pub IsNeeded : (n m : ℕ) → Type 0
+  IsNeeded n m = (n < x.count) × (NeedsRead uses x for_way n m ⊎ IsHeld n m)
+
+  pub needed_before : {n m : ℕ} → IsNeeded n m → (x.thread m ≡ x.thread n) × m < n
+  unfolding IsNeeded
+  needed_before (_, inl it) = is_earlier_load it
+  needed_before (_, inr it) =
+      let (s, h) = is_earlier_load it.needs in
+      (s ∙ it.own.0 ∙ it.same_thread, omega (h, own_is_older it.own, it.is_older))
+
+  pub needed_later :
+      {m n k : ℕ} → n < x.count → x.thread m ≡ x.thread n → m < n → IsNeeded m k → IsNeeded n k
+  unfolding IsNeeded
+  needed_later h same less (_, inl it) = (h, inl (way_needs_later h same less refl it))
+  needed_later h same less (_, inr it) = (h,
+      inr (record {
+        load = it.load;
+        store = it.store;
+        same_thread = it.same_thread ∙ same;
+        is_older = omega (it.is_older, less);
+        is_ordered = it.is_ordered;
+        own = it.own;
+        needs = it.needs;
+      }))
+
+  plain_or_first : (m n : ℕ) (i j : Instruction)
+      → is_kind (write n) j ≡ true
+      → ((new : Span) × (j ≡ str new)) ⊎ (keeps_order (read m) i (write n) j ≡ true)
+  plain_or_first m n i (str new) h = inl (new, refl)
+  plain_or_first m n i j h = inr grind_qf
+
+  pub ones_needed : HasNeeds uses x → AreNeeds x IsNeeded
+  unfolding IsNeeded
+  ones_needed needs = record {
+    is_older = λ it. (needed_before it).1;
+    join_needs = λ it more. let (same, less) = needed_before it in needed_later it.0 same less more;
+    before_store = λ {n} {m} exists it stale.
+        let order = needed_before it in
+        elim (plain_or_first m n (x.does m) (x.does n) exists.1) [
+          | inl (new, is_str) ↦ elim it.1 [
+            | inl way ↦ needs.waits for_way n m new is_str (exists_load x stale) exists way
+            | inr held ↦
+                needs.waits_after n held.load held.store m new is_str (exists_load x stale) exists
+                  held.same_thread held.is_older held.is_ordered held.own held.needs
+          ]
+          | inr keeps ↦ at_once (exists_load x stale) exists (by_thread order keeps)
+        ];
+  }

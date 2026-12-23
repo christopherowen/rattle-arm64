@@ -39,7 +39,7 @@ pub is_write : (n : ℕ) (i : Instruction) {address value : ℕ}
 is_write n i e = grind_qf
 
 mod _ (x : Execution) where
-  -- Two accesses that aren't settled.
+  -- Two accesses that meet, and nothing was handed over between them. All that aren't settled are so.
   pub record AreLoose (a b : Effect) : Type 0 where
     pub differ : ¬ (thread_of x a ≡ thread_of x b)
     pub meet : Meets x a b

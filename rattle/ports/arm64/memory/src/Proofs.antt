@@ -1,16 +1,24 @@
 -- Copyright 2026 Anthropic PBC
 -- SPDX-License-Identifier: Apache-2.0
 
--- The proof of the theorem in `Theorem.antt`. None of it needs to be read to trust that.
+-- The proofs of the theorems in `Theorem.antt` and `Settled.antt`. None of it needs to be read to trust those.
 
+pub mod Again
+pub mod Alike
+pub mod Clean
 pub mod Cut
 pub mod Decisions
 pub mod First
 pub mod Histories
 pub mod Keys
+pub mod Needed
 pub mod Order
 pub mod Ordered
 pub mod Past
 pub mod Pending
 pub mod Stop
+pub mod Tables
+pub mod Times
+pub mod Unordered
+pub mod Values
 pub mod Walk

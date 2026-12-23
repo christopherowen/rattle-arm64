@@ -95,7 +95,8 @@ pub record Execution : Type 0 where
   pub place : (address n : ℕ) → ℕ
   -- Whether the store of `n` needs what `m` loaded: for its address, for its value, for whether it is done at all, or for
   -- the address of an access before it. That can go by way of registers, `csel`, and memory that the thread wrote and
-  -- read again. In `dob`, `pob` and `pick-lob`: addr | data | ctrl; [W] | addr; [M]; po; [W]
+  -- read again. Or whether an ordered load before it read back a store that needs it. In `dob`, `pob` and `pick-lob`:
+  -- addr | data | ctrl; [W] | addr; [M]; po; [W] | pick-dep; lob; [W]
   pub needs : (n m : ℕ) → Bool
   -- Fences of two threads that the kernel puts in order, as when one starts the other. Arm says nothing of these.
   pub kernel_orders : (before after : ℕ) → Bool

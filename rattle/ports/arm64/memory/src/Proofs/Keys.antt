@@ -201,12 +201,12 @@ reads_no_store :
 reads_no_store i e f = grind_qf
 
 -- The largest of `value n`, for the `n` below `limit` that count, or 0.
-largest : (counts : ℕ → Bool) (value : ℕ → ℕ) (limit : ℕ) → ℕ
+pub largest : (counts : ℕ → Bool) (value : ℕ → ℕ) (limit : ℕ) → ℕ
 largest counts value zero = 0
 largest counts value (suc n) =
     let rest = largest counts value n in cond (counts n && ltb rest (value n)) (value n) rest
 
-is_largest : {counts : ℕ → Bool} {value : ℕ → ℕ} (limit : ℕ) {n : ℕ}
+pub is_largest : {counts : ℕ → Bool} {value : ℕ → ℕ} (limit : ℕ) {n : ℕ}
     → n < limit
     → counts n ≡ true
     → value n ≤ largest counts value limit
@@ -231,7 +231,7 @@ largest_below zero h = omega
 largest_below {counts} {value} (suc last) h =
     grind_qf (largest_below {counts = counts} {value = value} last λ n k. h n omega, h last omega)
 
-largest_under : {counts : ℕ → Bool} {value : ℕ → ℕ} (limit : ℕ) {end : ℕ}
+pub largest_under : {counts : ℕ → Bool} {value : ℕ → ℕ} (limit : ℕ) {end : ℕ}
     → 0 < end
     → ((n : ℕ) → n < limit → counts n ≡ true → value n < end)
     → largest counts value limit < end

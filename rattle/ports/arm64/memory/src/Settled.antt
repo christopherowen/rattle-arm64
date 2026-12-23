@@ -4,11 +4,34 @@
 -- If no two threads of a program clash on store buffers, the plain accesses of its executions are settled on ARM64.
 
 from ArmMemory.Arm use Execution, IsAllowed
+from ArmMemory.Needs use HasNeeds, IsEnough, Uses
 from ArmMemory.Program use Follows, HasNoLateStore, NeverClash, Program
 from ArmMemory.Proofs.Ordered use settled_below
+from ArmMemory.Proofs.Unordered use all_settled_below
 from ArmMemory.Runs use IsSettled
-from Prim.Native.Nat use suc
+from Prim.Native.Nat use suc, ℕ, ◌<◌
 
+-- For all programs, if each store waits for what it needs. What the way of a thread needs has to be all of it: also what
+-- a `casal` compares with. A branch on that, right before the `casal`, makes later stores wait.
+pub is_settled : {program : Program} {uses : Uses} (x : Execution)
+    → IsEnough program uses
+    → HasNeeds uses x
+    → NeverClash program x
+    → ((address : ℕ) → x.start address < 256)
+    → Follows program x
+    → IsAllowed x
+    → IsSettled x
+is_settled x enough needs never starts_small follows allowed =
+    all_settled_below enough (suc x.count) x omega (record {
+      allowed = allowed;
+      follows = follows;
+      needs = needs;
+      never = never;
+      starts_small = starts_small;
+    })
+
+-- For programs without an `str` after an `ldr`, unless a `dmb ish` is between them. Then it doesn't matter what a store
+-- needs.
 pub is_settled_if_ordered : (program : Program) (x : Execution)
     → HasNoLateStore x
     → NeverClash program x

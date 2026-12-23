@@ -240,11 +240,13 @@ written since then.
   the stores are ordered), so no thread has to promise a store before it does it, as in Promising-ARM. Stage 2 needs
   that;
 - the step from there to `RattleThreads.Machine`. For it, `ldr` and `str` have to be kept from what other threads use in
-  each execution that ARM64 allows, and not only on store buffers. That folder's README says why this isn't the same.
+  each execution that ARM64 allows, and not only on store buffers. `is_settled` in that folder is a part of this: each
+  execution has a run there, if no two threads clash on store buffers and Arm orders what each store needs. Neither is
+  shown yet for Rattle's programs.
 
 A `casal` that fails needs no fence after it in stage 1. It changes nothing, but it still reads with acquire, and such a
-read waits for an older `stlr`: SB and R are forbidden with it. After a plain `str` they are allowed, so in stage 2 it
-does need a `dmb ish`.
+read waits for an older `stlr`: SB and R are forbidden with it. After a plain `str` they are allowed. Stage 2 needs no
+`dmb ish` for that either: if no two threads clash, none can tell (`is_settled` with `is_buffered`).
 
 **Stage 2, faster code.** Plain `ldr` and `str` for MIR's plain accesses, because MIR without races can't tell. This
 replaces `Buffers.antt` and the program's steps in `Machine.antt`, and most of `Landing` (6,220 lines), `Sharing`

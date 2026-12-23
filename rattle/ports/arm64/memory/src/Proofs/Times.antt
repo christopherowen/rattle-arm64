@@ -1,0 +1,237 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A time for each `ldr`: right after the last fence or load of its thread that all later ones wait for. No rule of Arm's
+-- wants it later. So a load that got too new a value can read again, at this time.
+
+from ArmMemory.Arm use
+    Before, Directly, Effect, Execution, Exists, Instruction, IsAllowed, at_once, by_swap,
+    by_thread, casal_fails, dmb_ish, fence, is_kind, is_write_of_swap, keeps_order, ldapr, ldar,
+    ldr, number, read, stlr, str, swaps, thread_of, write
+from ArmMemory.Proofs.Keys use is_largest, largest, largest_under
+from ArmMemory.Proofs.Order use rank, rank_differs, rank_grows, rank_is_positive
+from ArmMemory.Proofs.Past use is_taking
+from ArmMemory.Runs use is_plain
+from Prim.Native.Nat use suc, ℕ, ◌<◌, ◌≤◌
+from native.Bool use eqb
+from native.Decide use dec_lt, ℕ_discrete
+from std.Bool use Bool, true, ◌||◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+mod _ (x : Execution) where
+  turn_of : ℕ → Instruction → ℕ
+  turn_of n (ldapr _) = rank x (read n)
+  turn_of n (ldar _) = rank x (read n)
+  turn_of n (casal_fails _) = rank x (read n)
+  turn_of n (swaps _ _) = rank x (write n)
+  turn_of n dmb_ish = rank x (fence n)
+  turn_of _ _ = 0
+
+  -- When all that comes later in the thread may start, or 0 if that doesn't wait.
+  pub turn : ℕ → ℕ
+  turn n = turn_of n (x.does n)
+
+  is_own : (n k : ℕ) → Bool
+  is_own n k = eqb (x.thread k) (x.thread n)
+
+  pub time : ℕ → ℕ
+  time n = largest (is_own n) turn (suc n)
+
+  -- Its last effect, which all later ones wait for.
+  record HoldsBack (n : ℕ) (i : Instruction) (turn : ℕ) : Type 0 where
+    last : Effect
+    is_there : is_kind last i ≡ true
+    is_it : number last ≡ n
+    waits : (b : Effect) (j : Instruction) → keeps_order last i b j ≡ true
+    same_turn : turn ≡ rank x last
+
+  holds_back : (n : ℕ) (i : Instruction) → (turn_of n i ≡ 0) ⊎ HoldsBack n i (turn_of n i)
+  unfolding turn_of
+  holds_back n (ldapr _) = inr (record {
+    last = read n;
+    is_there = refl;
+    is_it = refl;
+    waits = λ b j. grind_qf;
+    same_turn = refl;
+  })
+  holds_back n (ldar _) = inr (record {
+    last = read n;
+    is_there = refl;
+    is_it = refl;
+    waits = λ b j. grind_qf;
+    same_turn = refl;
+  })
+  holds_back n (casal_fails _) = inr (record {
+    last = read n;
+    is_there = refl;
+    is_it = refl;
+    waits = λ b j. grind_qf;
+    same_turn = refl;
+  })
+  holds_back n (swaps _ _) = inr (record {
+    last = write n;
+    is_there = refl;
+    is_it = refl;
+    waits = λ b j. grind_qf;
+    same_turn = refl;
+  })
+  holds_back n dmb_ish = inr (record {
+    last = fence n;
+    is_there = refl;
+    is_it = refl;
+    waits = λ b j. grind_qf;
+    same_turn = refl;
+  })
+  holds_back n i = inl refl
+
+  time_of_all : {n limit : ℕ}
+      → 0 < limit
+      → ((k : ℕ) → x.thread k ≡ x.thread n → k ≤ n → turn k < limit)
+      → time n < limit
+  unfolding time is_own
+  time_of_all {n} h all =
+      largest_under {counts = is_own n} {value = turn} (suc n) h λ k less own. all k grind omega
+
+  turn_in_time : {k n : ℕ} → x.thread k ≡ x.thread n → k ≤ n → turn k ≤ time n
+  unfolding time is_own
+  turn_in_time {k} {n} same h =
+      is_largest {counts = is_own n} {value = turn} (suc n) {n = k} omega grind
+
+  pub time_grows : {m n : ℕ} → x.thread m ≡ x.thread n → m ≤ n → time m ≤ time n
+  time_grows {m} {n} same h = omega (
+      time_of_all {n = m} {limit = suc (time n)} omega
+        λ k own low. omega (turn_in_time {k = k} {n = n} (own ∙ same) (omega (low, h))))
+
+  mod _ (allowed : IsAllowed x) where
+    grows : {a b : Effect} → Before x a b → rank x a < rank x b
+    grows = rank_grows x allowed.external
+
+    turn_before : {k : ℕ} {b : Effect}
+        → Exists x b
+        → x.thread k ≡ thread_of x b
+        → k < number b
+        → turn k < rank x b
+    unfolding turn
+    turn_before {k} {b} exists same less = elim (holds_back k (x.does k)) [
+      | inl e ↦ omega (e, rank_is_positive x {e = b} exists.0)
+      | inr it ↦
+          let there : Exists x it.last = (omega (it.is_it, less, exists.0),
+            subst (λ k. is_kind it.last (x.does k) ≡ true) (sym it.is_it) it.is_there) in
+          omega (it.same_turn,
+            grows (
+              at_once there exists (
+                by_thread (ap x.thread it.is_it ∙ same, omega (it.is_it, less))
+                  (subst (λ k. keeps_order it.last (x.does k) b (x.does (number b)) ≡ true)
+                    (sym it.is_it) (it.waits b (x.does (number b)))))))
+    ]
+
+    -- All that comes later in the thread, and that waits for older loads, is later than this time.
+    pub time_before : {n : ℕ} {b : Effect}
+        → Exists x b
+        → x.thread n ≡ thread_of x b
+        → n < number b
+        → time n < rank x b
+    time_before {n} {b} exists same less =
+        time_of_all {n = n} {limit = rank x b} (rank_is_positive x {e = b} exists.0)
+          λ k own low. turn_before {k = k} {b = b} exists (own ∙ same) (omega (low, less))
+
+    waits_for_none : (n : ℕ) (i : Instruction) → is_plain i ≡ true → turn_of n i ≡ 0
+    unfolding turn_of
+    waits_for_none n i e = grind_qf
+
+    -- A plain access itself is, too.
+    pub time_of_plain :
+        {e : Effect} → Exists x e → is_plain (x.does (number e)) ≡ true → time (number e) < rank x e
+    unfolding turn
+    time_of_plain {e} exists plain =
+        time_of_all {n = number e} {limit = rank x e} (rank_is_positive x {e = e} exists.0)
+          λ k own low. elim (ℕ_discrete k (number e)) [
+            | yes same ↦ omega (ap turn same, waits_for_none (number e) (x.does (number e)) plain,
+                rank_is_positive x {e = e} exists.0)
+            | no f ↦ turn_before {k = k} {b = e} exists own (omega (low, f))
+          ]
+
+    turn_of_store : (n : ℕ) (i : Instruction)
+        → is_kind (write n) i ≡ true
+        → (turn_of n i ≡ 0) ⊎ (turn_of n i ≡ rank x (write n))
+    unfolding turn_of
+    turn_of_store n (str _) _ = inl refl
+    turn_of_store n (stlr _) _ = inl refl
+    turn_of_store n (swaps _ _) _ = inr refl
+    turn_of_store n (ldr _) e = absurd grind
+    turn_of_store n (ldapr _) e = absurd grind
+    turn_of_store n (ldar _) e = absurd grind
+    turn_of_store n (casal_fails _) e = absurd grind
+    turn_of_store n dmb_ish e = absurd grind
+
+    pub time_of_store : {n : ℕ} → Exists x (write n) → time n ≤ rank x (write n)
+    unfolding turn
+    time_of_store {n} exists = omega (
+        time_of_all {n = n} {limit = suc (rank x (write n))} omega λ k own low.
+          elim (ℕ_discrete k n) [
+            | yes same ↦ elim (turn_of_store n (x.does n) exists.1) [
+              | inl e ↦ omega (ap turn same, e)
+              | inr e ↦ omega (ap turn same, e)
+            ]
+            | no f ↦ omega (turn_before {k = k} {b = write n} exists own (omega (low, f)))
+          ])
+
+    turn_of_taken : (e : Effect) (i : Instruction)
+        → is_kind e i ≡ true
+        → is_taking e i || is_write_of_swap e i ≡ true
+        → (turn_of (number e) i ≡ rank x e)
+          ⊎ ((e ≡ read (number e))
+              × (turn_of (number e) i ≡ rank x (write (number e)))
+              × (is_kind (write (number e)) i ≡ true))
+    unfolding turn_of
+    turn_of_taken (read n) (ldapr _) _ _ = inl refl
+    turn_of_taken (read n) (ldar _) _ _ = inl refl
+    turn_of_taken (read n) (casal_fails _) _ _ = inl refl
+    turn_of_taken (read n) (swaps _ _) _ _ = inr (refl, refl, refl)
+    turn_of_taken (write n) (swaps _ _) _ _ = inl refl
+    turn_of_taken (fence n) dmb_ish _ _ = inl refl
+    turn_of_taken e i h how = absurd grind_qf
+
+    -- What later ones wait for is no later than their times.
+    pub taken_in_time : {e : Effect} {n : ℕ}
+        → Exists x e
+        → is_taking e (x.does (number e)) || is_write_of_swap e (x.does (number e)) ≡ true
+        → x.thread (number e) ≡ x.thread n
+        → number e ≤ n
+        → rank x e ≤ time n
+    unfolding turn
+    taken_in_time {e} {n} exists how same low =
+        let in_time = turn_in_time {k = number e} {n = n} same low in
+        elim (turn_of_taken e (x.does (number e)) exists.1 how) [
+          | inl it ↦ omega (it, in_time)
+          | inr (is_it, it, kind) ↦ omega (it, in_time,
+              grows (
+                at_once {a = e} {b = write (number e)} exists (exists.0, kind)
+                  (subst (λ a. Directly x a (write (number e))) (sym is_it) (by_swap refl))))
+        ]
+
+  -- No effect of another thread is at that very time.
+  pub time_differs : {n : ℕ} {e : Effect}
+      → n < x.count
+      → number e < x.count
+      → ¬ (thread_of x e ≡ x.thread n)
+      → ¬ (time n ≡ rank x e)
+  unfolding turn
+  time_differs {n} {e} h k differ same =
+      let less = time_of_all {n = n} {limit = rank x e} (rank_is_positive x {e = e} k) λ m own low.
+        elim (holds_back m (x.does m)) [
+          | inl it ↦ omega (it, rank_is_positive x {e = e} k)
+          | inr it ↦ elim (dec_lt (turn m) (rank x e)) [
+            | yes less ↦ less
+            | no f ↦
+                let equal : rank x it.last ≡ rank x e =
+                  omega (it.same_turn, f, same, turn_in_time {k = m} {n = n} own low) in
+                absurd (differ (
+                  ap x.thread (
+                    sym (rank_differs x {a = it.last} {b = e} (omega (it.is_it, low, h)) k equal)
+                    ∙ it.is_it)
+                  ∙ own))
+          ]
+        ] in
+      omega (less, same)

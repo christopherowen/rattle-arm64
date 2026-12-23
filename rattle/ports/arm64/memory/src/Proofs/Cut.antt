@@ -6,9 +6,10 @@
 from ArmMemory.Arm use
     Before, Directly, Effect, Execution, Exists, InOrder, Instruction, IsAfter, IsAllowed, IsBefore,
     IsSwap, KernelOrders, Meets, Needs, Reads, ReadsFrom, Writes, at_once, by_kernel, by_memory,
-    by_need, by_swap, by_thread, dmb_ish, fence, is_kind, is_one_access, keeps_order, number, read,
-    through, write
+    by_need, by_swap, by_thread, dmb_ish, fence, is_one_access, keeps_order, number, read, through,
+    write
 from ArmMemory.Program use Follows, FollowsAt, IsAlike, IsPart, Program, history
+from ArmMemory.Proofs.Alike use alike_join, fence_only, fence_too
 from ArmMemory.Proofs.Order use starts
 from ArmMemory.Runs use MustFollow
 from Prim.Native.Nat use suc, zero, ℕ, ◌<◌, ◌≤◌
@@ -180,9 +181,6 @@ mod _ (x : Execution) (keeps : ℕ → Bool) where
   number_moved (read _) = refl
   number_moved (write _) = refl
   number_moved (fence _) = refl
-
-  kind_moved : (e : Effect) (i : Instruction) → is_kind (moved old e) i ≡ is_kind e i
-  kind_moved e i = grind_qf
 
   keeps_order_moved : (a b : Effect) (i j : Instruction)
       → keeps_order (moved old a) i (moved old b) j ≡ keeps_order a i b j
@@ -472,10 +470,11 @@ mod _ (x : Execution) (keeps : ℕ → Bool) where
       let (whole, it) = follows (old n) (is_old h) (stays h) in
       (it.0, rw (history_of_kept h whole) it.1, it.2)
 
--- `x`, but with these instructions and sources, cut.
-mod _ (x : Execution) (does : ℕ → Instruction) (source : (n address : ℕ) → Option ℕ) where
+-- `x`, but with these instructions, sources and needs, cut.
+mod _ (x : Execution) (does : ℕ → Instruction) (source : (n address : ℕ) → Option ℕ)
+    (needs : (n m : ℕ) → Bool) where
   abbrev pub redone : Execution
-  redone = record x { does = does; source = source }
+  redone = record x { does = does; source = source; needs = needs }
 
   abbrev pub cut_is_part : (keeps : ℕ → Bool)
       → ((n : ℕ) → n < x.count → keeps n ≡ true → IsAlike (does n) (x.does n))
@@ -504,18 +503,6 @@ mod _ (x : Execution) (does : ℕ → Instruction) (source : (n address : ℕ) �
           closed m (at keeps x.count n) h (is_old redone keeps k) (stays redone keeps k) first in
         (below keeps m, is_new_number keeps h kept, at_below keeps h kept);
   }
-
-pub alike_refl : (i : Instruction) → IsAlike i i
-alike_refl i = grind_qf
-
-alike_join : (i j k : Instruction) → IsAlike i j → IsAlike j k → IsAlike i k
-alike_join i j k first second = grind_qf
-
-fence_only : (i j : Instruction) → IsAlike i j → i ≡ dmb_ish → j ≡ dmb_ish
-fence_only i j alike e = grind_qf
-
-fence_too : (i j : Instruction) → IsAlike i j → j ≡ dmb_ish → i ≡ dmb_ish
-fence_too i j alike e = grind_qf
 
 pub is_earlier : {x y : Execution} (part : IsPart y x) (m n : ℕ)
     → m < y.count

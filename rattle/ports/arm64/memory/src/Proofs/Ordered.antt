@@ -7,9 +7,10 @@ from ArmMemory.Arm use
     Effect, Execution, Exists, Instruction, IsAllowed, Reads, Span, Writes, at_once, by_thread,
     fence, is_kind, keeps_order, ldr, number, read, str, through, write
 from ArmMemory.Program use Follows, HasNoLateStore, IsPart, NeverClash, Program
+from ArmMemory.Proofs.Alike use alike_refl
 from ArmMemory.Proofs.Cut use
-    IsAllowedIn, alike_refl, at, at_grows, at_is, cut, cut_follows, cut_is_allowed, cut_is_part,
-    is_earlier, is_fewer, part_join
+    IsAllowedIn, at, at_grows, at_is, cut, cut_follows, cut_is_allowed, cut_is_part, is_earlier,
+    is_fewer, part_join
 from ArmMemory.Proofs.First use
     AreLoose, AreNeeds, IsSolid, IsStale, NoneStale, exists_load, from_smaller, is_read, none_loose,
     solid_by
@@ -115,8 +116,9 @@ mod _ (x : Execution) (allowed : IsAllowed x) (ordered : HasNoLateStore x) where
     part : IsPart smaller x
     unfolding smaller
     part =
-        cut_is_part x x.does x.source (keeps x allowed loose) (λ n _ _. alike_refl (x.does n))
-          (λ _ _ _ _ _ _ _. refl) (what_follows_stays x allowed loose)
+        cut_is_part x x.does x.source x.needs (keeps x allowed loose)
+          (λ n _ _. alike_refl (x.does n)) (λ _ _ _ _ _ _ _. refl)
+          (what_follows_stays x allowed loose)
 
     stays_ordered : HasNoLateStore smaller
     unfolding smaller part
@@ -153,7 +155,7 @@ mod _ (x : Execution) (allowed : IsAllowed x) (ordered : HasNoLateStore x) where
         let fine_too = cut_is_allowed x kept fine in
         let (r, is_r, becomes_r) = follows (number p) (starts x first).0 in
         let (s, is_s, becomes_s) = follows (number q) (ends x first).0 in
-        never_stops x allowed loose x.does x.source program never part follows_too fine_too
+        never_stops x allowed loose x.does x.source x.needs program never part follows_too fine_too
           (rest smaller (is_fewer kept (p_is_out x allowed loose) (starts x first).0) stays_ordered
             (λ y is_done now smaller. never y is_done now (part_join smaller part)) follows_too
             fine_too)

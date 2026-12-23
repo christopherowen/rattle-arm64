@@ -8,11 +8,12 @@ from ArmMemory.Program use history
 from Prim.Native.Nat use suc, zero, ℕ, ◌<◌, ◌≤◌
 from RattleMemory.Memory use ThreadId
 from native.Bool use eqb
-from native.Decide use ℕ_discrete
-from native.List use length, length-append
+from native.Decide use dec_lt, ℕ_discrete
+from native.List use get_elem?, length, length-append
 from std.Bool use Bool, cond, false, true
-from std.List use [], append-nil, ◌++◌, ◌∷◌
-from std.Path use ap, refl, ◌≡◌
+from std.List use List, [], append-nil, ◌++◌, ◌∷◌
+from std.Option use some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
 mod _ (x : Execution) (t : ThreadId) where
   pub own_step : (n : ℕ) → x.thread n ≡ t → history x t (suc n) ≡ history x t n ++ [ x.does n ]
@@ -59,4 +60,77 @@ mod _ (x : Execution) (t : ThreadId) where
     | no f ↦
         let (m, less, same) = did_something n (omega (h, ap length (other_step n f))) in
         (m, omega less, same)
+  ]
+
+at_end : {A : Type 0} (l : List A) (last : A) → get_elem? (l ++ [ last ]) (length l) ≡ some last
+at_end [] last = refl
+at_end (_ ∷ rest) last = at_end rest last
+
+still_there : {A : Type 0} (l more : List A) (i : ℕ) {it : A}
+    → get_elem? l i ≡ some it
+    → get_elem? (l ++ more) i ≡ some it
+still_there [] more i e = absurd grind
+still_there (_ ∷ rest) more zero e = e
+still_there (_ ∷ rest) more (suc i) e = still_there rest more i e
+
+mod _ (x : Execution) (t : ThreadId) where
+  -- An instruction is in the list at the place that has as many before it.
+  pub in_history : {m : ℕ} (n : ℕ)
+      → x.thread m ≡ t
+      → m < n
+      → get_elem? (history x t n) (length (history x t m)) ≡ some (x.does m)
+  in_history zero _ h = absurd omega
+  in_history {m} (suc n) same h = elim (ℕ_discrete m n) [
+    | yes last ↦
+        subst (λ n. get_elem? (history x t (suc n)) (length (history x t m)) ≡ some (x.does m)) last
+          (rw (own_step x t m same) (at_end (history x t m) (x.does m)))
+    | no f ↦
+        let before = in_history n same (omega (h, f)) in
+        elim (ℕ_discrete (x.thread n) t) [
+          | yes own ↦ rw (own_step x t n own) (still_there (history x t n) [ x.does n ] _ before)
+          | no g ↦ rw (other_step x t n g) before
+        ]
+  ]
+
+  pub from_history : (n i : ℕ)
+      → i < length (history x t n)
+      → (m : ℕ) × (m < n) × (x.thread m ≡ t) × (length (history x t m) ≡ i)
+  unfolding history
+  from_history zero i h = absurd omega
+  from_history (suc n) i h = elim (dec_lt i (length (history x t n))) [
+    | yes less ↦ let (m, k, same, is_it) = from_history n i less in (m, omega k, same, is_it)
+    | no f ↦ elim (ℕ_discrete (x.thread n) t) [
+      | yes same ↦ (n, omega, same,
+          omega (h, f, ap length (own_step x t n same), length-append (history x t n) [ x.does n ]))
+      | no g ↦ absurd (omega (h, f, ap length (other_step x t n g)))
+    ]
+  ]
+
+mod _ (x y : Execution) (same_thread : (n : ℕ) → x.thread n ≡ y.thread n) (t : ThreadId) where
+  pub same_history : (n : ℕ)
+      → ((m : ℕ) → m < n → x.thread m ≡ t → x.does m ≡ y.does m)
+      → history x t n ≡ history y t n
+  unfolding history
+  same_history zero _ = refl
+  same_history (suc n) same =
+      let before = same_history n λ m h own. same m omega own in
+      elim (ℕ_discrete (x.thread n) t) [
+        | yes own ↦
+            own_step x t n own
+            ∙ rw (before, same n omega own) refl
+            ∙ sym (own_step y t n (sym (same_thread n) ∙ own))
+        | no f ↦ other_step x t n f ∙ before ∙ sym (other_step y t n λ own. f (same_thread n ∙ own))
+      ]
+
+  pub same_length : (n : ℕ) → length (history x t n) ≡ length (history y t n)
+  unfolding history
+  same_length zero = refl
+  same_length (suc n) = elim (ℕ_discrete (x.thread n) t) [
+    | yes own ↦ omega (ap length (own_step x t n own), length-append (history x t n) [ x.does n ],
+        ap length (own_step y t n (sym (same_thread n) ∙ own)),
+        length-append (history y t n) [ y.does n ], same_length n)
+    | no f ↦
+        ap length (other_step x t n f)
+        ∙ same_length n
+        ∙ sym (ap length (other_step y t n λ own. f (same_thread n ∙ own)))
   ]

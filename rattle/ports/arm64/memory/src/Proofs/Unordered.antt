@@ -1,0 +1,179 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The plain accesses of a program are settled if no two of its threads clash. Here an `ldr` may be stale, so the
+-- execution that stops before the first two that aren't settled has other bytes in some places.
+
+from ArmMemory.Arm use Effect, Execution, IsAllowed, at_once, by_need, dmb_ish, number
+from ArmMemory.Needs use HasNeeds, IsEnough, Uses
+from ArmMemory.Program use Follows, IsPart, NeverClash, Program
+from ArmMemory.Proofs.Again use again, again_is_allowed
+from ArmMemory.Proofs.Alike use fence_only, same_if_bytes
+from ArmMemory.Proofs.Clean use AreClean, are_clean
+from ArmMemory.Proofs.Cut use cut, cut_follows, cut_is_allowed, cut_is_part, is_fewer, part_join
+from ArmMemory.Proofs.First use AreLoose, IsStale, none_loose
+from ArmMemory.Proofs.Needed use is_earlier_load, ones_needed, own_is_older
+from ArmMemory.Proofs.Order use starts
+from ArmMemory.Proofs.Past use dec_handed, ends, handed_apart, in_thread
+from ArmMemory.Proofs.Stop use
+    asks_if_becomes, asks_too, before_if_meet, earlier_stays, if_kept, is_kept, keeps, never_stops,
+    p_first, p_is_out, what_follows_stays
+from ArmMemory.Proofs.Values use IsRedone, changed, does, redone_right, same_way_at
+from ArmMemory.Runs use IsSettled
+from Prim.Native.Nat use suc, zero, ℕ, ◌<◌
+from std.Bool use Bool, true
+from std.Logic use inl, inr
+from std.Option use Option
+from std.Path use refl, ◌∙◌, ◌≡◌
+
+-- What the theorem asks of an execution.
+pub record IsReady (program : Program) (uses : Uses) (x : Execution) : Type 0 where
+  pub allowed : IsAllowed x
+  pub follows : Follows program x
+  pub needs : HasNeeds uses x
+  pub never : NeverClash program x
+  pub starts_small : (address : ℕ) → x.start address < 256
+
+mod _ {program : Program} {uses : Uses} (enough : IsEnough program uses) {x : Execution}
+    (ready : IsReady program uses x) {p q : Effect} (loose : AreLoose x p q)
+    (clean : AreClean uses x ready.allowed loose) where
+  abbrev keep : ℕ → Bool
+  keep = keeps x ready.allowed loose
+
+  abbrev from : (n address : ℕ) → Option ℕ
+  from = again x keep
+
+  abbrev again_done : Execution
+  again_done = changed enough x ready.allowed ready.follows ready.starts_small loose clean
+
+  right : (n : ℕ)
+      → n < x.count
+      → keep n ≡ true
+      → IsRedone enough x ready.allowed ready.follows ready.starts_small loose clean n
+          (does enough x ready.allowed ready.follows ready.starts_small loose clean n)
+          (x.does n)
+  right = redone_right enough x ready.allowed ready.follows ready.starts_small loose clean
+
+  -- Before a fence that stays, all is as it was.
+  same_before : (m n : ℕ)
+      → n < x.count
+      → keep n ≡ true
+      → m < n
+      → x.thread m ≡ x.thread n
+      → again_done.does n ≡ dmb_ish
+      → again_done.does m ≡ x.does m
+  same_before m n h e less same is_fence =
+      let it = right m (omega (less, h)) (earlier_stays x ready.allowed loose m n e less same) in
+      let was_fence = fence_only (again_done.does n) (x.does n) (right n h e).alike is_fence in
+      let none : (k : ℕ) → x.thread k ≡ x.thread n → k < n → ¬ IsStale x k =
+        λ k. clean.none_before_fence h (is_kept x ready.allowed loose e) was_fence in
+      same_if_bytes (again_done.does m) (x.does m) it.alike
+        (it.same_read (none m same less) λ w own k needs.
+          let (own_too, earlier) = is_earlier_load enough x ready.allowed ready.follows needs in
+          none k (own_too ∙ own.0 ∙ same)
+            (omega (earlier, own_is_older enough x ready.allowed ready.follows own, less)))
+        (it.same_stored λ k needs.
+          let (own, earlier) = is_earlier_load enough x ready.allowed ready.follows needs in
+          none k (own ∙ same) (omega (earlier, less)))
+
+  smaller : Execution
+  smaller = cut again_done keep
+
+  part : IsPart smaller x
+  unfolding smaller
+  part =
+      cut_is_part x again_done.does from again_done.needs keep (λ n h e. (right n h e).alike)
+        same_before (what_follows_stays x ready.allowed loose)
+
+  smaller_is_allowed : IsAllowed smaller
+  unfolding smaller
+  smaller_is_allowed = cut_is_allowed again_done keep (
+      again_is_allowed x ready.allowed loose
+        (λ r e stale. clean.stale_is_plain (is_kept x ready.allowed loose e) stale) again_done.does
+        again_done.needs (λ n h e. (right n h e).alike) (λ n h e. (right n h e).is_one)
+        λ n address value reads e. (right n reads.0 e).gives address value reads.1)
+
+  smaller_follows : Follows program smaller
+  unfolding smaller
+  smaller_follows = cut_follows again_done keep program λ n h e.
+      let it = right n h e in
+      (λ m less same. earlier_stays x ready.allowed loose m n e less same, (it.request, it.is_next,
+        it.becomes))
+
+  -- There each store waits for all loads before it.
+  smaller_has_needs : HasNeeds uses smaller
+  unfolding smaller
+  smaller_has_needs = record {
+    waits = λ _ n m _ _ h k it.
+        at_once h k
+          (by_need (is_earlier_load enough smaller smaller_is_allowed smaller_follows it) refl);
+    waits_after = λ n l w m _ _ h k same less _ own it.
+        let (own_too, earlier) =
+          is_earlier_load enough smaller smaller_is_allowed smaller_follows it in
+        let older = own_is_older enough smaller smaller_is_allowed smaller_follows own in
+        at_once h k (by_need (own_too ∙ own.0 ∙ same, omega (earlier, older, less)) refl);
+  }
+
+  smaller_is_ready : IsReady program uses smaller
+  unfolding smaller
+  smaller_is_ready = record {
+    allowed = smaller_is_allowed;
+    follows = smaller_follows;
+    needs = smaller_has_needs;
+    never = λ y is_done now smaller. ready.never y is_done now (part_join smaller part);
+    starts_small = ready.starts_small;
+  }
+
+  -- So the two can't be loose, if smaller executions are settled.
+  no_such_pair : ((y : Execution) → y.count < x.count → IsReady program uses y → IsSettled y) → ⊥
+  unfolding smaller
+  no_such_pair rest =
+      let first = p_first x ready.allowed loose in
+      let h_p = (starts x first).0 in
+      let h_q = (ends x first).0 in
+      let (r, is_r, becomes_r) = ready.follows (number p) h_p in
+      let (s, is_s, becomes_s) = ready.follows (number q) h_q in
+      let (r', is_r', same_r, _) =
+        same_way_at enough x ready.allowed ready.follows ready.starts_small loose clean (number p) r
+          h_p
+          (λ m less same.
+            right m (omega (less, h_p)) (if_kept x ready.allowed loose (inl (in_thread same less))))
+          (λ m. clean.solid_first) is_r in
+      let (s', is_s', same_s, _) =
+        same_way_at enough x ready.allowed ready.follows ready.starts_small loose clean (number q) s
+          h_q
+          (λ m less same.
+            right m (omega (less, h_q)) (if_kept x ready.allowed loose (inr (in_thread same less))))
+          (λ m. clean.solid_last) is_s in
+      never_stops x ready.allowed loose again_done.does from again_done.needs program ready.never
+        part smaller_is_ready.follows smaller_is_ready.allowed
+        (rest smaller (is_fewer keep (p_is_out x ready.allowed loose) h_p) smaller_is_ready) r' s'
+        is_r' is_s'
+        (asks_too r r' (x.does (number p)) same_r (
+          asks_if_becomes r (x.does (number p)) (ready.allowed.has_accesses (number p) h_p)
+            becomes_r))
+        (asks_too s s' (x.does (number q)) same_s (
+          asks_if_becomes s (x.does (number q)) (ready.allowed.has_accesses (number q) h_q)
+            becomes_s))
+
+-- All executions with fewer instructions than `limit`.
+pub all_settled_below :
+    {program : Program} {uses : Uses} (enough : IsEnough program uses) (limit : ℕ) (x : Execution)
+    → x.count < limit
+    → IsReady program uses x
+    → IsSettled x
+all_settled_below enough zero x less = λ _. absurd omega
+all_settled_below {program} {uses} enough (suc limit) x less = λ ready a b differ meet plain.
+    elim (dec_handed x (number a) (number b)) [
+      | yes it ↦
+          let first = before_if_meet x ready.allowed a b differ meet in
+          handed_apart x it a b (starts x first) (ends x first) refl refl plain
+      | no f ↦ absurd (
+          none_loose x ready.allowed (ones_needed enough x ready.allowed ready.follows ready.needs)
+            (λ p q loose solid_p solid_q none_earlier.
+              no_such_pair enough ready loose
+                (are_clean enough x ready.allowed ready.follows ready.needs loose solid_p solid_q
+                  none_earlier)
+                λ y fewer. all_settled_below enough limit y (omega (fewer, less)))
+            a b (record { differ = differ; meet = meet; has_plain = plain; not_handed = f }))
+    ]

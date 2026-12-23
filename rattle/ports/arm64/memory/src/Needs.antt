@@ -1,0 +1,146 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What a thread's instructions need of what it read before, and what Arm has to make of that.
+
+from ArmMemory.Arm use
+    Before, Execution, Exists, Instruction, ReadsFrom, Span, are_bytes, casal_fails, is_one_access,
+    ldapr, ldar, ldr, read, str, swaps, write
+from ArmMemory.Program use
+    Becomes, Program, Request, compares, fences, history, loads, loads_acquire, loads_pc, stores,
+    stores_release, updates
+from ArmMemory.Runs use is_plain
+from Prim.Native.Nat use ℕ, ◌<◌
+from RattleMemory.Memory use ThreadId
+from native.List use get_elem?, length
+from std.Bool use Bool, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+-- For which way the thread goes up to there, with where each instruction reads and stores and what a `casal` compares
+-- with. Or for what the next instruction stores.
+pub data Use : Type 0 where
+  for_way for_value : Use
+
+-- Whether what `t` does next, after `before`, needs what the `m`-th of these read. By registers and flags only.
+abbrev pub Uses : Type 0
+Uses = ThreadId → (before : List Instruction) → Use → (m : ℕ) → Bool
+
+abbrev pub bytes_read : Instruction → List ℕ
+bytes_read (ldr old) = old.bytes
+bytes_read (ldapr old) = old.bytes
+bytes_read (ldar old) = old.bytes
+bytes_read (swaps old _) = old.bytes
+bytes_read (casal_fails old) = old.bytes
+bytes_read _ = []
+
+abbrev pub read_at : List Instruction → (m : ℕ) → Option (List ℕ)
+read_at done m = elim (get_elem? done m) [ none ↦ none | some i ↦ some (bytes_read i) ]
+
+-- The same but for what is stored. What a `casal` compares with is part of the way, since it says whether it stores.
+abbrev pub IsSameWay : Request → Request → Type 0
+IsSameWay (loads a m) (loads b n) = (a ≡ b) × (m ≡ n)
+IsSameWay (loads_pc a m) (loads_pc b n) = (a ≡ b) × (m ≡ n)
+IsSameWay (loads_acquire a m) (loads_acquire b n) = (a ≡ b) × (m ≡ n)
+IsSameWay (stores v) (stores w) = (v.start ≡ w.start) × (length v.bytes ≡ length w.bytes)
+IsSameWay (stores_release v) (stores_release w) =
+    (v.start ≡ w.start) × (length v.bytes ≡ length w.bytes)
+IsSameWay (updates a m _) (updates b n _) = (a ≡ b) × (m ≡ n)
+IsSameWay (compares v a) (compares w b) =
+    (v ≡ w) × (a.start ≡ b.start) × (length a.bytes ≡ length b.bytes)
+IsSameWay fences fences = Unit {0}
+IsSameWay _ _ = ⊥
+
+mod _ (program : Program) where
+  -- What the thread can have done.
+  pub data IsPath (t : ThreadId) : List Instruction → Type 0 where
+    starts : IsPath t []
+    goes_on : {before : List Instruction} {r : Request} {i : Instruction}
+        → IsPath t before
+        → program t before ≡ some r
+        → Becomes r i
+        → is_one_access i ≡ true
+        → IsPath t (before ++ [ i ])
+
+mod _ (program : Program) (uses : Uses) where
+  -- The two read the same wherever `one` needs it.
+  abbrev pub AgreeOn : ThreadId → Use → (one other : List Instruction) → Type 0
+  AgreeOn t why one other = (m : ℕ) → uses t one why m ≡ true → read_at one m ≡ read_at other m
+
+  -- `uses` leaves nothing out.
+  pub record IsEnough : Type 0 where
+    pub same_way : (t : ThreadId) (one other : List Instruction) (r : Request)
+        → IsPath program t one
+        → IsPath program t other
+        → length one ≡ length other
+        → AgreeOn t for_way one other
+        → program t one ≡ some r
+        → (s : Request) × (program t other ≡ some s) × IsSameWay r s
+    pub same_value : (t : ThreadId) (one other : List Instruction) (r : Request)
+        → IsPath program t one
+        → IsPath program t other
+        → length one ≡ length other
+        → AgreeOn t for_way one other
+        → AgreeOn t for_value one other
+        → program t one ≡ some r
+        → program t other ≡ some r
+    -- A branch, an address and a comparison count for all that comes later.
+    pub stays : (t : ThreadId) (before : List Instruction) (i : Instruction) (r : Request) (m : ℕ)
+        → IsPath program t (before ++ [ i ])
+        → program t (before ++ [ i ]) ≡ some r
+        → uses t before for_way m ≡ true
+        → uses t (before ++ [ i ]) for_way m ≡ true
+    pub stores_bytes : (t : ThreadId) (before : List Instruction) (new : Span)
+        → IsPath program t before
+        → (program t before ≡ some (stores new)) ⊎ (program t before ≡ some (stores_release new))
+        → are_bytes new.bytes ≡ true
+
+-- ## In an execution
+
+mod _ (x : Execution) where
+  -- `m` gets a byte that its own thread stored at `w`.
+  abbrev pub ReadsOwn : (m w : ℕ) → Type 0
+  ReadsOwn m w = (x.thread w ≡ x.thread m) × ((address : ℕ) × ReadsFrom x address w m)
+
+mod _ (uses : Uses) (x : Execution) where
+  -- `n` needs what `m` read, by registers and flags.
+  abbrev pub UsesAt : Use → (n m : ℕ) → Type 0
+  UsesAt why n m =
+      (x.thread m ≡ x.thread n)
+      × m < n
+      × (uses (x.thread n) (history x (x.thread n) n) why (length (history x (x.thread m) m))
+          ≡ true)
+
+  -- The same, and by way of what the thread stored and read again.
+  pub data NeedsRead : Use → (n m : ℕ) → Type 0 where
+    directly : {why : Use} {n m : ℕ} → UsesAt why n m → NeedsRead why n m
+    by_memory : {why : Use} {n m w k : ℕ}
+        → NeedsRead why n m
+        → ReadsOwn x m w
+        → NeedsRead for_value w k
+        → NeedsRead why n k
+
+  -- Each `str` comes after all that it needs. By `needs`: Arm has `addr | data | ctrl; [W] | addr; [M]; po; [W]`, the
+  -- same with `pick-`, and `pick-dep; lob; [W]`. `by_memory` goes by a part of `lmrs`. `needs` is trusted, so it must
+  -- not have more than that. Or by another rule: what a `casal` that fails puts back needs nothing in Arm, but it comes
+  -- after all loads before it anyway.
+  pub record HasNeeds : Type 0 where
+    pub waits : (why : Use) (n m : ℕ) (new : Span)
+        → x.does n ≡ str new
+        → Exists x (read m)
+        → Exists x (write n)
+        → NeedsRead why n m
+        → Before x (read m) (write n)
+    -- What an ordered load got from its own thread's store, and what that needed: `pick-lob`.
+    pub waits_after : (n l w m : ℕ) (new : Span)
+        → x.does n ≡ str new
+        → Exists x (read m)
+        → Exists x (write n)
+        → x.thread l ≡ x.thread n
+        → l < n
+        → is_plain (x.does l) ≡ false
+        → ReadsOwn x l w
+        → NeedsRead for_value w m
+        → Before x (read m) (write n)

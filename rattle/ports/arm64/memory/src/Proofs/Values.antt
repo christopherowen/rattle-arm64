@@ -1,0 +1,557 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Two accesses that aren't settled, and all that is past for one of them. Each stale `ldr` in that reads again, and what
+-- needs it is done again with the new bytes. The threads still go the same way.
+
+from ArmMemory.Arm use
+    Effect, Execution, Exists, Instruction, IsAllowed, Reads, ReadsFrom, Span, Writes, are_bytes,
+    casal_fails, dmb_ish, is_one_access, is_single, ldapr, ldar, ldr, patch_of, read_by, stlr, str,
+    swaps, write, written_by
+from ArmMemory.Needs use
+    AgreeOn, IsEnough, IsPath, IsSameWay, NeedsRead, ReadsOwn, Use, Uses, by_memory, bytes_read,
+    directly, for_value, for_way
+from ArmMemory.Program use
+    Becomes, Follows, IsAlike, Program, Request, compares, fences, history, loads, loads_acquire,
+    loads_pc, stores, stores_release, updates
+from ArmMemory.Proofs.Again use MayGive, again, again_is, gets, stale_unless_fresh
+from ArmMemory.Proofs.Alike use
+    alike_back, alike_refl, bytes_written, in_patch, patch_at, same_bytes, same_stores, single_too,
+    stores_small, writes_too
+from ArmMemory.Proofs.Clean use AreClean, IsClean
+from ArmMemory.Proofs.Cut use redone
+from ArmMemory.Proofs.First use AreLoose, IsStale, from_smaller, is_write
+from ArmMemory.Proofs.Histories use from_history, in_history, same_history, same_length
+from ArmMemory.Proofs.Needed use is_earlier_load, path_of
+from ArmMemory.Proofs.Order use lexicographic
+from ArmMemory.Proofs.Past use dec_handed
+from ArmMemory.Proofs.Stop use IsKept, earlier_stays, is_kept, keeps
+from ArmMemory.Proofs.Tables use
+    are_small, byte_is, bytes_change, bytes_of, same_if_all, size_of_bytes, table, table_is
+from ArmMemory.Proofs.Times use time, time_differs, time_grows, time_of_store
+from ArmMemory.Runs use is_plain
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from native.Decide use dec_lt, ℕ_discrete
+from native.List use get_elem?, get_elem?-eq-none, length
+from native.Nat use mul-le-mul_right
+from std.Bool use Bool, false, true
+from std.List use []
+from std.Logic use inl, inr
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+mod _ {program : Program} {uses : Uses} (enough : IsEnough program uses) (x : Execution)
+    (allowed : IsAllowed x) (follows : Follows program x)
+    (starts_small : (address : ℕ) → x.start address < 256) {p q : Effect} (loose : AreLoose x p q)
+    (clean : AreClean uses x allowed loose) where
+  abbrev pub kept : ℕ → Bool
+  kept = keeps x allowed loose
+
+  abbrev pub source : (n address : ℕ) → Option ℕ
+  source = again x kept
+
+  -- Let each store wait for all earlier loads of its thread. They read again before it anyway.
+  abbrev pub all : (n m : ℕ) → Bool
+  all _ _ = true
+
+  abbrev pub with_these : (ℕ → Instruction) → Execution
+  with_these does = redone x does source all
+
+  stored_at : Instruction → (address : ℕ) → ℕ
+  stored_at i address = elim (written_by i address) [ none ↦ 0 | some value ↦ value ]
+
+  byte_from : (ℕ → Instruction) → Option ℕ → (address : ℕ) → ℕ
+  byte_from does none address = x.start address
+  byte_from does (some w) address = stored_at (does w) address
+
+  span_for : (ℕ → Instruction) → ℕ → Span → Span
+  span_for does n old = record {
+    start = old.start;
+    bytes =
+        bytes_of (λ address. byte_from does (source n address) address) old.start
+          (length old.bytes);
+  }
+
+  chosen : Option Request → Span → Span
+  chosen (some (stores new)) _ = new
+  chosen (some (stores_release new)) _ = new
+  chosen _ old = old
+
+  next_of : (ℕ → Instruction) → ℕ → Option Request
+  next_of does n = program (x.thread n) (history (with_these does) (x.thread n) n)
+
+  -- What `n` does now, if the others do that.
+  redo : (ℕ → Instruction) → ℕ → Instruction → Instruction
+  redo does n (ldr old) = ldr (span_for does n old)
+  redo does n (str new) = str (chosen (next_of does n) new)
+  redo does n (stlr new) = stlr (chosen (next_of does n) new)
+  redo does n i = i
+
+  -- Each rests on what comes earlier in its thread, and on stores that are earlier than its time.
+  key : ℕ → ℕ
+  key n = time x n * x.count + n
+
+  key_grows : {m n : ℕ} → x.thread m ≡ x.thread n → m < n → key m < key n
+  unfolding key
+  key_grows {m} {n} same less =
+      omega (mul-le-mul_right x.count (time_grows x {m = m} {n = n} same omega), less)
+
+  keep_first : {n address value w : ℕ}
+      → kept n ≡ true
+      → Reads x n address value
+      → source n address ≡ some w
+      → MayGive x kept n address w
+  keep_first e reads is_it =
+      gets x allowed loose (λ r e stale. clean.stale_is_plain (is_kept x allowed loose e) stale) e
+        reads is_it
+
+  key_of_source : {n address value w : ℕ}
+      → kept n ≡ true
+      → Reads x n address value
+      → source n address ≡ some w
+      → key w < key n
+  unfolding key
+  key_of_source {n} {address} {value} {w} e reads is_it =
+      let (_, ((new, writes), how)) = keep_first e reads is_it in
+      elim how [
+        | inl (same, less) ↦ key_grows same less
+        | inr (differ, less) ↦
+            let exists : Exists x (write w) = (writes.0, is_write w (x.does w) writes.1) in
+            lexicographic {a = time x w} {b = time x n} {i = w} {j = n}
+              (omega (less, time_of_store x allowed {n = w} exists,
+                time_differs x {n = n} {e = write w} reads.0 writes.0 differ))
+              writes.0
+      ]
+
+  -- Where `n` reads a byte.
+  reads_there : {n address : ℕ} {old : Span}
+      → n < x.count
+      → x.does n ≡ ldr old
+      → old.start ≤ address
+      → address < old.start + length old.bytes
+      → (value : ℕ) × Reads x n address value
+  reads_there {address} {old} h is_load low high =
+      let (value, is_it) = in_patch old low high in (value, (h, rw is_load is_it))
+
+  redo_same : (one other : ℕ → Instruction) (n : ℕ)
+      → n < x.count
+      → kept n ≡ true
+      → ((m : ℕ) → key m < key n → one m ≡ other m)
+      → redo one n (x.does n) ≡ redo other n (x.does n)
+  unfolding next_of redo span_for byte_from
+  redo_same one other n h e same = go (x.does n) refl
+    where
+      next : next_of one n ≡ next_of other n
+      next = ap (program (x.thread n)) (
+          same_history (with_these one) (with_these other) (λ _. refl) (x.thread n) n
+            λ m less own. same m (key_grows own less))
+
+      byte : {address : ℕ} (from : Option ℕ)
+          → source n address ≡ from
+          → (value : ℕ) × Reads x n address value
+          → byte_from one from address ≡ byte_from other from address
+      byte none _ _ = refl
+      byte {address} (some w) is_it (_, reads) =
+          ap (λ i. stored_at i address) (same w (key_of_source e reads is_it))
+
+      go : (i : Instruction) → x.does n ≡ i → redo one n i ≡ redo other n i
+      go (ldr old) is_load =
+          ap (λ bytes. ldr (record { start = old.start; bytes = bytes }))
+            (bytes_change _ _ old.start (length old.bytes)
+              λ address low high. byte (source n address) refl (reads_there h is_load low high))
+      go (str new) _ = ap (λ it. str (chosen it new)) next
+      go (stlr new) _ = ap (λ it. stlr (chosen it new)) next
+      go (ldapr _) _ = refl
+      go (ldar _) _ = refl
+      go (swaps _ _) _ = refl
+      go (casal_fails _) _ = refl
+      go dmb_ish _ = refl
+
+  pub does : ℕ → Instruction
+  does = table key (λ does n. redo does n (x.does n)) x.does
+
+  does_is : {n : ℕ} → n < x.count → kept n ≡ true → does n ≡ redo does n (x.does n)
+  unfolding does
+  does_is {n} h e =
+      table_is key (λ does n. redo does n (x.does n)) x.does n
+        λ one other. redo_same one other n h e
+
+  abbrev pub changed : Execution
+  changed = with_these does
+
+  abbrev pub IsFrom : Option ℕ → (address value : ℕ) → Type 0
+  IsFrom from address value = elim from [
+    | none ↦ x.start address ≡ value
+    | some w ↦ Writes changed w address value
+  ]
+
+  -- What is right for each instruction that stays: `i` is what it does now, `old` what it did then.
+  pub record IsRedone (n : ℕ) (i old : Instruction) : Type 0 where
+    pub alike : IsAlike i old
+    pub is_one : is_one_access i ≡ true
+    pub gives : (address value : ℕ)
+        → read_by i address ≡ some value
+        → IsFrom (source n address) address value
+    pub request : Request
+    pub is_next : program (x.thread n) (history changed (x.thread n) n) ≡ some request
+    pub becomes : Becomes request i
+    pub same_read :
+        ¬ IsStale x n
+        → ((w : ℕ) → ReadsOwn x n w → IsClean uses x w)
+        → bytes_read i ≡ bytes_read old
+    pub same_stored : IsClean uses x n → bytes_written i ≡ bytes_written old
+
+  -- What needs no stale load reads what it read then.
+  agree : (why : Use) (n : ℕ)
+      → n ≤ x.count
+      → ((m : ℕ) → m < n → x.thread m ≡ x.thread n → IsRedone m (does m) (x.does m))
+      → ((m : ℕ) → NeedsRead uses x why n m → ¬ IsStale x m)
+      → AgreeOn program uses
+          (x.thread n)
+          why
+          (history x (x.thread n) n)
+          (history changed (x.thread n) n)
+  agree why n h rest never i used = elim (dec_lt i (length (history x (x.thread n) n))) [
+    | yes below ↦
+        let (m, less, same, is_i) = from_history x (x.thread n) n i below in
+        let needs : NeedsRead uses x why n m = directly (same, less,
+          subst
+            (λ t. uses (x.thread n) (history x (x.thread n) n) why (length (history x t m)) ≡ true)
+            (sym same)
+            (subst (λ i. uses (x.thread n) (history x (x.thread n) n) why i ≡ true) (sym is_i)
+              used)) in
+        let bytes =
+          (rest m less same).same_read (never m needs)
+            λ w own k more. never k (by_memory needs own more) in
+        let old =
+          subst (λ i. get_elem? (history x (x.thread n) n) i ≡ some (x.does m)) is_i
+            (in_history x (x.thread n) n same less) in
+        let new =
+          subst (λ i. get_elem? (history changed (x.thread n) n) i ≡ some (does m))
+            (sym (same_length x changed (λ _. refl) (x.thread n) m) ∙ is_i)
+            (in_history changed (x.thread n) n same less) in
+        rw (old, new) (ap some (sym bytes))
+    | no f ↦
+        let past = same_length x changed (λ _. refl) (x.thread n) n in
+        rw (get_elem?-eq-none (history x (x.thread n) n) {n = i} omega,
+            get_elem?-eq-none (history changed (x.thread n) n) {n = i} (omega (f, past)))
+          refl
+  ]
+
+  -- An instruction whose way needs no stale load is done all the same, at the same place.
+  pub same_way_at : (n : ℕ) (r : Request)
+      → n < x.count
+      → ((m : ℕ) → m < n → x.thread m ≡ x.thread n → IsRedone m (does m) (x.does m))
+      → ((m : ℕ) → NeedsRead uses x for_way n m → ¬ IsStale x m)
+      → program (x.thread n) (history x (x.thread n) n) ≡ some r
+      → (s : Request) × (program (x.thread n) (history changed (x.thread n) n) ≡ some s)
+        × IsSameWay r s
+        × (IsClean uses x n → s ≡ r)
+  same_way_at n r h done never is_r =
+      let t = x.thread n in
+      let old = path_of x t n λ m less _.
+        let k : m < x.count = omega (less, h) in (follows m k, allowed.has_accesses m k) in
+      let new = path_of changed t n λ m less same.
+        let it = done m less same in ((it.request, it.is_next, it.becomes), it.is_one) in
+      let long = same_length x changed (λ _. refl) t n in
+      let agrees = agree for_way n (omega h) done never in
+      let (s, is_s, same) =
+        enough.same_way t (history x t n) (history changed t n) r old new long agrees is_r in
+      (s, is_s, same,
+        λ is_clean.
+          let is_same =
+            enough.same_value t (history x t n) (history changed t n) r old new long agrees
+              (agree for_value n (omega h) done is_clean) is_r in
+          grind)
+
+  mod _ (n : ℕ) (h : n < x.count) (e : kept n ≡ true)
+      (rest : (m : ℕ)
+        → key m < key n
+        → m < x.count
+        → kept m ≡ true
+        → IsRedone m (does m) (x.does m)) where
+    stays : IsKept x allowed loose n
+    stays = is_kept x allowed loose e
+
+    earlier : (m : ℕ) → m < n → x.thread m ≡ x.thread n → IsRedone m (does m) (x.does m)
+    earlier m less same =
+        rest m (key_grows same less) (omega (less, h))
+          (earlier_stays x allowed loose m n e less same)
+
+    source_done : {address value w : ℕ}
+        → Reads x n address value
+        → source n address ≡ some w
+        → IsRedone w (does w) (x.does w) × ((old : ℕ) × Writes x w address old)
+    source_done reads is_it =
+        let (stays, (writes, _)) = keep_first e reads is_it in
+        (rest _ (key_of_source e reads is_it) writes.1.0 stays, writes)
+
+    -- What a load got then is still there, if that needs no stale load.
+    old_source : {address value : ℕ}
+        → Reads x n address value
+        → ¬ IsStale x n
+        → source n address ≡ x.source n address
+    old_source {address} reads never = elim (again_is x kept n address) [
+      | inl (_, same) ↦ same
+      | inr (f, _) ↦ absurd (never (
+            stale_unless_fresh x allowed loose
+              (λ r e stale. clean.stale_is_plain (is_kept x allowed loose e) stale) reads f))
+    ]
+
+    still_gives : {address value : ℕ}
+        → Reads x n address value
+        → ¬ IsStale x n
+        → ((w : ℕ) → ReadsOwn x n w → IsClean uses x w)
+        → IsFrom (source n address) address value
+    still_gives {address} {value} reads never own_clean = go (source n address) refl (
+        subst
+          (λ source. elim source [
+            | none ↦ x.start address ≡ value
+            | some w ↦ Writes x w address value
+          ])
+          (sym (old_source reads never)) (allowed.gives n address value reads))
+      where
+        go : (from : Option ℕ)
+            → source n address ≡ from
+            → elim from [ none ↦ x.start address ≡ value | some w ↦ Writes x w address value ]
+            → IsFrom from address value
+        go none _ it = it
+        go (some w) is_it writes =
+            let is_old : x.source n address ≡ some w = sym (old_source reads never) ∙ is_it in
+            let from : ReadsFrom x address w n = ((value, reads), is_old) in
+            let is_clean : IsClean uses x w = elim (ℕ_discrete (x.thread w) (x.thread n)) [
+              | yes same ↦ own_clean w (same, (address, from))
+              | no differ ↦ elim (dec_handed x w n) [
+                | yes handed ↦ clean.handed_is_clean stays handed
+                | no g ↦ absurd (never (record {
+                  address = address;
+                  store = w;
+                  reads = from;
+                  differ = differ;
+                  not_handed = g;
+                }))
+              ]
+            ] in
+            let there = (source_done reads is_it).0 in
+            (writes.0,
+              same_stores (does w) (x.does w) address there.alike (there.same_stored is_clean)
+                ∙ writes.1)
+
+    -- An ordered access or a fence stays as it was.
+    as_it_was : (old : Instruction)
+        → x.does n ≡ old
+        → is_plain old ≡ false
+        → (request : Request) → next_of does n ≡ some request
+        → Becomes request old
+        → IsRedone n old old
+    unfolding next_of
+    as_it_was old is_old ordered request is_next becomes = record {
+      alike = alike_refl old;
+      is_one = subst (λ i. is_one_access i ≡ true) is_old (allowed.has_accesses n h);
+      gives = λ address value reads.
+          let ordered_too : is_plain (x.does n) ≡ false = ap is_plain is_old ∙ ordered in
+          still_gives (h, rw is_old reads)
+            (λ stale. absurd (plain_or_not (clean.stale_is_plain stays stale) ordered_too))
+            λ w own. clean.own_is_clean stays ordered_too own;
+      request = request;
+      is_next = is_next;
+      becomes = becomes;
+      same_read = λ _ _. refl;
+      same_stored = λ _. refl;
+    }
+      where
+        plain_or_not : {b : Bool} → b ≡ true → ¬ (b ≡ false)
+        plain_or_not p q = grind
+
+    -- What a load gets now.
+    now_gives : {address : ℕ} (from : Option ℕ)
+        → source n address ≡ from
+        → (value : ℕ) × Reads x n address value
+        → IsFrom from address (byte_from does from address)
+    unfolding byte_from stored_at
+    now_gives none _ _ = refl
+    now_gives {address} (some w) is_it (_, reads) =
+        let (there, (_, writes)) = source_done reads is_it in
+        let (new, is_new) =
+          writes_too (x.does w) (does w) (alike_back (does w) (x.does w) there.alike) writes.1 in
+        (writes.0, is_new ∙ ap some (sym (rw is_new refl)))
+
+    byte_is_that : {address value : ℕ} (from : Option ℕ)
+        → IsFrom from address value
+        → byte_from does from address ≡ value
+    unfolding byte_from stored_at
+    byte_is_that none it = it
+    byte_is_that (some w) writes = rw writes.1 refl
+
+    loads_again : (old : Span)
+        → x.does n ≡ ldr old
+        → next_of does n ≡ some (loads old.start (length old.bytes))
+        → IsRedone n (ldr (span_for does n old)) (ldr old)
+    unfolding next_of span_for byte_from
+    loads_again old is_old is_next = record {
+      alike = fits;
+      is_one =
+          single_too (span_for does n old) old refl fits.1
+            (are_small byte old.start (length old.bytes)
+              λ address low high. is_small address (reads_there h is_old low high))
+            (subst (λ i. is_one_access i ≡ true) is_old (allowed.has_accesses n h));
+      gives = λ address value reads.
+          let in_old = same_bytes (span_for does n old) old refl fits.1 reads in
+          subst (λ value. IsFrom (source n address) address value) (is_byte address value reads)
+            (now_gives (source n address) refl (in_old.0, (h, rw is_old in_old.1)));
+      request = loads old.start (length old.bytes);
+      is_next = is_next;
+      becomes = ((span_for does n old).bytes, fits.1, refl);
+      same_read = λ never own_clean. same_if_all byte old.start old.bytes λ i value there.
+          byte_is_that (source n (old.start + i))
+            (still_gives (h, rw is_old (patch_at old there)) never own_clean);
+      same_stored = λ _. refl;
+    }
+      where
+        byte : ℕ → ℕ
+        byte address = byte_from does (source n address) address
+
+        fits : (old.start ≡ old.start) × (length (span_for does n old).bytes ≡ length old.bytes)
+        fits = (refl, size_of_bytes byte old.start (length old.bytes))
+
+        is_byte : (address value : ℕ)
+            → patch_of (span_for does n old) address ≡ some value
+            → byte address ≡ value
+        is_byte address value reads =
+            let place : address ≡ old.start + (address - old.start) = grind in
+            ap byte place ∙ byte_is byte old.start (length old.bytes) (address - old.start) grind
+
+        is_small : (address : ℕ) → (value : ℕ) × Reads x n address value → byte address < 256
+        is_small address reads =
+            go (source n address) (now_gives (source n address) refl reads)
+              λ w is_it. (source_done reads.1 is_it).0.is_one
+          where
+            go : (from : Option ℕ)
+                → IsFrom from address (byte_from does from address)
+                → (at_source : (w : ℕ) → from ≡ some w → is_one_access (does w) ≡ true)
+                → byte_from does from address < 256
+            go none _ _ = starts_small address
+            go (some w) writes at_source = stores_small (does w) (at_source w refl) writes.1
+
+    path : IsPath program (x.thread n) (history changed (x.thread n) n)
+    path = path_of changed (x.thread n) n λ m less same.
+        let done = earlier m less same in ((done.request, done.is_next, done.becomes), done.is_one)
+
+    stores_again : (i : Span → Instruction) (old new : Span)
+        → ((v w : Span) → v.start ≡ w.start → length v.bytes ≡ length w.bytes → IsAlike (i v) (i w))
+        → ((it : Span) → is_one_access (i it) ≡ is_single it)
+        → ((it : Span) (address : ℕ) → read_by (i it) address ≡ none)
+        → ((it : Span) → (bytes_read (i it) ≡ []) × (bytes_written (i it) ≡ it.bytes))
+        → x.does n ≡ i old
+        → (new.start ≡ old.start) × (length new.bytes ≡ length old.bytes)
+        → are_bytes new.bytes ≡ true
+        → (request : Request) → next_of does n ≡ some request
+        → Becomes request (i new)
+        → (IsClean uses x n → new ≡ old)
+        → IsRedone n (i new) (i old)
+    unfolding next_of
+    stores_again i old new alike one reads_none bytes is_old same small request is_next becomes
+          same_if =
+        record {
+          alike = alike new old same.0 same.1;
+          is_one =
+              one new
+              ∙ single_too new old same.0 same.1 small (
+                  sym (one old)
+                  ∙ subst (λ i. is_one_access i ≡ true) is_old (allowed.has_accesses n h));
+          gives = λ address value reads. absurd let none_there = reads_none new address in grind;
+          request = request;
+          is_next = is_next;
+          becomes = becomes;
+          same_read = λ _ _. (bytes new).0 ∙ sym (bytes old).0;
+          same_stored = λ is_clean. ap (λ it. bytes_written (i it)) (same_if is_clean);
+        }
+
+    -- A swap stores what it did, since no stale load is before it.
+    swap_is_clean : {old new : Span} → x.does n ≡ swaps old new → IsClean uses x n
+    swap_is_clean is_swap m it =
+        let (same, less) = is_earlier_load enough x allowed follows it in
+        clean.none_before_swap h stays is_swap same less
+
+    ordered_again : (s : Request) (old : Instruction)
+        → x.does n ≡ old
+        → is_plain old ≡ false
+        → redo does n old ≡ old
+        → next_of does n ≡ some s
+        → Becomes s old
+        → IsRedone n (redo does n old) old
+    ordered_again s old is_old ordered same is_s becomes =
+        subst (λ i. IsRedone n i old) (sym same) (as_it_was old is_old ordered s is_s becomes)
+
+    by_request : (r s : Request)
+        → IsSameWay r s
+        → (old : Instruction) → x.does n ≡ old
+        → Becomes r old
+        → next_of does n ≡ some s
+        → (IsClean uses x n → s ≡ r)
+        → IsRedone n (redo does n old) old
+    unfolding redo chosen next_of
+    by_request (loads a k) (loads b m) (at, size) old is_old (bytes, fits, is_it) is_s _ =
+        subst (λ i. IsRedone n (redo does n i) i) (sym is_it)
+          (loads_again (record { start = a; bytes = bytes }) (is_old ∙ is_it)
+            (is_s ∙ rw (at, fits, size) refl))
+    by_request (loads_pc a k) (loads_pc b m) (at, size) old is_old (bytes, fits, is_it) is_s _ =
+        ordered_again (loads_pc b m) old is_old (rw is_it refl) (rw is_it refl) is_s
+          (bytes, fits ∙ size, is_it ∙ rw at refl)
+    by_request (loads_acquire a k) (loads_acquire b m) (at, size) old is_old (bytes, fits, is_it)
+          is_s _ =
+        ordered_again (loads_acquire b m) old is_old (rw is_it refl) (rw is_it refl) is_s
+          (bytes, fits ∙ size, is_it ∙ rw at refl)
+    by_request (stores v) (stores w) (at, size) old is_old is_it is_s same_if =
+        subst (λ i. IsRedone n (redo does n i) i) (sym is_it)
+          (subst (λ next. IsRedone n (str (chosen next v)) (str v)) (sym is_s)
+            (stores_again str v w (λ _ _ begins fits. (begins, fits)) (λ _. refl) (λ _ _. refl)
+              (λ _. (refl, refl)) (is_old ∙ is_it) (sym at, sym size)
+              (enough.stores_bytes _ _ w path (inl is_s)) (stores w) is_s refl
+              λ is_clean. let same = same_if is_clean in grind))
+    by_request (stores_release v) (stores_release w) (at, size) old is_old is_it is_s same_if =
+        subst (λ i. IsRedone n (redo does n i) i) (sym is_it)
+          (subst (λ next. IsRedone n (stlr (chosen next v)) (stlr v)) (sym is_s)
+            (stores_again stlr v w (λ _ _ begins fits. (begins, fits)) (λ _. refl) (λ _ _. refl)
+              (λ _. (refl, refl)) (is_old ∙ is_it) (sym at, sym size)
+              (enough.stores_bytes _ _ w path (inr is_s)) (stores_release w) is_s refl
+              λ is_clean. let same = same_if is_clean in grind))
+    by_request (updates a k f) (updates b m g) _ old is_old (bytes, fits, is_it) is_s same_if =
+        ordered_again (updates b m g) old is_old (rw is_it refl) (rw is_it refl) is_s (
+          subst (λ r. Becomes r old) (sym (same_if (swap_is_clean (is_old ∙ is_it))))
+            (bytes, fits, is_it))
+    by_request (compares v a) (compares w b) _ old is_old (inl is_it) is_s same_if =
+        ordered_again (compares w b) old is_old (rw is_it refl) (rw is_it refl) is_s
+          (subst (λ r. Becomes r old) (sym (same_if (swap_is_clean (is_old ∙ is_it)))) (inl is_it))
+    by_request (compares v a) (compares w b) (same, _, _) old is_old
+          (inr (bytes, fits, differ, inl is_it)) is_s _ =
+        ordered_again (compares w b) old is_old (rw is_it refl) (rw is_it refl) is_s
+          (subst (λ v. Becomes (compares v b) old) same (inr (bytes, fits, differ, inl is_it)))
+    by_request (compares v a) (compares w b) (same, _, _) old is_old
+          (inr (bytes, fits, differ, inr is_it)) is_s _ =
+        ordered_again (compares w b) old is_old (rw is_it refl) (rw is_it refl) is_s
+          (subst (λ v. Becomes (compares v b) old) same (inr (bytes, fits, differ, inr is_it)))
+    by_request fences fences _ old is_old is_it is_s _ =
+        ordered_again fences old is_old (rw is_it refl) (rw is_it refl) is_s is_it
+    by_request _ _ same _ _ _ _ _ = absurd same
+
+    step : IsRedone n (redo does n (x.does n)) (x.does n)
+    unfolding next_of
+    step =
+        let (r, is_r, becomes) = follows n h in
+        let (s, is_s, same, same_if) =
+          same_way_at n r h earlier (λ m it. clean.solid_way stays h it) is_r in
+        by_request r s same (x.does n) refl becomes is_s same_if
+
+  -- All that stays is right.
+  pub redone_right : (n : ℕ) → n < x.count → kept n ≡ true → IsRedone n (does n) (x.does n)
+  redone_right n = by_key (key n) n refl
+    where
+      by_key : (limit n : ℕ)
+          → key n ≡ limit
+          → n < x.count
+          → kept n ≡ true
+          → IsRedone n (does n) (x.does n)
+      by_key = from_smaller λ limit rest n is_key h e.
+          subst (λ i. IsRedone n i (x.does n)) (sym (does_is h e))
+            (step n h e λ m less k f. rest (key m) (omega (less, is_key)) m refl k f)

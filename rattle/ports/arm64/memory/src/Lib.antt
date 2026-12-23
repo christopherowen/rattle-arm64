@@ -6,6 +6,7 @@
 
 pub mod Arm
 pub mod Example
+pub mod Needs
 pub mod Program
 pub mod Proofs
 pub mod Runs

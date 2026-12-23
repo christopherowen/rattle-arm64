@@ -8,6 +8,7 @@ from ArmMemory.Arm use
     Before, Effect, Execution, Instruction, IsAllowed, Meets, Reads, ReadsFrom, Span, Writes,
     at_once, by_memory, fence, is_one_access, number, patch_of, read, read_by, swaps, thread_of,
     write, written_by
+from ArmMemory.Needs use IsSameWay
 from ArmMemory.Program use
     Becomes, Follows, IsAt, IsPart, NeverClash, Program, Request, compares, fences, history,
     is_plain_one, loads, loads_acquire, loads_pc, may_store, stores, stores_release, updates
@@ -138,6 +139,23 @@ asks_if_becomes fences i one e = subst (Asks fences) (sym e) (record {
   same_plain = refl;
   stores_too = λ _ _ e. absurd grind;
 })
+
+-- So does another request that goes the same way.
+pub asks_too : (r s : Request) (i : Instruction) → IsSameWay r s → Asks r i → Asks s i
+asks_too r s i same it = record {
+  is_at = λ address touches. at_too r s same (it.is_at address touches);
+  same_plain = sym (plain_too r s same) ∙ it.same_plain;
+  stores_too = λ address value e. sym (may_too r s same) ∙ it.stores_too address value e;
+}
+  where
+    at_too : (r s : Request) {address : ℕ} → IsSameWay r s → IsAt r address → IsAt s address
+    at_too r s same at = grind_qf
+
+    plain_too : (r s : Request) → IsSameWay r s → is_plain_one r ≡ is_plain_one s
+    plain_too r s same = grind_qf
+
+    may_too : (r s : Request) → IsSameWay r s → may_store r ≡ may_store s
+    may_too r s same = grind_qf
 
 -- ## What is past for one of the two
 
@@ -284,9 +302,10 @@ mod _ (x : Execution) (allowed : IsAllowed x) where
 
     -- ## The clash
 
-    mod _ (does : ℕ → Instruction) (source : (n address : ℕ) → Option ℕ) where
+    mod _ (does : ℕ → Instruction) (source : (n address : ℕ) → Option ℕ)
+        (needs : (n m : ℕ) → Bool) where
       abbrev pub stopped : Execution
-      stopped = cut (redone x does source) keeps
+      stopped = cut (redone x does source needs) keeps
 
       -- What the thread of `p` or `q` did in all is what it did before that.
       stops_at : (n : ℕ)
@@ -294,9 +313,9 @@ mod _ (x : Execution) (allowed : IsAllowed x) where
           → ((m : ℕ) → m < n → x.thread m ≡ x.thread n → IsKept m)
           → ¬ IsKept n
           → history stopped (x.thread n) stopped.count
-            ≡ history (redone x does source) (x.thread n) n
+            ≡ history (redone x does source needs) (x.thread n) n
       stops_at n h whole goes =
-          history_of_stopped (redone x does source) keeps (omega h)
+          history_of_stopped (redone x does source needs) keeps (omega h)
             (λ m less same. if_kept (whole m less same))
             λ m k less same. not_kept λ kept. goes (elim (ℕ_discrete n m) [
               | yes same ↦ subst IsKept (sym same) kept
@@ -313,11 +332,11 @@ mod _ (x : Execution) (allowed : IsAllowed x) where
           → (r s : Request)
           → program
               (x.thread (number p))
-              (history (redone x does source) (x.thread (number p)) (number p))
+              (history (redone x does source needs) (x.thread (number p)) (number p))
             ≡ some r
           → program
               (x.thread (number q))
-              (history (redone x does source) (x.thread (number q)) (number q))
+              (history (redone x does source needs) (x.thread (number q)) (number q))
             ≡ some s
           → Asks r (x.does (number p))
           → Asks s (x.does (number q))
