@@ -15,16 +15,15 @@ from Rattle.linux.specs.Kernel use own_service, service_of, svc_word
 from RattleBehavior.Behavior use exited, overflowed, panicked
 from RattleIntegers.Integer use ℤ
 from RattleLanguage.Bytes use range
-from RattleMini.Arm64.Code use emit
 from RattleMini.Code use ◌++◌
 from RattleMini.Runtime use
     ask, back, exit_code, overflow_code, panic_code, remap_code, unmap_code
 from RattleMiniProof.Arm64.Jumps use jumps_if_zero
 from RattleMiniProof.Arm64.Running use AreWords, run, set_words, word_fetched
-from RattleMiniProof.Machine.Placed use At, first_of, past, rest_of
+from RattleMiniProof.Machine.Placed use At, first_of, rest_of
 from RattleMiniProof.Runtime.Running use
-    Answered, Here, IsForLinux, Keeps, Serves, answers, asks, gets, goes_back, is_untouched, serves,
-    shown_words, text
+    Answered, Here, IsForLinux, Keeps, Serves, answers, asking_at, asks, gets, goes_back,
+    is_untouched, serves, shown_words, text
 from RattleThreads.Build use Build
 from RattleThreads.Kernel use ends_process, unmaps
 from RattleThreads.Stubs use Condition, OnResult, Requests, RunsWithin
@@ -74,7 +73,8 @@ mod _ {abi : Abi arm_chip} {build : Build (processor_of arm_chip abi)} (for_linu
       → Returning build Done start Result
       → Here build
           (OnResult build scratch result (RunsWithin build scratch also Done))
-          (past (emit (movz 8 number 0)) pc) s
+          (asking_at number pc)
+          s
   answers_and_returns Result start number at is_whole keeps has done =
       answers build number for_linux (first_of at) λ u answered.
         returns_here Result start (rest_of at) is_whole

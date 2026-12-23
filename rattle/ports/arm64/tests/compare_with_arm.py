@@ -5,6 +5,7 @@
 
 Every condition on every set of flags, every operator on operands at the edges, NaNs and halfway cases among them, and random
 instructions run once as AnTT computes `encode`, `execute` and `next`, and once as machine code. Run it on arm64, or with aarch64-linux-gnu-gcc and qemu-aarch64.
+It also checks which loads and stores the model lets run.
 
 usage: compare_with_arm.py ANTT TREE [CASES] [SEED]
 
@@ -26,13 +27,15 @@ EDGES = [0, 1, 2, 63, 64, 2**31, 2**32 - 1, 2**32, 2**63 - 1, 2**63, 2**63 + 1, 
 BUFFER, SPAN = 0x10000000, 0x8000  # the bytes that accesses use
 MIDDLE = BUFFER + 0x1000
 
-ATOMICS = dict(ldar='ldar', swpal='swpal', ldaddal='ldaddal', casal='casal')
+ATOMICS = 'ldar swpal ldaddal casal'.split()
+ORDERED = 'ldapr stlr'.split()
 WIDTHS = dict(bits8=(1, 'b', 'w'), bits16=(2, 'h', 'w'), bits32=(4, '', 'w'), bits64=(8, '', 'x'))
 
 def atomic(op, size, rs, rt, rn):
     width, suffix, letter = WIDTHS[size]
-    names = f'{letter}{rt}' if op == 'ldar' else f'{letter}{rs}, {letter}{rt}'
-    return f'atomic {op} {size} {rs} {rt} {rn}', f'{ATOMICS[op]}{suffix} {names}, [x{rn}]'
+    names = f'{letter}{rs}, {letter}{rt}' if op in ATOMICS[1:] else f'{letter}{rt}'
+    term = f'{op} {size} {rt} {rn}' if op in ORDERED else f'atomic {op} {size} {rs} {rt} {rn}'
+    return term, f'{op}{suffix} {names}, [x{rn}]'
 
 # Each format: its register's letter, the bits of its fraction, and those of its exponent.
 FORMATS = dict(Single=('s', 23, 8), Double=('d', 52, 11))
@@ -95,7 +98,7 @@ def make(rng):
         return f'{kind} {size} {d} {n} {units}', f'{ld if kind == "load" else st}{d}, [{reg(n)}, #{units * width}]', n
     if kind in ('load_under', 'store_under'):
         if rng.random() < .3: n = 31
-        under = rng.choice([1, 8, 256, rng.randrange(1, 257)])
+        under = 8 * rng.choice([1, 32, rng.randrange(1, 33)])
         return f'{kind} {d} {n} {under}', f'{"ldur" if kind == "load_under" else "stur"} x{d}, [{reg(n)}, #-{under}]', n
     if kind == 'dmb': return 'dmb', 'dmb ish', None
     if kind == 'float': return *rng.choice([*forms('Single', d, n, m), *forms('Double', d, n, m), *moves(d, n)]), None
@@ -105,10 +108,11 @@ def make(rng):
 
 # Forms that this harness can't run in place, so only their encodings are compared.
 def only_encoded(rng):
-    n, k = rng.randrange(31), rng.randrange(1, 0x40000)
+    n, k, under = rng.randrange(31), rng.randrange(1, 0x40000), rng.randrange(1, 257)
     c = rng.choice(CONDITIONS)
     return [(f'jump_to {n}', f'br x{n}'), (f'call_to {n}', f'blr x{n}'), (f'ret {n}', f'ret x{n}'), ('svc', 'svc #0'),
             (f'jump {0x4000000 - k}', f'b .-{4 * k}'), (f'call {0x4000000 - k}', f'bl .-{4 * k}'), (f'call {k}', f'bl .+{4 * k}'),
+            (f'load_under {n} 16 {under}', f'ldur x{n}, [x16, #-{under}]'), (f'store_under {n} 16 {under}', f'stur x{n}, [x16, #-{under}]'),
             *forms('Single', 31, 16, n), *forms('Double', n, 31, 16), *moves(30, 16),
             (f'jump_if {c} {0x80000 - k}', f'b.{c} .-{4 * k}'), (f'cbz {n} {0x80000 - k}', f'cbz x{n}, .-{4 * k}'), (f'cbnz {n} {0x80000 - k}', f'cbnz x{n}, .-{4 * k}')]
 
@@ -139,6 +143,17 @@ def floats(rng):
             for x, y in some: yield term, asm, {r: v + (rng.getrandbits(64 - t - e - 1) << t + e + 1) for r, v in ((13, x), (12, y))}, rng.randrange(16)
     for term, asm in moves(1, 2): yield term, asm, {r: 2**63 + r for r in range(16)}, 0
 
+def rights():
+    """Accesses whose last byte the thread may read or write or not, at any address, and whether the model has to allow them."""
+    forms = [(f'{op} {size} 0 1{" 0" * (op in ("load", "store"))}', width, 0) for op in ('load', 'store', *ORDERED) for size, (width, *_) in SIZES.items()]
+    for term, width, under in forms + [('load_under 0 1 8', 8, 8), ('store_under 0 1 8', 8, 8)]:
+        for at in range(MIDDLE, MIDDLE + 9):
+            for reads in (0, 1):
+                for writes in (0, 1):
+                    end = at - under + width - 1
+                    yield (f'({term}) {at} {end + reads} {end + writes}',
+                           at % width == 0 and (reads or term[:2] == 'st') and (writes or term[:5] == 'ldapr'))
+
 def word(rng): return rng.choice(EDGES) if rng.random() < .5 else rng.getrandbits(rng.choice([8, 32, 64]))
 
 def main():
@@ -154,10 +169,10 @@ def main():
         regs, flags = [word(rng) for _ in range(16)], rng.randrange(16)
         sp = MIDDLE
         if base == 31: sp += 16 * rng.randrange(8)
-        elif base is not None: regs[base] = MIDDLE + rng.randrange(64)
+        elif base is not None: regs[base] = MIDDLE + 8 * rng.randrange(8)  # the model refuses other addresses
         cases.append((term, asm, regs, sp, flags))
-    # Each atomic at each size. Half of the exchanges expect what is there.
-    for op in ATOMICS:
+    # Each atomic, `ldapr` and `stlr` at each size and aligned addresses. Half of the exchanges expect what is there.
+    for op in ATOMICS + ORDERED:
         for size in SIZES:
             for k in range(16):
                 rs, rt, rn = 31 if op == 'ldar' else rng.randrange(16), rng.randrange(16), rng.randrange(16)
@@ -169,6 +184,7 @@ def main():
                 term, asm = atomic(op, size, rs, rt, rn)
                 cases.append((term, asm, regs, MIDDLE, rng.randrange(16)))
     more = only_encoded(rng)
+    rules = list(rights())
 
     # ---- The model
     lines = [f'    {"probe_atomic" if t.startswith("atomic") else "probe"} {i} ({t}) (start {" ".join(map(str, r))} {sp} {f})' for i, (t, _, r, sp, f) in enumerate(cases)]
@@ -176,7 +192,8 @@ def main():
     text = open(os.path.join(HERE, 'Probe.antt')).read()
     text += '\n'.join(f'part{k} : List ℕ\npart{k} = concat [\n' + ',\n'.join(c) + ' ]\n' for k, c in enumerate(chunks))
     text += '\nencoded : List ℕ\nencoded = [ ' + ', '.join(f'encode ({t})' for t, _ in more) + ' ]\n'
-    text += '\nall : List ℕ\nall = encoded ++ concat [ ' + ', '.join(f'part{k}' for k in range(len(chunks))) + ' ]\n'
+    text += '\nrules : List ℕ\nrules = [ ' + ', '.join(f'allowed {case}' for case, _ in rules) + ' ]\n'
+    text += '\nall : List ℕ\nall = rules ++ encoded ++ concat [ ' + ', '.join(f'part{k}' for k in range(len(chunks))) + ' ]\n'
     path = os.path.join(tree, 'ProbeRun.antt')
     try:
         open(path, 'w').write(text)
@@ -188,6 +205,9 @@ def main():
     if out.returncode: sys.exit(f'antt nf failed: {(out.stdout + out.stderr)[:3000]}')
     body = out.stdout[out.stdout.rindex('='):] if '=' in out.stdout else out.stdout
     model = [int(x) for x in re.findall(r'\d+', body)]
+    wrong = [case for (case, allowed), may in zip(rules, model) if may != bool(allowed)]
+    if wrong: sys.exit(f'the model has other rules for memory: {wrong[:5]}')
+    model = model[len(rules):]
     per = 1 + 16 + 1 + 1 + 1 + 1 + 16
     assert len(model) == len(more) + per * len(cases), (len(model), out.stdout[:500])
 
@@ -232,7 +252,7 @@ int main(void) {{
     native = platform.machine() in ('aarch64', 'arm64')
     with tempfile.TemporaryDirectory() as t:
         open(f'{t}/cases.S', 'w').write('\n'.join(asm) + '\n'); open(f'{t}/main.c', 'w').write(main_c)
-        subprocess.run(['gcc' if native else 'aarch64-linux-gnu-gcc', '-static', '-O1', '-march=armv8.1-a', '-o', f'{t}/cases', f'{t}/main.c', f'{t}/cases.S'], check=True)
+        subprocess.run(['gcc' if native else 'aarch64-linux-gnu-gcc', '-static', '-O1', '-march=armv8.1-a+rcpc', '-o', f'{t}/cases', f'{t}/main.c', f'{t}/cases.S'], check=True)
         run = subprocess.run(([] if native else ['qemu-aarch64']) + [f'{t}/cases'], capture_output=True, text=True)
         if save := os.environ.get('SAVE'):
             os.makedirs(save, exist_ok=True); shutil.copy(f'{t}/cases', save)
@@ -250,7 +270,7 @@ int main(void) {{
         if a != b:
             bad += 1
             if bad <= 12: print(f'{t} / {code}:', '; '.join(f'{n}: model {x:#x}, processor {y:#x}' for n, x, y in zip(names, a, b) if x != y))
-    kinds = {' '.join(t.split()[:2 if t.split()[0] in ('three', 'two', 'jump_if', 'cset', 'load', 'store', 'atomic', 'float', 'fcmp', 'fcvt') else 1]) for t, *_ in cases + more}
+    kinds = {' '.join(t.split()[:2 if t.split()[0] in ('three', 'two', 'jump_if', 'cset', 'load', 'store', *ORDERED, 'atomic', 'float', 'fcmp', 'fcvt') else 1]) for t, *_ in cases + more}
     print(f'{"FAIL" if bad else "PASS"}: {len(cases)} instructions run and {len(more)} more encodings, of {len(kinds)} forms, seed {seed}, on {"this processor" if native else "qemu"}: {bad} differ')
     sys.exit(bool(bad))
 

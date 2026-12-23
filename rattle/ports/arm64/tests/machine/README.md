@@ -24,5 +24,8 @@ What ran so far, with 4 KiB on 6.8.0-163-generic and with 64 KiB on 7.0.0-1019-n
 
 The last item ran on an ARM64 computer, with the image built there.
 
+Since the port has ordered accesses, all 13 programs of `run_programs.sh` ran on both kinds of 6.8.0-163-generic and on
+7.0.0-1019-nvidia-64k, with the checks above, and ended as they should. `cases.py` wasn't run again.
+
 The processor is still emulated. So this tests what `Kernel.antt` and `Inputs.antt` say about Linux, and says nothing new
 about the instructions or about the order of memory between threads.

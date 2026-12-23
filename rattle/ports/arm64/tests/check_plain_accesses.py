@@ -1,0 +1,55 @@
+#!/usr/bin/env python3
+# Copyright 2026 Anthropic PBC
+# SPDX-License-Identifier: Apache-2.0
+"""Checks that `plain_accesses.py` passes what it should and fails at the rest, on small pieces of code.
+
+usage: check_plain_accesses.py
+
+It needs gcc on ARM64, or `aarch64-linux-gnu-gcc`. It runs none of the code.
+"""
+import os, platform, subprocess, sys, tempfile
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+SPILL, RELOAD = 'sub x9, x29, #64; stur x9, [sp, #-16]; ', '; ldur x9, [sp, #-16]; ldr x0, [x9]'
+MINUS_16 = 'movz x10, #0xFFF0; movk x10, #0xFFFF, lsl #16; movk x10, #0xFFFF, lsl #32; movk x10, #0xFFFF, lsl #48; '
+LOAD = '0xf9400120'  # ldr x0, [x9]
+CASES = [  # the code, and what the one line has that says why it fails, or None if it should pass
+    ('ldr x0, [x9]', LOAD),
+    (SPILL + 'stur x0, [sp, #-24]' + RELOAD, None),
+    (SPILL + 'stur w0, [sp, #-16]' + RELOAD, LOAD),  # half of the spilled address is another now
+    (SPILL + 'stur w0, [sp, #-12]' + RELOAD, LOAD),
+    (SPILL + 'add x17, sp, #0; stur x29, [x17, #-16]' + RELOAD, LOAD),
+    ('stur x0, [sp, #-4]', '0xf81fc3e0'),
+    ('movz x10, #0xFFF0; sub x9, x29, x10; ldr x0, [x9]', None),
+    (MINUS_16 + 'sub x9, x29, x10; ldr x0, [x9]', LOAD),  # x29 + 16
+    (MINUS_16 + 'sub x9, x29, x10; ldur x0, [x9, #-32]', None),
+    ('movz x10, #64; sub x9, x29, x10; ldr x0, [x9]', None),
+    ('bl 1f; movz x10, #64; 1: sub x9, x29, x10; ldr x0, [x9]', LOAD),
+    ('dmb ish; svc #0; dmb ish', None),
+    ('svc #0; dmb ish', 'without its two'),
+    ('dmb ish; svc #0', 'without its two'),
+    ('dmb ish; svc #1', 'without its two'),
+    ('b 1f; dmb ish; 1: svc #0; dmb ish', 'past its'),
+    ('cbz x0, 1f; dmb ish; 1: svc #0; dmb ish', 'past its'),
+    ('tbz x0, #0, 1f; dmb ish; 1: svc #0; dmb ish', 'past its'),
+    ('bl 1f; dmb ish; 1: svc #0; dmb ish', 'past its'),
+    ('cbz x3, 1f; 1: casalb w3, w2, [x1]', None),
+    ('casal w3, w2, [x1]', 'without its cbz'),
+    ('cbz w3, 1f; 1: casal x3, x2, [x1]', 'without its cbz'),  # tests half of what is compared
+    ('cbz x2, 1f; 1: casal x3, x2, [x1]', 'without its cbz'),
+    ('cbz x3, 1f; nop; 1: casal x3, x2, [x1]', 'without its cbz'),
+    ('cbz x4, 1f; cbz x3, 1f; 1: casal x3, x2, [x1]', 'past its cbz'),
+]
+
+failed = False
+with tempfile.TemporaryDirectory() as folder:
+    for code, wanted in CASES:
+        gcc = 'gcc' if platform.machine() == 'aarch64' else 'aarch64-linux-gnu-gcc'
+        subprocess.run([gcc, '-nostdlib', '-static', '-Wl,--build-id=none,-z,separate-code', '-x', 'assembler', '-', '-o', f'{folder}/program'],
+                       input=f'.arch armv8.1-a; .globl _start; _start: nop; {code}; ret\n', text=True, check=True)
+        run = subprocess.run([f'{HERE}/plain_accesses.py', f'{folder}/program'], capture_output=True, text=True)
+        found = [line for line in run.stdout.splitlines() if 'FAILED' in line]
+        good = run.returncode == 1 and len(found) == 1 and wanted in found[0] if wanted else run.returncode == 0 and not found
+        if not good: failed = True; print(f'WRONG: {code}: {found or "passes"} {run.stderr}')
+print('FAIL' if failed else f'PASS: {len(CASES)} pieces of code')
+sys.exit(failed)

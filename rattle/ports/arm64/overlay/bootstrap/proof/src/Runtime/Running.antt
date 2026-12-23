@@ -7,7 +7,7 @@
 -- writes memory by an ordinary instruction.
 
 from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌<◌, ◌^◌
-from Rattle.assembler.specs.Arm64.Instructions use movz, ret, svc
+from Rattle.assembler.specs.Arm64.Instructions use dmb, movz, ret, svc
 from Rattle.assembler.specs.Arm64.Machine use Core, fetched, set_register
 from Rattle.assembler.specs.Arm64.Processor use
     Registers, arm_chip, around, code_text, core_in, register_in
@@ -66,6 +66,20 @@ shown_answer {after = after} shows resumed =
 -- The state in which `ask number` asks.
 abbrev pub asking : (number : ℕ) → Core → Core
 asking number = set_register 8 (number * 2 ^ (16 * 0))
+
+-- Where its `svc` is, and the `dmb` after it, which the thread runs once Linux has answered.
+abbrev pub asking_at : (number pc : ℕ) → ℕ
+asking_at number pc = past (emit dmb) (past (emit (movz 8 number 0)) pc)
+
+abbrev pub answered_at : (number pc : ℕ) → ℕ
+answered_at number pc = past (emit svc) (asking_at number pc)
+
+pub ends_asking : (number pc : ℕ) → past (ask number) pc ≡ past (emit dmb) (answered_at number pc)
+unfolding ask
+ends_asking number pc =
+    past-join (emit (movz 8 number 0)) _ pc
+    ∙ past-join (emit dmb) _ _
+    ∙ past-join (emit svc) (emit dmb) _
 
 mod _ {abi : Abi arm_chip} (build : Build (processor_of arm_chip abi)) where
   abbrev pub text : (address : ℕ) → Option ℕ
@@ -192,17 +206,19 @@ mod _ {abi : Abi arm_chip} (build : Build (processor_of arm_chip abi)) where
       → At text (ask number) pc
       → service_of build.host.image (some svc_word) (asking number s).register ≡ some service
       → SameBytes bytes s.bytes
-      → Here Done (past (emit (movz 8 number 0)) pc) (asking number s)
+      → Here Done (asking_at number pc) (asking number s)
       → From
           (running readable writable (
             Within scratch bytes λ cpu. Serves service cpu × Done cpu))
           pc s
   unfolding ask
   asks {pc} {s} number for_linux at found same done =
-      let (_, _, is_word) = emitted svc (rest_of at) in
+      let own = rest_of at in
+      let (_, _, is_word) = emitted svc (first_of (rest_of own)) in
       run (movz 8 number 0) (first_of at) refl refl (
-        stops same λ registers shows.
-          (serves for_linux is_word found registers shows, done registers shows))
+        run dmb (first_of own) refl refl (
+          stops same λ registers shows.
+            (serves for_linux is_word found registers shows, done registers shows)))
 
   pub asks_within : {scratch readable writable : ℕ → Bool} {bytes : ℕ → ℕ} {Done : Condition build}
       {pc : ℕ} {s : Core} {service : Service} (number : ℕ)
@@ -210,43 +226,68 @@ mod _ {abi : Abi arm_chip} (build : Build (processor_of arm_chip abi)) where
       → At text (ask number) pc
       → service_of build.host.image (some svc_word) (asking number s).register ≡ some service
       → ((address : ℕ) → scratch address ≡ false → s.bytes address ≡ bytes address)
-      → Here Done (past (emit (movz 8 number 0)) pc) (asking number s)
+      → Here Done (asking_at number pc) (asking number s)
       → From
           (running readable writable (
             Within scratch bytes λ cpu. Serves service cpu × Done cpu))
           pc s
   unfolding ask
   asks_within {pc} {s} number for_linux at found same done =
-      let (_, _, is_word) = emitted svc (rest_of at) in
+      let own = rest_of at in
+      let (_, _, is_word) = emitted svc (first_of (rest_of own)) in
       run (movz 8 number 0) (first_of at) refl refl (
-        stops_within same λ registers shows.
-          (serves for_linux is_word found registers shows, done registers shows))
+        run dmb (first_of own) refl refl (
+          stops_within same λ registers shows.
+            (serves for_linux is_word found registers shows, done registers shows)))
 
-  pub answers : {scratch : ℕ → Bool} {result : ℤ} {Done : Condition build} {pc : ℕ} {s : Core}
+  fenced : {scratch also : ℕ → Bool} {Then : Condition build} {pc : ℕ} {s : Core}
+      → At text (emit dmb) pc
+      → Here (RunsWithin build scratch also Then) (past (emit dmb) pc) s
+      → Here (RunsWithin build scratch also Then) pc s
+  unfolding running
+  fenced {scratch} {Then = Then} {s = s} at then registers shows readable writable may can =
+      knows_image λ has_image.
+        (run {goal = running readable writable (Within scratch s.bytes Then)} dmb at refl refl
+            (record {
+              reaches = λ _ _ _ registers shows. then registers shows readable writable may can;
+            })).reaches
+          (shown_words shows) has_image.0
+          (subst (λ (n : ℕ). n % 4 ≡ 0) shows.is_at (arm_follows.is_whole registers)) registers
+          shows
+
+  pub answers :
+      {scratch also : ℕ → Bool} {result : ℤ} {Done : Condition build} {pc : ℕ} {s : Core}
       (number : ℕ)
       → IsForLinux
       → At text (ask number) pc
-      → ((u : Core) → Answered result s u → Here Done (past (ask number) pc) u)
-      → Here (OnResult build scratch result Done) (past (emit (movz 8 number 0)) pc) s
+      → ((u : Core)
+          → Answered result s u
+          → Here (RunsWithin build scratch also Done) (past (ask number) pc) u)
+      → Here
+          (OnResult build scratch result (RunsWithin build scratch also Done))
+          (asking_at number pc)
+          s
   unfolding ask
-  answers {result = result} {pc = pc} {s = s} number for_linux at then registers shows after resumes _ =
-      let (_, size, _) = emitted svc (rest_of at) in
+  answers {scratch} {also} {result} {Done} {pc} {s} number for_linux at then registers shows after
+        resumes _ =
+      let own = rest_of (rest_of at) in
+      let (_, size, _) = emitted svc (first_of own) in
       let resumed : Resumed registers result after.registers =
         subst
           (λ (kernel : Kernel (processor_of arm_chip abi)).
             kernel.Resumes registers result after.registers)
           for_linux.is_linux resumes in
-      then (core_in after)
-        (record {
-          has_result = shown_answer shows resumed;
-          keeps = λ r other.
-              resumed.keeps r other ∙ ap (λ (register : ℕ → ℕ). register r) shows.register;
-        })
+      fenced (rest_of own)
+        (subst (λ (at : ℕ). Here (RunsWithin build scratch also Done) at (core_in after))
+          (ends_asking number pc)
+          (then (core_in after) (record {
+            has_result = shown_answer shows resumed;
+            keeps = λ r other.
+                resumed.keeps r other ∙ ap (λ (register : ℕ → ℕ). register r) shows.register;
+          })))
         after.registers
         (record {
-          is_at =
-              resumed.is_next ∙ rw shows.is_at (
-                  omega only (size, past-join (emit (movz 8 number 0)) (emit svc) pc));
+          is_at = resumed.is_next ∙ rw shows.is_at (omega only size);
           register = refl;
           flags = refl;
         })

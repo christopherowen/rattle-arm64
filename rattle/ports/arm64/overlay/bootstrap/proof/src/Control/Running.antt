@@ -25,7 +25,8 @@ from RattleMini.Frames use image_depth, temporary_bytes
 from RattleMini.Item use Item
 from RattleMini.Statements.Calls use go_to
 from RattleMini.Words use Command, Word, address_of
-from RattleMiniProof.Activation.Changes use frame_fits, is_ordered, is_unreachable, with_scratch
+from RattleMiniProof.Activation.Changes use
+    arguments_top, frame_fits, is_even, is_ordered, is_unreachable, with_scratch
 from RattleMiniProof.Activation.Trees use world_on
 use RattleMiniProof.Host as Host
 from RattleMiniProof.Host use is_code, runner_of
@@ -111,15 +112,30 @@ mod _ {linked : Linked} {this : Activation linked} where
                 (temporaries address low high);
           writes_temporaries = temporaries;
           reads_image = λ address low high.
-              let is_hidden = is_unreachable frame well_formed address (
-                inl (inr
-                  (omega only (low, high, order.has_return, order.has_frame, order.has_plan)))) in
-              grind_qf only is_hidden;
+              writable_is_readable (world_on this frames thread h) address (
+                own address (omega only (low, order.has_frame, order.has_plan))
+                  (omega only (high, order.has_return)));
+          writes_image = λ address low high.
+              own address (omega only (low, order.has_frame, order.has_plan))
+                (omega only (high, order.has_return));
+          writes_homes = λ address low high.
+              own address (omega only (low, order.has_frame, order.has_plan))
+                (omega only (high, order.has_frame, order.has_plan, order.has_return));
+          is_even = is_even this;
           reads = λ address may. (grind_qf only may, is_aside address (grind_qf only may));
           writes = λ address may. (grind_qf only may, is_aside address (grind_qf only may),
               grind_qf only (may, order.has_frame, order.has_plan));
         }
       where
+        -- The homes, and what is beside them.
+        own : (address : ℕ)
+            → frame_pointer this ≤ address + this.plan.homes_end
+            → address < arguments_top this
+            → is_writable this.host.setting h.memory h.touched address ≡ true
+        own address low high =
+            let is_hidden = is_unreachable frame well_formed address (omega only (low, high)) in
+            grind_qf only is_hidden
+
         temporaries : (address : ℕ)
             → stack_pointer this - temporary_bytes ≤ address
             → address < stack_pointer this - temporary_bytes + temporary_bytes

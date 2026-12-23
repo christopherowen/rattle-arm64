@@ -50,6 +50,11 @@ unfoldable pub until_zero : (r : ℕ) (body : Code) → Code
 until_zero r body =
     ahead_if_zero r (size_of body + 4) ++ body ++ behind (4 + size_of body + 4)
 
+-- Runs the first piece if the register is zero, and else the second.
+unfoldable pub if_zero : (r : ℕ) (first second : Code) → Code
+if_zero r first second =
+    ahead_if_zero r (size_of second + 4) ++ second ++ ahead (size_of first) ++ first
+
 abbrev pub jump_size : ℕ
 jump_size = 4
 

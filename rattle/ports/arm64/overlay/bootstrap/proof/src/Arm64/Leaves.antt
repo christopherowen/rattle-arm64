@@ -15,9 +15,9 @@ use Rattle.assembler.specs.Arm64.Instructions as A64
 from Rattle.assembler.specs.Arm64.Machine use Around, Core, all_from, byte_count, set_register
 from RattleMiniProof.Arm64.Running use From, Goal, Runs, assume_words, run, same_place
 from RattleMiniProof.Arm64.Station use
-    Changed, IsAt, Station, all_allowed, read_same, set_changed, still_at
+    Changed, IsAt, Station, all_allowed, is_multiple, read_same, set_changed, still_at
 from RattleMini.Arm64.Words use
-    is_leaf, is_working, leaf_code, over_frame, put, put_part, size_for, under_frame
+    is_home, is_leaf, is_working, leaf_code, over_frame, put, put_part, size_for, under_frame
 from RattleFunction.Proofs.Blocks use by_test
 from RattleMini.Code use Code, nothing, ◌++◌
 from RattleMini.Words use
@@ -245,24 +245,66 @@ mod _ {around : Around} (goal : Goal around) (station : Station around) {bytes :
   read_word Bits32 start = omega only (read_small 4 start bytes)
   read_word Bits64 start = omega only (read_small 8 start bytes)
 
+  -- Bytes in a home are the function's own, and at a multiple of their size.
+  pub is_own : (size : ℕ) (w : Width) (address : Word)
+      → is_home size w address ≡ true
+      → CanCompute station.frame station.rights bytes address
+      → let start = value station.frame bytes address in
+        AllIn around.may_write start size
+        × (start % Mini.byte_count w ≡ 0)
+        × (is_leaf address ≡ true)
+  unfolding is_home value CanCompute is_leaf
+  is_own size w (below offset) is can =
+      let (fits, whole) : (size ≤ offset) × (offset % Mini.byte_count w ≡ 0) = grind_qf only is in
+      let inside = station.fits.homes in
+      (λ a above below.
+          station.writes_homes a (omega only (above, can, inside))
+            (omega only (below, fits, can, inside)),
+        is_whole w whole, refl)
+    where
+      is_whole : (w : Width)
+          → offset % Mini.byte_count w ≡ 0
+          → (station.frame.pointer - offset) % Mini.byte_count w ≡ 0
+      is_whole Bits8 _ = omega
+      is_whole Bits16 whole = omega only (whole, can, station.fits.homes, station.is_even)
+      is_whole Bits32 whole = omega only (whole, can, station.fits.homes, station.is_even)
+      is_whole Bits64 whole = omega only (whole, can, station.fits.homes, station.is_even)
+  is_own _ _ (number _) never _ = absurd (cc only never)
+  is_own _ _ (above _) never _ = absurd (cc only never)
+  is_own _ _ thread_pointer never _ = absurd (cc only never)
+  is_own _ _ (Word.load _ _) never _ = absurd (cc only never)
+  is_own _ _ (address_of _) never _ = absurd (cc only never)
+  is_own _ _ (unary _ _) never _ = absurd (cc only never)
+  is_own _ _ (binary _ _ _) never _ = absurd (cc only never)
+  is_own _ _ (choose _ _ _) never _ = absurd (cc only never)
+  is_own _ _ (long_quotient _ _ _ _ _) never _ = absurd (cc only never)
+  is_own _ _ (long_remainder _ _ _ _ _) never _ = absurd (cc only never)
+  is_own _ _ (compare_bytes _ _ _) never _ = absurd (cc only never)
+
   -- `ldr r, [r]`.
-  pub loads : (w : Width) (r address : ℕ) {from : ℕ} {s : Core}
+  loads : (w : Width) (r address : ℕ) {from : ℕ} {s : Core}
       → eqb r 31 ≡ false
       → Standing s
       → s.register r ≡ address
       → AllIn station.rights.may_read address (Mini.byte_count w)
+      → AllIn around.may_write address (Mini.byte_count w)
+      → address % Mini.byte_count w ≡ 0
       → At around.text (emit (load (size_for w) r r 0)) from
       → Runs goal (emit (load (size_for w) r r 0)) from s
           (Sets r (read (Mini.byte_count w) address bytes) s)
-  loads w r address {s = s} not_sp at_frame has may code rest = assume_words λ words.
+  loads w r address {s = s} not_sp at_frame has may own is_whole code rest = assume_words λ words.
       let there : wrap (s.register r + byte_count (size_for w) * 0) ≡ address =
         rw has (omega only (rw has at (words r))) in
       let allowed : all_from around.may_read (byte_count (size_for w)) address ≡ true =
         rw (same_count w) (all_allowed around.may_read _ address λ a above below. (station.reads a (may a above below)).0) in
+      let owns : all_from around.may_write (byte_count (size_for w)) address ≡ true =
+        rw (same_count w) (all_allowed around.may_write _ address own) in
+      let whole : eqb (address % byte_count (size_for w)) 0 ≡ true =
+        rw (same_count w) (is_multiple _ address is_whole) in
       let same : read (byte_count (size_for w)) address s.bytes ≡ read (Mini.byte_count w) address bytes =
         rw (same_count w) (read_same _ address s.bytes bytes λ a above below.
           at_frame.has_bytes a (station.reads a (may a above below)).1) in
-      run (load (size_for w) r r 0) code (rw (not_sp, there, allowed) refl) refl
+      run (load (size_for w) r r 0) code (rw (not_sp, there, whole, allowed, owns) refl) refl
         (rest _ (sets_as (sets r _ s) (rw there (ap wrap same ∙ read_word w address))))
 
   twice : (n : ℕ) → n % 2 ^ 64 % 2 ^ 64 ≡ n % 2 ^ 64
@@ -281,17 +323,18 @@ mod _ {around : Around} (goal : Goal around) (station : Station around) {bytes :
   leaf_runs (number n) r _ _ _ _ _ at rest =
       put_runs goal r (n % 2 ^ 64) at λ t it. rest t (sets_as it (twice n))
   leaf_runs (below offset) r _ apart _ can standing at rest =
-      under_runs r offset apart.0 standing can at rest
+      under_runs r offset apart.0 standing (omega only (can, station.fits.homes)) at rest
   leaf_runs (above offset) r _ apart _ can standing at rest =
       over_runs r offset apart.0 standing can at rest
   leaf_runs thread_pointer r {s = s} _ _ _ _ standing at rest = assume_words λ words.
       run (add_imm r 28 0) at refl refl
         (rest _ (sets_as (sets r _ s) (omega only (standing.thread, words 28))))
   leaf_runs (Word.load w address) r leaf apart works (can, may) standing at rest =
-      chain goal (leaf_runs address r leaf apart works can standing (first_of at))
+      let (own, is_whole, also_leaf) = is_own (Mini.byte_count w) w address leaf can in
+      chain goal (leaf_runs address r also_leaf apart works can standing (first_of at))
         (λ t it after.
-          loads w r _ apart.1 (still_at standing (sets_changed {depth = 0} works it)) it.has may
-            (rest_of at) λ u last. after u (sets_twice it last))
+          loads w r _ apart.1 (still_at standing (sets_changed {depth = 0} works it)) it.has may own
+            is_whole (rest_of at) λ u last. after u (sets_twice it last))
         rest
   leaf_runs (address_of _) _ never _ _ _ _ _ _ = absurd (cc only never)
   leaf_runs (unary _ _) _ never _ _ _ _ _ _ = absurd (cc only never)

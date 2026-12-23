@@ -79,9 +79,13 @@ mod _ {linked : Linked} (this : Activation linked) where
         has_plan = omega only this.is_planned.is_ordered;
       }
 
+  pub is_even : frame_pointer this % 16 ≡ 0
+  is_even = omega only (is_ordered.is_whole, is_ordered.has_frame, this.is_planned.is_ordered)
+
   pub frame_fits : Fits (the_frame this)
   frame_fits = record {
     pointer = omega only is_ordered.is_low;
+    homes = omega only (is_ordered.has_frame, is_ordered.has_plan);
     thread = omega only this.is_entry.is_call.passes.has_thread_pointer;
     places = λ item offset found. omega only (this.host.places_fit item offset found);
   }

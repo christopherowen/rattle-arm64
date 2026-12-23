@@ -12,22 +12,26 @@ from Rattle.assembler.specs.Words use byte_count, load as read, stored, wrap
 from Rattle.x64_refinement.specs.Convention use word_bytes
 from RattleMini.Arm64.Code use ahead, ahead_if_zero, emit
 from RattleMini.Arm64.Commands use
-    all, command_code, either_way, filling, moves, spreading, three_words, two_words, up
+    all, command_code, either_way, filling, short_copy, spreading, store_two, store_word,
+    three_words, two_words, up, widest
 from Rattle.assembler.specs.Arm64.Instructions use add_imm, bits64
 use Rattle.assembler.specs.Arm64.Instructions as A64
 from Rattle.assembler.specs.Arm64.Machine use Around, Core
 from RattleMiniProof.Arm64.Bulk use
-    Writes, copies_up, fills, moves_either_way, run_moves, spreads
+    Writes, copies_up, fills, moves_either_way, part_of, short_copies, spreads
 from RattleMiniProof.Arm64.Jumps use ahead_size, jumps, jumps_if_zero
-from RattleMiniProof.Arm64.Leaves use Sets, apart, chain, put_runs, runs_nothing, sets, sets_as, sets_changed
+from RattleMiniProof.Arm64.Leaves use
+    Sets, apart, chain, is_own, put_runs, runs_nothing, sets, sets_as, sets_changed
+from RattleMiniProof.Arm64.Ordered use stores_ordered
 from RattleMiniProof.Arm64.Running use
     AreWords, From, Goal, Runs, assume_bytes, assume_words, run, same_place
 from RattleMiniProof.Arm64.Station use
     Changed, IsAt, Station, read_same, set_changed, still_at, then_changed
-from RattleMiniProof.Arm64.Streams use CanTouch, go_store_at, width_range
+from RattleMiniProof.Arm64.Streams use
+    CanTouch, IsWhole, can_read, can_write, go_store_at, width_range
 from RattleMiniProof.Arm64.Words use
     Aside, Computes, later, later_sets, puts_aside, takes_back, word_runs
-from RattleMini.Arm64.Words use into, is_working, put, reload, size_for, spill
+from RattleMini.Arm64.Words use into, is_home, is_working, put, reload, size_for, spill
 from RattleFunction.Proofs.Blocks use by_test
 from RattleLanguage.Bytes use in_range, range
 from RattleMini.Code use Code, size_of, ◌++◌
@@ -39,32 +43,12 @@ from RattleMiniProof.Machine.Commands.Written use
     Written, is_written, nothing_written, written_more
 from RattleMiniProof.Machine.Meaning use AllIn, CanCompute, CanRun, after, joined, value, written
 from RattleMiniProof.Machine.Placed use At, first_of, past, past-join, rest_of
-from native.Bool use eqb, leb
+from native.Bool use eqb, leb, ltb
 from native.Nat use mod-lt
 from std.Bool use Bool, cond, false, true
 from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
 
 mod _ {around : Around} (goal : Goal around) (station : Station around) where
-  can_write : (start size : ℕ) → AllIn station.rights.may_write start size → CanTouch around.may_write start size
-  can_write start size may = record {
-    each = λ a above below. (station.writes a (may a above below)).0;
-    is_low = λ some_size.
-        let last = start + size - 1 in
-        omega only (some_size,
-          station.writes_low last
-            (station.writes last (may last (omega only some_size) (omega only some_size))).0);
-  }
-
-  can_read : (start size : ℕ) → AllIn station.rights.may_read start size → CanTouch around.may_read start size
-  can_read start size may = record {
-    each = λ a above below. (station.reads a (may a above below)).0;
-    is_low = λ some_size.
-        let last = start + size - 1 in
-        omega only (some_size,
-          station.is_low last
-            (station.reads last (may last (omega only some_size) (omega only some_size))).0);
-  }
-
   -- The core has these bytes now, and the function's own registers are as before.
   pub record Ended (new : ℕ → ℕ) (s t : Core) : Type 0 where
     pub stands : IsAt station.frame station.stack new t
@@ -287,6 +271,36 @@ mod _ {around : Around} (goal : Goal around) (station : Station around) where
                       }))))
         rest
 
+  not_used : (r : ℕ)
+      → is_working r ≡ false
+      → (eqb r 0 ≡ false) × (eqb r 3 ≡ false) × (eqb r 4 ≡ false) × (eqb r 5 ≡ false)
+  not_used r idle =
+      (apart r 0 refl idle, apart r 3 refl idle, apart r 4 refl idle, apart r 5 refl idle)
+
+  -- `x0` goes to where `x1` points, with `str` only for a home.
+  stores_at : (is_private : Bool) (w : Width) (target : ℕ) {from : ℕ} (s : Core)
+      → CanTouch around.may_write target (byte_count w)
+      → (is_private ≡ true → IsWhole w target)
+      → s.register 1 ≡ target
+      → At around.text (store_word is_private w) from
+      → Runs goal
+          (store_word is_private w)
+          from s
+          (Writes target (byte_count w) (word_bytes (s.register 0)) s)
+  unfolding store_word
+  stores_at true w target s can is_whole has at rest =
+      let word = s.register 0 in
+      go_store_at w 0 1 0 0 refl at can (ap (λ a. a % byte_count w) omega ∙ is_whole refl) omega
+        (omega only has)
+        (rest _ (record {
+          registers = λ _ _. refl;
+          written =
+              written_more (nothing_written target 0 0 (word_bytes word) s.bytes omega) 0
+                (byte_count w) word 0 (byte_count w) omega λ i _. ap (word_bytes word) omega;
+        }))
+  stores_at false w target s can _ has at rest = stores_ordered goal w target s can has at λ t it.
+      rest t (record { registers = λ r idle. it.others r (not_used r idle); written = it.written })
+
   stores : (width : Width) (to a : Word) → Performs (store width to a)
   unfolding command_code CanRun after
   stores width to a bytes from s (can_to, can_a, may) at standing rest =
@@ -295,18 +309,85 @@ mod _ {around : Around} (goal : Goal around) (station : Station around) where
       let size = byte_count width in
       chain goal (two_run {bytes = bytes} to a (can_to, can_a) standing (first_of at))
         (λ t held last.
-          go_store_at width 0 1 0 0 refl (rest_of at) (can_write target size may) (omega only)
-            (omega only held.first') (
-              last _ (
-                ended {wanted = word_bytes word} {size = size} (word_bytes word) _ standing held.changed
-                  (record {
-                    registers = λ _ _. refl;
-                    written =
-                      written_more (nothing_written target 0 0 (word_bytes word) t.bytes omega) 0 size
-                        (t.register 0) 0 size omega λ i _. rw held.second' (ap (word_bytes word) omega);
-                  })
-                  may (λ _ _. refl) (stored_is_written size target word bytes))))
+          stores_at (is_home size width to) width target t (can_write station target size may)
+            (λ is. (is_own goal station size width to is can_to).1) held.first' (rest_of at)
+            λ u done. last u (
+              ended {wanted = word_bytes word} {size = size} (word_bytes word) _ standing
+                held.changed (rw held.second' at done) may (λ _ _. refl)
+                (stored_is_written size target word bytes)))
         rest
+
+  -- And `x2` goes behind it.
+  stores_two : (is_private : Bool) (target : ℕ) {from : ℕ} (s : Core)
+      → CanTouch around.may_write target 16
+      → (is_private ≡ true → IsWhole Bits64 target)
+      → s.register 1 ≡ target
+      → At around.text (store_two is_private) from
+      → Runs goal
+          (store_two is_private)
+          from s
+          (Writes target 16 (word_bytes (joined (s.register 0) (s.register 2))) s)
+  unfolding store_two
+  stores_two true target s can is_whole has at rest = assume_words λ words.
+      let both = joined (s.register 0) (s.register 2) in
+      let whole = is_whole refl in
+      go_store_at Bits64 0 1 0 0 refl (first_of at) can (omega only whole) omega (omega only has) (
+        go_store_at Bits64 2 1 1 8 refl (rest_of at) can (omega only whole) omega (omega only has) (
+          same_place (past-join _ _ _) (
+            rest _ (record {
+              registers = λ _ _. refl;
+              written =
+                  written_more
+                    (written_more (nothing_written target 0 0 (word_bytes both) s.bytes omega) 0 8
+                      (s.register 0) 0 8 omega (low_bytes (s.register 0) (s.register 2)))
+                    8 8 (s.register 2) 0 16 omega
+                    λ i _. high_bytes (s.register 0) (s.register 2) i (words 0);
+            }))))
+  stores_two false target {from} s can _ has at rest = assume_words λ words.
+      let low_word = s.register 0 in
+      let high_word = s.register 2 in
+      let low = can.is_low omega in
+      let can_low : CanTouch around.may_write target 8 = record {
+        each = λ a above below. can.each a above (omega only below);
+        is_low = λ _. omega only low;
+      } in
+      let second = rest_of at in
+      let third = rest_of second in
+      let ends = past-join _ _ from ∙ past-join _ _ _ ∙ past-join _ _ _ in
+      stores_ordered goal Bits64 target s can_low has (first_of at) λ t one.
+        run (add_imm 1 1 8) (first_of second) refl refl (
+          run (add_imm 0 2 0) (first_of third) refl refl (
+            stores_ordered goal Bits64 (target + 8) _ (part_of 8 8 can omega)
+              (omega only (one.others 1 (refl, refl, refl, refl), has, low)) (rest_of third)
+              λ u other. same_place ends (
+                rest u (record {
+                  registers = λ r idle.
+                      other.others r (not_used r idle)
+                      ∙ rw (apart r 0 refl idle, apart r 1 refl idle)
+                          (one.others r (not_used r idle));
+                  written = record {
+                    keeps = λ a outside.
+                        other.written.keeps a (omega only outside)
+                        ∙ one.written.keeps a (omega only outside);
+                    each = λ i _ inside.
+                        by_test (ltb i 8)
+                          (λ is_low.
+                            let first : i < 8 = grind_qf only is_low in
+                            other.written.keeps (target + i) (omega only first)
+                            ∙ one.written.each i omega first
+                            ∙ low_bytes low_word high_word i first
+                            ∙ ap (word_bytes (joined low_word high_word)) omega)
+                          λ is_high.
+                            let later : 8 ≤ i = grind_qf only is_high in
+                            ap u.bytes {x = target + i} {y = target + 8 + (i - 8)}
+                              (omega only later)
+                            ∙ other.written.each (i - 8) omega (omega only (inside, later))
+                            ∙ ap (λ n. word_bytes n (i - 8))
+                                (omega only (words 2, one.others 2 (refl, refl, refl, refl)))
+                            ∙ high_bytes low_word high_word (i - 8) (words 0)
+                            ∙ ap (word_bytes (joined low_word high_word)) (omega only later);
+                  };
+                }))))
 
   stores_long : (to a b' : Word) → Performs (store_long to a b')
   unfolding command_code CanRun after
@@ -315,33 +396,21 @@ mod _ {around : Around} (goal : Goal around) (station : Station around) where
       let low_word = value station.frame bytes a in
       let high_word = value station.frame bytes b' in
       let both = joined low_word high_word in
-      let to_store = rest_of at in
-      let can = can_write target 16 may in
       chain goal (three_run {bytes = bytes} to a b' (can_to, can_a, can_b) standing (first_of at))
-        (λ t held last. assume_words λ words.
-          go_store_at Bits64 0 1 0 0 refl (first_of to_store) can omega (omega only held.first') (
-            go_store_at Bits64 2 1 1 8 refl (rest_of to_store) can omega (omega only held.first') (
-              same_place (past-join _ _ _) (
-                last _ (
-                  ended {wanted = word_bytes both} {size = 16} (word_bytes both) _ standing held.changed
-                    (record {
-                      registers = λ _ _. refl;
-                      written =
-                        written_more
-                          (written_more (nothing_written target 0 0 (word_bytes both) t.bytes omega) 0 8
-                            (t.register 0) 0 8 omega
-                            λ i inside. rw held.second' (low_bytes low_word high_word i inside))
-                          8 8 (t.register 2) 0 16 omega
-                          λ i _.
-                            rw held.third'
-                              (high_bytes low_word high_word i (rw held.second' at (words 0)));
-                    })
-                    may (λ _ _. refl) (stored_is_written 16 target both bytes))))))
+        (λ t held last.
+          stores_two (is_home 16 Bits64 to) target t (can_write station target 16 may)
+            (λ is. (is_own goal station 16 Bits64 to is can_to).1) held.first' (rest_of at)
+            λ u done. last u (
+              ended {wanted = word_bytes both} {size = 16} (word_bytes both) _ standing held.changed
+                (rw (held.second', held.third') at done) may (λ _ _. refl)
+                (stored_is_written 16 target both bytes)))
         rest
 
   abbrev CopyCode : (is_short : Bool) (size : ℕ) (to origin : Word) → Code
   CopyCode is_short size to origin = elim is_short [
-    | true ↦ two_words station.frame.places to origin ++ moves size 0 size
+    | true ↦
+        two_words station.frame.places to origin
+        ++ short_copy (is_home size (widest size) to) (is_home size (widest size) origin) size
     | false ↦ two_words station.frame.places to origin ++ put 2 size ++ all up
   ]
 
@@ -352,15 +421,20 @@ mod _ {around : Around} (goal : Goal around) (station : Station around) where
       → IsAt station.frame station.stack bytes s
       → Runs goal (CopyCode is_short size to origin) from s (Ended (after station.frame (copy size to origin) bytes) s)
   unfolding CanRun after
-  copies true size to origin bytes from s _ (can_to, can_from, may_write, may_read, apart') at standing
+  copies true size to origin bytes from s is_short (can_to, can_from, may_write, may_read, apart') at standing
       rest =
       let target = value station.frame bytes to in
       let source = value station.frame bytes origin in
       chain goal (two_run {bytes = bytes} to origin (can_to, can_from) standing (first_of at))
         (λ t held last. assume_bytes λ are_bytes.
-          run_moves goal t target source size (can_write target size may_write)
-            (can_read source size may_read) (omega only apart') (held.first', held.second') (rest_of at)
-            λ u done.
+          let can = can_write station target size may_write in
+          let small : size ≤ 64 = grind_qf only is_short in
+          short_copies goal t target source size can (can_read station source size may_read)
+            (omega only apart') _ _ (λ is. (is_own goal station size (widest size) to is can_to).1)
+            (λ is.
+              let (own, whole, _) = is_own goal station size (widest size) origin is can_from in
+              (own, whole))
+            (held.first', held.second') (omega only small) (rest_of at) λ u done.
               last u (
                 ended {size = size} _ _ standing held.changed done may_write
                   (λ i. finds source size i (still_at standing held.changed) are_bytes may_read)
@@ -371,14 +445,14 @@ mod _ {around : Around} (goal : Goal around) (station : Station around) where
       let target = value station.frame bytes to in
       let source = value station.frame bytes origin in
       let to_put = rest_of at in
-      let can = can_write target size may_write in
+      let can = can_write station target size may_write in
       let large : 64 < size = grind_qf only is_long in
       chain goal (two_run {bytes = bytes} to origin (can_to, can_from) standing (first_of at))
         (λ t held last.
           chain goal (put_runs goal 2 size (first_of to_put))
             (λ u has_size end. assume_bytes λ are_bytes.
               let changed = then_changed held.changed (sets_changed refl has_size) in
-              copies_up goal u target source size can (can_read source size may_read)
+              copies_up goal u target source size can (can_read station source size may_read)
                 (has_size.others 1 refl ∙ held.first', has_size.others 0 refl ∙ held.second',
                   has_size.has ∙ omega only (can.is_low (omega only large)))
                 (omega only apart') (rest_of to_put)
@@ -400,8 +474,8 @@ mod _ {around : Around} (goal : Goal around) (station : Station around) where
       chain goal
         (three_run {bytes = bytes} to origin count (can_to, can_from, can_count) standing (first_of at))
         (λ t held last. assume_bytes λ are_bytes.
-          moves_either_way goal t target source size (can_write target size may_write)
-            (can_read source size may_read) (held.first', held.second', held.third') (rest_of at)
+          moves_either_way goal t target source size (can_write station target size may_write)
+            (can_read station source size may_read) (held.first', held.second', held.third') (rest_of at)
             λ u done.
               last u (
                 ended {size = size} _ _ standing held.changed done may_write
@@ -417,7 +491,7 @@ mod _ {around : Around} (goal : Goal around) (station : Station around) where
       chain goal
         (three_run {bytes = bytes} to byte count (can_to, can_byte, can_count) standing (first_of at))
         (λ t held last.
-          fills goal t target size (can_write target size may_write) (held.first', held.third')
+          fills goal t target size (can_write station target size may_write) (held.first', held.third')
             (rest_of at) λ u done.
               last u (
                 ended {size = size} _ _ standing held.changed done may_write
@@ -433,8 +507,8 @@ mod _ {around : Around} (goal : Goal around) (station : Station around) where
       let whole = size * suc count in
       chain goal (word_runs goal station {bytes = bytes} to 0 can_to from s standing (first_of at))
         (λ t held last. assume_bytes λ are_bytes.
-          spreads goal t source size count has_size (can_write source whole may_write)
-            (can_read source whole may_read) held.has (rest_of at) λ u done.
+          spreads goal t source size count has_size (can_write station source whole may_write)
+            (can_read station source whole may_read) held.has (rest_of at) λ u done.
               last u (
                 ended {size = whole} _ _ standing held.changed done may_write
                   (λ i _.

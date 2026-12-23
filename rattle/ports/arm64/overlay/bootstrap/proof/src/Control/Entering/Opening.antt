@@ -22,7 +22,7 @@ from RattleMini.Arm64.Words use put
 from RattleMini.Code use Code, nothing, ◌++◌
 from RattleMini.Frames use image_depth, result_depth, spare_depth
 from RattleMini.Statements.Calls use link, note, spill_registers
-from RattleMiniProof.Activation.Changes use arguments_top, is_ordered, same_load
+from RattleMiniProof.Activation.Changes use arguments_top, is_even, is_ordered, same_load
 from RattleMiniProof.Activation.Trees use world_on
 from RattleMiniProof.Arm64.Accesses use puts, stores_under
 from RattleMiniProof.Arm64.Running use run, same_place
@@ -145,13 +145,14 @@ mod _ {linked : Linked} (this : Activation linked) where
         → At linked.text (emit (store_under r base under)) from
         → address + under ≡ s.register base
         → under ≤ 256
+        → address % 8 ≡ 0
         → (frame_pointer this ≤ address + 64) × (address ≤ frame_pointer this + 8)
         → Reaching (past (emit (store_under r base under)) from) (set_bytes 8 address word s)
         → Reaching from s
-    saves base r under address word from s has is_other code is_below small inside rest =
+    saves base r under address word from s has is_other code is_below small is_whole inside rest =
         let order = is_ordered this in
         run_code (
-          stores_under r base under address word has (rw is_other refl) is_below small
+          stores_under r base under address word has (rw is_other refl) is_below small is_whole
             (λ a low high.
               let is_hidden = is_free a (
                 omega only (low, high, inside, order.has_reserve, order.has_frame, order.has_return,
@@ -201,7 +202,8 @@ mod _ {linked : Linked} (this : Activation linked) where
                 λ a low high. writes.keeps a (omega only (low, high, apart)) in
             assume_words λ words.
             saves 29 (word_register index) (spare_depth index) address word at t refl refl own
-              (facts.0 ∙ sym now.registers.rbp) (omega only facts) (omega only facts)
+              (facts.0 ∙ sym now.registers.rbp) (omega only facts) (omega only (facts, is_even this))
+              (omega only facts)
               (next _ (record {
                 registers = record {
                   rsp = now.registers.rsp;
@@ -241,6 +243,7 @@ mod _ {linked : Linked} (this : Activation linked) where
         let entry = entry_core this in
         let is_deep : (64 ≤ top) × (top + 16 ≡ entry.register 31) =
           omega only (order.has_frame, order.has_plan, order.has_reserve) in
+        let whole : top % 8 ≡ 0 = omega only (is_even this) in
         let old = lowered.has_old in
         let after_one = rest_of linking in
         let after_two = rest_of after_one in
@@ -256,9 +259,9 @@ mod _ {linked : Linked} (this : Activation linked) where
         let third = stored_writes 8 (top - 8) image_start two in
         let fourth = stored_writes 8 (top - 16) place three in
         saves 17 29 16 top base from s refl refl (first_of linking) (omega only (old, is_deep)) omega
-          (omega only is_deep) (
+          whole (omega only is_deep) (
           saves 17 30 8 (top + 8) back _ _ refl refl (first_of after_one) (omega only (old, is_deep))
-            omega (omega only is_deep) (
+            omega (omega only whole) (omega only is_deep) (
             run_code (
               run (sub_imm 29 17 16) (first_of after_two) refl refl (
                 run (add_imm 31 16 0) (rest_of after_two) refl refl (
@@ -267,9 +270,9 @@ mod _ {linked : Linked} (this : Activation linked) where
                       let is_top : (s.register 17 + (2 ^ 64 - 16)) % 2 ^ 64 ≡ top =
                         omega only (old, is_deep, order.is_low) in
                       saves 29 16 8 (top - 8) image_start _ _ refl refl (first_of after_put)
-                        (omega only (is_top, is_deep)) omega (omega only is_deep) (
+                        (omega only (is_top, is_deep)) omega (omega only whole) (omega only is_deep) (
                         saves 29 8 16 (top - 16) place _ _ refl refl (rest_of after_put)
-                          (omega only (is_top, is_deep)) omega (omega only is_deep) (
+                          (omega only (is_top, is_deep)) omega (omega only whole) (omega only is_deep) (
                           same_address (note_ends from) (
                             rest _ (record {
                               registers = record {

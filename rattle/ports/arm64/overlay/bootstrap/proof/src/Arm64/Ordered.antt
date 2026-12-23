@@ -1,0 +1,380 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- New for ARM64.
+
+-- One word, to and from memory that another thread may reach: whole if its address is a multiple of
+-- its size, and else byte by byte.
+
+from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+use Rattle.assembler.specs.Arm64.Instructions as A64
+from Rattle.assembler.specs.Arm64.Instructions use add_imm, ldapr, lsr, movz, stlr, sub_imm, three
+from Rattle.assembler.specs.Arm64.Machine use Around, Core
+from Rattle.assembler.specs.Instructions use Bits16, Bits32, Bits64, Bits8, Width
+from Rattle.assembler.specs.Words use byte_count, load as read, wrap
+from Rattle.x64_refinement.specs.Convention use word_bytes
+from RattleMini.Arm64.Code use emit, if_zero
+from RattleMini.Arm64.Commands use store_byte, store_bytes, store_ordered
+from RattleMini.Arm64.Words use excess, is_working, load_byte, load_bytes, load_ordered, size_for
+from RattleMini.Code use ◌++◌
+from RattleMiniProof.Arm64.Leaves use apart, chain, read_small
+from RattleMiniProof.Arm64.Loops use loops, picks_code
+from RattleMiniProof.Arm64.Operators use Gives
+from RattleMiniProof.Arm64.Running use Goal, Runs, assume_words, run, same_place
+from RattleMiniProof.Arm64.Station use read_same
+from RattleMiniProof.Arm64.Streams use
+    CanTouch, IsWhole, go_load, go_store, read_word, runs_excess, width_range
+from RattleMiniProof.Machine.Commands.Written use Written, nothing_written, written_more
+from RattleMiniProof.Machine.Placed use At, first_of, past-join, rest_of
+from native.Bool use eqb
+from native.Nat use div-div-eq-div-mul, pow-le-pow_right, pow-succ'
+from std.Bool use false
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- A byte in front of the bytes that follow it.
+in_front : (done address : ℕ) (now bytes : ℕ → ℕ)
+    → done < 8
+    → ((a : ℕ) → now a ≡ bytes a)
+    → wrap (wrap (read done (address + 1) bytes * 256) + wrap (read 1 address now))
+      ≡ read (suc done) address bytes
+unfolding read
+in_front done address now bytes few same =
+    let small : read done (address + 1) bytes < 256 ^ 7 =
+      omega only (read_small done (address + 1) bytes,
+        pow-le-pow_right {n = 256} omega {i = done} {j = 7} (omega only few)) in
+    rw (same address) (omega only small)
+
+mod _ {around : Around} (goal : Goal around) where
+  -- `x0` has the bytes from `x1` on, and `x2` counts those before.
+  record Loading (address size : ℕ) (s : Core) (left : ℕ) (t : Core) : Type 0 where
+    done : ℕ
+    reaches : done + left ≡ size
+    has : t.register 0 ≡ read done (address + left) s.bytes
+    pointer : t.register 1 ≡ address + left
+    counter : t.register 2 ≡ left
+    unit : t.register 4 ≡ 256
+    registers : (r : ℕ) → is_working r ≡ false → t.register r ≡ s.register r
+    bytes : (a : ℕ) → t.bytes a ≡ s.bytes a
+
+  loads_byte : (address size left : ℕ) {from : ℕ} (s t : Core)
+      → CanTouch around.may_read address size
+      → size ≤ 8
+      → Loading address size s (suc left) t
+      → At around.text load_byte from
+      → Runs goal load_byte from t (Loading address size s left)
+  loads_byte address size left {from} s t can few it at rest = assume_words λ words.
+      let second = rest_of at in
+      let third = rest_of second in
+      let fourth = rest_of third in
+      let ends = past-join _ _ from ∙ past-join _ _ _ ∙ past-join _ _ _ ∙ past-join _ _ _ in
+      let inside : left + 1 ≤ size = omega only it.reaches in
+      let low = can.is_low (omega only inside) in
+      let there : wrap (t.register 1 + (2 ^ 64 - 1)) ≡ address + left =
+        omega only (it.pointer, low, inside) in
+      run (sub_imm 1 1 1) (first_of at) refl refl (
+        go_load Bits8 3 1 left (first_of second) can omega inside there (
+          run (three A64.mul 0 0 4) (first_of third) refl refl (
+            run (three A64.add 0 0 3) (first_of fourth) refl refl (
+              run (sub_imm 2 2 1) (rest_of fourth) refl refl (
+                same_place ends (
+                  rest _ (record {
+                    done = suc it.done;
+                    reaches = omega only it.reaches;
+                    has =
+                        rw (it.has, it.unit)
+                          (ap
+                              (λ a. wrap (
+                                wrap (read it.done a s.bytes * 256)
+                                + wrap (read 1 (address + left) t.bytes)))
+                              (omega only)
+                            ∙ in_front it.done (address + left) t.bytes s.bytes
+                                (omega only (it.reaches, few)) it.bytes);
+                    pointer = there;
+                    counter = omega only (it.counter, inside, few);
+                    unit = it.unit;
+                    registers = λ r idle.
+                        rw (apart r 0 refl idle, apart r 1 refl idle, apart r 2 refl idle,
+                            apart r 3 refl idle)
+                          (it.registers r idle);
+                    bytes = it.bytes;
+                  })))))))
+
+  loads_bytes : (w : Width) (address : ℕ) {from : ℕ} (s : Core)
+      → CanTouch around.may_read address (byte_count w)
+      → s.register 0 ≡ address
+      → At around.text (load_bytes w) from
+      → Runs goal (load_bytes w) from s (Gives (read (byte_count w) address s.bytes) s)
+  unfolding load_bytes read
+  loads_bytes w address {from} s can has at rest =
+      let size = byte_count w in
+      let (some, few) = width_range w in
+      let low = can.is_low some in
+      let second = rest_of at in
+      let third = rest_of second in
+      let fourth = rest_of third in
+      let ends = past-join _ _ from ∙ past-join _ _ _ ∙ past-join _ _ _ ∙ past-join _ _ _ in
+      run (add_imm 1 0 size) (first_of at) refl refl (
+        run (movz 2 size 0) (first_of second) refl refl (
+          run (movz 0 0 0) (first_of third) refl refl (
+            run (movz 4 256 0) (first_of fourth) refl refl (
+              loops goal 2 load_byte {Then = Gives (read size address s.bytes) s}
+                (Loading address size s) (rest_of fourth)
+                (λ k t it done.
+                  let none : k ≡ 0 = sym it.counter ∙ done in
+                  record {
+                    has =
+                        it.has
+                        ∙ ap (λ n. read n (address + k) s.bytes) {x = it.done} {y = size}
+                            (omega only (it.reaches, none))
+                        ∙ ap (λ a. read size a s.bytes) {x = address + k} {y = address}
+                            (omega only none);
+                    registers = it.registers;
+                    bytes = it.bytes;
+                  })
+                (λ t it. it.counter)
+                (λ k start t it _ code. loads_byte address size k s t can few it code) size
+                (record {
+                  done = 0;
+                  reaches = omega;
+                  has = refl;
+                  pointer = omega only (has, low);
+                  counter = omega only few;
+                  unit = refl;
+                  registers = λ r idle.
+                      rw (apart r 0 refl idle, apart r 1 refl idle, apart r 2 refl idle,
+                          apart r 4 refl idle)
+                        refl;
+                  bytes = λ _. refl;
+                })
+                λ t it. same_place ends (rest t it)))))
+
+  loads_whole : (w : Width) (address : ℕ) {from : ℕ} (s : Core)
+      → CanTouch around.may_read address (byte_count w)
+      → IsWhole w address
+      → s.register 0 ≡ address
+      → At around.text (emit (ldapr (size_for w) 0 0)) from
+      → Runs goal
+          (emit (ldapr (size_for w) 0 0))
+          from s
+          (Gives (read (byte_count w) address s.bytes) s)
+  loads_whole w address s can is_whole has at rest =
+      let same : address + 0 ≡ address = omega in
+      go_load w 0 0 0 at can (ap (λ a. a % byte_count w) same ∙ is_whole) omega (has ∙ sym same) (
+        rest _ (record {
+          has = read_word w (address + 0) s.bytes ∙ ap (λ a. read (byte_count w) a s.bytes) same;
+          registers = λ r idle. rw (apart r 0 refl idle) refl;
+          bytes = λ _. refl;
+        }))
+
+  pub loads_ordered : (w : Width) (address : ℕ) {from : ℕ} (s : Core)
+      → CanTouch around.may_read address (byte_count w)
+      → s.register 0 ≡ address
+      → At around.text (load_ordered w) from
+      → Runs goal (load_ordered w) from s (Gives (read (byte_count w) address s.bytes) s)
+  unfolding load_ordered
+  loads_ordered w address {from} s can has at = by_width w can at
+    where
+      tests : (w : Width) {from : ℕ}
+          → CanTouch around.may_read address (byte_count w)
+          → At around.text
+              (excess 1 0 w ++ if_zero 1 (emit (ldapr (size_for w) 0 0)) (load_bytes w))
+              from
+          → Runs goal
+              (excess 1 0 w ++ if_zero 1 (emit (ldapr (size_for w) 0 0)) (load_bytes w))
+              from s
+              (Gives (read (byte_count w) address s.bytes) s)
+      tests w can at = chain goal (runs_excess 1 0 w refl (first_of at)) λ t tested.
+          let has_t = tested.others 0 refl ∙ has in
+          let seen : (u : Core)
+              → Gives (read (byte_count w) address t.bytes) t u
+              → Gives (read (byte_count w) address s.bytes) s u =
+            λ _ it. record {
+              has =
+                  it.has ∙ read_same (byte_count w) address t.bytes s.bytes λ a _ _. tested.bytes a;
+              registers = λ r idle. it.registers r idle ∙ tested.others r (apart r 1 refl idle);
+              bytes = λ a. it.bytes a ∙ tested.bytes a;
+            } in
+          picks_code goal 1 _ _ (rest_of at)
+            (λ is_zero start code rest.
+              loads_whole w address t can
+                (ap (λ n. n % byte_count w) (sym has) ∙ sym tested.has ∙ is_zero) has_t code
+                λ u it. rest u (seen u it))
+            λ _ start code rest. loads_bytes w address t can has_t code λ u it. rest u (seen u it)
+
+      by_width : (w : Width)
+          → CanTouch around.may_read address (byte_count w)
+          → At around.text (load_ordered w) from
+          → Runs goal (load_ordered w) from s (Gives (read (byte_count w) address s.bytes) s)
+      by_width Bits8 can at = loads_whole Bits8 address s can omega has at
+      by_width Bits16 can at = tests Bits16 can at
+      by_width Bits32 can at = tests Bits32 can at
+      by_width Bits64 can at = tests Bits64 can at
+
+  -- ---- Stores
+
+  -- `x1` and `x2` stay, for a store of two words.
+  pub record Stores (address size word : ℕ) (s t : Core) : Type 0 where
+    pub others : (r : ℕ)
+        → (eqb r 0 ≡ false) × (eqb r 3 ≡ false) × (eqb r 4 ≡ false) × (eqb r 5 ≡ false)
+        → t.register r ≡ s.register r
+    pub written : Written address 0 size (word_bytes word) s.bytes t.bytes
+
+  -- `x5` points past the bytes that are written, and `x0` has the others.
+  record Storing (address size word : ℕ) (s : Core) (left : ℕ) (t : Core) : Type 0 where
+    done : ℕ
+    reaches : done + left ≡ size
+    has : t.register 0 ≡ word / 256 ^ done
+    pointer : t.register 5 ≡ address + done
+    counter : t.register 4 ≡ left
+    shift : t.register 3 ≡ 8
+    others : (r : ℕ)
+        → (eqb r 0 ≡ false) × (eqb r 3 ≡ false) × (eqb r 4 ≡ false) × (eqb r 5 ≡ false)
+        → t.register r ≡ s.register r
+    written : Written address 0 done (word_bytes word) s.bytes t.bytes
+
+  stores_byte : (address size word left : ℕ) {from : ℕ} (s t : Core)
+      → CanTouch around.may_write address size
+      → size ≤ 8
+      → Storing address size word s (suc left) t
+      → At around.text store_byte from
+      → Runs goal store_byte from t (Storing address size word s left)
+  stores_byte address size word left {from} s t can few it at rest = assume_words λ words.
+      let second = rest_of at in
+      let third = rest_of second in
+      let ends = past-join _ _ from ∙ past-join _ _ _ ∙ past-join _ _ _ in
+      let inside : it.done + 1 ≤ size = omega only it.reaches in
+      let low = can.is_low (omega only inside) in
+      let halved : word / 256 ^ it.done / 256 ≡ word / 256 ^ suc it.done =
+        div-div-eq-div-mul word (256 ^ it.done) 256
+        ∙ ap (word /◌) (omega only (pow-succ' 256 it.done)) in
+      go_store Bits8 0 5 it.done (first_of at) can omega inside it.pointer (
+        run (three lsr 0 0 3) (first_of second) refl refl (
+          run (add_imm 5 5 1) (first_of third) refl refl (
+            run (sub_imm 4 4 1) (rest_of third) refl refl (
+              same_place ends (
+                rest _ (record {
+                  done = suc it.done;
+                  reaches = omega only it.reaches;
+                  has = rw it.shift (omega only (words 0) ∙ ap (λ n. n / 256) it.has ∙ halved);
+                  pointer = omega only (it.pointer, low, inside);
+                  counter = omega only (it.counter, it.reaches, few);
+                  shift = it.shift;
+                  others = λ r differs. rw (differs.2, differs.3, differs.0) (it.others r differs);
+                  written =
+                      written_more it.written it.done 1 (t.register 0) 0 (suc it.done) (omega only)
+                        λ i within.
+                          ap (λ n. word_bytes n i) it.has
+                          ∙ ap (λ k. word / 256 ^ it.done / 256 ^ k % 256) {x = i} {y = 0}
+                              (omega only within)
+                          ∙ omega
+                          ∙ ap (λ k. word / 256 ^ k % 256) {x = it.done} {y = it.done + i}
+                              (omega only within);
+                }))))))
+
+  stores_bytes : (w : Width) (address : ℕ) {from : ℕ} (s : Core)
+      → CanTouch around.may_write address (byte_count w)
+      → s.register 1 ≡ address
+      → At around.text (store_bytes w) from
+      → Runs goal (store_bytes w) from s (Stores address (byte_count w) (s.register 0) s)
+  unfolding store_bytes
+  stores_bytes w address {from} s can has at rest =
+      let size = byte_count w in
+      let word = s.register 0 in
+      let (some, few) = width_range w in
+      let low = can.is_low some in
+      let second = rest_of at in
+      let third = rest_of second in
+      let ends = past-join _ _ from ∙ past-join _ _ _ ∙ past-join _ _ _ in
+      run (add_imm 5 1 0) (first_of at) refl refl (
+        run (movz 3 8 0) (first_of second) refl refl (
+          run (movz 4 size 0) (first_of third) refl refl (
+            loops goal 4 store_byte {Then = Stores address size word s}
+              (Storing address size word s) (rest_of third)
+              (λ k t it done.
+                let all : it.done ≡ size = omega only (it.reaches, sym it.counter ∙ done) in
+                record {
+                  others = it.others;
+                  written =
+                      subst (λ n. Written address 0 n (word_bytes word) s.bytes t.bytes) all
+                        it.written;
+                })
+              (λ t it. it.counter)
+              (λ k start t it _ code. stores_byte address size word k s t can few it code) size
+              (record {
+                done = 0;
+                reaches = omega;
+                has = omega;
+                pointer = omega only (has, low);
+                counter = omega only few;
+                shift = refl;
+                others = λ r differs. rw (differs.2, differs.1, differs.3) refl;
+                written = nothing_written address 0 0 (word_bytes word) s.bytes omega;
+              })
+              λ t it. same_place ends (rest t it))))
+
+  stores_whole : (w : Width) (address : ℕ) {from : ℕ} (s : Core)
+      → CanTouch around.may_write address (byte_count w)
+      → IsWhole w address
+      → s.register 1 ≡ address
+      → At around.text (emit (stlr (size_for w) 0 1)) from
+      → Runs goal
+          (emit (stlr (size_for w) 0 1))
+          from s
+          (Stores address (byte_count w) (s.register 0) s)
+  stores_whole w address s can is_whole has at rest =
+      let same : address + 0 ≡ address = omega in
+      let word = s.register 0 in
+      go_store w 0 1 0 at can (ap (λ a. a % byte_count w) same ∙ is_whole) omega (has ∙ sym same) (
+        rest _ (record {
+          others = λ _ _. refl;
+          written =
+              written_more (nothing_written address 0 0 (word_bytes word) s.bytes omega) 0
+                (byte_count w) word 0 (byte_count w) omega λ i _. ap (word_bytes word) omega;
+        }))
+
+  pub stores_ordered : (w : Width) (address : ℕ) {from : ℕ} (s : Core)
+      → CanTouch around.may_write address (byte_count w)
+      → s.register 1 ≡ address
+      → At around.text (store_ordered w) from
+      → Runs goal (store_ordered w) from s (Stores address (byte_count w) (s.register 0) s)
+  unfolding store_ordered
+  stores_ordered w address {from} s can has at = by_width w can at
+    where
+      tests : (w : Width)
+          → CanTouch around.may_write address (byte_count w)
+          → At around.text
+              (excess 4 1 w ++ if_zero 4 (emit (stlr (size_for w) 0 1)) (store_bytes w))
+              from
+          → Runs goal
+              (excess 4 1 w ++ if_zero 4 (emit (stlr (size_for w) 0 1)) (store_bytes w))
+              from s
+              (Stores address (byte_count w) (s.register 0) s)
+      tests w can at = chain goal (runs_excess 4 1 w refl (first_of at)) λ t tested.
+          let has_t = tested.others 1 refl ∙ has in
+          let seen : (u : Core)
+              → Stores address (byte_count w) (t.register 0) t u
+              → Stores address (byte_count w) (s.register 0) s u =
+            λ _ it. record {
+              others = λ r differs. it.others r differs ∙ tested.others r differs.2;
+              written = record {
+                keeps = λ a outside. it.written.keeps a outside ∙ tested.bytes a;
+                each = λ i above below.
+                    it.written.each i above below
+                    ∙ ap (λ word. word_bytes word i) (tested.others 0 refl);
+              };
+            } in
+          picks_code goal 4 _ _ (rest_of at)
+            (λ is_zero start code rest.
+              stores_whole w address t can
+                (ap (λ n. n % byte_count w) (sym has) ∙ sym tested.has ∙ is_zero) has_t code
+                λ u it. rest u (seen u it))
+            λ _ start code rest. stores_bytes w address t can has_t code λ u it. rest u (seen u it)
+
+      by_width : (w : Width)
+          → CanTouch around.may_write address (byte_count w)
+          → At around.text (store_ordered w) from
+          → Runs goal (store_ordered w) from s (Stores address (byte_count w) (s.register 0) s)
+      by_width Bits8 can at = stores_whole Bits8 address s can omega has at
+      by_width Bits16 can at = tests Bits16 can at
+      by_width Bits32 can at = tests Bits32 can at
+      by_width Bits64 can at = tests Bits64 can at

@@ -7,7 +7,7 @@
 -- Whatever Linux answers, it goes on or gives up.
 
 from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
-from Rattle.assembler.specs.Arm64.Instructions use add_imm, movz, sub_imm, svc, three
+from Rattle.assembler.specs.Arm64.Instructions use add_imm, dmb, movz, sub_imm, svc, three
 use Rattle.assembler.specs.Arm64.Instructions as A64
 from Rattle.assembler.specs.Arm64.Machine use Core, execute, fetched
 from Rattle.assembler.specs.Arm64.Processor use
@@ -34,7 +34,8 @@ from RattleMiniProof.Arm64.Leaves use put_runs
 from RattleMiniProof.Arm64.Running use
     From, Goal, assume_bytes, emitted, run, same_place, word_fetched
 from RattleMiniProof.Machine.Placed use At, first_of, past, past-join, rest_of
-from RattleMiniProof.Runtime.Running use Answered, asking, is_code, shown_answer
+from RattleMiniProof.Runtime.Running use
+    Answered, answered_at, asking, asking_at, ends_asking, is_code, shown_answer
 from RattleMiniProof.Runtime.Values use sign_of
 from RattleThreads.Kernel use Kernel, Service, claims_stack, ends_process, sets_up
 from RattleThreads.Machine use Host, stack_above, with_bytes
@@ -154,36 +155,35 @@ mod _ {abi : Abi arm_chip} (host : Host (processor_of arm_chip abi)) where
         → At host_text (ask number) pc
         → service_of host.image (some svc_word) (asking number s).register ≡ some service
         → ((registers : Registers)
-            → Shows arm_chip registers (past (emit (movz 8 number 0)) pc) (asking number s)
+            → Shows arm_chip registers (asking_at number pc) (asking number s)
             → host.kernel.service_at registers ≡ some service
             → Prepares host Then given (record { registers = registers; bytes = s.bytes }))
         → Ready Then given pc s
     unfolding ask
     asks {pc = pc} {s = s} number at found then =
-        let (_, _, is_word) = emitted svc (rest_of at) in
+        let own = rest_of at in
+        let (_, _, is_word) = emitted svc (first_of (rest_of own)) in
         run (movz 8 number 0) (first_of at) refl refl (
-          at_last λ registers shows.
-            then registers shows (serves is_word found registers shows))
+          run dmb (first_of own) refl refl (
+            at_last λ registers shows. then registers shows (serves is_word found registers shows)))
 
     -- Where the thread is once Linux has answered. Its memory may be new.
     answered : {before after : Registers} {result : ℤ} {pc : ℕ} {s : Core} (number : ℕ)
         (bytes : ℕ → ℕ)
         → At host_text (ask number) pc
-        → Shows arm_chip before (past (emit (movz 8 number 0)) pc) (asking number s)
+        → Shows arm_chip before (asking_at number pc) (asking number s)
         → host.kernel.Resumes before result after
         → let u = core_in (record { registers = after; bytes = bytes }) in
-          Shows arm_chip after (past (ask number) pc) u × Answered result (asking number s) u
+          Shows arm_chip after (answered_at number pc) u × Answered result (asking number s) u
     unfolding ask
     answered {before} {after} {result} {pc} number _ at shows resumes =
-        let (_, size, _) = emitted svc (rest_of at) in
+        let (_, size, _) = emitted svc (first_of (rest_of (rest_of at))) in
         let resumed : Resumed before result after =
           subst
             (λ (kernel : Kernel (processor_of arm_chip abi)). kernel.Resumes before result after)
             for_linux.is_linux resumes in
         (record {
-          is_at =
-              resumed.is_next ∙ rw shows.is_at (
-                  omega only (size, past-join (emit (movz 8 number 0)) (emit svc) pc));
+          is_at = resumed.is_next ∙ rw shows.is_at (omega only size);
           register = refl;
           flags = refl;
         },
@@ -195,14 +195,17 @@ mod _ {abi : Abi arm_chip} (host : Host (processor_of arm_chip abi)) where
 
     -- A thread that has this core runs on.
     goes_on : {Then : Condition} {given : Option Range} {registers : Registers} {pc : ℕ}
-        (bytes : ℕ → ℕ)
-        → ((address : ℕ) → bytes address < 256)
-        → Shows arm_chip registers pc (core_in (record { registers = registers; bytes = bytes }))
-        → Ready Then given pc (core_in (record { registers = registers; bytes = bytes }))
-        → Prepares host Then given (record { registers = registers; bytes = bytes })
-    unfolding preparing
-    goes_on {registers = registers} _ are_bytes shows ready =
-        ready.reaches (λ _. omega) are_bytes
+        (number : ℕ) (bytes : ℕ → ℕ)
+        → let u = core_in (record { registers = registers; bytes = bytes }) in
+          At host_text (ask number) pc
+          → ((address : ℕ) → bytes address < 256)
+          → Shows arm_chip registers (answered_at number pc) u
+          → Ready Then given (past (ask number) pc) u
+          → Prepares host Then given (record { registers = registers; bytes = bytes })
+    unfolding preparing ask
+    goes_on {registers = registers} {pc = pc} number _ at are_bytes shows ready =
+        (run dmb (rest_of (rest_of (rest_of at))) refl refl (
+            same_place (ends_asking number pc) ready)).reaches (λ _. omega) are_bytes
           (subst (λ (n : ℕ). n % 4 ≡ 0) shows.is_at (arm_follows.is_whole registers)) registers shows
 
     -- What is in the registers that matter once the stack's top is down, and once it is claimed.
@@ -296,7 +299,7 @@ mod _ {abi : Abi arm_chip} (host : Host (processor_of arm_chip abi)) where
                             asks_for_stack (probe_from sp) is_service has_room
                               (λ after resumes.
                                 let (shown, answer) = answered 135 t.bytes (first_of c7) shows resumes in
-                                goes_on t.bytes are_own shown (
+                                goes_on 135 t.bytes (first_of c7) are_own shown (
                                   run (add_imm 0 0 22) (first_of c8) refl refl (
                                     needs_zero (rest_of c8) λ is_zero.
                                       absurd (
@@ -308,7 +311,7 @@ mod _ {abi : Abi arm_chip} (host : Host (processor_of arm_chip abi)) where
                                 let v =
                                   execute (add_imm 0 0 22) 0
                                     (core_in (record { registers = after; bytes = all })) in
-                                goes_on all (are_small _ are_free are_own) shown (
+                                goes_on 135 all (first_of c7) (are_small _ are_free are_own) shown (
                                   run (add_imm 0 0 22) (first_of c8) refl refl (
                                     needs_zero (rest_of c8) λ _.
                                       same_place (sym (ends pc)) (
@@ -372,15 +375,17 @@ mod _ {abi : Abi arm_chip} (host : Host (processor_of arm_chip abi)) where
         → holds_ignore host.image action ≡ true
         → ((address : ℕ) → in_range (range action 32) address ≡ true → host.is_loaded address ≡ true)
         → At host_text (ignore_pipes action) pc
-        → ((registers : Registers) (u : Core)
-            → Shows arm_chip registers (past (ignore_pipes action) pc) u
+        → ((registers : Registers) (u : Core) (fence : ℕ)
+            → At host_text (emit dmb) fence
+            → past (emit dmb) fence ≡ past (ignore_pipes action) pc
+            → Shows arm_chip registers fence u
             → u.register 0 ≡ 0
             → u.register 19 ≡ s.register 19
             → u.register 31 ≡ s.register 31
             → u.bytes ≡ s.bytes
             → Then pages (record { registers = registers; bytes = s.bytes }))
         → Ready Then (some pages) pc s
-    unfolding ignore_pipes own_service or_else pick
+    unfolding ignore_pipes ask own_service or_else pick
     sets_up_pipes {Then} {pages} {pc} {s} action is_low is_ignored is_there at then =
         let c2 = rest_of at in
         let c3 = rest_of c2 in
@@ -405,12 +410,8 @@ mod _ {abi : Abi arm_chip} (host : Host (processor_of arm_chip abi)) where
                               (λ (bytes : ℕ → ℕ).
                                 Then pages (record { registers = after; bytes = bytes }))
                               (sym same_bytes)
-                              (then after _
-                                (subst
-                                  (λ (at : ℕ).
-                                    Shows arm_chip after at
-                                      (core_in (record { registers = after; bytes = s.bytes })))
-                                  (ends pc) shown)
+                              (then after _ _ (rest_of (rest_of (rest_of own)))
+                                (sym (ends_asking 134 _) ∙ ends pc) shown
                                 (sign_of (register_in after 0) omega (pos 0) answer.has_result).0
                                 (answer.keeps 19 refl ∙ has.others 19 refl)
                                 (answer.keeps 31 refl ∙ has.others 31 refl)

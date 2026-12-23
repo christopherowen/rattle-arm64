@@ -47,7 +47,7 @@ from RattleLanguage.Value use Byte, Pointer, Value, no_provenance, ptr, uninit, 
 from RattleMachine.Thread use Computation, Thread
 from RattleMachine.World use atomic_answer
 from RattleMemory.Memory use Memory
-from RattleMini.Arm64.Code use emit, emit_atomic
+from RattleMini.Arm64.Code use ahead_if_zero, emit, emit_atomic
 from RattleMini.Code use Code, ◌++◌
 from RattleMini.Control use intrinsic_code
 from RattleMini.Frames use Home
@@ -72,6 +72,7 @@ from RattleMiniProof.Invariant use
     Activation, At, Described, HasRegisters, Heap, IsFrame, Ready, Scope, encoding_in, frame_pointer
 from RattleMiniProof.Machine.Placed use
     first_of, moved_to, past, past-join, rest_of, size_of-nothing
+from RattleMiniProof.Arm64.Jumps use jumps_if_zero
 from RattleMiniProof.Arm64.Running use run
 from RattleMiniProof.Arm64.Worlds use run_code, then_mir
 from RattleMiniProof.Machine.Processor use KeepsSaved, is_saved
@@ -460,6 +461,17 @@ mod _ {linked : Linked} (this : Activation linked) (scope : Scope this) (target 
             }
   subtracts _ _ _ _ _ _ _ _ _ _ _ _ _ = no_action next
 
+  -- A branch to the next instruction does nothing, whether it is taken or not.
+  passing : {action : Option Action} {from : ℕ} {s : Core} {later : Code} (r : ℕ)
+      → IsAt this (ahead_if_zero r 0 ++ later) from
+      → Acts action (past (ahead_if_zero r 0) from) s
+      → Acts action from s
+  passing r code go = record {
+    from = run_code (
+        jumps_if_zero r 0 (first_of code) (λ _. then_mir (same_address (omega only) go.from))
+          λ _. then_mir go.from);
+  }
+
   exchanges : (order : Ordering) (ty : Ty) (a b c : Operand) (values : List Value)
       → Operates (compare_exchange order ty) [ a, b, c ] values
   unfolding exchange_code
@@ -474,7 +486,7 @@ mod _ {linked : Linked} (this : Activation linked) (scope : Scope this) (target 
             λ x has_old middle.
             putting 2 c second new_value _ (refl, refl) is_second are.1.1.0 middle
               (again (set_register 0 x t) still (low_kept 0 x t omega) refl)
-              λ y has_new last.
+              λ y has_new last. passing 0 last (
                 if_found next
                   (bind (layout.encode 0 old_value)
                     (read_number this.context.declarations.target.endianness layout.size))
@@ -491,7 +503,7 @@ mod _ {linked : Linked} (this : Activation linked) (scope : Scope this) (target 
                               (sym is_for_arm64)
                           ∙ is_number) in
                     acting order (Operations.compare_exchange expected new) pointer layout w facts _
-                      (set_register 2 y (set_register 0 x t)) last
+                      (set_register 2 y (set_register 0 x t)) (rest_of last)
                       (again _ still
                         (λ r saved.
                           low_kept 2 y (set_register 0 x t) omega r saved
@@ -501,8 +513,8 @@ mod _ {linked : Linked} (this : Activation linked) (scope : Scope this) (target 
                       (λ memory grows. (has_expected,
                         encodes is_for_arm64 (Described this) memory facts (wrap y) new_value new
                           (still_has grows has_new) is_new))
-                      (rw (← past-join _ _ _, ← past-join _ _ pc, same) goes) layout.decode
-                      (gives_old facts)
+                      (rw (← past-join _ _ _, ← past-join _ _ _, ← past-join _ _ pc, same) goes)
+                      layout.decode (gives_old facts))
   exchanges _ _ _ _ _ _ _ _ _ _ _ _ _ _ = no_action next
 
   -- It adds zero to a byte below the frame.

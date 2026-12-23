@@ -11,7 +11,7 @@ from Rattle.assembler.specs.Arm64.Decoding use
     size_with, three_with, two_with
 from Rattle.assembler.specs.Arm64.Instructions use
     Arithmetic, Condition, Instruction, Size, Three, Two, add_imm, jump, jump_if, call, call_to, jump_to, cbnz, cbz,
-    cmp, code_of, cset, dmb, encode, fcmp, fcvt, fcvt_mid, fields, fits, float, float_mid, float_top, fmov_from, fmov_to, load, load_under, movk, movz, msub, opposite_of, ret, store,
+    cmp, code_of, cset, dmb, encode, fcmp, fcvt, fcvt_mid, fields, fits, float, float_mid, float_top, fmov_from, fmov_to, ldapr, load, load_under, movk, movz, msub, opposite_of, ret, stlr, store,
     store_top, store_under, sub_imm, svc, three, three_mid, three_top, two, two_mid, two_top
 from Rattle.assembler.specs.Instructions use Precision
 from Rattle.assembler.specs.Words use other_precision
@@ -144,6 +144,22 @@ finds_load Size.bits8 _ _ _ _ = refl
 finds_load Size.bits16 _ _ _ _ = refl
 finds_load Size.bits32 _ _ _ _ = refl
 finds_load Size.bits64 _ _ _ _ = refl
+
+finds_ldapr : (size : Size) (rm mid rn rd : ℕ)
+    → from_fields (store_top size - 3) rm mid rn rd ≡ some (ldapr size rd rn)
+unfolding from_fields by_top pick mapped or_else size_with
+finds_ldapr Size.bits8 _ _ _ _ = refl
+finds_ldapr Size.bits16 _ _ _ _ = refl
+finds_ldapr Size.bits32 _ _ _ _ = refl
+finds_ldapr Size.bits64 _ _ _ _ = refl
+
+finds_stlr : (size : Size) (rm mid rn rd : ℕ)
+    → from_fields (store_top size - 0x184) rm mid rn rd ≡ some (stlr size rd rn)
+unfolding from_fields by_top pick mapped or_else size_with
+finds_stlr Size.bits8 _ _ _ _ = refl
+finds_stlr Size.bits16 _ _ _ _ = refl
+finds_stlr Size.bits32 _ _ _ _ = refl
+finds_stlr Size.bits64 _ _ _ _ = refl
 
 -- ---- The branches and the 16-bit immediates, whose fields run into bits 21 to 25
 
@@ -406,6 +422,14 @@ decode_encode (store_under rt rn under) fit =
     finds _ 0x7C0 (near' / 16) (4 * (near' % 16)) rn rt fit
       (omega only bounds, omega, omega only bounds, omega only bounds) omega
       (finds_store_under (near' / 16) (4 * (near' % 16)) rn rt ∙ rw whole refl)
+decode_encode (ldapr size rt rn) fit =
+    let bounds : (rt < 31) × (rn < 31) = grind_qf only fit in
+    finds _ (store_top size - 3) 31 48 rn rt fit
+      (omega, omega, omega only bounds, omega only bounds) refl (finds_ldapr size 31 48 rn rt)
+decode_encode (stlr size rt rn) fit =
+    let bounds : (rt < 31) × (rn < 31) = grind_qf only fit in
+    finds _ (store_top size - 0x184) 31 63 rn rt fit
+      (omega, omega, omega only bounds, omega only bounds) refl (finds_stlr size 31 63 rn rt)
 decode_encode (jump words) fit =
     let bound : words < 0x4000000 = grind_qf only fit in
     let top = 160 + words / 0x200000 in

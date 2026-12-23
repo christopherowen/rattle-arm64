@@ -9,11 +9,11 @@ from Rattle.assembler.specs.Arm64.Atomics use
 from Rattle.assembler.specs.Arm64.Instructions use
     Condition, Instruction, Size, Three, Two, adc, adcs, add, add_imm, adds, and, asr, bits16, bits32,
     bits64, bits8, call, call_to, cbnz, cbz, clz, cmp, cset, dmb, encode, eor, eq, fadd, fcmp, fcvt, fdiv,
-    float, fmov_from, fmov_to, fmul, fsub, ge, gt, hi, hs, jump, jump_if, jump_to, le, lo, load, load_under, ls, lsl, lsr, lt, mi, movk, movz, msub, mul, ne,
+    float, fmov_from, fmov_to, fmul, fsub, ge, gt, hi, hs, jump, jump_if, jump_to, ldapr, le, lo, load, load_under, ls, lsl, lsr, lt, mi, movk, movz, msub, mul, ne,
     orr, pl, rbit, ret, sbc, sbcs, store, store_under, sub, sub_imm, subs, svc, sxtb, sxth, sxtw,
-    three, two, udiv, umulh, uxtb, uxth, uxtw, vc, vs
+    stlr, three, two, udiv, umulh, uxtb, uxth, uxtw, vc, vs
 from Rattle.assembler.specs.Instructions use Double, Single
-from Rattle.assembler.specs.Arm64.Machine use Access, Around, Core, access_of, bit, byte_count, in_float, no_access, reads, step, writes
+from Rattle.assembler.specs.Arm64.Machine use Access, Around, Core, access_of, bit, byte_count, in_float, may_run, no_access, reads, step, writes
 from native.Bool use eqb, leb, ltb
 from std.Bool use Bool, cond, false, true, ◌&&◌
 from std.List use List, [], ◌++◌, ◌∷◌
@@ -43,7 +43,7 @@ summed bytes (suc count) address =
     + summed bytes count (address + 1)
 
 touched : Access → (bytes : ℕ → ℕ) → ℕ
-touched (writes start count) bytes = summed bytes count start
+touched (writes start count) bytes = summed bytes (count + 8) start  -- and none behind it may differ
 touched _ _ = 0
 
 registers : (register : ℕ → ℕ) (count from : ℕ) → List ℕ
@@ -87,6 +87,12 @@ probe _ i s =
     let around : Around =
       record { text = text_of i; may_read = in_buffer; may_write = in_buffer } in
     shown (encode i) (access_of i s) (step around 0x40000 s)
+
+-- Whether an instruction may run with this address in `x1`, if the thread may read and write below these ends.
+allowed : Instruction → (address readable writable : ℕ) → ℕ
+allowed i address readable writable =
+    bit (may_run (record { text = λ _. none; may_read = λ a. ltb a readable; may_write = λ a. ltb a writable }) i
+      (start 0 address 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0))
 
 -- The kernel's model has these apart from `step`, since other threads can see them.
 probe_atomic : ℕ → Atomic → Core → List ℕ

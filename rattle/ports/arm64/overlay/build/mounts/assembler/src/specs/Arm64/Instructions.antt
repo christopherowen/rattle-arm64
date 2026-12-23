@@ -45,6 +45,7 @@ pub data Instruction : Type 0 where
   add_imm sub_imm : (rd rn imm : ℕ) → Instruction
   load store : Size → (rt rn units : ℕ) → Instruction  -- `units` counts in the access's size
   load_under store_under : (rt rn under : ℕ) → Instruction  -- 8 bytes, at `rn - under`
+  ldapr stlr : Size → (rt rn : ℕ) → Instruction  -- ordered, with no offset
   jump call : (words : ℕ) → Instruction
   jump_if : Condition → (words : ℕ) → Instruction
   cbz cbnz : (rt words : ℕ) → Instruction
@@ -179,6 +180,8 @@ encode (load size rt rn units) = 0x200000 * (store_top size + 2) + 0x400 * units
 encode (store size rt rn units) = 0x200000 * store_top size + 0x400 * units + 0x20 * rn + rt
 encode (load_under rt rn under) = 0x200000 * 0x7C2 + 0x1000 * (512 - under) + 0x20 * rn + rt
 encode (store_under rt rn under) = 0x200000 * 0x7C0 + 0x1000 * (512 - under) + 0x20 * rn + rt
+encode (ldapr size rt rn) = fields (store_top size - 3) 31 48 rn rt
+encode (stlr size rt rn) = fields (store_top size - 0x184) 31 63 rn rt
 encode (jump words) = 0x4000000 * 5 + words
 encode (call words) = 0x4000000 * 37 + words
 encode (jump_if c words) = 0x1000000 * 0x54 + 0x20 * words + code_of c
@@ -219,6 +222,8 @@ fits (load _ rt rn units) = is_general rt && (is_base rn && ltb units 2048)
 fits (store _ rt rn units) = is_general rt && (is_base rn && ltb units 2048)
 fits (load_under rt rn under) = is_general rt && (is_base rn && (ltb 0 under && ltb under 257))
 fits (store_under rt rn under) = is_general rt && (is_base rn && (ltb 0 under && ltb under 257))
+fits (ldapr _ rt rn) = is_general rt && is_general rn
+fits (stlr _ rt rn) = is_general rt && is_general rn
 fits (jump words) = ltb words 0x4000000
 fits (call words) = ltb words 0x4000000
 fits (jump_if _ words) = ltb words 0x80000

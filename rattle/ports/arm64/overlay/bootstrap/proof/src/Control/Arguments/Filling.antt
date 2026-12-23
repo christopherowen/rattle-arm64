@@ -146,6 +146,7 @@ mod _ {linked : Linked} {this : Activation linked} {goal : Goal (runner_of this.
                 stores 17 31 (index - 6) address word held (rw has.1 (grind_qf only order.is_whole))
                   (omega only (has, is_late))
                   (omega only (fits, is_late, order.has_frame, order.is_low))
+                  (omega only order.is_whole)
                   (λ a low high.
                     let is_hidden = is_unreachable frame valid.well_formed a (
                       inr (inl (

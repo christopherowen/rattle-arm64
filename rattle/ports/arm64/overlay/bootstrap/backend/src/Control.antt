@@ -39,7 +39,7 @@ use RattleMini.Simple
 from RattleMini.Statements.Atomics use
     exchange_code, fence_code, fetch_code, load_code, update_code
 from RattleMini.Statements.Calls use
-    Passed, a_number, as_word, function_call, go_to, keep_result, or_invalid, prologue, return_code,
+    Passed, a_number, as_word, deep, function_call, go_to, keep_result, or_invalid, prologue, return_code,
     routine_call, stub
 from RattleMini.Statements.Floats use float_code
 from RattleMini.Words use Word, below, binary, choose, is_equal, number, remainder, store, subtract
@@ -77,9 +77,9 @@ mod _ (context : Context) where
   -- How deep storage goes, and its address. The frame is aligned to 16 bytes.
   unfoldable pub storage_at : (top bytes align : ℕ) → ℕ × Word
   storage_at top bytes align = elim (eqb (16 % align) 0) [
-    | true ↦ let depth = round_up (top + bytes) align in (depth, below depth)
+    | true ↦ let depth = round_up (top + bytes) align in (depth, deep depth)
     | false ↦
-        let highest = below (top + bytes) in
+        let highest = deep (top + bytes) in
         (top + bytes + align, binary subtract highest (binary remainder highest (number align)))
   ]
 

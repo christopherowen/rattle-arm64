@@ -11,7 +11,7 @@ from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌/◌
 from Prim.Native.String use String
 from Rattle.assembler.specs.Arm64.Atomics use Atomic, swpal
 from Rattle.assembler.specs.Arm64.Instructions use
-    add_imm, cmp, cset, eq, load, lsr, movz, msub, ret, store, sub_imm, svc, three, two, uxtw
+    add_imm, cmp, cset, dmb, eq, ldapr, lsr, movz, msub, ret, stlr, sub_imm, svc, three, two, uxtw
 use Rattle.assembler.specs.Arm64.Instructions as A64
 from Rattle.base.specs.Item use item_id
 from Rattle.link.specs.Internal.Sections use in_pages
@@ -55,9 +55,10 @@ panic_code = piece 4 0
 unfoldable pub back : Code
 back = emit (ret 30)
 
--- Linux takes the call's number in `x8`.
+-- Linux takes the call's number in `x8`. An exception orders no memory, so the barriers do: what
+-- the thread did before comes before what Linux does, and that before what the thread does next.
 unfoldable pub ask : (number : ℕ) → Code
-ask number = emit (movz 8 number 0) ++ emit svc
+ask number = emit (movz 8 number 0) ++ (emit dmb ++ (emit svc ++ emit dmb))
 
 unfoldable pub exit_code : Code
 exit_code = ask 94
@@ -216,41 +217,44 @@ map_code slots region =
 -- Finds the end of the string that `x7` points to: the address after its zero.
 unfoldable pub past_text : Code
 past_text =
-    emit (movz 8 1 0) ++ until_zero 8 (emit (load A64.bits8 8 7 0) ++ emit (add_imm 7 7 1))
+    emit (movz 8 1 0) ++ until_zero 8 (emit (ldapr A64.bits8 8 7) ++ emit (add_imm 7 7 1))
 
 -- Linux leaves `argc` where the stack pointer points, then `argv` and a null, then `envp` and a null.
 -- This leaves `argv` in `x1`, `envp` in `x4`, the first string in `x0`, and the last argument in `x7`,
 -- which is also where `x5` points.
 unfoldable pub find_lists : Code
 find_lists =
-    emit (load A64.bits64 4 A64.sp 0)
-    ++ (emit (add_imm 1 A64.sp 8)
-        ++ (emit (three A64.add 4 4 4)
+    emit (add_imm 1 A64.sp 0)
+    ++ (emit (ldapr A64.bits64 4 1)
+        ++ (emit (add_imm 1 1 8)
             ++ (emit (three A64.add 4 4 4)
                 ++ (emit (three A64.add 4 4 4)
-                    ++ (emit (three A64.add 4 4 1)
-                        ++ (emit (sub_imm 5 4 8)
-                            ++ (emit (add_imm 4 4 8)
-                                ++ (emit (load A64.bits64 0 1 0) ++ emit (load A64.bits64 7 5 0)))))))))
+                    ++ (emit (three A64.add 4 4 4)
+                        ++ (emit (three A64.add 4 4 1)
+                            ++ (emit (sub_imm 5 4 8)
+                                ++ (emit (add_imm 4 4 8)
+                                    ++ (emit (ldapr A64.bits64 0 1)
+                                        ++ emit (ldapr A64.bits64 7 5))))))))))
 
 -- Goes through `envp` with `x5`, which ends after its null. The last pointer before that is in `x7`.
 unfoldable pub pass_list : Code
 pass_list =
-    emit (load A64.bits64 7 5 0)
-    ++ (emit (load A64.bits64 3 4 0)
+    emit (ldapr A64.bits64 7 5)
+    ++ (emit (ldapr A64.bits64 3 4)
         ++ (emit (add_imm 5 4 8)
             ++ until_zero 3
-                (emit (add_imm 7 3 0) ++ (emit (load A64.bits64 3 5 0) ++ emit (add_imm 5 5 8)))))
+                (emit (add_imm 7 3 0) ++ (emit (ldapr A64.bits64 3 5) ++ emit (add_imm 5 5 8)))))
+
+abbrev pub record_next : (r : ℕ) → Code
+record_next r = emit (stlr A64.bits64 r 6) ++ emit (add_imm 6 6 8)
 
 -- `bounds` are the 48 bytes of the static that points to the arguments and to the environment.
 unfoldable pub record_bounds : (bounds : ℕ) → Code
 record_bounds bounds =
     put 6 bounds
-    ++ (emit (store A64.bits64 0 6 0)
-        ++ (emit (store A64.bits64 2 6 1)
-            ++ (emit (store A64.bits64 7 6 2)
-                ++ (emit (store A64.bits64 1 6 3)
-                    ++ (emit (store A64.bits64 4 6 4) ++ emit (store A64.bits64 5 6 5))))))
+    ++ (record_next 0
+        ++ (record_next 2
+            ++ (record_next 7 ++ (record_next 1 ++ (record_next 4 ++ record_next 5)))))
 
 unfoldable pub find_inputs : (bounds : ℕ) → Code
 find_inputs bounds =

@@ -41,7 +41,7 @@ from RattleMini.Code use ◌++◌
 from RattleMini.Statements.Calls use
     Passed, a_number, address_at, as_word, is_word, keep_result, put, word_at, word_in
 from RattleMiniProof.Activation.Changes use
-    home_facts, is_ordered, is_unreachable, value_is_of, with_value
+    home_facts, is_even, is_ordered, is_unreachable, value_is_of, with_value
 from RattleMiniProof.Activation.Trees use assuming, unless_fault, world_on
 from RattleMiniProof.Arm64.Accesses use goes_under, loads, puts, set_twice, stores
 from RattleMiniProof.Arm64.Leaves use read_small
@@ -51,7 +51,8 @@ from RattleMiniProof.Host use runner_of
 from RattleMiniProof.Invariant use
     Activation, At, Described, HasValue, Heap, HoldsAt, IsFrame, IsLaidOut, Ready, Scope,
     encoding_in, frame_pointer
-from RattleMiniProof.Machine.Placed use first_of, past, past-join, rest_of, size_of-nothing
+from RattleMiniProof.Machine.Placed use
+    first_of, given_code, past, past-join, rest_of, size_of-nothing, was_given
 from RattleMiniProof.Objects.Claims use IsOf
 from RattleMiniProof.Objects.Layouts use size_found
 from RattleMiniProof.Objects.Typing use address_is_word, is_of_type, same_passing, size_of_value
@@ -306,17 +307,23 @@ mod _ {linked : Linked} {this : Activation linked} {goal : Goal (runner_of this.
         let own : eqb r r ≡ true = grind_qf in rw own (omega only order.is_low) in
       let first = under_frame r depth in
       let second = emit (load_word r) in
+      let (passes, same) = was_given _ (first ++ second) code in
+      let own = given_code _ (first ++ second) code in
+      let is_whole : depth % 8 ≡ 0 = grind_qf only passes in
+      let hidden = λ (a : ℕ) (low : place ≤ a) (high : a < place + 8).
+        is_unreachable frame valid.well_formed a
+          (inl (inl (omega only (low, high, inside, order.has_plan, order.has_frame)))) in
       run_code (
         goes_under r depth _ differs.0 has_rbp
-          (omega only (inside, order.has_plan, order.has_frame)) (first_of code) (
+          (omega only (inside, order.has_plan, order.has_frame)) (first_of own) (
           loads r r 0 place (rw differs.1 refl) (omega only is_place) (omega only order.is_low)
-            (λ a low high.
-              let is_hidden = is_unreachable frame valid.well_formed a (
-                inl (inl (omega only (low, high, inside, order.has_plan, order.has_frame)))) in
-              grind_qf only is_hidden)
-            (rest_of code)
+            (omega only (is_whole, inside, (is_even this), order.has_plan, order.has_frame))
+            (λ a low high. grind_qf only (hidden a low high))
+            (λ a low high. grind_qf only (hidden a low high))
+            (rest_of own)
             (rw (set_twice r place word s small)
-              (then_mir (same_address (past-join first second from) rest)))))
+              (then_mir (
+                same_address (ap (λ code. past code from) same ∙ past-join first second from) rest)))))
 
 mod _ {linked : Linked} {this : Activation linked} {goal : Goal (runner_of this.host)}
     {scope : Scope this} {locals : Locals} {h : Heap} {from : ℕ} {s : Core} where
@@ -448,22 +455,27 @@ mod _ {linked : Linked} {this : Activation linked} {goal : Goal (runner_of this.
               };
               frame = if_not (omega only is_room) well_formed;
             }) in
-          let whole : IsAt this (under_frame 1 home.depth ++ emit (store bits64 0 1 0)) from =
-            rw is_room at at in
+          let both = under_frame 1 home.depth ++ emit (store bits64 0 1 0) in
+          let (passes, same) = was_given (eqb (home.depth % 8) 0) both (rw is_room at at) in
+          let own = given_code (eqb (home.depth % 8) 0) both (rw is_room at at) in
+          let is_whole : home.depth % 8 ≡ 0 = grind_qf only passes in
           record {
             from =
                 run_code (
                   goes_under 1 home.depth _ refl ready.registers.rbp
-                    (omega only (facts.is_inside, order.has_plan, order.has_frame)) (first_of whole)
+                    (omega only (facts.is_inside, order.has_plan, order.has_frame)) (first_of own)
                     (stores 0 1 0 address word refl refl (omega only order.is_low) (omega only order.is_low)
+                      (omega only (is_whole, facts.is_inside, is_even this, order.has_plan, order.has_frame))
                       (λ a low high.
                         let is_hidden = is_unreachable ready.frame.is_laid_out well_formed a (
                           inl (inl (omega only (low, high, facts.is_inside, is_room, order.has_plan,
                             order.has_frame)))) in
                         grind_qf only is_hidden)
-                      (rest_of whole)
+                      (rest_of own)
                       (then_mir (
-                        same_address (past-join (under_frame 1 home.depth) _ from)
+                        same_address
+                          (ap (λ code. past code from) same
+                            ∙ past-join (under_frame 1 home.depth) _ from)
                           (rw is_room at next.from)))));
           }
 

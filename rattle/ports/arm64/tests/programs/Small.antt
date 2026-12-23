@@ -7,11 +7,11 @@ from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌^◌
 from RattleLanguage.Syntax use
     Body, Constants, Function, Operand, Place, Statement, Static, StaticId, ThreadLocal, Ty, abort,
     add, address_of, aggregate_constant, array, assign, atomic_load, atomic_store, binary, block,
-    bool, call, compare_exchange, cond, constant, copy, deref, eq, exit, fence, fetch, function,
-    further, i32, int, intrinsic, isize, load, loop, lt, map_pages, next_constant, no_constants,
-    raw_pointer, remap_pages, return, scalar_constant, seq_cst, skip, static_pointer, store, strict,
-    sub, swap, system_call, thread_local_pointer, u64, u8, unit, unmap_pages, user_abort, usize,
-    wrapping, ◌⨾◌
+    bool, bulk, call, compare_exchange, cond, constant, copy, copy_bytes, deref, eq, exit, fence,
+    fetch, function, further, i32, int, intrinsic, isize, load, loop, lt, map_pages, next_constant,
+    no_constants, offset, raw_pointer, remap_pages, return, scalar_constant, seq_cst, skip,
+    static_pointer, store, strict, sub, swap, system_call, thread_local_pointer, u64, u8, unaligned,
+    unit, unmap_pages, user_abort, usize, wrapping, ◌⨾◌
 from RattleLanguage.Target use aarch64
 from RattleMini.Source use Source
 from native.Bool use eqb
@@ -159,6 +159,24 @@ copies =
             (intrinsic (system_call "write") [ constant (int i32) 1, copy 2, constant usize 8 ])
         ⨾ return (constant (int u8) 0)
         ⨾ skip)
+
+-- Stores and loads a word that crosses a multiple of 16, and moves 8 bytes down by 5, and up by 5.
+abbrev pub shifts : Source
+shifts =
+    with_main
+      (assign 2 (intrinsic map_pages [ constant usize 65536 ])
+        ⨾ assign 2 (intrinsic offset [ copy 2, constant isize 8 ])
+        ⨾ assign 5 (intrinsic offset [ copy 2, constant isize 5 ])
+        ⨾ store (unaligned (at 5)) (constant word 0x0807060504030201)
+        ⨾ assign 3 (load (unaligned (at 5)))
+        ⨾ expect 3 0x0807060504030201
+            (bulk 6 copy_bytes [ copy 2, copy 5, constant usize 8 ]
+              ⨾ assign 3 (load (at 2))
+              ⨾ expect 3 0x0807060504030201
+                  (store (at 2) (constant word 0x1817161514131211)
+                    ⨾ bulk 6 copy_bytes [ copy 5, copy 2, constant usize 8 ]
+                    ⨾ assign 3 (load (unaligned (at 5)))
+                    ⨾ expect 3 0x1817161514131211 (return (constant (int u8) 0) ⨾ skip))))
 
 -- It uses each atomic operation on the counter, and then one on its first byte alone.
 abbrev pub atomics : Source

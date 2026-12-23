@@ -111,6 +111,8 @@ mod _ {abi : Abi arm_chip} {build : Build (processor_of arm_chip abi)} (for_linu
       let top = s.register 31 in
       let bounds = frame.is_low in
       let base : IsBase 31 s = grind_qf only frame.is_aligned in
+      let whole : ((top - 16) % 8 ≡ 0) × ((top - 8) % 8 ≡ 0) =
+        omega only (frame.is_aligned, bounds) in
       let own = λ (address : ℕ) (above : top ≤ address + 16) (below : address < top).
         may address (frame.is_scratch address above below) in
       let b = rest_of at in
@@ -121,10 +123,10 @@ mod _ {abi : Abi arm_chip} {build : Build (processor_of arm_chip abi)} (for_linu
       let g = rest_of f in
       let h = rest_of g in
       let last = rest_of h in
-      stores_under 0 31 16 (top - 16) (s.register 0) refl base (omega only bounds) omega
+      stores_under 0 31 16 (top - 16) (s.register 0) refl base (omega only bounds) omega whole.0
         (λ address above below. own address (omega only (above, bounds)) (omega only (below, bounds)))
         (first_of at) (
-          stores_under 1 31 8 (top - 8) (s.register 1) refl base (omega only bounds) omega
+          stores_under 1 31 8 (top - 8) (s.register 1) refl base (omega only bounds) omega whole.1
             (λ address above below.
               own address (omega only (above, bounds)) (omega only (below, bounds)))
             (first_of b) (

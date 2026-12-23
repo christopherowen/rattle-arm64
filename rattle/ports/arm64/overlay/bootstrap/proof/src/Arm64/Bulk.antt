@@ -8,32 +8,37 @@
 
 from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
 from Rattle.assembler.specs.Instructions use Bits16, Bits32, Bits64, Bits8, Width
-from Rattle.assembler.specs.Words use byte_count, invert, load as read, wrap
+from Rattle.assembler.specs.Words use byte_count, invert, load as read, stored, wrap
 from Rattle.x64_refinement.specs.Convention use word_bytes
 from Rattle.x64_refinement.specs.Lemmas.Values use word_bytes-load
-from RattleMini.Arm64.Code use ahead, ahead_if, emit
+from RattleMini.Arm64.Code use ahead, ahead_if, emit, if_zero
 from RattleMini.Arm64.Commands use
-    all, down, downward, each_byte, either_way, fill, filling, moves, spreading, up, widest
-from Rattle.assembler.specs.Arm64.Instructions use add_imm, bits8, cmp, lo, load, mul, store, three, two, uxtb
+    all, down, downward, each_byte, either_way, fetch_at, fill, filling, moves, put_at, short_copy,
+    spreading, up, way_excess, widest
+from Rattle.assembler.specs.Arm64.Instructions use
+    add_imm, bits8, cmp, ldapr, lo, mul, three, two, uxtb
 use Rattle.assembler.specs.Arm64.Instructions as A64
 from Rattle.assembler.specs.Arm64.Machine use Around, Core, all_from
 use Rattle.assembler.specs.Arm64.Machine as Arm
 from RattleMiniProof.Arm64.Jumps use ahead_size, jumps, jumps_if
+from RattleMiniProof.Arm64.Loops use picks_code
 from RattleMiniProof.Arm64.Leaves use Sets, apart, chain, put_runs, runs_nothing
 from RattleMiniProof.Arm64.Numbers use tests_below
 from RattleMiniProof.Arm64.Running use
     AreBytes, AreWords, From, Goal, Runs, assume_bytes, assume_words, run, same_place
 from RattleMiniProof.Arm64.Station use all_allowed
 from RattleMiniProof.Arm64.Streams use
-    CanTouch, Filled, Finds, Progress, go_load, go_load_at, go_store_at, read_word, run_all, run_each, same_size, starts, width_range
-from RattleMini.Arm64.Words use is_working, put, size_for
+    CanTouch, Filled, Finds, IsWhole, Progress, both_whole, go_load, go_load_at, go_store,
+    go_store_at, read_word, run_all, run_each, runs_way_excess, same_size, starts, width_range
+from RattleMini.Arm64.Words use is_working, put
 from RattleFunction.Proofs.Blocks use by_test
 from RattleMini.Code use Code, size_of, ◌++◌
 from RattleMiniProof.Machine.Commands.Written use Written, nothing_written, written_more
+from RattleMiniProof.Machine.Meaning use AllIn
 from RattleMiniProof.Machine.Placed use At, first_of, past, past-join, rest_of
 from native.Bool use eqb, ltb
 from native.Nat use mod-eq-sub-mod, mod-eq_of_lt
-from std.Bool use Bool, false, true
+from std.Bool use Bool, false, true, ◌&&◌, ◌||◌
 from std.Logic use inl, inr, ◌⊎◌
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
@@ -79,17 +84,35 @@ mod _ {around : Around} (goal : Goal around) where
     abbrev old : ℕ → ℕ
     old i = s.bytes (source + i) % 256
 
+    abbrev ReadsFirst : Type 0
+    ReadsFirst = (size ≡ 0) ⊎ (target ≤ source) ⊎ (source + size ≤ target)
+
+    finds_up : ReadsFirst → (more : ℕ) → Finds goal s target size source old up more
+    finds_up reads_first more count now fits written i inside =
+        ap (λ n. n % 256)
+          (written.keeps (source + count + i) (omega only (reads_first, inside, fits))
+            ∙ ap s.bytes {x = source + count + i} {y = source + (count + i)} (omega only))
+
+    -- A byte at a time.
+    pub bytes_up :
+        (s.register 1 ≡ target) × (s.register 0 ≡ source) × (s.register 2 ≡ size)
+        → ReadsFirst
+        → At around.text (each_byte up) from
+        → Runs goal (each_byte up) from s (Writes target size old s)
+    bytes_up has reads_first at rest =
+        run_each goal s target size source old can_write up 0 s at
+          (can_read, finds_up reads_first 1)
+          (starts goal s target size source old up (omega only has) (omega only has))
+          (omega only has)
+          λ t done. rest t (record { registers = done.registers; written = done.written })
+
     pub copies_up :
         (s.register 1 ≡ target) × (s.register 0 ≡ source) × (s.register 2 ≡ size)
-        → (size ≡ 0) ⊎ (target ≤ source) ⊎ (source + size ≤ target)
+        → ReadsFirst
         → At around.text (all up) from
         → Runs goal (all up) from s (Writes target size old s)
     copies_up has reads_first at rest =
-        let finds : (more : ℕ) → Finds goal s target size source old up more =
-          λ more count now fits written i inside.
-            ap (λ n. n % 256)
-              (written.keeps (source + count + i) (omega only (reads_first, inside, fits))
-                ∙ ap s.bytes {x = source + count + i} {y = source + (count + i)} (omega only)) in
+        let finds = finds_up reads_first in
         run_all goal s target size source old can_write up s at (can_read, finds 8) (can_read, finds 1)
           (starts goal s target size source old up (omega only has) (omega only has)) has.2
           λ t done. rest t (record { registers = done.registers; written = done.written })
@@ -297,7 +320,7 @@ mod _ {around : Around} (goal : Goal around) where
 
       Parts : (one small : Bool) → Code
       Parts one small = elim one [
-        | true ↦ emit (add_imm 1 0 0) ++ emit (load bits8 0 0 0) ++ put 2 (suc count) ++ filling
+        | true ↦ emit (add_imm 1 0 0) ++ emit (ldapr bits8 0 0) ++ put 2 (suc count) ++ filling
         | false ↦
             put 1 size
             ++ emit (three A64.add 1 0 1)
@@ -322,10 +345,10 @@ mod _ {around : Around} (goal : Goal around) where
           let third = rest_of second in
           let ends =
             past-join (emit (add_imm 1 0 0)) _ from
-            ∙ past-join (emit (load bits8 0 0 0)) _ _
+            ∙ past-join (emit (ldapr bits8 0 0)) _ _
             ∙ past-join (put 2 (suc count)) filling _ in
           run (add_imm 1 0 0) (first_of at) refl refl (
-            go_load Bits8 0 0 0 refl (first_of second) can_read (omega only some_bytes)
+            go_load Bits8 0 0 0 (first_of second) can_read omega (omega only some_bytes)
               (omega only has) (
               put_runs goal 2 (suc count) (first_of third) λ t it.
                 fills t source (size * suc count) can_write
@@ -428,64 +451,171 @@ mod _ {around : Around} (goal : Goal around) where
             λ from_8. rw from_8 (
               let large : 8 ≤ left = grind_qf only from_8 in omega only (suits, large)))
 
+  -- An address is at a multiple of every width that is still to come.
+  suits_from : (base size : ℕ) → IsWhole (widest size) base → Suits base size
+  unfolding widest
+  suits_from base size whole =
+      by_test (ltb size 4)
+        (λ under_4.
+          by_test (ltb size 2)
+            (λ under_2. let small : size < 2 = grind_qf only under_2 in omega only small)
+            λ from_2.
+              let small : size < 4 = grind_qf only under_4 in
+              omega only (small, rw (under_4, from_2) at whole))
+        λ from_4.
+          by_test (ltb size 8)
+            (λ under_8.
+              let small : size < 8 = grind_qf only under_8 in
+              omega only (small, rw (from_4, under_8) at whole))
+            λ from_8. omega only (rw (from_4, from_8) at whole)
+
   mod _ (first : Core) (target source size : ℕ) (can_write : CanTouch around.may_write target size)
       (can_read : CanTouch around.may_read source size)
-      (reads_first : (target ≤ source) ⊎ (source + size ≤ target)) where
-    -- Only `x3` and the target are changed so far.
+      (reads_first : (target ≤ source) ⊎ (source + size ≤ target)) (to_home from_home : Bool)
+      (own : from_home ≡ true → AllIn around.may_write source size) where
+    -- Only `x3`, `x5` and the target are changed so far.
     record Copied (done : ℕ) (t : Core) : Type 0 where
-      others : (r : ℕ) → eqb r 3 ≡ false → t.register r ≡ first.register r
+      others : (r : ℕ) → (eqb r 3 ≡ false) × (eqb r 5 ≡ false) → t.register r ≡ first.register r
       written : Written target 0 done (λ i. first.bytes (source + i) % 256) first.bytes t.bytes
+
+    -- Where a width's bytes are.
+    abbrev Stands : Width → (base done : ℕ) → Type 0
+    Stands w base done =
+        IsWhole w (base + done)
+        × (done + byte_count w ≤ size)
+        × (byte_count w * (done / byte_count w) ≡ done)
+
+    record Fetched (word : ℕ) (s t : Core) : Type 0 where
+      has : t.register 3 ≡ word
+      others : (r : ℕ) → (eqb r 3 ≡ false) × (eqb r 5 ≡ false) → t.register r ≡ s.register r
+      bytes : t.bytes ≡ s.bytes
+
+    fetches : (is_private : Bool) (w : Width) (done : ℕ) {from : ℕ} {s : Core}
+        → (is_private ≡ true → AllIn around.may_write source size)
+        → Stands w source done
+        → s.register 0 ≡ source
+        → At around.text (fetch_at is_private w done) from
+        → Runs goal
+            (fetch_at is_private w done)
+            from s
+            (Fetched (wrap (read (byte_count w) (source + done) s.bytes)) s)
+    unfolding fetch_at
+    fetches true w done is_own (is_whole, fits, units) is_there at rest =
+        go_load_at w 3 0 (done / byte_count w) done refl at can_read (is_own refl) is_whole fits
+          (omega only (is_there, units))
+          (rest _ (record { has = refl; others = λ r differs. rw differs.0 refl; bytes = refl }))
+    fetches false w done {from} _ (is_whole, fits, _) is_there at rest =
+        let low = can_read.is_low (omega only (fits, width_range w)) in
+        run (add_imm 5 0 done) (first_of at) refl refl (
+          go_load w 3 5 done (rest_of at) can_read is_whole fits (omega only (is_there, low, fits))
+            (same_place (past-join _ _ from) (
+              rest _ (record {
+                has = refl;
+                others = λ r differs. rw (differs.0, differs.1) refl;
+                bytes = refl;
+              }))))
+
+    record IsPut (address word more : ℕ) (s t : Core) : Type 0 where
+      others : (r : ℕ) → eqb r 5 ≡ false → t.register r ≡ s.register r
+      bytes : t.bytes ≡ stored more address word s.bytes
+
+    puts : (is_private : Bool) (w : Width) (done : ℕ) {from : ℕ} {s : Core}
+        → Stands w target done
+        → s.register 1 ≡ target
+        → At around.text (put_at is_private w done) from
+        → Runs goal
+            (put_at is_private w done)
+            from s
+            (IsPut (target + done) (s.register 3) (byte_count w) s)
+    unfolding put_at
+    puts true w done (is_whole, fits, units) is_there at rest =
+        go_store_at w 3 1 (done / byte_count w) done refl at can_write is_whole fits
+          (omega only (is_there, units)) (rest _ (record { others = λ _ _. refl; bytes = refl }))
+    puts false w done {from} (is_whole, fits, _) is_there at rest =
+        let low = can_write.is_low (omega only (fits, width_range w)) in
+        run (add_imm 5 1 done) (first_of at) refl refl (
+          go_store w 3 5 done (rest_of at) can_write is_whole fits
+            (omega only (is_there, low, fits))
+            (same_place (past-join _ _ from)
+              (rest _ (record { others = λ r differs. rw differs refl; bytes = refl }))))
 
     run_rest : (fuel done left : ℕ) {from : ℕ} (s : Core)
         → (first.register 1 ≡ target) × (first.register 0 ≡ source)
         → (done + left ≡ size) × (left ≤ fuel)
-        → Suits done left
-        → At around.text (moves fuel done left) from
+        → Suits done left × Suits target left × Suits source left
+        → At around.text (moves to_home from_home fuel done left) from
         → Copied done s
-        → Runs goal (moves fuel done left) from s (Copied size)
+        → Runs goal (moves to_home from_home fuel done left) from s (Copied size)
     unfolding moves
-    run_rest _ _ zero s _ counts _ _ copied rest =
-        runs_nothing goal {Then = Copied size} (subst (λ n. Copied n s) (omega only counts) copied) rest
-    run_rest zero _ (suc _) _ _ counts _ _ _ _ = absurd (omega only counts)
-    run_rest (suc fuel) done (suc less) {from} s has counts suits at copied rest =
+    run_rest _ _ zero s _ counts _ _ copied =
+        runs_nothing goal {Then = Copied size} (subst (λ n. Copied n s) (omega only counts) copied)
+    run_rest zero _ (suc _) _ _ counts _ _ _ = absurd (omega only counts)
+    run_rest (suc fuel) done (suc less) {from} s has counts (suits, to_suits, from_suits) at
+          copied =
         let w = widest (suc less) in
         let more = byte_count w in
-        let units = done / more in
-        let (some_bytes, fits, is_whole, next) = next_suits done (suc less) omega suits in
-        let word = read more (source + done) s.bytes in
+        let (some_bytes, fits, units, next) = next_suits done (suc less) omega suits in
+        let is_whole = whole_now w done units in
+        let to_whole =
+          both_whole w target done
+            (whole_now w target (next_suits target (suc less) omega to_suits).2) is_whole in
+        let from_whole =
+          both_whole w source done
+            (whole_now w source (next_suits source (suc less) omega from_suits).2) is_whole in
+        let inside : done + more ≤ size = omega only (fits, counts) in
+        let word = wrap (read more (source + done) s.bytes) in
         let second = rest_of at in
-        let third = rest_of second in
-        let ends =
-          past-join (emit (load (size_for w) 3 0 units)) _ from
-          ∙ past-join (emit (store (size_for w) 3 1 units))
-              (moves fuel (done + more) (suc less - more)) _ in
-        go_load_at w 3 0 units done refl (first_of at) can_read (omega only (fits, counts))
-          (omega only (copied.others 0 refl, has, is_whole)) (
-          go_store_at w 3 1 units done refl (first_of second) can_write (omega only (fits, counts))
-            (omega only (copied.others 1 refl, has, is_whole)) (
-            run_rest fuel (done + more) (suc less - more) _ has
-              (omega only (some_bytes, fits, counts)) next (rest_of second)
-              (record {
-                others = λ r differs. rw differs (copied.others r differs);
-                written =
-                  written_more copied.written done more (wrap word) _ _ (omega only) λ i inside.
-                    ap (λ n. word_bytes n i) (read_word w (source + done) s.bytes)
-                    ∙ word_bytes-load more (source + done) i s.bytes inside
-                    ∙ ap (λ n. n % 256)
-                        (copied.written.keeps (source + done + i)
-                            (omega only (reads_first, inside, fits, counts))
-                          ∙ ap first.bytes {x = source + done + i} {y = source + (done + i)}
-                              (omega only));
-              })
-              λ t whole. same_place ends (rest t whole)))
+        chain goal
+          (fetches from_home w done own (from_whole, inside, units)
+            (copied.others 0 (refl, refl) ∙ has.1) (first_of at))
+          λ t fetched.
+            chain goal
+              (puts to_home w done (to_whole, inside, units)
+                (fetched.others 1 (refl, refl) ∙ copied.others 1 (refl, refl) ∙ has.0)
+                (first_of second))
+              λ u put'.
+                run_rest fuel (done + more) (suc less - more) u has
+                  (omega only (some_bytes, fits, counts))
+                  (next, fewer target to_suits, fewer source from_suits) (rest_of second)
+                  (record {
+                    others = λ r differs.
+                        put'.others r differs.1
+                        ∙ fetched.others r differs
+                        ∙ copied.others r differs;
+                    written =
+                        rw (put'.bytes, fetched.has, fetched.bytes)
+                          (written_more copied.written done more word _ _ (omega only) λ i within.
+                            ap (λ n. word_bytes n i) (read_word w (source + done) s.bytes)
+                            ∙ word_bytes-load more (source + done) i s.bytes within
+                            ∙ ap (λ n. n % 256)
+                                (copied.written.keeps (source + done + i)
+                                    (omega only (reads_first, within, fits, counts))
+                                  ∙ ap first.bytes {x = source + done + i} {y = source + (done + i)}
+                                      (omega only)));
+                  })
+      where
+        whole_now : (w : Width) (a : ℕ) → byte_count w * (a / byte_count w) ≡ a → IsWhole w a
+        whole_now Bits8 _ _ = omega
+        whole_now Bits16 _ it = omega only it
+        whole_now Bits32 _ it = omega only it
+        whole_now Bits64 _ it = omega only it
+
+        fewer : (base : ℕ)
+            → Suits base (suc less)
+            → Suits base (suc less - byte_count (widest (suc less)))
+        fewer _ it = omega only it
 
     pub run_moves : {from : ℕ}
         → (first.register 1 ≡ target) × (first.register 0 ≡ source)
-        → At around.text (moves size 0 size) from
-        → Runs goal (moves size 0 size) from first
+        → IsWhole (widest size) target × IsWhole (widest size) source
+        → At around.text (moves to_home from_home size 0 size) from
+        → Runs goal
+            (moves to_home from_home size 0 size)
+            from first
             (Writes target size (λ i. first.bytes (source + i) % 256) first)
-    run_moves has at rest =
-        run_rest size 0 size first has (omega, omega) (inl refl) at
+    run_moves has (to_whole, from_whole) at rest =
+        run_rest size 0 size first has (omega, omega)
+          (inl refl, suits_from target size to_whole, suits_from source size from_whole) at
           (record {
             others = λ _ _. refl;
             written = nothing_written target 0 0 _ first.bytes omega;
@@ -493,6 +623,95 @@ mod _ {around : Around} (goal : Goal around) where
           λ t whole.
             rest t (
               record {
-                registers = λ r idle. whole.others r (apart r 3 refl idle);
+                registers = λ r idle. whole.others r (apart r 3 refl idle, apart r 5 refl idle);
                 written = whole.written;
               })
+
+  -- A byte is at a multiple of its size anywhere.
+  whole_byte : (size a : ℕ) → ltb size 2 ≡ true → IsWhole (widest size) a
+  unfolding widest
+  whole_byte size _ under_2 =
+      let under_4 : ltb size 4 ≡ true = grind_qf only under_2 in rw (under_4, under_2) omega
+
+  pub short_copies : (s : Core) (target source size : ℕ) {from : ℕ}
+      → CanTouch around.may_write target size
+      → CanTouch around.may_read source size
+      → (target ≤ source) ⊎ (source + size ≤ target)
+      → (to_home from_home : Bool) → (to_home ≡ true → IsWhole (widest size) target)
+      → (from_home ≡ true → AllIn around.may_write source size × IsWhole (widest size) source)
+      → (s.register 1 ≡ target) × (s.register 0 ≡ source)
+      → size < 2 ^ 64
+      → At around.text (short_copy to_home from_home size) from
+      → Runs goal
+          (short_copy to_home from_home size)
+          from s
+          (Writes target size (λ i. s.bytes (source + i) % 256) s)
+  unfolding short_copy
+  short_copies s target source size can_write can_read reads_first to_home from_home to_own from_own
+      has is_low =
+      by_flag (ltb size 2 || (to_home && from_home)) refl
+    where
+      Then : Core → Type 0
+      Then = Writes target size (λ i. s.bytes (source + i) % 256) s
+
+      Parts : Bool → Code
+      Parts both = elim both [
+        | true ↦ moves to_home from_home size 0 size
+        | false ↦
+            way_excess up (widest size)
+            ++ if_zero 4 (moves to_home from_home size 0 size) (put 2 size ++ each_byte up)
+      ]
+
+      by_flag : (both : Bool) {from : ℕ}
+          → (ltb size 2 || (to_home && from_home)) ≡ both
+          → At around.text (Parts both) from
+          → Runs goal (Parts both) from s Then
+      by_flag true both at =
+          let whole : IsWhole (widest size) target × IsWhole (widest size) source =
+            by_test (ltb size 2)
+              (λ tiny. (whole_byte size target tiny, whole_byte size source tiny))
+              λ large.
+                let (to_is, from_is) : (to_home ≡ true) × (from_home ≡ true) =
+                  grind_qf only (both, large) in
+                (to_own to_is, (from_own from_is).1) in
+          run_moves s target source size can_write can_read reads_first to_home from_home
+            (λ it. (from_own it).0) has whole at
+      by_flag false _ at =
+          chain goal
+            (runs_way_excess goal s target size source (λ _. 0) up (widest size) (first_of at))
+            λ t tested.
+              let has_t : (t.register 1 ≡ target) × (t.register 0 ≡ source) =
+                (tested.others 1 (refl, refl) ∙ has.0, tested.others 0 (refl, refl) ∙ has.1) in
+              let seen : (u : Core)
+                  → Writes target size (λ i. t.bytes (source + i) % 256) t u
+                  → Then u =
+                λ _ it. record {
+                  registers = λ r idle.
+                      it.registers r idle
+                      ∙ tested.others r (apart r 4 refl idle, apart r 5 refl idle);
+                  written =
+                      rebased it.written tested.bytes
+                        λ i. ap (λ n. n % 256) (tested.bytes (source + i));
+                } in
+              picks_code goal 4 _ _ (rest_of at)
+                (λ is_zero start code rest.
+                  let (from_whole, to_whole) = tested.whole is_zero in
+                  run_moves t target source size can_write can_read reads_first to_home from_home
+                    (λ it. (from_own it).0) has_t (subst (IsWhole (widest size)) has_t.0 to_whole,
+                      subst (IsWhole (widest size)) has_t.1 from_whole)
+                    code λ u done. rest u (seen u done))
+                λ _ start code rest.
+                  chain goal (put_runs goal 2 size (first_of code))
+                    (λ u it end.
+                      bytes_up u target source size can_write can_read (it.others 1 refl ∙ has_t.0,
+                          it.others 0 refl ∙ has_t.1, it.has ∙ omega only is_low)
+                        (inr reads_first) (rest_of code)
+                        λ v done. end v (
+                          seen v (record {
+                            registers =
+                                λ r idle. done.registers r idle ∙ it.others r (apart r 2 refl idle);
+                            written =
+                                rebased done.written it.bytes
+                                  λ i. ap (λ n. n % 256) (it.bytes (source + i));
+                          })))
+                    rest

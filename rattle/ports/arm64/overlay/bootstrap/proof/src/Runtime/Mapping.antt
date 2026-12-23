@@ -37,8 +37,8 @@ from RattleMiniProof.Arm64.Running use
     assume_words, atomic_emitted, run, same_place, stored_small
 from RattleMiniProof.Machine.Placed use At, first_of, past, past-join, rest_of
 from RattleMiniProof.Runtime.Running use
-    Answered, Goes, Here, IsForLinux, Keeps, answers, asks, gets, goes_back, goes_here, running,
-    shown_words, stops, text
+    Answered, Goes, Here, IsForLinux, Keeps, answers, asking_at, asks, gets, goes_back, goes_here,
+    running, shown_words, stops, text
 from RattleMiniProof.Runtime.Simple use Returning, still
 from RattleMiniProof.Runtime.Values use sign_of
 from RattleThreads.Build use ArePages, Build, kept_at, slot_at, slot_value
@@ -364,7 +364,7 @@ mod _ {abi : Abi arm_chip} {build : Build (processor_of arm_chip abi)} (for_linu
       → ((address : ℕ) (block : Block)
           → address < 2 ^ 48
           → Returning build (Given address block) start λ word. word ≡ address)
-      → Here build (Gives Null Given) (past (emit (movz 8 222 0)) pc) s
+      → Here build (Gives Null Given) (asking_at 222 pc) s
   answers_map start s own ends at is_whole is_number keeps null given registers shows =
       (λ error. answers build 222 for_linux own
           (λ u answered. goes_here build λ bytes same readable writable. assume_words λ words.

@@ -39,6 +39,9 @@ pub record Station (around : Around) : Type 0 where
   pub reads_temporaries : AllIn around.may_read (stack - temporary_bytes) temporary_bytes
   pub writes_temporaries : AllIn around.may_write (stack - temporary_bytes) temporary_bytes
   pub reads_image : AllIn around.may_read (frame.pointer - image_depth) 8
+  pub writes_image : AllIn around.may_write (frame.pointer - image_depth) 8
+  pub writes_homes : AllIn around.may_write (frame.pointer - frame.homes) frame.homes
+  pub is_even : frame.pointer % 16 ≡ 0
   pub reads : (address : ℕ)
       → rights.may_read address ≡ true
       → (around.may_read address ≡ true) × IsAside stack 0 address
@@ -105,6 +108,16 @@ all_allowed _ zero _ _ = refl
 all_allowed test (suc count) start all =
     rw (all start omega omega) (all_allowed test count (start + 1) λ a above below. all a (omega only above) (omega only below))
 
+-- An access has to be at a multiple of its size.
+pub is_multiple : (count start : ℕ) → start % count ≡ 0 → eqb (start % count) 0 ≡ true
+is_multiple _ _ is_whole = rw is_whole refl
+
+pub one_allowed : (test : ℕ → Bool) (address : ℕ)
+    → test address ≡ true
+    → (eqb (address % 1) 0 && all_from test 1 address) ≡ true
+unfolding all_from
+one_allowed _ address can = rw (is_multiple 1 address omega, can) refl
+
 pub read_same : (count start : ℕ) (one other : ℕ → ℕ)
     → ((a : ℕ) → start ≤ a → a < start + count → one a ≡ other a)
     → read count start one ≡ read count start other
@@ -167,6 +180,10 @@ mod _ {around : Around} (goal : Goal around) (station : Station around) where
   unfolding spill
   spill_fits at = let (passes, _) = was_given _ _ at in grind_qf only passes
 
+  slot_is_even : (depth : ℕ) → 8 * depth + 8 ≤ 256 → eqb (slot depth % 8) 0 ≡ true
+  slot_is_even depth small =
+      is_multiple 8 (slot depth) (omega only (small, station.is_whole, station.has_room))
+
   -- What was put aside before stays.
   pub still_aside : {early depth : ℕ} {s t : Core}
       → early < depth
@@ -203,7 +220,8 @@ mod _ {around : Around} (goal : Goal around) (station : Station around) where
                     (omega only (aside, small, station.has_room));
             },
             read_stored 8 (slot depth) (s.register 0) s.bytes (words 0))) in
-      run (store_under 0 31 (depth_under depth)) own (rw (sp_is_whole s is_stack, there, may) refl) refl
+      run (store_under 0 31 (depth_under depth)) own
+        (rw (sp_is_whole s is_stack, there, slot_is_even depth small, may) refl) refl
         (rw there after)
 
   pub reloads : (r depth : ℕ) {from : ℕ} {s : Core}
@@ -218,5 +236,10 @@ mod _ {around : Around} (goal : Goal around) (station : Station around) where
         all_allowed around.may_read 8 (slot depth) λ a above below.
           station.reads_temporaries a (omega only (above, station.has_room, small))
             (omega only (below, station.has_room, small)) in
-      run (load_under r 31 (depth_under depth)) at (rw (sp_is_whole s is_stack, there, may) refl) refl
+      let owns : all_from around.may_write 8 (slot depth) ≡ true =
+        all_allowed around.may_write 8 (slot depth) λ a above below.
+          station.writes_temporaries a (omega only (above, station.has_room, small))
+            (omega only (below, station.has_room, small)) in
+      run (load_under r 31 (depth_under depth)) at
+        (rw (sp_is_whole s is_stack, there, slot_is_even depth small, may, owns) refl) refl
         (rest _ (rw there refl))

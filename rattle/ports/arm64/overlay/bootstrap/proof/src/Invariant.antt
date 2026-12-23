@@ -111,6 +111,7 @@ mod _ {linked : Linked} (this : Activation linked) where
   abbrev pub the_frame : Frame
   the_frame = record {
     pointer = frame_pointer;
+    homes = this.plan.homes_end;
     image = linked.start;
     thread = entry_core.register 28;
     places = this.host.places;

@@ -13,8 +13,8 @@ from Rattle.assembler.specs.Arm64.Instructions use
     Arithmetic, Condition, Instruction, Size, Three, Two, adc, adcs, add, add_imm, adds, and, asr, jump, jump_if, call,
     call_to, jump_to, bits8, cbnz, cbz, clz, cmp, code_of, cset, bits64, dmb, encode, eor, eq, fadd, fcmp, fcvt,
     fcvt_mid, fdiv, fits, float, float_mid, float_top, fmov_from, fmov_to, fmul, fsub, ge, gt, bits16,
-    hi, hs, le, lo, load, load_under, ls, lsl, lsr, lt, mi, movk, movz, msub, mul, ne, opposite_of,
-    orr, pl, rbit, ret, sbc, sbcs, store, store_top, store_under, sub, sub_imm, subs, svc, sxtb,
+    hi, hs, ldapr, le, lo, load, load_under, ls, lsl, lsr, lt, mi, movk, movz, msub, mul, ne, opposite_of,
+    orr, pl, rbit, ret, sbc, sbcs, stlr, store, store_top, store_under, sub, sub_imm, subs, svc, sxtb,
     sxth, sxtw, three, three_mid, three_top, two, two_mid, two_top, udiv, umulh, uxtb, uxth, uxtw,
     vc, vs, bits32
 from Rattle.assembler.specs.Instructions use Double, Precision, Single
@@ -91,12 +91,14 @@ by_top top rm mid rn rd =
         | false ↦
             or_else (mapped (λ size. store size rd rn imm) (size_with top))
               (or_else (mapped (λ size. load size rd rn imm) (size_with (top - 2)))
-                (or_else (mapped (λ op. two op rd rn) (two_with top mid))
-                  (or_else (mapped (λ op. three op rd rn rm) (three_with top mid))
-                    (or_else
-                      (mapped (λ (it : Arithmetic × Precision). float it.0 it.1 rd rn rm)
-                        (float_with top mid))
-                      (other_float top rm mid rn rd)))))
+                (or_else (mapped (λ size. ldapr size rd rn) (size_with (top + 3)))
+                  (or_else (mapped (λ size. stlr size rd rn) (size_with (top + 0x184)))
+                    (or_else (mapped (λ op. two op rd rn) (two_with top mid))
+                      (or_else (mapped (λ op. three op rd rn rm) (three_with top mid))
+                        (or_else
+                          (mapped (λ (it : Arithmetic × Precision). float it.0 it.1 rd rn rm)
+                            (float_with top mid))
+                          (other_float top rm mid rn rd)))))))
       ])
 
 unfoldable pub from_fields : (top rm mid rn rd : ℕ) → Option Instruction

@@ -6,6 +6,7 @@
 -- From the first instruction that Linux runs, the start code reaches `main` with memory as MIR has it.
 
 from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Arm64.Instructions use dmb
 from Rattle.assembler.specs.Arm64.Machine use Core, fetched
 from Rattle.assembler.specs.Arm64.Processor use
     Registers, arm_chip, around, code_text, core_in, counter_in, register_in
@@ -32,8 +33,8 @@ from Rattle.runtime_theory.specs.Lemmas.Bounds use beside_bounds, holds_bounds, 
 from Rattle.runtime_theory.specs.Lemmas.Memory.FirstMemory use
     IsFirstMemory, IsPrepared, bounds_words, has_first_memory, lists_fit
 from Rattle.runtime_theory.specs.Lemmas.Memory.Items use
-    HasStart, Mapped, Owns, address_of, image_of, inputs_range, is_in_item, is_present, items,
-    may_be_written, may_change, owns_bounds
+    HasStart, Mapped, Owns, address_of, has_item, image_of, inputs_range, is_in_item, is_present,
+    items, may_be_written, may_change, owns_bounds
 from Rattle.runtime_theory.specs.Lemmas.Memory.Lists use IsIn, first_is_in, later_is_in
 from Rattle.runtime_theory.specs.Lemmas.Memory.Loads use
     IsStack, build_of, is_loaded, main_region, writable_is_present
@@ -67,7 +68,7 @@ from RattleMachine.Machine use Deadlocked, State, faulted, halted, start
 from RattleMachine.Statics use Placement, initial_memory
 from RattleMemory.Memory use Memory
 from RattleMemory.Result use done, undefined
-from RattleMini.Arm64.Code use image_start
+from RattleMini.Arm64.Code use emit, image_start
 from RattleMini.Code use ◌++◌
 from RattleMini.Item use Item, function_item, routine_item, static_item
 from RattleMini.Linker.Directory use Hints, offset_of, places
@@ -463,6 +464,13 @@ mod _ (source : Source) (ids : List StaticId) (hints : Hints)
         Backed.is_there source ids hints complete is_for_arm64 linked process begun program offsets
           (static_item input_bounds_id) the_runtime.bounds the_runtime.has_bounds)
 
+  bounds_are_whole : bounds % 8 ≡ 0
+  bounds_are_whole =
+      let there =
+        Backed.is_there source ids hints complete is_for_arm64 linked process begun program offsets
+          (static_item input_bounds_id) the_runtime.bounds the_runtime.has_bounds in
+      omega only (there, (has_item mapped mapped.has_input_bounds.0).is_aligned)
+
   owns_them : (address : ℕ) → in_range (range bounds 48) address ≡ true
       → Owns mapped mapped.input_bounds address
   owns_them address inside =
@@ -560,15 +568,18 @@ mod _ (source : Source) (ids : List StaticId) (hints : Hints)
               rw outside refl));
   })
 
-  reaches_main : Safe → (registers : Registers) (u : Core) (ram : ℕ → ℕ)
+  reaches_main : Safe → (registers : Registers) (u : Core) (fence : ℕ) (ram : ℕ → ℕ)
       → IsPrepared mapped pages ram
-      → Shows arm_chip registers at_main u
+      → At (code_text image) (emit dmb) fence
+      → past (emit dmb) fence ≡ at_main
+      → Shows arm_chip registers fence u
       → u.register 0 ≡ 0
       → u.register 19 ≡ probe_from sp
       → u.register 31 ≡ top
       → u.bytes ≡ ram
       → IsPreparedIn host layouts pages (record { registers = registers; bytes = ram })
-  reaches_main is_safe registers u ram prepared shows is_zero is_probe is_top same =
+  reaches_main is_safe registers u fence ram prepared fenced ends shows is_zero is_probe is_top
+        same =
       let (statics, is_first, holds) = first_memory is_safe in
       (tt, refl, placement, statics, is_first, (tt, no_updates,
         is_loaded mapped symbol (linux_for abi image) stack_limit given pages tt is_stack prepared
@@ -580,7 +591,7 @@ mod _ (source : Source) (ids : List StaticId) (hints : Hints)
           same
           (begins {places = places hints} {build = build} (record { is_linux = refl }) region (main_callee source)
             (record { memory = statics; tables = tt }) registers u (probe_from sp) main at_main
-            is_for_arm64 refl
+            fence is_for_arm64 refl
             (Backed.has_entry source ids hints complete is_for_arm64 linked process begun
               program offsets (function (main_callee source) (scalar (Ty.int u8)) 1) _ main refl
               is_main)
@@ -588,7 +599,7 @@ mod _ (source : Source) (ids : List StaticId) (hints : Hints)
             (are_pages.0, has_pointer_offset)
             are_pages.2
             (omega only (are_pages, is_pointer, is_top))
-            (rest_of (rest_of (rest_of code))) shows is_zero is_probe)))
+            fenced ends (rest_of (rest_of (rest_of code))) shows is_zero is_probe)))
 
   action_is_low : the_runtime.action < 2 ^ 31
   action_is_low = is_low _ _ the_runtime.has_action
@@ -610,19 +621,19 @@ mod _ (source : Source) (ids : List StaticId) (hints : Hints)
         λ address. rw same (loaded.are_bytes address) in
       let goes =
         finds_inputs host_goal lists is_pointer.is_aligned lists_are_above lists_are_low
-          inputs_can_be_read {s = core_in own} bounds bounds_are_low bounds_can_be_written has_pointer
-          same (first_of code)
+          inputs_can_be_read {s = core_in own} bounds bounds_are_low bounds_are_whole
+          bounds_can_be_written has_pointer same (first_of code)
           λ r found.
             claims host for_linux {s = r} sp is_pointer found.pointer has_probe_room
               (first_of (rest_of code))
               λ t given_bytes are_free has_probe is_new.
                 sets_up_pipes host for_linux {pages = pages} action (omega only action_is_low)
                   is_ignored action_is_loaded (first_of (rest_of (rest_of code)))
-                  λ now u shows is_zero same_probe same_pointer same_bytes.
-                    reaches_main is_safe now u t.bytes
+                  λ now u fence fenced ends shows is_zero same_probe same_pointer same_bytes.
+                    reaches_main is_safe now u fence t.bytes
                       (is_prepared given_bytes t.bytes are_free
                         (is_new ∙ ap (with_bytes pages given_bytes) found.bytes))
-                      shows is_zero (same_probe ∙ has_probe.probe)
+                      fenced ends shows is_zero (same_probe ∙ has_probe.probe)
                       (same_pointer ∙ has_probe.pointer) same_bytes in
       goes.reaches (λ _. omega) are_bytes (omega only is_at) registers
         (record { is_at = is_at; register = refl; flags = refl })
