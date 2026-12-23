@@ -1,10 +1,10 @@
 # Copyright 2026 Anthropic PBC
 # SPDX-License-Identifier: Apache-2.0
 
-# Ubuntu's ARM64 kernels, and what `boot.sh` needs to start them on an x86-64 computer.
+# Ubuntu's ARM64 kernels, and what `boot.sh` needs to start them on an x86-64 or ARM64 computer.
 FROM ubuntu:24.04
 RUN dpkg --add-architecture arm64 \
- && sed -i 's/^Types: deb$/Types: deb\nArchitectures: amd64/' /etc/apt/sources.list.d/ubuntu.sources \
+ && sed -i "s/^Types: deb$/&\nArchitectures: $(dpkg --print-architecture)/" /etc/apt/sources.list.d/ubuntu.sources \
  && printf '%s\n' 'Types: deb' 'URIs: http://ports.ubuntu.com/ubuntu-ports/' 'Suites: noble noble-updates noble-security' \
       'Components: main restricted universe' 'Architectures: arm64' \
       'Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg' > /etc/apt/sources.list.d/arm64.sources \

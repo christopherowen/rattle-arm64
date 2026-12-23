@@ -15,6 +15,11 @@ What ran so far, with 4 KiB on 6.8.0-163-generic and with 64 KiB on 7.0.0-1019-n
 - The small programs `all_parts`, `overflows`, `panics`, `atomics` and `copies` ended as `run_programs.sh` expects.
 - `cases.py` with what Rattle's compiler and this backend made of `greets`, `picks`, `calls` and `cat`: the same as the
   x86-64 programs on an x86-64 kernel, in all cases. `picks` panics in four of them, and its message was there too.
+- `reports` printed its line, `all_parts` with `ulimit -s 512` ended with status 133, and `check_inputs.py` passed with
+  500 starts. These and the small programs also ran on 6.8.0-163-generic-64k. On x86-64, `run_programs.sh TREE WORK
+  reports inputs` leaves both executables in WORK, though its own checks of them fail there.
+
+The last item ran on an ARM64 computer, with the image built there.
 
 The processor is still emulated. So this tests what `Kernel.antt` and `Inputs.antt` say about Linux, and says nothing new
 about the instructions or about the order of memory between threads.

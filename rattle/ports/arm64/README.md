@@ -89,10 +89,14 @@ On an Apple M5, in a virtual machine with Linux 6.8 and pages of 4 KiB, also wit
   says (`tests/check_inputs.py`), and so were those of 200 starts on an x86-64 kernel (7.0).
 - 4,484 instructions against the model, atomics among them: no difference.
 
-On real kernels in an emulated computer, one of them with pages of 64 KiB, which is what the theorem is about: the 5
-small programs, and `greets`, `picks`, `calls` and `cat`, all as on x86-64 ([`tests/machine`](tests/machine/README.md)).
+On real kernels in an emulated computer, with pages of 64 KiB, which is what the theorem is about, and of 4 KiB
+([`tests/machine`](tests/machine/README.md)):
 
-Not yet run: programs that Rattle's compiler made on an ARM64 processor, and `check_inputs.py` with pages of 64 KiB.
+- `greets`, `picks`, `calls` and `cat`: the same as on x86-64.
+- The same 5 small programs, the first with a stack limit of 512 KiB, and a panic's message: all as on the M5.
+- `check_inputs.py`: it passed 500 starts on each of three kernels.
+
+Not yet run: programs that Rattle's compiler made on an ARM64 processor.
 
 ## What it can't compile
 
@@ -111,8 +115,10 @@ A function that needs one of these is replaced by one that reports a stack overf
 theorem allows. `assemble.sh` lists such functions in `stubs`, so look there before you rely on a program.
 
 The theorem also leaves out a start with less than 64 KiB between the strings and the end of the stack's addresses.
-With pages of 4 KiB that is about 1 start in 16,384, and every start if the stack isn't placed at random. The program
-still runs then, but nothing is proved about it. `std::env::consts::ARCH` still says `x86_64`.
+That is about 1 start in 16,384, with pages of 4 KiB and of 64 KiB, and every start if the stack isn't placed at random.
+The program still runs then, but nothing is proved about it. The same goes for a run in which Linux maps the last 64 KiB
+below `2 ^ 48`. The machine says that it never does, as on x86-64, where `mmap` stops a page earlier. On ARM64, a program
+that kept asking for pages got these too. `std::env::consts::ARCH` still says `x86_64`.
 
 ## What is trusted
 
