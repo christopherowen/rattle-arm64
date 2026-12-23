@@ -2,7 +2,7 @@
 # Copyright 2026 Anthropic PBC
 # SPDX-License-Identifier: Apache-2.0
 
-# run_programs.sh TREE WORK [NAME...]: compiles the programs in `programs/Small.antt` with the backend in TREE,
+# run_programs.sh TREE WORK [NAME...]: compiles the programs in `programs` with the backend in TREE,
 # which merge.sh wrote, and runs each. It needs `antt` in ANTT, and `qemu-aarch64` unless this is ARM64.
 #
 # A new folder in WORK gets each program's files. The executable is its `program`.
@@ -10,16 +10,17 @@ set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd) tree=$(realpath "$1") work=$(realpath "$2"); shift 2
 # The last two need Linux itself: QEMU lays out the arguments, and 8.2 has no `pwritev2` for a panic's message.
 if [ "$(uname -m)" = aarch64 ]; then run=() native=(reports inputs); else run=(qemu-aarch64) native=(); fi
-[ $# -gt 0 ] || set -- all_parts overflows panics copies atomics "${native[@]}"
+[ $# -gt 0 ] || set -- all_parts overflows panics copies atomics descriptors "${native[@]}"
 
 build() {
-  local folder=$work/$1
-  mkdir -p "$folder/src"
+  local folder=$work/$1 module=Small
+  [ "$1" != descriptors ] || module=Descriptors
+  mkdir -p "$folder/src"; rm -f "$folder/program"
   sed "s|\"\.\./\.\./|\"$tree/|; s|\"name\": \"RattleMiniProof\",|\"name\": \"Build\",|; s|\"mounts\": {|\"mounts\": { \"RattleMiniProof\": \"$tree/bootstrap/proof\",|" \
     "$tree/bootstrap/proof/antt-project.json" > "$folder/antt-project.json"
-  cp "$here/programs/Small.antt" "$folder/src"
-  printf 'pub mod Small\npub mod Whole\n' > "$folder/src/Lib.antt"
-  printf 'from Build.Small use %s\nfrom RattleMini.Source use Source\nabbrev pub value : Source\nvalue = %s\n' "$1" "$1" > "$folder/src/Whole.antt"
+  cp "$here"/programs/* "$folder/src"
+  printf 'pub mod %s\n' Small Descriptors Whole > "$folder/src/Lib.antt"
+  printf 'from Build.%s use %s\nfrom RattleMini.Source use Source\nabbrev pub value : Source\nvalue = %s\n' "$module" "$1" "$1" > "$folder/src/Whole.antt"
   (cd "$folder" && "$ANTT" check src/Whole.antt) > "$folder/check" 2>&1 ||
     { echo "$1: isn't well formed"; grep -v 'warning:\|note:' "$folder/check" | cut -c1-500 | head -20; return 1; }
   (cd "$folder" && printf '6\n5\n' > statics && bash "$tree/bootstrap/assemble.sh" program) > "$folder/log" 2>&1 ||
@@ -46,6 +47,7 @@ for name; do
     overflows) check overflows 133 '' < /dev/null ;;
     panics) check panics 132 '' < /dev/null ;;
     atomics) check atomics 3 '' < /dev/null ;;
+    descriptors) check descriptors 0 '' < /dev/null ;;
     copies) printf 'sparkle!' | check copies 0 'sparkle!' ;;
     reports) (run=(errors_of); check reports 132 hello < /dev/null) ;;
     inputs) "$here/check_inputs.py" "$work/inputs/program" ;;

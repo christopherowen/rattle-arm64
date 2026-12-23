@@ -34,7 +34,7 @@ from RattleMiniProof.Arm64.Leaves use put_runs
 from RattleMiniProof.Arm64.Running use
     From, Goal, assume_bytes, emitted, run, same_place, word_fetched
 from RattleMiniProof.Machine.Placed use At, first_of, past, past-join, rest_of
-from RattleMiniProof.Runtime.Running use Answered, asking, is_code
+from RattleMiniProof.Runtime.Running use Answered, asking, is_code, shown_answer
 from RattleMiniProof.Runtime.Values use sign_of
 from RattleThreads.Kernel use Kernel, Service, claims_stack, ends_process, sets_up
 from RattleThreads.Machine use Host, stack_above, with_bytes
@@ -188,7 +188,7 @@ mod _ {abi : Abi arm_chip} (host : Host (processor_of arm_chip abi)) where
           flags = refl;
         },
           record {
-            has_result = resumed.has_result;
+            has_result = shown_answer shows resumed;
             keeps = λ r other.
                 resumed.keeps r other ∙ ap (λ (register : ℕ → ℕ). register r) shows.register;
           })

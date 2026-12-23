@@ -40,17 +40,18 @@ from std.Path use ◌≡◌
 -- Linux 6.8's `include/uapi/asm-generic/unistd.h`, which ARM64 uses.
 --
 -- A call is here only if its arguments, structures, flags and results are the same on both
--- processors, but for the flags of `openat`. So these aren't here:
+-- processors, but for the flags of `open`. So these aren't here:
 -- * `epoll_ctl` and `epoll_pwait`: only x86-64 packs `struct epoll_event` (`linux/eventpoll.h`);
 -- * `fstat` and `newfstatat`: `struct stat` has another layout (`asm-generic/stat.h`);
--- * `fcntl`, which can give the flags of `open`, and `pipe2`, which takes one of them.
+-- * `poll`: ARM64 has only `ppoll`, which also writes the time that is left (`fs/select.c`).
 abbrev pub arm_calls : List (ℕ × ℕ)
-arm_calls = [ (19, 290), (23, 32), (24, 292), (29, 16), (34, 258), (35, 263), (46, 77), (47, 285),
-    (56, 257), (57, 3), (61, 217), (62, 8), (63, 0), (64, 1), (65, 19), (66, 20), (67, 17),
-    (68, 18), (69, 295), (70, 296), (73, 271), (82, 74), (83, 75), (84, 277), (101, 35), (113, 228),
-    (115, 230), (172, 39), (198, 41), (199, 53), (200, 49), (201, 50), (203, 42), (204, 51),
-    (205, 52), (206, 44), (207, 45), (208, 54), (209, 55), (210, 48), (211, 46), (212, 47),
-    (213, 187), (223, 221), (242, 288), (276, 316), (278, 318), (286, 327), (287, 328), (291, 332) ]
+arm_calls = [ (19, 290), (23, 32), (24, 292), (25, 72), (29, 16), (34, 258), (35, 263), (46, 77),
+    (47, 285), (56, 257), (57, 3), (59, 293), (61, 217), (62, 8), (63, 0), (64, 1), (65, 19),
+    (66, 20), (67, 17), (68, 18), (69, 295), (70, 296), (73, 271), (82, 74), (83, 75), (84, 277),
+    (101, 35), (113, 228), (115, 230), (172, 39), (198, 41), (199, 53), (200, 49), (201, 50),
+    (203, 42), (204, 51), (205, 52), (206, 44), (207, 45), (208, 54), (209, 55), (210, 48),
+    (211, 46), (212, 47), (213, 187), (223, 221), (242, 288), (276, 316), (278, 318), (286, 327),
+    (287, 328), (291, 332) ]
 
 abbrev pub usual_number : (number : ℕ) → Option ℕ
 usual_number number = bind (find (λ (it : ℕ × ℕ). eqb it.0 number) arm_calls) λ it. some it.1
@@ -66,10 +67,21 @@ abbrev pub moved_flags : ℕ → ℕ
 moved_flags n =
     n % 2 ^ 14 + n / 2 ^ 16 % 4 * 2 ^ 14 + n / 2 ^ 14 % 4 * 2 ^ 16 + n / 2 ^ 18 * 2 ^ 18
 
+-- `openat` takes such flags in `x2`, and `pipe2` in `x1`.
+abbrev pub takes_flags : (number index : ℕ) → Bool
+takes_flags number index = (eqb number 56 && eqb index 2) || (eqb number 59 && eqb index 1)
+
+-- `fcntl` answers with them if its command is `F_GETFL`.
+abbrev pub gives_flags : (register : ℕ → ℕ) → Bool
+gives_flags register = eqb (register 8) 25 && eqb (register 1 % 2 ^ 32) 3
+
 -- A call's arguments, as x86-64 would have them.
 abbrev pub as_usual : (number : ℕ) (word : ℕ → ℕ) (index : ℕ) → ℕ
-as_usual number word index =
-    cond (eqb number 56 && eqb index 2) (moved_flags (word index)) (word index)
+as_usual number word index = cond (takes_flags number index) (moved_flags (word index)) (word index)
+
+-- And its answer. An error is the same, since these bits of it are all set.
+abbrev pub usual_answer : (register : ℕ → ℕ) (answer : ℕ) → ℕ
+usual_answer register answer = cond (gives_flags register) (moved_flags answer) answer
 
 -- What the call with x86-64's number asks for: by its row in Rattle's table, or, if it finds its
 -- buffers in memory, by the list or header there. `struct iovec` (`linux/uio.h`) and
@@ -155,7 +167,8 @@ service_of image (some next) register =
 -- After a call only `x0` has changed, but for the flags.
 pub record Resumed (before : Registers) (result : ℤ) (after : Registers) : Type 0 where
   pub is_next : counter_in after ≡ counter_in before + 4
-  pub has_result : from_bits i64 (register_in after 0) ≡ result
+  pub has_result :
+      from_bits i64 (usual_answer (register_in before) (register_in after 0)) ≡ result
   pub keeps : (r : ℕ) → eqb r 0 ≡ false → register_in after r ≡ register_in before r
 
 abbrev pub linux_for : (abi : Abi arm_chip) → Image → Kernel (processor_of arm_chip abi)

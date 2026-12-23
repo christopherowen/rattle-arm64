@@ -137,7 +137,7 @@ mod _ {abi : Abi arm_chip} {build : Build (processor_of arm_chip abi)} (for_linu
                           asks_within build 287 for_linux (first_of last)
                             (asks_by_list build.host.image _ (report_words s) {it = ("pwritev2", 287, 33)}
                               (by_list (false, with_flags)) refl refl
-                              (are_passed _ (refl, omega only bounds, refl, refl, refl, refl)) refl)
+                              (are_passed _ (refl, omega only bounds, refl, refl, refl, refl)) refl).0
                             (untouched frame)
                             λ registers shows. (λ _ _. refl, tt,
                               λ result is_i64.
