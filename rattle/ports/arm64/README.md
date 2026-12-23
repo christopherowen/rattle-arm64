@@ -146,8 +146,9 @@ A mistake in one of these could make the theorem say less than it seems to.
 
 ## Threads: a design
 
-The port has none of this yet. What is said here of ARM's memory model was run in herd7 7.59 with Arm's `aarch64.cat`
-(`tests/litmus`), except where it says otherwise. Those are tests of small programs, and no proof.
+The port has none of this yet, but for the proof about ARM64's memory in [`memory`](memory/README.md), which nothing
+uses so far. What is said here of ARM's memory model was run in herd7 7.59 with Arm's `aarch64.cat` (`tests/litmus`),
+except where it says otherwise. Those are tests of small programs, and no proof.
 
 **Why it needs work.** `RattleThreads.Machine` gives each thread a buffer of stores, as x86-64 has. There, only a load
 may pass an older store. ARM64 lets other pairs pass each other too, even a store an older load ("load buffering"). The
@@ -159,16 +160,19 @@ MIR has no address of, and the check `may_run` refuses any others. Then a load m
 else, as on x86-64, so the machine and its proofs can stay: 41,356 lines in `threads/src/Proofs`. With `ldar`, not even
 that load may pass. So `ldapr` is enough, and is the weaker of the two. It needs:
 
-- a trusted model of ARM64's memory for the instructions used, by steps. A store never comes before an older load here
-  (LB is forbidden, even if only the loads or only the stores are ordered), so no thread has to promise a store before
-  it does it, as in Promising-ARM. Stage 2 needs that;
-- a proof that a program with only such accesses does nothing in that model that it can't do in `RattleThreads.Machine`;
-- care in two places. The machine empties the buffer at every system call, but `svc` is no fence. So either the kernel's
-  own code orders the stores before it, or a `dmb ish` goes before the call. And `ldapr` and `stlr` want aligned
-  addresses, so other accesses have to go byte by byte. (Both are from memory. System calls,
-  accesses that aren't aligned and mixed sizes weren't run in herd7.)
+- a trusted model of ARM64's memory for the instructions used, and a proof that such accesses do nothing in it that the
+  machine's store buffers don't. Both are done for runs that end, in [`memory`](memory/README.md). The model has Arm's
+  axioms and no steps. A store never comes before an older load here (LB is forbidden, even if only the loads or only
+  the stores are ordered), so no thread has to promise a store before it does it, as in Promising-ARM. Stage 2 needs
+  that;
+- the step from there to `RattleThreads.Machine`. For it, what `may_run` asks of `ldr` and `str` has to hold in each
+  execution that ARM64 allows, and not only on store buffers. That folder's README says why this isn't the same;
+- care in two places. The machine wants an empty buffer when a thread starts another or sleeps, but `svc` is no fence.
+  So either the kernel's own code orders the stores before it, or a `dmb ish` goes before the call. And `ldapr` and
+  `stlr` want aligned addresses, so other accesses have to go byte by byte. (Both are from memory. System calls and
+  accesses that aren't aligned weren't run in herd7.)
 
-A `casal` that fails needs no fence after it in stage 1. It stores nothing, but it still reads with acquire, and such a
+A `casal` that fails needs no fence after it in stage 1. It changes nothing, but it still reads with acquire, and such a
 read waits for an older `stlr`: SB and R are forbidden with it. After a plain `str` they are allowed, so in stage 2 it
 does need a `dmb ish`.
 

@@ -1,0 +1,804 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A time for each instruction: when a load reads, when a store reaches memory. `Keyed` has what the store buffers
+-- need of these times. Only a store and a later load of its thread may have theirs the other way round.
+--
+-- An ordered access or a fence has its place in Arm's order. A plain access comes right after the last ordered one
+-- of its thread that has to be before it. This is where `IsSettled` is needed.
+
+from ArmMemory.Arm use
+    Before, Directly, Effect, Execution, Exists, InOrder, Instruction, IsAfter, IsAllowed, IsBefore,
+    IsSwap, KernelOrders, Meets, Needs, Reads, Span, Writes, at_once, by_kernel, by_memory, by_need,
+    by_swap, by_thread, casal_fails, dmb_ish, fence, is_kind, is_one_access, keeps_order, ldapr,
+    ldar, ldr, number, patch_of, read, read_by, stlr, str, swaps, thread_of, through, write,
+    written_by
+from ArmMemory.Proofs.Decisions use either, past_end
+from ArmMemory.Proofs.Order use
+    lexicographic, rank, rank_differs, rank_grows, rank_is_positive, starts
+from ArmMemory.Runs use IsSettled, is_plain
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from native.Bool use eqb, ltb
+from native.Decide use dec_lt, ℕ_discrete
+from native.List use get_elem?, length
+from native.Nat use mul-le-mul_right
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev pub is_store : Instruction → Bool
+is_store (str _) = true
+is_store (stlr _) = true
+is_store _ = false
+
+-- It may go ahead of an older store.
+abbrev pub is_quick_load : Instruction → Bool
+is_quick_load (ldr _) = true
+is_quick_load (ldapr _) = true
+is_quick_load _ = false
+
+pub record Keyed (x : Execution) (key : ℕ → ℕ) : Type 0 where
+  pub differ : (m n : ℕ) → m < x.count → n < x.count → key m ≡ key n → m ≡ n
+  pub in_program : (m n : ℕ)
+      → n < x.count
+      → x.thread m ≡ x.thread n
+      → m < n
+      → key m < key n ⊎ ((is_store (x.does m) ≡ true) × (is_quick_load (x.does n) ≡ true))
+  pub from_store : (address n value w : ℕ)
+      → Reads x n address value
+      → x.source n address ≡ some w
+      → key w < key n ⊎ ((x.thread w ≡ x.thread n) × w < n)
+  pub in_memory : (address m n v w : ℕ)
+      → Writes x m address v
+      → Writes x n address w
+      → x.place address m < x.place address n
+      → key m < key n
+  pub to_store : (address n value w : ℕ)
+      → Reads x n address value
+      → IsAfter x address (x.source n address) w
+      → w ≡ n ⊎ key n < key w
+  pub in_kernel : (m n : ℕ)
+      → m < x.count
+      → n < x.count
+      → x.does m ≡ dmb_ish
+      → x.does n ≡ dmb_ish
+      → x.kernel_orders m n ≡ true
+      → key m < key n
+
+clash : {b : Bool} → b ≡ true → ¬ (b ≡ false)
+clash p q = grind
+
+-- The effect that gives an instruction its time. For one that swaps, that is its store.
+main : ℕ → Instruction → Effect
+main n (str _) = write n
+main n (stlr _) = write n
+main n (swaps _ _) = write n
+main n dmb_ish = fence n
+main n _ = read n
+
+number-main : (n : ℕ) (i : Instruction) → number (main n i) ≡ n
+unfolding main
+number-main n i = grind_qf
+
+is_kind-main : (n : ℕ) (i : Instruction) → is_kind (main n i) i ≡ true
+unfolding main
+is_kind-main n i = grind_qf
+
+is_stlr : Instruction → Bool
+is_stlr (stlr _) = true
+is_stlr _ = false
+
+is_ldapr : Instruction → Bool
+is_ldapr (ldapr _) = true
+is_ldapr _ = false
+
+main_or_swap : (e : Effect) (i : Instruction)
+    → is_kind e i ≡ true
+    → (e ≡ main (number e) i) ⊎ ((e ≡ read (number e)) × (main (number e) i ≡ write (number e)))
+unfolding main
+main_or_swap e i h = grind_qf
+
+ordered_ones : (m n : ℕ) (i j : Instruction)
+    → is_plain i ≡ false
+    → is_plain j ≡ false
+    → (keeps_order (main m i) i (main n j) j ≡ true) ⊎ ((is_stlr i ≡ true) × (is_ldapr j ≡ true))
+unfolding main is_stlr is_ldapr
+ordered_ones m n i j p q = grind_qf
+
+after_plain : (a b : Effect) (i j : Instruction)
+    → is_plain i ≡ true
+    → is_kind a i ≡ true
+    → is_kind b j ≡ true
+    → keeps_order a i b j ≡ true
+    → (b ≡ main (number b) j) × (is_plain j ≡ false) × (is_ldapr j ≡ false)
+unfolding main is_ldapr
+after_plain a b i j p k l e = grind_qf
+
+before_plain : (a b : Effect) (i j : Instruction)
+    → is_plain j ≡ true
+    → is_kind a i ≡ true
+    → is_kind b j ≡ true
+    → keeps_order a i b j ≡ true
+    → (is_plain i ≡ false) × (is_stlr i ≡ false)
+unfolding is_stlr
+before_plain a b i j p k l e = grind_qf
+
+stlr_is_store : (i : Instruction) → is_stlr i ≡ true → is_store i ≡ true
+unfolding is_stlr
+stlr_is_store i e = grind_qf
+
+no_store_no_stlr : (i : Instruction) → is_store i ≡ false → is_stlr i ≡ false
+unfolding is_stlr
+no_store_no_stlr i e = grind_qf
+
+load_is_no_store : (n : ℕ) (i : Instruction) → is_kind (read n) i ≡ true → is_store i ≡ false
+load_is_no_store n i e = grind_qf
+
+needs_store : (n : ℕ) (i : Instruction)
+    → is_kind (write n) i ≡ true
+    → (write n ≡ main n i) × (is_plain i ≡ true → is_store i ≡ true)
+unfolding main
+needs_store n i e = (grind_qf, λ plain. grind_qf)
+
+ldapr_is_quick : (i : Instruction) → is_ldapr i ≡ true → is_quick_load i ≡ true
+unfolding is_ldapr
+ldapr_is_quick i e = grind_qf
+
+no_quick : (i j k : Instruction)
+    → (is_store j ≡ true) ⊎ (is_stlr i ≡ false)
+    → is_store j && is_quick_load k ≡ false
+    → ¬ ((is_stlr i ≡ true) × (is_ldapr k ≡ true))
+unfolding is_stlr is_ldapr
+no_quick i j k either slow quick = grind_qf
+
+no_load : (i : Instruction) {address value : ℕ}
+    → written_by i address ≡ some value
+    → ¬ (is_quick_load i ≡ true)
+no_load i e f = grind_qf
+
+has_byte :
+    (bytes : List ℕ) (i : ℕ) → i < length bytes → (value : ℕ) × (get_elem? bytes i ≡ some value)
+has_byte [] i h = absurd omega
+has_byte (first ∷ rest) zero h = (first, refl)
+has_byte (first ∷ rest) (suc i) h = has_byte rest i (omega h)
+
+-- A swap stores to each byte that it reads.
+swap_stores : (old new : Span) {address value : ℕ}
+    → is_one_access (swaps old new) ≡ true
+    → patch_of old address ≡ some value
+    → (other : ℕ) × (patch_of new address ≡ some other)
+swap_stores old new {address} {value} fits e =
+    let (stored, f) =
+      has_byte new.bytes (address - new.start)
+        (grind (past_end old.bytes (address - old.start) value)) in
+    (stored, grind)
+
+reads_as : (n : ℕ) (i : Instruction) {address value : ℕ}
+    → is_one_access i ≡ true
+    → read_by i address ≡ some value
+    → (is_kind (read n) i ≡ true)
+      × ((read n ≡ main n i) ⊎ ((other : ℕ) × (written_by i address ≡ some other)))
+unfolding main
+reads_as n (ldr _) fits e = (refl, inl refl)
+reads_as n (ldapr _) fits e = (refl, inl refl)
+reads_as n (ldar _) fits e = (refl, inl refl)
+reads_as n (casal_fails _) fits e = (refl, inl refl)
+reads_as n (swaps old new) fits e = (refl, inr (swap_stores old new fits e))
+reads_as n (str _) fits e = absurd grind
+reads_as n (stlr _) fits e = absurd grind
+reads_as n dmb_ish fits e = absurd grind
+
+writes_as : (n : ℕ) (i : Instruction) {address value : ℕ}
+    → written_by i address ≡ some value
+    → (is_kind (write n) i ≡ true) × (write n ≡ main n i)
+unfolding main
+writes_as n i e = grind_qf
+
+reads_no_store :
+    (i : Instruction) {address value : ℕ} → read_by i address ≡ some value → ¬ (is_store i ≡ true)
+reads_no_store i e f = grind_qf
+
+-- The largest of `value n`, for the `n` below `limit` that count, or 0.
+largest : (counts : ℕ → Bool) (value : ℕ → ℕ) (limit : ℕ) → ℕ
+largest counts value zero = 0
+largest counts value (suc n) =
+    let rest = largest counts value n in cond (counts n && ltb rest (value n)) (value n) rest
+
+is_largest : {counts : ℕ → Bool} {value : ℕ → ℕ} (limit : ℕ) {n : ℕ}
+    → n < limit
+    → counts n ≡ true
+    → value n ≤ largest counts value limit
+unfolding largest
+is_largest zero h e = absurd omega
+is_largest {counts} {value} (suc last) {n} h e = elim (ℕ_discrete n last) [
+  | yes same ↦ at_last (subst (λ it. counts it ≡ true) same e) (ap value same)
+  | no f ↦ omega (is_largest {counts = counts} {value = value} last (omega (h, f)) e, keeps)
+]
+  where
+    at_last : counts last ≡ true → value n ≡ value last → value n ≤ largest counts value (suc last)
+    at_last p q = grind_qf
+
+    keeps : largest counts value last ≤ largest counts value (suc last)
+    keeps = grind_qf
+
+largest_below : {counts : ℕ → Bool} {value : ℕ → ℕ} (limit : ℕ) {most : ℕ}
+    → ((n : ℕ) → n < limit → counts n ≡ true → value n ≤ most)
+    → largest counts value limit ≤ most
+unfolding largest
+largest_below zero h = omega
+largest_below {counts} {value} (suc last) h =
+    grind_qf (largest_below {counts = counts} {value = value} last λ n k. h n omega, h last omega)
+
+largest_under : {counts : ℕ → Bool} {value : ℕ → ℕ} (limit : ℕ) {end : ℕ}
+    → 0 < end
+    → ((n : ℕ) → n < limit → counts n ≡ true → value n < end)
+    → largest counts value limit < end
+largest_under limit {end = zero} h _ = absurd omega
+largest_under {counts} {value} limit {end = suc most} _ h =
+    omega
+      (largest_below {counts = counts} {value = value} limit {most = most} λ n k e. omega (h n k e))
+
+mod _ (x : Execution) where
+  main_of : ℕ → Effect
+  main_of n = main n (x.does n)
+
+  time_of : ℕ → ℕ
+  time_of n = rank x (main_of n)
+
+  -- Whether `n`, an ordered access or a fence, has to be before the plain access `p` of its thread.
+  is_first : (p n : ℕ) → Bool
+  is_first p n =
+      eqb (x.thread n) (x.thread p)
+      && not (is_plain (x.does n))
+      && (is_store (x.does p) || not (is_stlr (x.does n)))
+
+  time_before : ℕ → ℕ
+  time_before p = largest (is_first p) time_of p
+
+  time : ℕ → ℕ
+  time n = cond (is_plain (x.does n)) (time_before n) (time_of n)
+
+  -- A plain access comes after the ordered one whose time it has.
+  turn : ℕ → ℕ
+  turn n = cond (is_plain (x.does n)) (suc n) 0
+
+  pub key : ℕ → ℕ
+  key n = time n * suc x.count + turn n
+
+  time_plain : (n : ℕ) → is_plain (x.does n) ≡ true → time n ≡ time_before n
+  unfolding time
+  time_plain n e = rw e refl
+
+  time_ordered : (n : ℕ) → is_plain (x.does n) ≡ false → time n ≡ time_of n
+  unfolding time
+  time_ordered n e = rw e refl
+
+  has_turn : (n : ℕ) → n < x.count → turn n < suc x.count
+  unfolding turn
+  has_turn n h = grind_qf
+
+  later : {m n : ℕ} → m < x.count → time m < time n → key m < key n
+  unfolding key
+  later {m} h less = lexicographic less (has_turn m h)
+
+  mod _ (allowed : IsAllowed x) where
+    grows : {a b : Effect} → Before x a b → rank x a < rank x b
+    grows = rank_grows x allowed.external
+
+    main_exists : (n : ℕ) → n < x.count → Exists x (main_of n)
+    unfolding main_of
+    main_exists n h = rw (number-main n (x.does n)) (h, is_kind-main n (x.does n))
+
+    -- Of the two effects of a swap, the store is the later one.
+    is_last : (e : Effect) → Exists x e → rank x e ≤ time_of (number e)
+    unfolding time_of main_of
+    is_last e h = elim (main_or_swap e (x.does (number e)) h.1) [
+      | inl same ↦ omega (ap (rank x) same)
+      | inr (is_read, is_write) ↦ omega (
+          grows {a = e} {b = main_of (number e)} (
+            at_once h (main_exists (number e) h.0) (
+              by_swap (
+                subst (λ b. IsSwap x e b) (sym is_write)
+                  (subst (λ a. IsSwap x a (write (number e))) (sym is_read) refl)))))
+    ]
+
+    in_thread : (m n : ℕ)
+        → n < x.count
+        → x.thread m ≡ x.thread n
+        → m < n
+        → is_plain (x.does m) ≡ false
+        → is_plain (x.does n) ≡ false
+        → time_of m < time_of n ⊎ ((is_stlr (x.does m) ≡ true) × (is_ldapr (x.does n) ≡ true))
+    unfolding time_of main_of
+    in_thread m n h t k p q = elim (ordered_ones m n (x.does m) (x.does n) p q) [
+      | inl e ↦ inl (grows (
+            at_once (main_exists m (omega (h, k))) (main_exists n h) (
+              by_thread (rw (number-main m (x.does m), number-main n (x.does n)) (t, k))
+                (rw (number-main m (x.does m), number-main n (x.does n)) e))))
+      | inr it ↦ inr it
+    ]
+
+    first_step : {a c : Effect}
+        → Before x a c
+        → (b : Effect) × Exists x a × Exists x b × Directly x a b × ((b ≡ c) ⊎ Before x b c)
+    first_step (at_once {b} h k it) = (b, h, k, it, inl refl)
+    first_step (through {b} h it more) = (b, h, starts x more, it, inr more)
+
+    last_step : {a c : Effect}
+        → Before x a c
+        → (b : Effect) × Exists x b × Exists x c × Directly x b c × ((a ≡ b) ⊎ Before x a b)
+    last_step (at_once {a} h k it) = (a, h, k, it, inl refl)
+    last_step (through h it more) =
+        let (b, g, k, last, before) = last_step more in
+        (b, g, k, last,
+          inr (elim before [
+            | inl same ↦ subst (λ it. Before x _ it) same (at_once h (starts x more) it)
+            | inr before ↦ through h it before
+          ]))
+
+    first_ones : (p n : ℕ)
+        → is_first p n ≡ true
+        → (x.thread n ≡ x.thread p)
+          × (is_plain (x.does n) ≡ false)
+          × ((is_store (x.does p) ≡ true) ⊎ (is_stlr (x.does n) ≡ false))
+    unfolding is_first
+    first_ones p n e = grind_qf
+
+    is_first_one : (p n : ℕ)
+        → x.thread n ≡ x.thread p
+        → is_plain (x.does n) ≡ false
+        → (is_store (x.does p) ≡ true) ⊎ (is_stlr (x.does n) ≡ false)
+        → is_first p n ≡ true
+    unfolding is_first
+    is_first_one p n t q either = grind_qf
+
+    -- Neither a swap nor a fence is plain.
+    not_plain : (a b : Effect)
+        → Exists x a
+        → Exists x b
+        → IsSwap x a b ⊎ KernelOrders x a b
+        → (is_plain (x.does (number a)) ≡ false) × (is_plain (x.does (number b)) ≡ false)
+    not_plain (read m) (write n) h k (inl same) = both m n h.1 k.1 same
+      where
+        swaps_both : (i : Instruction)
+            → is_kind (read m) i ≡ true
+            → is_kind (write n) i ≡ true
+            → is_plain i ≡ false
+        swaps_both i e f = grind_qf
+
+        both : (m n : ℕ)
+            → is_kind (read m) (x.does m) ≡ true
+            → is_kind (write n) (x.does n) ≡ true
+            → m ≡ n
+            → (is_plain (x.does m) ≡ false) × (is_plain (x.does n) ≡ false)
+        both m n e f same =
+            let here =
+              swaps_both (x.does m) e
+                (subst (λ it. is_kind (write it) (x.does it) ≡ true) (sym same) f) in
+            (here, subst (λ it. is_plain (x.does it) ≡ false) same here)
+    not_plain (fence m) (fence n) h k (inr _) = (of_fence (x.does m) h.1, of_fence (x.does n) k.1)
+      where
+        of_fence : (i : Instruction) → is_kind (fence 0) i ≡ true → is_plain i ≡ false
+        of_fence i e = grind_qf
+    not_plain (read _) (read _) h k it = elim it [ inl f ↦ absurd f | inr f ↦ absurd f ]
+    not_plain (read _) (fence _) h k it = elim it [ inl f ↦ absurd f | inr f ↦ absurd f ]
+    not_plain (read _) (write _) h k (inr f) = absurd f
+    not_plain (write _) _ h k it = elim it [ inl f ↦ absurd f | inr f ↦ absurd f ]
+    not_plain (fence _) (read _) h k it = elim it [ inl f ↦ absurd f | inr f ↦ absurd f ]
+    not_plain (fence _) (write _) h k it = elim it [ inl f ↦ absurd f | inr f ↦ absurd f ]
+    not_plain (fence _) (fence _) h k (inl f) = absurd f
+
+    needed : (a b : Effect)
+        → Exists x a
+        → Exists x b
+        → Needs x a b
+        → (is_store (x.does (number a)) ≡ false)
+          × (b ≡ main_of (number b))
+          × (is_plain (x.does (number b)) ≡ true → is_store (x.does (number b)) ≡ true)
+    unfolding main_of
+    needed (read m) (write n) h k need =
+        let (is_main, stores) = needs_store n (x.does n) k.1 in
+        (load_is_no_store m (x.does m) h.1, is_main, stores)
+    needed (read _) (read _) h k need = absurd need
+    needed (read _) (fence _) h k need = absurd need
+    needed (write _) _ h k need = absurd need
+    needed (fence _) _ h k need = absurd need
+
+    writer : (n : ℕ) {address value : ℕ}
+        → Writes x n address value
+        → Exists x (write n) × (write n ≡ main_of n)
+    unfolding main_of
+    writer n h = let (e, is_main) = writes_as n (x.does n) h.1 in ((h.0, e), is_main)
+
+    reader : (n : ℕ) {address value : ℕ}
+        → Reads x n address value
+        → Exists x (read n) × ((read n ≡ main_of n) ⊎ ((other : ℕ) × Writes x n address other))
+    unfolding main_of
+    reader n h =
+        let (e, how) = reads_as n (x.does n) (allowed.has_accesses n h.0) h.1 in
+        ((h.0, e), elim how [ inl is_main ↦ inl is_main | inr (other, f) ↦ inr (other, (h.0, f)) ])
+
+    mod _ (settled : IsSettled x) where
+      -- A plain store comes no sooner than the plain load that it needs.
+      no_sooner : (m n : ℕ)
+          → x.thread m ≡ x.thread n
+          → m < n
+          → is_store (x.does n) ≡ true
+          → time_before m ≤ time_before n
+      unfolding time_before
+      no_sooner m n t k store = largest_below {counts = is_first m} {value = time_of} m λ i j e.
+          let (same, ordered, _) = first_ones m i e in
+          is_largest {counts = is_first n} {value = time_of} n (omega (j, k))
+            (is_first_one n i (same ∙ t) ordered (inl store))
+
+      -- What follows a plain access also follows all that has to be before it.
+      leaves : (fuel : ℕ) {a c : Effect}
+          → is_plain (x.does (number a)) ≡ true
+          → is_plain (x.does (number c)) ≡ false
+          → Before x a c
+          → rank x c < rank x a + fuel
+          → time_before (number a) < rank x c
+      unfolding time_before time_of main_of
+      leaves zero p q it h = absurd (omega (grows it, h))
+      leaves (suc fuel) {a} {c} p q it h =
+          let (b, start, stop, step, rest) = first_step it in
+          elim step [
+            | by_thread order kept ↦
+                let (is_main, ordered, not_quick) = after_plain a b _ _ p start.1 stop.1 kept in
+                omega (to_ordered b stop order is_main ordered (inr not_quick), no_later rest)
+            | by_need order need ↦
+                let (is_load, is_main, stores) = needed a b start stop need in
+                elim (either (is_plain (x.does (number b)))) [
+                  | inr ordered ↦
+                      omega (to_ordered b stop order is_main ordered (inl is_load), no_later rest)
+                  | inl plain ↦ elim rest [
+                    | inl same ↦
+                        absurd
+                          (clash (subst (λ it. is_plain (x.does (number it)) ≡ true) same plain) q)
+                    | inr more ↦
+                        omega (no_sooner (number a) (number b) order.0 order.1 (stores plain),
+                          leaves fuel plain q more
+                            (omega (grows (at_once start stop (by_need order need)), h)))
+                  ]
+                ]
+            | by_swap it ↦ absurd (clash p (not_plain a b start stop (inl it)).0)
+            | by_kernel it ↦ absurd (clash p (not_plain a b start stop (inr it)).0)
+            | by_memory differs it ↦
+                let (e, ordered, to, onward) = settled a b differs it (inl p) in
+                omega (leaves fuel p ordered to (omega (grows onward, no_later rest, h)),
+                  grows onward, no_later rest)
+          ]
+        where
+          no_later : {b : Effect} → (b ≡ c) ⊎ Before x b c → rank x b ≤ rank x c
+          no_later (inl same) = omega (ap (rank x) same)
+          no_later (inr before) = omega (grows before)
+
+          never : {i j k : Bool}
+              → (i ≡ true) × (j ≡ true)
+              → (k ≡ true) ⊎ (i ≡ false)
+              → ¬ ((k ≡ false) ⊎ (j ≡ false))
+          never (p, q) (inl r) (inl s) = clash r s
+          never (p, q) (inl r) (inr s) = clash q s
+          never (p, q) (inr r) _ = clash p r
+
+          to_ordered : (b : Effect)
+              → Exists x b
+              → InOrder x a b
+              → b ≡ main_of (number b)
+              → is_plain (x.does (number b)) ≡ false
+              → (is_store (x.does (number a)) ≡ false) ⊎ (is_ldapr (x.does (number b)) ≡ false)
+              → time_before (number a) < rank x b
+          to_ordered b stop order is_main ordered is_slow =
+              largest_under {counts = is_first (number a)} {value = time_of} (number a)
+                (rank_is_positive x {e = b} stop.0)
+                λ n k e.
+                  let (same, other_ordered, last) = first_ones (number a) n e in
+                  elim (in_thread n (number b) stop.0 (same ∙ order.0) (omega (k, order.1))
+                    other_ordered ordered) [
+                      | inl before ↦ omega (before, ap (rank x) is_main)
+                      | inr quick ↦ absurd (never quick last is_slow)
+                    ]
+
+      arrives : (fuel : ℕ) {a c : Effect}
+          → is_plain (x.does (number a)) ≡ false
+          → is_plain (x.does (number c)) ≡ true
+          → Before x a c
+          → rank x c < rank x a + fuel
+          → rank x a ≤ time_before (number c)
+      unfolding time_before
+      arrives zero p q it h = absurd (omega (grows it, h))
+      arrives (suc fuel) {a} {c} p q it h =
+          let (b, start, stop, step, rest) = last_step it in
+          elim step [
+            | by_thread order kept ↦
+                let (ordered, no_stlr) = before_plain b c _ _ q start.1 stop.1 kept in
+                omega (no_later rest, from_ordered b start order ordered no_stlr)
+            | by_need order need ↦
+                let (is_load, _, stores) = needed b c start stop need in
+                elim (either (is_plain (x.does (number b)))) [
+                  | inr ordered ↦ omega (no_later rest,
+                      from_ordered b start order ordered (no_store_no_stlr _ is_load))
+                  | inl plain ↦ elim rest [
+                    | inl same ↦ absurd (
+                        clash (subst (λ it. is_plain (x.does (number it)) ≡ true) (sym same) plain)
+                          p)
+                    | inr before ↦
+                        omega (no_sooner (number b) (number c) order.0 order.1 (stores q),
+                          arrives fuel p plain before
+                            (omega (grows (at_once start stop (by_need order need)), h)))
+                  ]
+                ]
+            | by_swap it ↦ absurd (clash q (not_plain b c start stop (inl it)).1)
+            | by_kernel it ↦ absurd (clash q (not_plain b c start stop (inr it)).1)
+            | by_memory differs it ↦
+                let (e, ordered, to, onward) = settled b c differs it (inr q) in
+                omega (arrives fuel ordered q onward (omega (grows to, no_later rest, h)), grows to,
+                  no_later rest)
+          ]
+        where
+          no_later : {b : Effect} → (a ≡ b) ⊎ Before x a b → rank x a ≤ rank x b
+          no_later (inl same) = omega (ap (rank x) same)
+          no_later (inr before) = omega (grows before)
+
+          from_ordered : (b : Effect)
+              → Exists x b
+              → InOrder x b c
+              → is_plain (x.does (number b)) ≡ false
+              → is_stlr (x.does (number b)) ≡ false
+              → rank x b ≤ time_before (number c)
+          from_ordered b start order ordered no_stlr = omega (is_last b start,
+              is_largest {counts = is_first (number c)} {value = time_of} (number c) order.1
+                (is_first_one (number c) (number b) order.0 ordered (inr no_stlr)))
+
+      -- Two threads that meet do so in the order of their times.
+      meet : {a b : Effect}
+          → Exists x a
+          → Exists x b
+          → ¬ (thread_of x a ≡ thread_of x b)
+          → Meets x a b
+          → a ≡ main_of (number a)
+          → key (number a) < key (number b)
+      unfolding time time_before time_of
+      meet {a} {b} h k differs it is_main =
+          later h.0 (elim (either (is_plain (x.does (number a)))) [
+            | inl p ↦
+                let (e, ordered, to, onward) = settled a b differs it (inl p) in
+                let left = leaves (suc (rank x e)) p ordered to (omega (grows to)) in
+                elim (either (is_plain (x.does (number b)))) [
+                  | inl q ↦ omega (time_plain (number a) p, time_plain (number b) q, left,
+                      arrives (rank x b) ordered q onward
+                        (omega (rank_is_positive x {e = e} (starts x onward).0)))
+                  | inr q ↦ omega (time_plain (number a) p, time_ordered (number b) q, left,
+                      grows onward, is_last b k)
+                ]
+            | inr p ↦ elim (either (is_plain (x.does (number b)))) [
+              | inl q ↦
+                  let (e, ordered, to, onward) = settled a b differs it (inr q) in
+                  omega (time_ordered (number a) p, time_plain (number b) q, ap (rank x) is_main,
+                    grows to,
+                    arrives (rank x b) ordered q onward
+                      (omega (rank_is_positive x {e = e} (starts x onward).0)))
+              | inr q ↦ omega (time_ordered (number a) p, time_ordered (number b) q,
+                  ap (rank x) is_main, grows (at_once h k (by_memory differs it)), is_last b k)
+            ]
+          ])
+
+      later_too : {m n : ℕ} → time m ≤ time n → turn m < turn n → key m < key n
+      unfolding key
+      later_too {m} {n} less turns = omega (mul-le-mul_right (suc x.count) less, turns)
+
+      same_time : (m n : ℕ) → m < x.count → n < x.count → key m ≡ key n → time m ≡ time n
+      same_time m n h k e = elim (dec_lt (time m) (time n)) [
+        | yes less ↦ absurd (omega (later h less, e))
+        | no f ↦ elim (dec_lt (time n) (time m)) [
+          | yes less ↦ absurd (omega (later k less, e))
+          | no g ↦ omega (f, g)
+        ]
+      ]
+
+      differ : (m n : ℕ) → m < x.count → n < x.count → key m ≡ key n → m ≡ n
+      unfolding turn key time time_of main_of
+      differ m n h k e = by_kind (either (is_plain (x.does m))) (either (is_plain (x.does n)))
+        where
+          same : time m ≡ time n
+          same = same_time m n h k e
+
+          turns : turn m ≡ turn n
+          turns = omega (e, ap (λ it. it * suc x.count) same)
+
+          by_kind :
+              (is_plain (x.does m) ≡ true) ⊎ (is_plain (x.does m) ≡ false)
+              → (is_plain (x.does n) ≡ true) ⊎ (is_plain (x.does n) ≡ false)
+              → m ≡ n
+          by_kind (inl p) (inl q) = grind_qf (turns, p, q)
+          by_kind (inl p) (inr q) = absurd (grind_qf (turns, p, q))
+          by_kind (inr p) (inl q) = absurd (grind_qf (turns, p, q))
+          by_kind (inr p) (inr q) =
+              sym (number-main m (x.does m))
+              ∙ rank_differs x {a = main_of m} {b = main_of n} (main_exists m h).0
+                  (main_exists n k).0 (omega (time_ordered m p, time_ordered n q, same))
+              ∙ number-main n (x.does n)
+
+      -- A plain access that isn't a store before a quick load has to wait for no more than what follows it does.
+      plain_first : (m n : ℕ)
+          → n < x.count
+          → x.thread m ≡ x.thread n
+          → m < n
+          → is_plain (x.does m) ≡ true
+          → is_store (x.does m) && is_quick_load (x.does n) ≡ false
+          → key m < key n
+      unfolding time time_before time_of turn is_first is_stlr
+      plain_first m n h t k p slow = elim (either (is_plain (x.does n))) [
+        | inl q ↦ later_too (omega (time_plain m p, time_plain n q, less q)) grind_qf
+        | inr q ↦ later (omega (h, k)) (
+            omega (time_plain m p, time_ordered n q,
+              largest_under {counts = is_first m} {value = time_of} m
+                (rank_is_positive x {e = main_of n} (main_exists n h).0)
+                λ i j e.
+                  let (same, ordered, last) = first_ones m i e in
+                  elim (in_thread i n h (same ∙ t) (omega (j, k)) ordered q) [
+                    | inl before ↦ before
+                    | inr quick ↦ absurd (no_quick (x.does i) (x.does m) (x.does n) last slow quick)
+                  ]))
+      ]
+        where
+          counts_too :
+              (q : is_plain (x.does n) ≡ true) (i : ℕ) → is_first m i ≡ true → is_first n i ≡ true
+          counts_too q i e = grind_qf
+
+          less : is_plain (x.does n) ≡ true → time_before m ≤ time_before n
+          less q = largest_below {counts = is_first m} {value = time_of} m λ i j e.
+              is_largest {counts = is_first n} {value = time_of} n (omega (j, k)) (counts_too q i e)
+
+      plain_last : (m n : ℕ)
+          → n < x.count
+          → x.thread m ≡ x.thread n
+          → m < n
+          → is_plain (x.does m) ≡ false
+          → is_plain (x.does n) ≡ true
+          → is_store (x.does m) && is_quick_load (x.does n) ≡ false
+          → key m < key n
+      unfolding time_before turn is_stlr
+      plain_last m n h t k p q slow =
+          later_too
+            (omega (time_ordered m p, time_plain n q,
+              is_largest {counts = is_first n} {value = time_of} n k (is_first_one n m t p has_to)))
+            grind_qf
+        where
+          has_to : (is_store (x.does n) ≡ true) ⊎ (is_stlr (x.does m) ≡ false)
+          has_to = grind_qf
+
+      in_program : (m n : ℕ)
+          → n < x.count
+          → x.thread m ≡ x.thread n
+          → m < n
+          → key m < key n ⊎ ((is_store (x.does m) ≡ true) × (is_quick_load (x.does n) ≡ true))
+      in_program m n h t k = elim (either (is_store (x.does m) && is_quick_load (x.does n))) [
+        | inl quick ↦ inr grind_qf
+        | inr slow ↦ inl (elim (either (is_plain (x.does m))) [
+          | inl p ↦ plain_first m n h t k p slow
+          | inr p ↦ elim (either (is_plain (x.does n))) [
+            | inl q ↦ plain_last m n h t k p q slow
+            | inr q ↦ elim (in_thread m n h t k p q) [
+              | inl less ↦ later (omega (h, k)) (omega (time_ordered m p, time_ordered n q, less))
+              | inr quick ↦ absurd (
+                  no_quick (x.does m) (x.does m) (x.does n) (inl (stlr_is_store _ quick.0)) slow
+                    quick)
+            ]
+          ]
+        ])
+      ]
+
+      in_memory : (address m n v w : ℕ)
+          → Writes x m address v
+          → Writes x n address w
+          → x.place address m < x.place address n
+          → key m < key n
+      in_memory address m n v w h k less = elim (ℕ_discrete (x.thread m) (x.thread n)) [
+        | no differs ↦
+            meet {b = write n} (writer m h).0 (writer n k).0 differs (address, before)
+              (writer m h).1
+        | yes same ↦ elim (dec_lt m n) [
+          | yes first ↦ elim (in_program m n k.0 same first) [
+            | inl it ↦ it
+            | inr quick ↦ absurd (no_load (x.does n) k.1 quick.1)
+          ]
+          | no f ↦ elim (ℕ_discrete m n) [
+            | yes it ↦ absurd (omega (ap (x.place address) it, less))
+            | no g ↦ absurd (allowed.coWM address n (write m) (sym same, omega (f, g)) before)
+          ]
+        ]
+      ]
+        where
+          before : IsBefore x address (write m) n
+          before = ((v, h), ((w, k), less))
+
+      from_store : (address n value w : ℕ)
+          → Reads x n address value
+          → x.source n address ≡ some w
+          → key w < key n ⊎ ((x.thread w ≡ x.thread n) × w < n)
+      from_store address n value w h e = elim (ℕ_discrete (x.thread w) (x.thread n)) [
+        | yes same ↦ inr (same, allowed.coRW address w n ((value, h), e) same)
+        | no differs ↦ inl (
+            meet {b = read n} (writer w stored).0 (reader n h).0 differs (address, ((value, h), e))
+              (writer w stored).1)
+      ]
+        where
+          stored : Writes x w address value
+          stored =
+              subst
+                (λ it. elim it [
+                  | none ↦ x.start address ≡ value
+                  | some w ↦ Writes x w address value
+                ])
+                e (allowed.gives n address value h)
+
+      to_store : (address n value w : ℕ)
+          → Reads x n address value
+          → IsAfter x address (x.source n address) w
+          → w ≡ n ⊎ key n < key w
+      to_store address n value w h after = elim (ℕ_discrete w n) [
+        | yes same ↦ inl same
+        | no f ↦ inr (elim (ℕ_discrete (x.thread n) (x.thread w)) [
+          | yes same ↦ elim (dec_lt w n) [
+            | yes first ↦ absurd (allowed.coWM address w (read n) (sym same, first) before)
+            | no g ↦ elim (in_program n w after.0.1.0 same (omega (f, g))) [
+              | inl it ↦ it
+              | inr quick ↦ absurd (reads_no_store (x.does n) h.1 quick.0)
+            ]
+          ]
+          | no differs ↦ elim (reader n h).1 [
+            | inl is_main ↦
+                meet {b = write w} (reader n h).0 (writer w after.0.1).0 differs (address, before)
+                  is_main
+            | inr (other, stores) ↦ elim (dec_lt (x.place address n) (x.place address w)) [
+              | yes less ↦ in_memory address n w other _ stores after.0.1 less
+              | no g ↦ absurd (
+                  allowed.atomic address n w before
+                    ((after.0, ((other, stores), first f other stores g))))
+            ]
+          ]
+        ])
+      ]
+        where
+          before : IsBefore x address (read n) w
+          before = ((value, h), after)
+
+          first :
+              ¬ (w ≡ n)
+              → (other : ℕ) → Writes x n address other
+              → ¬ (x.place address n < x.place address w)
+              → x.place address w < x.place address n
+          first f other stores g = elim (ℕ_discrete (x.place address w) (x.place address n)) [
+            | yes same ↦ absurd (f (allowed.one_by_one address w n _ other after.0.1 stores same))
+            | no differs ↦ omega (g, differs)
+          ]
+
+      in_kernel : (m n : ℕ)
+          → m < x.count
+          → n < x.count
+          → x.does m ≡ dmb_ish
+          → x.does n ≡ dmb_ish
+          → x.kernel_orders m n ≡ true
+          → key m < key n
+      unfolding time_of main_of main
+      in_kernel m n h k p q e = later h (
+          omega (time_ordered m (rw p refl), time_ordered n (rw q refl), ap (rank x) (is_fence m p),
+            ap (rank x) (is_fence n q),
+            grows {a = fence m} {b = fence n}
+              (at_once (h, rw p refl) (k, rw q refl) (by_kernel e))))
+        where
+          is_fence : (n : ℕ) → x.does n ≡ dmb_ish → main_of n ≡ fence n
+          is_fence n p = rw p refl
+
+      pub keyed : Keyed x key
+      keyed = record {
+        differ = differ;
+        in_program = in_program;
+        from_store = from_store;
+        in_memory = in_memory;
+        to_store = to_store;
+        in_kernel = in_kernel;
+      }

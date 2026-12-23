@@ -1,0 +1,10 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The proof of the theorem in `Theorem.antt`. None of it needs to be read to trust that.
+
+pub mod Decisions
+pub mod Keys
+pub mod Order
+pub mod Pending
+pub mod Walk

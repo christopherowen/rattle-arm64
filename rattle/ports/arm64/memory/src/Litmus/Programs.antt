@@ -1,0 +1,239 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- All executions of a small program, and what each one that the model allows leaves in registers and memory.
+-- Nothing is proved about this. `compare.py` compares it with herd7.
+
+from ArmMemory.Arm use
+    Execution, Instruction, Span, casal_fails, dmb_ish, read_by, swaps, written_by
+from ArmMemory.Litmus.Decision use decide
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌
+from native.Bool use eqb, leb, ltb
+from native.List use get_elem?, length
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], flat_map, map, ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+
+-- One way that an instruction of the program can go. `does` is given the bytes that it reads, and says none if it
+-- doesn't go that way with those.
+pub record Way : Type 0 where
+  pub thread : ℕ
+  pub start : ℕ
+  pub size : ℕ
+  pub does_read : Bool
+  pub does_write : Bool
+  -- The loads that its store needs, by their numbers.
+  pub needs : List ℕ
+  pub does : List ℕ → Option Instruction
+
+number_of : List ℕ → ℕ
+number_of [] = 0
+number_of (first ∷ rest) = first + 256 * number_of rest
+
+bytes_of : (size n : ℕ) → List ℕ
+bytes_of zero _ = []
+bytes_of (suc size) n = n % 256 ∷ bytes_of size (n / 256)
+
+span : (start : ℕ) → List ℕ → Span
+span start bytes = record { start = start; bytes = bytes }
+
+way : (does_read does_write : Bool) (thread start size : ℕ) → (List ℕ → Option Instruction) → Way
+way does_read does_write thread start size does = record {
+  thread = thread;
+  start = start;
+  size = size;
+  does_read = does_read;
+  does_write = does_write;
+  needs = [];
+  does = does;
+}
+
+-- The instructions of a program, each with all its ways.
+pub load : (kind : Span → Instruction) (thread start size : ℕ) → List Way
+load kind thread start size =
+    [ way true false thread start size λ old. some (kind (span start old)) ]
+
+pub store : (kind : Span → Instruction) (thread start size n : ℕ) → List Way
+store kind thread start size n =
+    [ way false true thread start size λ _. some (kind (span start (bytes_of size n))) ]
+
+-- `change` is what the instruction makes of the number that it finds.
+pub swap : (change : ℕ → ℕ) (thread start size : ℕ) → List Way
+swap change thread start size =
+    [ way true true thread start size
+        λ old. some (swaps (span start old) (span start (bytes_of size (change (number_of old))))) ]
+
+-- One that fails may store what it read.
+pub casal : (thread start size old new : ℕ) → List Way
+casal thread start size old new =
+    [ way true true thread start size λ found.
+        if_equal found (some (swaps (span start found) (span start (bytes_of size new)))) none,
+      way true true thread start size
+        λ found. if_equal found none (some (swaps (span start found) (span start found))),
+      way true false thread start size
+        λ found. if_equal found none (some (casal_fails (span start found))) ]
+  where
+    if_equal : List ℕ → Option Instruction → Option Instruction → Option Instruction
+    if_equal found = cond (eqb (number_of found) old)
+
+pub fence : (thread : ℕ) → List Way
+fence thread = [ way false false thread 0 0 λ _. some dmb_ish ]
+
+pub needing : List ℕ → List Way → List Way
+needing loads = map λ way. record way { needs = loads }
+
+-- ## The executions
+
+numbers_below : ℕ → List ℕ
+numbers_below zero = []
+numbers_below (suc n) = numbers_below n ++ [ n ]
+
+-- One of each.
+choices : {A : Type 0} → List (List A) → List (List A)
+choices [] = [ [] ]
+choices (first ∷ rest) =
+    let more = choices rest in flat_map (λ it. map (λ others. it ∷ others) more) first
+
+everywhere : {A : Type 0} → A → List A → List (List A)
+everywhere it [] = [ [ it ] ]
+everywhere it (first ∷ rest) =
+    (it ∷ first ∷ rest) ∷ map (λ others. first ∷ others) (everywhere it rest)
+
+orders : List ℕ → List (List ℕ)
+orders [] = [ [] ]
+orders (first ∷ rest) = flat_map (everywhere first) (orders rest)
+
+covers : Way → (address : ℕ) → Bool
+covers way address = leb way.start address && ltb address (way.start + way.size)
+
+-- The numbers of the ways that store this byte.
+writers : List Way → (address : ℕ) → List ℕ
+writers ways address = from 0 ways
+  where
+    from : ℕ → List Way → List ℕ
+    from n [] = []
+    from n (way ∷ rest) =
+        let more = from (suc n) rest in cond (way.does_write && covers way address) (n ∷ more) more
+
+-- A way with the store that it reads each byte from.
+abbrev Sourced : Type 0
+Sourced = Way × List (Option ℕ)
+
+sourced : List Way → Way → List Sourced
+sourced ways way =
+    cond way.does_read
+      (map (λ sources. (way, sources))
+        (choices
+          (map (λ i. none ∷ map some (writers ways (way.start + i))) (numbers_below way.size))))
+      [ (way, []) ]
+
+or_zero : Option ℕ → ℕ
+or_zero none = 0
+or_zero (some n) = n
+
+-- What each instruction did, if they all go their ways. Each round has the bytes that the last one stored, so after as
+-- many rounds as there are instructions nothing changes, unless a byte goes round in a circle. The model allows none
+-- of those: the byte would be read before it is stored.
+settle : (rounds : ℕ) → List Sourced → List (Option Instruction)
+settle zero them = map (λ _. none) them
+settle (suc rounds) them =
+    let before = settle rounds them in map (λ it. it.0.does (from before it.0.start it.1)) them
+  where
+    stored : Option (Option Instruction) → (address : ℕ) → ℕ
+    stored (some (some i)) address = or_zero (written_by i address)
+    stored _ _ = 0
+
+    from : List (Option Instruction) → (address : ℕ) → List (Option ℕ) → List ℕ
+    from before address [] = []
+    from before address (none ∷ rest) = 0 ∷ from before (suc address) rest
+    from before address (some w ∷ rest) =
+        stored (get_elem? before w) address ∷ from before (suc address) rest
+
+all_some : {A : Type 0} → List (Option A) → Option (List A)
+all_some [] = some []
+all_some (none ∷ _) = none
+all_some (some first ∷ rest) = elim (all_some rest) [
+  | none ↦ none
+  | some more ↦ some (first ∷ more)
+]
+
+index_of : ℕ → List ℕ → ℕ
+index_of n [] = 0
+index_of n (first ∷ rest) = cond (eqb n first) 0 (suc (index_of n rest))
+
+has : ℕ → List ℕ → Bool
+has n [] = false
+has n (first ∷ rest) = eqb n first || has n rest
+
+-- `order` has the stores to each byte, one after the other.
+execution : List Sourced → List Instruction → (order : List (List ℕ)) → Execution
+execution them did order = record {
+  start = λ _. 0;
+  count = length did;
+  thread = λ n. elim (get_elem? them n) [ none ↦ 0 | some it ↦ it.0.thread ];
+  does = λ n. elim (get_elem? did n) [ none ↦ dmb_ish | some i ↦ i ];
+  source = λ n address. elim (get_elem? them n) [
+    | none ↦ none
+    | some it ↦ elim (get_elem? it.1 (address - it.0.start)) [ none ↦ none | some source ↦ source ]
+  ];
+  place =
+      λ address n. elim (get_elem? order address) [ none ↦ 0 | some stores ↦ index_of n stores ];
+  needs = λ n m. elim (get_elem? them n) [ none ↦ false | some it ↦ has m it.0.needs ];
+  kernel_orders = λ _ _. false;
+}
+
+same : List ℕ → List ℕ → Bool
+same [] [] = true
+same (m ∷ ms) (n ∷ ns) = eqb m n && same ms ns
+same _ _ = false
+
+add_new : List ℕ → List (List ℕ) → List (List ℕ)
+add_new it [] = [ it ]
+add_new it (first ∷ rest) = cond (same it first) (first ∷ rest) (first ∷ add_new it rest)
+
+-- The bytes that each instruction read, and those that each address has in the end.
+left_by : List Sourced → List Instruction → (order : List (List ℕ)) → List ℕ
+left_by them did order = flat_map got (numbers_below (length did)) ++ ends 0 order
+  where
+    x : Execution
+    x = execution them did order
+
+    got : ℕ → List ℕ
+    got n = elim (get_elem? them n) [
+      | none ↦ []
+      | some it ↦
+          cond it.0.does_read
+            (map (λ i. or_zero (read_by (x.does n) (it.0.start + i))) (numbers_below it.0.size)) []
+    ]
+
+    last : (address : ℕ) → List ℕ → ℕ
+    last address [] = 0
+    last address [ n ] = or_zero (written_by (x.does n) address)
+    last address (_ ∷ n ∷ rest) = last address (n ∷ rest)
+
+    ends : (address : ℕ) → List (List ℕ) → List ℕ
+    ends address [] = []
+    ends address (stores ∷ rest) = last address stores ∷ ends (suc address) rest
+
+each : {A : Type 0} → (A → List (List ℕ) → List (List ℕ)) → List A → List (List ℕ) → List (List ℕ)
+each step [] found = found
+each step (first ∷ rest) found = each step rest (step first found)
+
+-- Every result that the model allows. Each address below `limit` is a byte.
+pub results : (limit : ℕ) (program : List (List Way)) → List (List ℕ)
+results limit program =
+    each
+      (λ ways.
+        each
+          (λ them. elim (all_some (settle (suc (length ways)) them)) [
+            | none ↦ λ found. found
+            | some did ↦
+                each
+                  (λ order found. elim (decide (execution them did order)) [
+                    | no _ ↦ found
+                    | yes _ ↦ add_new (left_by them did order) found
+                  ])
+                  (choices (map (λ address. orders (writers ways address)) (numbers_below limit)))
+          ])
+          (choices (map (sourced ways) ways)))
+      (choices program) []
