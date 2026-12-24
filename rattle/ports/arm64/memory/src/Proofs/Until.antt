@@ -1,0 +1,152 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- All that is past for one of two instructions, with the first of them. If an instruction doesn't come before a fence,
+-- then what the two need is a part without it, where all that it needs is done.
+
+from ArmMemory.Arm use
+    Before, Effect, Execution, Exists, Instruction, IsAllowed, Reads, Writes, at_once, by_thread,
+    dmb_ish, fence, is_fence, is_kind, keeps_order, number, read, write
+from ArmMemory.Needs use IsEnough, Uses
+from ArmMemory.Program use Program
+from ArmMemory.Proofs.Decisions use dec_either, either
+from ArmMemory.Proofs.First use is_write
+from ArmMemory.Proofs.Kept use kept_part
+from ArmMemory.Proofs.Left use swap_finds
+from ArmMemory.Proofs.Order use join, starts
+from ArmMemory.Proofs.Past use
+    IsPast, at_or_before, dec_past, ends, from_other, handed_before, in_thread, is_giving,
+    is_taking, or_right, past_join
+from ArmMemory.Proofs.Stop use if_yes, is_yes, yes_if
+from ArmMemory.Proofs.Unordered use IsReady
+from ArmMemory.Runs use IsEnd
+from Prim.Native.Nat use ℕ, ◌<◌
+from RattleThreads.Buffers use Buffered
+from native.Decide use dec_lt, ℕ_discrete
+from std.Bool use Bool, false, true
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use refl, subst, sym, ◌∙◌, ◌≡◌
+
+mod _ (x : Execution) (p q : ℕ) where
+  abbrev pub IsUntil : ℕ → Type 0
+  IsUntil n = (n ≡ p) ⊎ (IsPast x n p ⊎ IsPast x n q)
+
+  dec_until : (n : ℕ) → Dec (IsUntil n)
+  dec_until n = dec_either (ℕ_discrete n p) (dec_either (dec_past x n p) (dec_past x n q))
+
+  pub until : ℕ → Bool
+  until n = is_yes (dec_until n)
+
+  pub is_until : {n : ℕ} → until n ≡ true → IsUntil n
+  unfolding until
+  is_until {n} it = if_yes (dec_until n) it
+
+  pub if_until : {n : ℕ} → IsUntil n → until n ≡ true
+  unfolding until
+  if_until {n} it = yes_if (dec_until n) it
+
+  pub until_closed : (m n : ℕ) → IsPast x m n → until n ≡ true → until m ≡ true
+  until_closed m n earlier kept = if_until (elim (is_until kept) [
+    | inl same ↦ inr (inl (subst (IsPast x m) same earlier))
+    | inr (inl first) ↦ inr (inl (past_join x earlier first))
+    | inr (inr second) ↦ inr (inr (past_join x earlier second))
+  ])
+
+before_fence : (a : Effect) (o : ℕ) (i j : Instruction) → keeps_order a i (fence o) j ≡ true
+before_fence (read _) _ _ _ = refl
+before_fence (write _) _ _ _ = refl
+before_fence (fence _) _ _ _ = refl
+
+pub no_kind : (e : Effect) → is_kind e dmb_ish ≡ true → is_fence e ≡ true
+no_kind (fence _) _ = refl
+no_kind (read _) never = never
+no_kind (write _) never = never
+
+before_release : (k m : ℕ) (i j : Instruction)
+    → is_giving (write m) j ≡ true
+    → keeps_order (write k) i (write m) j ≡ true
+before_release k m i j gives = grind_qf
+
+past_is_before_store : (x : Execution) (k : ℕ) {m : ℕ}
+    → Exists x (write k)
+    → Exists x (write m)
+    → is_giving (write m) (x.does m) ≡ true
+    → IsPast x k m
+    → Before x (write k) (write m)
+past_is_before_store x k {m} h there gives (in_thread same less) =
+    at_once h there (by_thread (same, less) (before_release k m (x.does k) (x.does m) gives))
+past_is_before_store x k h there _ (from_other handed) = handed_before x handed h there refl refl
+
+mod _ (x : Execution) (allowed : IsAllowed x) where
+  -- Nothing that its own thread did later is past for it.
+  pub is_earlier : {k n : ℕ} → IsPast x k n → x.thread k ≡ x.thread n → k < n
+  is_earlier (in_thread _ less) _ = less
+  is_earlier {k} {n} (from_other handed) same = elim (dec_lt k n) [
+    | yes less ↦ less
+    | no late ↦
+        let it = handed.before in
+        let round =
+          at_or_before x (ends x it) (starts x it)
+            (handed.to.0 ∙ sym same ∙ handed.from.0, omega (handed.to.1, late, handed.from.1))
+            (or_right x _ (is_taking handed.taken (x.does (number handed.taken))) handed.gives) in
+        absurd (elim round [
+          | inl one ↦ allowed.external handed.given (subst (Before x handed.given) one it)
+          | inr back ↦ allowed.external handed.given (join x it back)
+        ])
+  ]
+
+mod _ (x : Execution) (allowed : IsAllowed x) {o : ℕ} (inside : o < x.count)
+    (is_dmb : x.does o ≡ dmb_ish) where
+  has_fence : Exists x (fence o)
+  has_fence = (inside, rw is_dmb refl)
+
+  -- What is past for a fence comes before it.
+  past_is_before : (a : Effect) → Exists x a → IsPast x (number a) o → Before x a (fence o)
+  past_is_before a h (in_thread same less) =
+      at_once h has_fence (by_thread (same, less) (before_fence a o (x.does (number a)) (x.does o)))
+  past_is_before a h (from_other handed) = handed_before x handed h has_fence refl refl
+
+  not_itself : (e : Effect) → Exists x e → ¬ IsPast x (number e) (number e)
+  not_itself e h (in_thread _ less) = omega less
+  not_itself e h (from_other handed) = allowed.external e (handed_before x handed h h refl refl)
+
+  mod _ {e : Effect} (h : Exists x e) (late : ¬ Before x e (fence o)) where
+    pub is_out : is_fence e ≡ false → until x o (number e) (number e) ≡ false
+    is_out no_fence = elim (either (until x o (number e) (number e))) [
+      | inr out ↦ out
+      | inl kept ↦ elim (is_until x o (number e) kept) [
+        | inl same ↦
+            let is_fence_too : is_fence e ≡ true = no_kind e (rw (same, is_dmb) at h.1) in
+            absurd (cc only (is_fence_too, no_fence))
+        | inr (inl first) ↦ absurd (late (past_is_before e h first))
+        | inr (inr second) ↦ absurd (not_itself e h second)
+      ]
+    ]
+
+-- A swap that doesn't come before the fence finds in the part what it got.
+pub swap_is_left :
+    {program : Program} {uses : Uses} (enough : IsEnough program uses) {x : Execution}
+    (ready : IsReady program uses x) {o m address old kept : ℕ} {is_done : ℕ → Bool}
+    {now : Buffered}
+    → o < x.count
+    → x.does o ≡ dmb_ish
+    → is_giving (write m) (x.does m) ≡ true
+    → ¬ Before x (write m) (fence o)
+    → Reads x m address old
+    → Writes x m address kept
+    → IsEnd (kept_part enough ready (until x o m) (until_closed x o m)) is_done now
+    → now.ram address ≡ old
+swap_is_left enough {x} ready {o} {m} {address} inside is_dmb gives late reads stores =
+    let there : Exists x (write m) = (stores.0, is_write m (x.does m) stores.1) in
+    swap_finds enough ready {o = o} address reads stores (until x o m) (until_closed x o m)
+      (is_out x ready.allowed inside is_dmb there late refl)
+      (λ k earlier. if_until x o m (inr (inr earlier)))
+      λ k kept later. elim (is_until x o m kept) [
+        | inl same ↦ absurd (cc only (no_kind (write k) (rw (same, is_dmb) at (ends x later).1)))
+        | inr (inl first) ↦ late (
+            join x later
+              (past_is_before x ready.allowed inside is_dmb (write k) (ends x later) first))
+        | inr (inr second) ↦
+            ready.allowed.external (write m)
+              (join x later (past_is_before_store x k (ends x later) there gives second))
+      ]

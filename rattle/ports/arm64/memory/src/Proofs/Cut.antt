@@ -225,7 +225,7 @@ mod _ (x : Execution) (keeps : ℕ → Bool) where
     source_moved (some v) {w} it e =
         let same : new v ≡ w = grind in ap some (sym (old_of_new it.0 it.1) ∙ ap old same)
 
-    reads_from_moved :
+    pub reads_from_moved :
         {address w r : ℕ} → ReadsFrom cut address w r → ReadsFrom x address (old w) (old r)
     reads_from_moved {address} {w} {r} ((value, reads), e) = ((value, (is_old reads.0, reads.1)),
         source_moved (x.source (old r) address) (source_stays reads) e)
@@ -453,15 +453,20 @@ mod _ (x : Execution) (keeps : ℕ → Bool) where
       ∙ all_kept (x.thread (old n)) (old n) whole
 
   -- What a thread did in all, if it stops before `n`.
+  pub history_if_stopped : (t : ThreadId) {n : ℕ}
+      → n ≤ x.count
+      → ((m : ℕ) → m < n → x.thread m ≡ t → keeps m ≡ true)
+      → ((m : ℕ) → n ≤ m → m < x.count → x.thread m ≡ t → keeps m ≡ false)
+      → history cut t cut.count ≡ history x t n
+  history_if_stopped t {n} h whole stops =
+      history_of_new t x.count omega ∙ none_kept t n x.count h stops ∙ all_kept t n whole
+
   pub history_of_stopped : {n : ℕ}
       → n ≤ x.count
       → IsWhole n
       → ((m : ℕ) → n ≤ m → m < x.count → x.thread m ≡ x.thread n → keeps m ≡ false)
       → history cut (x.thread n) cut.count ≡ history x (x.thread n) n
-  history_of_stopped {n} h whole stops =
-      history_of_new (x.thread n) x.count omega
-      ∙ none_kept (x.thread n) n x.count h stops
-      ∙ all_kept (x.thread n) n whole
+  history_of_stopped {n} = history_if_stopped (x.thread n) {n = n}
 
   pub cut_follows : (p : Program)
       → ((n : ℕ) → n < x.count → keeps n ≡ true → IsWhole n × FollowsAt p x n)

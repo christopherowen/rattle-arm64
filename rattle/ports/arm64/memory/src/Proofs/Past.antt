@@ -82,7 +82,7 @@ mod _ (x : Execution) where
       → keeps_order a i b j ≡ true
   keeps a b i j how = grind_qf
 
-  at_or_before : {a b : Effect}
+  pub at_or_before : {a b : Effect}
       → Exists x a
       → Exists x b
       → IsUpTo (number a) (number b)
@@ -108,7 +108,7 @@ mod _ (x : Execution) where
   before_then {a} it (inl same) = subst (λ e. Before x a e) same it
   before_then it (inr last) = join x it last
 
-  or_right : (p q : Bool) → p ≡ true → p || q ≡ true
+  pub or_right : (p q : Bool) → p ≡ true → p || q ≡ true
   or_right p q e = grind_qf
 
   or_left : (p q : Bool) → q ≡ true → p || q ≡ true
@@ -201,6 +201,19 @@ mod _ (x : Execution) where
   past_join (in_thread s h) (in_thread t g) = in_thread (s ∙ t) (omega (h, g))
   past_join (in_thread s h) (from_other it) = from_other (from_earlier (s, omega h) it)
   past_join (from_other it) next = from_other (handed_past it next)
+
+  -- What `n` got before one of its effects comes before a fence that this comes before.
+  pub handed_to_fence :
+      {m o : ℕ} {b : Effect} → IsHanded m (number b) → Before x b (fence o) → IsHanded m o
+  handed_to_fence it more = record {
+    given = it.given;
+    taken = fence _;
+    gives = it.gives;
+    takes = refl;
+    before = join x it.before (then_before (from_taken it (starts x more) refl) more);
+    from = it.from;
+    to = (refl, omega);
+  }
 
   -- ## What hands something on
 

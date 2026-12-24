@@ -1,0 +1,493 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A thread did a fence and then read a byte with acquire, as `ldapr` does. It didn't store there in between, and each
+-- store there by another thread comes before the fence or leaves the byte as it was. Take a part of the execution that has
+-- the fence, and none of the thread's own stores there at the read or after it. When that part is done, the byte has the
+-- value that was read.
+
+from ArmMemory.Arm use
+    Before, Effect, Execution, Exists, Instruction, IsAfter, IsBefore, Reads, ReadsFrom, Writes,
+    at_once, by_kernel, by_memory, by_need, by_swap, by_thread, dmb_ish, fence, is_kind,
+    keeps_order, number, read, read_by, through, write, written_by
+from ArmMemory.Needs use IsEnough, Uses
+from ArmMemory.Program use Program
+from ArmMemory.Proofs.Decisions use either
+from ArmMemory.Proofs.First use is_read, is_write, reads_later, stored
+from ArmMemory.Proofs.Kept use kept_part, source_is_past, source_stays, what_is_left
+from ArmMemory.Proofs.Order use dec_before, join, starts
+from ArmMemory.Proofs.Past use
+    IsPast, dec_handed, from_other, handed_to_fence, in_thread, is_giving, is_taking
+from ArmMemory.Proofs.Unordered use IsReady, never_loose
+from ArmMemory.Runs use IsEnd, is_plain
+from Prim.Native.Nat use suc, zero, ℕ, ◌<◌
+from RattleThreads.Buffers use Buffered
+from native.Decide use dec_lt, ℕ_discrete
+from std.Bool use Bool, false, true
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+gives_one : (w : ℕ) (b : Effect) (i j : Instruction)
+    → keeps_order (write w) i b j ≡ true
+    → (is_giving b j ≡ true) ⊎ (is_giving (write w) i ≡ true)
+gives_one w b i j keeps = grind_qf
+
+gives_itself : (w : ℕ) (i : Instruction)
+    → is_kind (write w) i ≡ true
+    → is_plain i ≡ false
+    → is_giving (write w) i ≡ true
+gives_itself w i is_store ordered = grind_qf
+
+mod _ {program : Program} {uses : Uses} (enough : IsEnough program uses) {x : Execution}
+    (ready : IsReady program uses x) {o : ℕ} where
+  abbrev pub IsEarly : ℕ → Type 0
+  IsEarly w = Before x (write w) (fence o)
+
+  by_itself : {w : ℕ} → IsEarly w → is_giving (write w) (x.does w) ≡ true → IsPast x w o
+  by_itself {w} it gives = from_other (record {
+    given = write w;
+    taken = fence o;
+    gives = gives;
+    takes = refl;
+    before = it;
+    from = (refl, omega);
+    to = (refl, omega);
+  })
+
+  -- A store that comes before the fence is past for it.
+  early_is_past : {w : ℕ} → IsEarly w → IsPast x w o
+  early_is_past (at_once _ _ (by_thread (same, less) _)) = in_thread same less
+  early_is_past (at_once _ _ (by_need _ never)) = absurd never
+  early_is_past (at_once _ _ (by_swap never)) = absurd never
+  early_is_past (at_once _ _ (by_memory _ never)) = absurd never
+  early_is_past (at_once _ _ (by_kernel never)) = absurd never
+  early_is_past {w} (through {b} h (by_thread (same, less) keeps) more) =
+      elim (gives_one w b (x.does w) (x.does (number b)) keeps) [
+        | inl gives ↦ from_other (record {
+          given = b;
+          taken = fence o;
+          gives = gives;
+          takes = refl;
+          before = more;
+          from = (same, omega less);
+          to = (refl, omega);
+        })
+        | inr gives ↦ by_itself (through h (by_thread (same, less) keeps) more) gives
+      ]
+  early_is_past (through _ (by_need _ never) _) = absurd never
+  early_is_past (through _ (by_swap never) _) = absurd never
+  early_is_past {w} (through {b} h (by_memory differ meet) more) =
+      elim (either (is_plain (x.does w))) [
+        | inr ordered ↦
+            by_itself (through h (by_memory differ meet) more)
+              (gives_itself w (x.does w) h.1 ordered)
+        | inl plain ↦ elim (dec_handed x w (number b)) [
+          | yes it ↦ from_other (handed_to_fence x it more)
+          | no f ↦ absurd (
+              never_loose enough ready (write w) b
+                (record { differ = differ; meet = meet; has_plain = inl plain; not_handed = f }))
+        ]
+      ]
+  early_is_past (through _ (by_kernel never) _) = absurd never
+
+  -- ## The stores to one byte
+
+  mod _ (address : ℕ) where
+    abbrev IsStore : (w value : ℕ) → Type 0
+    IsStore w value = Writes x w address value
+
+    abbrev place : ℕ → ℕ
+    place = x.place address
+
+    in_order : {v w a b : ℕ}
+        → IsStore v a
+        → IsStore w b
+        → (v ≡ w) ⊎ (place v < place w ⊎ place w < place v)
+    in_order {v} {w} {a} {b} first second = elim (dec_lt (place v) (place w)) [
+      | yes less ↦ inr (inl less)
+      | no f ↦ elim (dec_lt (place w) (place v)) [
+        | yes more ↦ inr (inr more)
+        | no g ↦ inl (ready.allowed.one_by_one address v w a b first second (omega (f, g)))
+      ]
+    ]
+
+    exists_store : {w value : ℕ} → IsStore w value → Exists x (write w)
+    exists_store {w} it = (it.0, is_write w (x.does w) it.1)
+
+    exists_load : {r value : ℕ} → Reads x r address value → Exists x (read r)
+    exists_load {r} it = (it.0, is_read r (x.does r) it.1)
+
+    loop : {a b : Effect} → Before x a b → Before x b a → ⊥
+    loop {a} one two = ready.allowed.external a (join x one two)
+
+    swaps_itself : {w a b : ℕ} → Reads x w address a → IsStore w b → Before x (read w) (write w)
+    swaps_itself reads writes = at_once (exists_load reads) (exists_store writes) (by_swap refl)
+
+    -- A swap comes after what it got.
+    after_source : {s w a b c : ℕ}
+        → ReadsFrom x address s w
+        → IsStore s a
+        → Reads x w address b
+        → IsStore w c
+        → place s < place w
+    after_source {s} {w} {a} {b} {c} from first reads second = elim (in_order first second) [
+      | inl same ↦ absurd (omega (ready.allowed.coRW address s w from (ap x.thread same), same))
+      | inr (inl less) ↦ less
+      | inr (inr more) ↦
+          let too_late : IsBefore x address (write w) s = ((c, second), ((a, first), more)) in
+          elim (ℕ_discrete (x.thread s) (x.thread w)) [
+            | yes same ↦ absurd (
+                ready.allowed.coWM address s (write w)
+                  (same, ready.allowed.coRW address s w from same) too_late)
+            | no differ ↦ absurd (
+                loop (join x (reads_later x ready.allowed from differ) (swaps_itself reads second))
+                  (at_once (exists_store second) (exists_store first)
+                    (by_memory (λ same. differ (sym same)) (address, too_late))))
+          ]
+    ]
+
+    -- `w` has the value of an earlier store that comes before the fence, or of the first memory, and no other such
+    -- store lies between.
+    record Rest (w : Option ℕ) (value : ℕ) : Type 0 where
+      from : Option ℕ
+      is_it : elim from [ none ↦ x.start address ≡ value | some b ↦ IsStore b value × IsEarly b ]
+      none_between : (e : ℕ) → IsEarly e → IsAfter x address from e → IsAfter x address w e
+
+    from_first : {value : ℕ} → x.start address ≡ value → Rest none value
+    from_first same = record { from = none; is_it = same; none_between = λ _ _ it. it }
+
+    -- All other stores of these leave it as it was.
+    mod _ (Counts : ℕ → Type 0)
+        (is_quiet : (w value : ℕ)
+          → Counts w
+          → IsStore w value
+          → IsEarly w ⊎ (read_by (x.does w) address ≡ some value))
+        (counts_too : (s w : ℕ) → Counts w → ¬ IsEarly w → ReadsFrom x address s w → Counts s) where
+      rests_below :
+          (limit w value : ℕ) → place w < limit → Counts w → IsStore w value → Rest (some w) value
+      rests_below zero w value less _ _ = absurd (omega less)
+      rests_below (suc limit) w value less counts it = elim (dec_before x (write w) (fence o)) [
+        | yes early ↦ record { from = some w; is_it = (it, early); none_between = λ _ _ it. it }
+        | no late ↦ elim (is_quiet w value counts it) [
+          | inl early ↦ absurd (late early)
+          | inr same ↦
+              by_source late (it.0, same) (rests_below limit) (x.source w address) refl
+                (ready.allowed.gives w address value (it.0, same))
+        ]
+      ]
+        where
+          -- No store comes between what `w` got and `w`.
+          then_after : {value : ℕ}
+              → ¬ IsEarly w
+              → Reads x w address value
+              → (e : ℕ) → IsEarly e
+              → IsAfter x address (x.source w address) e
+              → IsAfter x address (some w) e
+          then_after {value} late reads e early after =
+              let (first, stores) = after.0 in
+              elim (in_order it stores) [
+                | inl same ↦ absurd (late (subst IsEarly (sym same) early))
+                | inr (inl less) ↦ (after.0, less)
+                | inr (inr more) ↦ absurd (
+                    ready.allowed.atomic address w e ((value, reads), after)
+                      ((first, stores), ((_, it), more)))
+              ]
+
+          by_source :
+              ¬ IsEarly w
+              → Reads x w address value
+              → ((s value : ℕ) → place s < limit → Counts s → IsStore s value → Rest (some s) value)
+              → (source : Option ℕ) → x.source w address ≡ source
+              → elim source [ none ↦ x.start address ≡ value | some s ↦ Writes x s address value ]
+              → Rest (some w) value
+          by_source late reads _ none is_none same = record {
+            from = none;
+            is_it = same;
+            none_between = λ e early after.
+                then_after late reads e early
+                  (subst (λ source. IsAfter x address source e) (sym is_none) after);
+          }
+          by_source late reads again (some s) is_s stores =
+              let from : ReadsFrom x address s w = ((value, reads), is_s) in
+              let rest =
+                again s value (omega (after_source from stores reads it, less))
+                  (counts_too s w counts late from) stores in
+              record {
+                from = rest.from;
+                is_it = rest.is_it;
+                none_between = λ e early after. then_after late reads e early (
+                    subst (λ source. IsAfter x address source e) (sym is_s)
+                      (rest.none_between e early after));
+              }
+
+      rests : {w value : ℕ} → Counts w → IsStore w value → Rest (some w) value
+      rests {w} {value} = rests_below (suc (place w)) w value omega
+
+    -- ## What the thread got after the fence
+
+    mod _ {l value : ℕ} (is_fence : x.does o ≡ dmb_ish) (own : x.thread o ≡ x.thread l)
+        (later : o < l) (reads : Reads x l address value)
+        (takes : is_taking (read l) (x.does l) ≡ true)
+        -- The thread itself doesn't store there in between, and other threads change nothing late.
+        (none_own : (w kept : ℕ) → x.thread w ≡ x.thread o → o < w → w < l → ¬ IsStore w kept)
+        (is_quiet : (w kept : ℕ)
+          → ¬ (x.thread w ≡ x.thread o)
+          → IsStore w kept
+          → IsEarly w ⊎ (read_by (x.does w) address ≡ some kept)) where
+      then_loads : Before x (fence o) (read l)
+      then_loads =
+          at_once (omega (later, reads.0), rw is_fence refl) (exists_load reads)
+            (by_thread (own, later) refl)
+
+      own_is_early : {w kept : ℕ} → x.thread w ≡ x.thread o → IsStore w kept → w < l → IsEarly w
+      own_is_early {w} {kept} same it less = elim (dec_lt w o) [
+        | yes before ↦
+            at_once (exists_store it) (starts x then_loads)
+              (by_thread (same, before) (always (write w) (x.does w)))
+        | no f ↦ elim (ℕ_discrete w o) [
+          | yes is_o ↦ absurd (
+              cc only (it.1, ap (λ n. written_by (x.does n) address) is_o,
+                ap (λ i. written_by i address) is_fence))
+          | no g ↦ absurd (none_own w kept same (omega (f, g)) less it)
+        ]
+      ]
+        where
+          always : (a : Effect) (i : Instruction) → keeps_order a i (fence o) (x.does o) ≡ true
+          always a i = grind_qf
+
+      takes_first : (b : Effect) (j : Instruction) → keeps_order (read l) (x.does l) b j ≡ true
+      takes_first b j = by_kind (x.does l) takes
+        where
+          by_kind :
+              (i : Instruction) → is_taking (read l) i ≡ true → keeps_order (read l) i b j ≡ true
+          by_kind i takes = grind_qf
+
+      -- What gets to the load.
+      abbrev Arrives : ℕ → Type 0
+      Arrives w = Before x (write w) (read l)
+
+      quiet_there : (w kept : ℕ)
+          → Arrives w
+          → IsStore w kept
+          → IsEarly w ⊎ (read_by (x.does w) address ≡ some kept)
+      quiet_there w kept arrives it = elim (ℕ_discrete (x.thread w) (x.thread o)) [
+        | no other ↦ is_quiet w kept other it
+        | yes same ↦ elim (dec_lt w l) [
+          | yes less ↦ inl (own_is_early same it less)
+          | no f ↦ elim (ℕ_discrete l w) [
+            | yes itself ↦ absurd (
+                loop arrives (
+                  subst (λ n. Before x (read n) (write w)) (sym itself)
+                    (swaps_itself (subst (λ n. Reads x n address value) itself reads) it)))
+            | no g ↦ absurd (
+                loop arrives (
+                  at_once (exists_load reads) (exists_store it) (
+                    by_thread (sym own ∙ sym same, omega (f, g))
+                      (takes_first (write w) (x.does w)))))
+          ]
+        ]
+      ]
+
+      arrives_too : (s w : ℕ) → Arrives w → ¬ IsEarly w → ReadsFrom x address s w → Arrives s
+      arrives_too s w arrives _ from =
+          let (_, reads_it) = from.0 in
+          let (_, stores) = stored x ready.allowed from in
+          elim (ℕ_discrete (x.thread s) (x.thread w)) [
+            | no differ ↦
+                join x (reads_later x ready.allowed from differ) (
+                  join x (at_once (exists_load reads_it) (starts x arrives) (by_swap refl)) arrives)
+            | yes same ↦
+                join x
+                  (at_once (exists_store stores) (starts x arrives) (
+                    by_thread (same, ready.allowed.coRW address s w from same)
+                      (gives_last (write s) (x.does s) (x.does w) reads_it.1 (starts x arrives).1)))
+                  arrives
+          ]
+        where
+          gives_last : (a : Effect) (i j : Instruction) {got : ℕ}
+              → read_by j address ≡ some got
+              → is_kind (write w) j ≡ true
+              → keeps_order a i (write w) j ≡ true
+          gives_last a i j loads is_store = grind_qf
+
+      -- No such store comes after what the load got.
+      none_after : (e : ℕ) → IsEarly e → ¬ IsAfter x address (x.source l address) e
+      none_after e early after =
+          let (_, stores) = after.0 in
+          let before : IsBefore x address (read l) e = ((value, reads), after) in
+          elim (ℕ_discrete (x.thread l) (x.thread e)) [
+            | no differ ↦ loop early (
+                join x then_loads (
+                  at_once (exists_load reads) (exists_store stores)
+                    (by_memory differ (address, before))))
+            | yes same ↦ elim (dec_lt e l) [
+              | yes less ↦ ready.allowed.coWM address e (read l) (sym same, less) before
+              | no f ↦ loop early (
+                  at_once (starts x then_loads) (exists_store stores)
+                    (by_thread (own ∙ same, omega (later, f)) refl))
+            ]
+          ]
+
+      load_rests : Rest (x.source l address) value
+      load_rests = by_source (x.source l address) refl (ready.allowed.gives l address value reads)
+        where
+          by_source : (source : Option ℕ)
+              → x.source l address ≡ source
+              → elim source [ none ↦ x.start address ≡ value | some s ↦ Writes x s address value ]
+              → Rest source value
+          by_source none _ same = from_first same
+          by_source (some s) is_s stores =
+              rests Arrives quiet_there arrives_too
+                (elim (ℕ_discrete (x.thread s) (x.thread l)) [
+                  | no differ ↦ reads_later x ready.allowed ((value, reads), is_s) differ
+                  | yes same ↦
+                      join x
+                        (own_is_early (same ∙ sym own) stores
+                          (ready.allowed.coRW address s l ((value, reads), is_s) same))
+                        then_loads
+                ])
+                stores
+
+      -- ## In a part
+
+      mod _ (keep : ℕ → Bool) (closed : (m n : ℕ) → IsPast x m n → keep n ≡ true → keep m ≡ true)
+          (has_fence : keep o ≡ true)
+          (none_later : (w kept : ℕ)
+            → keep w ≡ true
+            → x.thread w ≡ x.thread o
+            → IsStore w kept
+            → w < l) where
+        quiet_too : (w kept : ℕ)
+            → keep w ≡ true
+            → IsStore w kept
+            → IsEarly w ⊎ (read_by (x.does w) address ≡ some kept)
+        quiet_too w kept is_kept it = elim (ℕ_discrete (x.thread w) (x.thread o)) [
+          | no other ↦ is_quiet w kept other it
+          | yes same ↦ inl (own_is_early same it (none_later w kept is_kept same it))
+        ]
+
+        -- What rests on the same store has the same value.
+        same_rest : (w : Option ℕ) {last : ℕ}
+            → Rest w last
+            → ((e : ℕ) → keep e ≡ true → ¬ IsAfter x address w e)
+            → last ≡ value
+        same_rest w {last} it none_left =
+            by_store it.from load_rests.from it.is_it load_rests.is_it it.none_between
+              load_rests.none_between
+          where
+            by_store : (one two : Option ℕ)
+                → elim one [ none ↦ x.start address ≡ last | some b ↦ IsStore b last × IsEarly b ]
+                → elim two [ none ↦ x.start address ≡ value | some b ↦ IsStore b value × IsEarly b ]
+                → ((e : ℕ) → IsEarly e → IsAfter x address one e → IsAfter x address w e)
+                → ((e : ℕ)
+                    → IsEarly e
+                    → IsAfter x address two e
+                    → IsAfter x address (x.source l address) e)
+                → last ≡ value
+            by_store none none one two _ _ = sym one ∙ two
+            by_store none (some b) _ (it, early) after _ = absurd (
+                none_left b (closed b o (early_is_past early) has_fence)
+                  (after b early ((value, it), tt)))
+            by_store (some b) none (it, early) _ _ after =
+                absurd (none_after b early (after b early ((last, it), tt)))
+            by_store (some b) (some c) (one, first) (two, second) after after_too =
+                elim (in_order one two) [
+                  | inl same ↦ cc only (one.1, two.1, same)
+                  | inr (inl less) ↦ absurd (
+                      none_left c (closed c o (early_is_past second) has_fence)
+                        (after c second ((value, two), less)))
+                  | inr (inr more) ↦
+                      absurd (none_after b first (after_too b first ((last, one), more)))
+                ]
+
+        pub is_left : {is_done : ℕ → Bool} {now : Buffered}
+            → IsEnd (kept_part enough ready keep closed) is_done now
+            → now.ram address ≡ value
+        is_left {now} end =
+            let left = what_is_left enough ready keep closed address end in
+            by_store left.last left.is_it left.none_later
+          where
+            by_store : (last : Option ℕ)
+                → elim last [
+                  | none ↦ x.start address ≡ now.ram address
+                  | some w ↦ (keep w ≡ true) × Writes x w address (now.ram address)
+                ]
+                → ((w : ℕ) → keep w ≡ true → ¬ IsAfter x address last w)
+                → now.ram address ≡ value
+            by_store none same none_later = same_rest none (from_first same) none_later
+            by_store (some w) (kept, it) none_later =
+                same_rest (some w)
+                  (rests (λ n. keep n ≡ true) quiet_too
+                    (λ s w is_kept _ from. source_stays enough ready keep closed is_kept from) kept
+                    it)
+                  none_later
+
+    -- What a swap gets is there when all is done that is past for it, if none of that comes after what it stores.
+    pub swap_finds : {n old kept : ℕ} {is_done : ℕ → Bool} {now : Buffered}
+        → Reads x n address old
+        → IsStore n kept
+        → (keep : ℕ → Bool) (closed : (m n : ℕ) → IsPast x m n → keep n ≡ true → keep m ≡ true)
+        → keep n ≡ false
+        → ((m : ℕ) → IsPast x m n → keep m ≡ true)
+        → ((m : ℕ) → keep m ≡ true → ¬ Before x (write n) (write m))
+        → IsEnd (kept_part enough ready keep closed) is_done now
+        → now.ram address ≡ old
+    swap_finds {n} {old} {kept} {now = now} reads stores keep closed is_out has_past none_after
+          end =
+        let left = what_is_left enough ready keep closed address end in
+        by_store left.last left.is_it left.none_later (x.source n address) refl
+          (ready.allowed.gives n address old reads)
+      where
+        differs : (w : ℕ) → keep w ≡ true → ¬ (w ≡ n)
+        differs w stays same = cc only (stays, ap keep same, is_out)
+
+        -- No store that stays comes after what it got.
+        no_later : (w value : ℕ)
+            → keep w ≡ true
+            → IsStore w value
+            → ¬ IsAfter x address (x.source n address) w
+        no_later w value stays it after = elim (in_order it stores) [
+          | inl same ↦ differs w stays same
+          | inr (inl less) ↦
+              ready.allowed.atomic address n w ((old, reads), after)
+                ((value, it), ((kept, stores), less))
+          | inr (inr more) ↦
+              let before : IsBefore x address (write n) w = ((kept, stores), ((value, it), more)) in
+              elim (ℕ_discrete (x.thread n) (x.thread w)) [
+                | no differ ↦ none_after w stays (
+                    at_once (exists_store stores) (exists_store it)
+                      (by_memory differ (address, before)))
+                | yes same ↦ elim (dec_lt w n) [
+                  | yes less ↦ ready.allowed.coWM address w (write n) (sym same, less) before
+                  | no f ↦ cc only (is_out,
+                      closed n w
+                        (in_thread same (omega (f, λ (is_it : w ≡ n). differs w stays is_it)))
+                        stays)
+                ]
+              ]
+        ]
+
+        by_store : (last : Option ℕ)
+            → elim last [
+              | none ↦ x.start address ≡ now.ram address
+              | some w ↦ (keep w ≡ true) × Writes x w address (now.ram address)
+            ]
+            → ((w : ℕ) → keep w ≡ true → ¬ IsAfter x address last w)
+            → (source : Option ℕ) → x.source n address ≡ source
+            → elim source [ none ↦ x.start address ≡ old | some s ↦ Writes x s address old ]
+            → now.ram address ≡ old
+        by_store none same _ none _ first = sym same ∙ first
+        by_store none _ none_later (some s) is_s it = absurd (
+            none_later s (has_past s (source_is_past enough ready ((old, reads), is_s)))
+              ((old, it), tt))
+        by_store (some w) (stays, it) _ none is_none _ =
+            absurd (no_later w _ stays it (rw is_none ((_, it), tt)))
+        by_store (some w) (stays, it) none_later (some s) is_s source_it =
+            elim (in_order it source_it) [
+              | inl same ↦ cc only (it.1, source_it.1, same)
+              | inr (inl less) ↦ absurd (
+                  none_later s (has_past s (source_is_past enough ready ((old, reads), is_s)))
+                    ((old, source_it), less))
+              | inr (inr more) ↦ absurd (no_later w _ stays it (rw is_s ((_, it), more)))
+            ]

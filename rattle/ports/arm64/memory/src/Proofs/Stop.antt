@@ -159,16 +159,16 @@ asks_too r s i same it = record {
 
 -- ## What is past for one of the two
 
-is_yes : {A : Type 0} → Dec A → Bool
+pub is_yes : {A : Type 0} → Dec A → Bool
 is_yes (yes _) = true
 is_yes (no _) = false
 
-if_yes : {A : Type 0} (d : Dec A) → is_yes d ≡ true → A
+pub if_yes : {A : Type 0} (d : Dec A) → is_yes d ≡ true → A
 unfolding is_yes
 if_yes (yes a) _ = a
 if_yes (no _) e = absurd grind
 
-yes_if : {A : Type 0} (d : Dec A) → A → is_yes d ≡ true
+pub yes_if : {A : Type 0} (d : Dec A) → A → is_yes d ≡ true
 unfolding is_yes
 yes_if (yes _) _ = refl
 yes_if (no f) a = absurd (f a)

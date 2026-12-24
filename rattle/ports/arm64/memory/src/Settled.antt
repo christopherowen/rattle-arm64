@@ -7,7 +7,7 @@ from ArmMemory.Arm use Execution, IsAllowed
 from ArmMemory.Needs use HasNeeds, IsEnough, Uses
 from ArmMemory.Program use Follows, HasNoLateStore, NeverClash, Program
 from ArmMemory.Proofs.Ordered use settled_below
-from ArmMemory.Proofs.Unordered use all_settled_below
+from ArmMemory.Proofs.Unordered use all_settled
 from ArmMemory.Runs use IsSettled
 from Prim.Native.Nat use suc, ℕ, ◌<◌
 
@@ -22,7 +22,7 @@ pub is_settled : {program : Program} {uses : Uses} (x : Execution)
     → IsAllowed x
     → IsSettled x
 is_settled x enough needs never starts_small follows allowed =
-    all_settled_below enough (suc x.count) x omega (record {
+    all_settled enough (record {
       allowed = allowed;
       follows = follows;
       needs = needs;

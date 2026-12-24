@@ -5,7 +5,7 @@ more than that. This folder says what ARM64's memory may do, and proves that ord
 store buffers don't. That is stage 1 of "Threads: a design" in the port's README. The port's theorem doesn't use it yet.
 
 ```bash
-antt check --no-cache src    # 674 declarations, 1 s
+antt check --no-cache src    # 755 declarations, 1 s
 ./compare.py                 # the model against herd7, 10 minutes
 ```
 

@@ -10,7 +10,9 @@ pub mod Cut
 pub mod Decisions
 pub mod First
 pub mod Histories
+pub mod Kept
 pub mod Keys
+pub mod Left
 pub mod Needed
 pub mod Order
 pub mod Ordered
@@ -20,5 +22,6 @@ pub mod Stop
 pub mod Tables
 pub mod Times
 pub mod Unordered
+pub mod Until
 pub mod Values
 pub mod Walk

@@ -81,7 +81,7 @@ mod _ (x : Execution) where
         at_once (writes.0, is_write w (x.does w) writes.1)
           (reads.0.1.0, is_read r (x.does r) reads.0.1.1) (by_memory differ (address, reads))
 
-    loose_if_stale : {r : ℕ} (it : IsStale r) → AreLoose (write it.store) (read r)
+    pub loose_if_stale : {r : ℕ} (it : IsStale r) → AreLoose (write it.store) (read r)
     loose_if_stale {r} it = record {
       differ = it.differ;
       meet = (it.address, it.reads);

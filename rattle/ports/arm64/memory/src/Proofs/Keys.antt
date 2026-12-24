@@ -165,7 +165,7 @@ has_byte (first ∷ rest) zero h = (first, refl)
 has_byte (first ∷ rest) (suc i) h = has_byte rest i (omega h)
 
 -- A swap stores to each byte that it reads.
-swap_stores : (old new : Span) {address value : ℕ}
+pub swap_stores : (old new : Span) {address value : ℕ}
     → is_one_access (swaps old new) ≡ true
     → patch_of old address ≡ some value
     → (other : ℕ) × (patch_of new address ≡ some other)
@@ -174,6 +174,17 @@ swap_stores old new {address} {value} fits e =
       has_byte new.bytes (address - new.start)
         (grind (past_end old.bytes (address - old.start) value)) in
     (stored, grind)
+
+-- And it reads each byte that it stores to.
+pub swap_reads : (old new : Span) {address value : ℕ}
+    → is_one_access (swaps old new) ≡ true
+    → patch_of new address ≡ some value
+    → (other : ℕ) × (patch_of old address ≡ some other)
+swap_reads old new {address} {value} fits e =
+    let (got, f) =
+      has_byte old.bytes (address - old.start)
+        (grind (past_end new.bytes (address - new.start) value)) in
+    (got, grind)
 
 reads_as : (n : ℕ) (i : Instruction) {address value : ℕ}
     → is_one_access i ≡ true

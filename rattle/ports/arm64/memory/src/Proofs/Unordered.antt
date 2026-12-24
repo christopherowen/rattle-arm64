@@ -156,24 +156,47 @@ mod _ {program : Program} {uses : Uses} (enough : IsEnough program uses) {x : Ex
           asks_if_becomes s (x.does (number q)) (ready.allowed.has_accesses (number q) h_q)
             becomes_s))
 
+-- If smaller executions are settled, no two accesses are loose.
+none_if_settled :
+    {program : Program} {uses : Uses} (enough : IsEnough program uses) {x : Execution}
+    → IsReady program uses x
+    → ((y : Execution) → y.count < x.count → IsReady program uses y → IsSettled y)
+    → (a b : Effect) → ¬ AreLoose x a b
+none_if_settled enough {x} ready rest =
+    none_loose x ready.allowed (ones_needed enough x ready.allowed ready.follows ready.needs)
+      λ p q loose solid_p solid_q none_earlier.
+        no_such_pair enough ready loose
+          (are_clean enough x ready.allowed ready.follows ready.needs loose solid_p solid_q
+            none_earlier)
+          rest
+
 -- All executions with fewer instructions than `limit`.
-pub all_settled_below :
+all_settled_below :
     {program : Program} {uses : Uses} (enough : IsEnough program uses) (limit : ℕ) (x : Execution)
     → x.count < limit
     → IsReady program uses x
     → IsSettled x
 all_settled_below enough zero x less = λ _. absurd omega
-all_settled_below {program} {uses} enough (suc limit) x less = λ ready a b differ meet plain.
+all_settled_below enough (suc limit) x less = λ ready a b differ meet plain.
     elim (dec_handed x (number a) (number b)) [
       | yes it ↦
           let first = before_if_meet x ready.allowed a b differ meet in
           handed_apart x it a b (starts x first) (ends x first) refl refl plain
       | no f ↦ absurd (
-          none_loose x ready.allowed (ones_needed enough x ready.allowed ready.follows ready.needs)
-            (λ p q loose solid_p solid_q none_earlier.
-              no_such_pair enough ready loose
-                (are_clean enough x ready.allowed ready.follows ready.needs loose solid_p solid_q
-                  none_earlier)
-                λ y fewer. all_settled_below enough limit y (omega (fewer, less)))
-            a b (record { differ = differ; meet = meet; has_plain = plain; not_handed = f }))
+          none_if_settled enough ready
+            (λ y fewer. all_settled_below enough limit y (omega (fewer, less))) a b
+            (record { differ = differ; meet = meet; has_plain = plain; not_handed = f }))
     ]
+
+pub all_settled :
+    {program : Program} {uses : Uses} (enough : IsEnough program uses) {x : Execution}
+    → IsReady program uses x
+    → IsSettled x
+all_settled enough {x} = all_settled_below enough (suc x.count) x omega
+
+-- More than that: all that a thread got from another one was handed to it.
+pub never_loose :
+    {program : Program} {uses : Uses} (enough : IsEnough program uses) {x : Execution}
+    → IsReady program uses x
+    → (a b : Effect) → ¬ AreLoose x a b
+never_loose enough ready = none_if_settled enough ready λ _ _. all_settled enough
