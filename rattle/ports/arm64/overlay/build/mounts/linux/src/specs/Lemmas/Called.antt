@@ -110,14 +110,17 @@ trap_ends image registers {service} asks trapped =
 
 -- ## Between two instructions
 
+-- What the story will say of it, up to its `n`-th instruction.
+abbrev pub Agrees :
+    {x : Execution} (story : ThreadId → Story) (id : ThreadId) (starts : (k : ℕ) → Option Own)
+    (n : ℕ)
+    → Type 0
+Agrees {x} story id starts n = (k : ℕ) → k ≤ number_of x id n → (story id).begins k ≡ starts k
+
 mod _ (image : Image) {x : Execution} (allowed : IsAllowed x) (story : ThreadId → Story)
     (id : ThreadId) where
   abbrev its_uses : Uses
   its_uses = uses image story
-
-  -- What the story will say of it, up to its `n`-th instruction.
-  abbrev pub Agrees : (starts : (k : ℕ) → Option Own) (n : ℕ) → Type 0
-  Agrees starts n = (k : ℕ) → k ≤ number_of x id n → (story id).begins k ≡ starts k
 
   -- Where it began to go by itself last. What it loaded before is behind a fence.
   pub record Stretch (starts : (k : ℕ) → Option Own) : Type 0 where
@@ -170,7 +173,7 @@ mod _ (image : Image) {x : Execution} (allowed : IsAllowed x) (story : ThreadId 
 mod _ {image : Image} {x : Execution} {allowed : IsAllowed x} {story : ThreadId → Story}
     {id : ThreadId} where
   is_told : {starts : (k : ℕ) → Option Own} {n : ℕ} (it : Stretch image allowed story id starts)
-      → Agrees image allowed story id starts n
+      → Agrees {x = x} story id starts n
       → number_of x id it.first ≤ number_of x id n
       → IsToldTo {image = image} {x = x} {id = id} {first = it.first} {start = it.start}
           {sources = it.sources} story n
@@ -220,7 +223,7 @@ mod _ {image : Image} {x : Execution} {allowed : IsAllowed x} {story : ThreadId 
         → ((m : ℕ) → waited_for n flow (some i) was m ≡ true → x.needs n m ≡ true)
         → n < x.count
         → limit < (story id).fuel
-        → Agrees image allowed story id starts n
+        → Agrees {x = x} story id starts n
         → (story id).did (number_of x id n) ≡ some (x.does n)
         → FollowsAt (program image story) x n × WaitsFor x allowed (uses image story) id n
     shows_right does own is_it waits h long agrees did =
@@ -273,7 +276,7 @@ mod _ {image : Image} {x : Execution} {allowed : IsAllowed x} {story : ThreadId 
     -- The walk has nothing to say of what comes next.
     has_stopped :
         limit ≤ (story id).fuel
-        → Agrees image allowed story id starts n
+        → Agrees {x = x} story id starts n
         → end_at image story id (history x id n) ≡ stops it.left.thread it.left.at it.left.rest
     has_stopped long agrees =
         let since = it.since in
@@ -285,7 +288,7 @@ mod _ {image : Image} {x : Execution} {allowed : IsAllowed x} {story : ThreadId 
 
     pub follows_told :
         limit ≤ (story id).fuel
-        → Agrees image allowed story id starts n
+        → Agrees {x = x} story id starts n
         → x.thread n ≡ id
         → n < x.count
         → (story id).did (number_of x id n) ≡ some (x.does n)
@@ -316,7 +319,7 @@ mod _ {image : Image} {x : Execution} {allowed : IsAllowed x} {story : ThreadId 
 
     needs_nothing :
         limit ≤ (story id).fuel
-        → Agrees image allowed story id starts n
+        → Agrees {x = x} story id starts n
         → x.thread n ≡ id
         → (m : ℕ) → ¬ UsesAt (uses image story) x for_value n m
     needs_nothing long agrees own m needs =
@@ -359,7 +362,7 @@ mod _ {image : Image} {x : Execution} {allowed : IsAllowed x} {story : ThreadId 
 
     pub still_fenced :
         limit ≤ (story id).fuel
-        → Agrees image allowed story id starts n
+        → Agrees {x = x} story id starts n
         → x.thread n ≡ id
         → ¬ Exists x (read n)
         → Fenced image allowed story id n was

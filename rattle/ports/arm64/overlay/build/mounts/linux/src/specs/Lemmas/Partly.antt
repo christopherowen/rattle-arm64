@@ -156,7 +156,6 @@ mod _ {abi : Abi arm_chip} {host : Host (processor_of arm_chip abi)} {x y : Exec
         | no has_not ↦ skips_it lies is_first omega within in_x has_not (inl (up, up))
         | yes has ↦
             let (h, is_n) = is_next part within.up_to has in
-            let is_it = ap x.does is_n ∙ shown.1 in
             takes_it lies is_first omega within in_x refl has is_task
               (λ own_j same _.
                 let (one, asks_one, becomes_one) =
@@ -166,8 +165,7 @@ mod _ {abi : Abi arm_chip} {host : Host (processor_of arm_chip abi)} {x y : Exec
                   sym (rw shown.0 at asks_one)
                   ∙ ap (its_program start run own) (sym same)
                   ∙ rw own_j at asks_two) in
-                only_stlr two (y.does within.j)
-                  (subst (IsAlike (y.does within.j)) is_it (part.is_alike within.j h)) becomes_two
+                only_stlr two (y.does within.j) becomes_two
                   (subst2 Becomes same_one shown.1 becomes_one)
                 ∙ sym shown.1)
               (λ is_by. rw (then, is_task) (Moves.stores may (is_by.0, is_by.1 ∙ shown.1)))

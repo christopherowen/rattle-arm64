@@ -614,8 +614,7 @@ mod _ {abi : Abi arm_chip} {host : Host (processor_of arm_chip abi)}
 
       caught : Caught
       caught =
-          catch (goes_to_fence right comes its n below refl undone own_before reached no_other)
-            λ _. drained
+          catch (goes_to_fence right comes its n below refl undone own_before no_other) λ _. drained
 
       -- ### The other threads
 
@@ -640,13 +639,13 @@ mod _ {abi : Abi arm_chip} {host : Host (processor_of arm_chip abi)}
               | inr down ↦ down
               | inl up ↦ absurd (
                   not_both {now = there n}
-                    (up_then right comes others n below (not_its apart) is_fence reached no_other
-                      now.fences_done now.fences_left up)
+                    (up_then right comes others n below is_fence reached no_other now.fences_done
+                      now.fences_left up)
                     down_now)
             ] in
           let (early, same_task, same_seen, _, without) =
-            down_then right comes others n below (not_its apart) is_fence reached no_other
-              now.fences_done now.fences_left down in
+            down_then right comes others n below is_fence reached no_other now.fences_done
+              now.fences_left down in
           let (task_then, seen_then) : _ = elim down [
             | inl beyond ↦ only_rests others.quiet (inl (others.beyond beyond))
             | inr asleep_now ↦ slept_already others.quiet asleep_now
@@ -680,9 +679,8 @@ mod _ {abi : Abi arm_chip} {host : Host (processor_of arm_chip abi)}
             | inl asleep_now ↦
                 let (task_then, _) = only_rests others.quiet (inr asleep_now) in
                 let (_, _, _, down_now, _) =
-                  down_then right comes others n below (not_its apart) is_fence reached no_other
-                    now.fences_done now.fences_left
-                    (inr (subst IsAsleep (sym task_then) asleep_now)) in
+                  down_then right comes others n below is_fence reached no_other now.fences_done
+                    now.fences_left (inr (subst IsAsleep (sym task_then) asleep_now)) in
                 down_now
             | inr (_, _, _, _, is_wait) ↦
                 let (short, is_by, is_third) = others.within sleeps_now (ap is_awake is_wait) in
@@ -835,7 +833,7 @@ mod _ {abi : Abi arm_chip} {host : Host (processor_of arm_chip abi)}
               ] in
           let answer =
             answers_too right one.reached runs_then one.has_memory id {now = process_there}
-              {after = after} (one.same ∙ same_there) served.is_at drained
+              {after = after} (one.same ∙ same_there) drained
               (subst (IsFineTask host) served.is_at (was.is_fine id)) fresh sleeping served.step
               served.goes_on served.runs_on own.is_it own.is_alike waits_now beside in
           let is_next : Task (processor_of arm_chip abi) = in_kernel registers service next in
@@ -911,8 +909,8 @@ mod _ {abi : Abi arm_chip} {host : Host (processor_of arm_chip abi)}
             stays others same_done (omega reached)
               (λ down.
                 let (_, _, _, down_now, _) =
-                  down_then right comes others n below (not_its apart) is_fence reached no_other
-                    now.fences_done now.fences_left down in
+                  down_then right comes others n below is_fence reached no_other now.fences_done
+                    now.fences_left down in
                 absurd (not_both {now = there n} up down_now))
               same_task (λ empty. empty)
               (still_beside (it.same_views other apart) same_task others.beside)

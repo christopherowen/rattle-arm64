@@ -191,8 +191,8 @@ mod _ {abi : Abi arm_chip} {host : Host (processor_of arm_chip abi)}
           λ awaits. late (inr awaits))
 
     -- To a fence.
-    pub goes_to_fence : fence ≤ n → NoFence x fence n → GoesTo host id (there its.place) (there n)
-    goes_to_fence reached no_fence =
+    pub goes_to_fence : NoFence x fence n → GoesTo host id (there its.place) (there n)
+    goes_to_fence no_fence =
         (goes_quietly right.start right.runs comes id its.place n not_past none_between
           (elim (up_or_down (there its.place) id) [
             | inl up ↦ inl up
@@ -206,8 +206,8 @@ mod _ {abi : Abi arm_chip} {host : Host (processor_of arm_chip abi)}
 
   mod _ {is_done : ℕ → Bool} {mine : Process (processor_of arm_chip abi)} {theirs : Buffered}
       {fence : ℕ} {id : ThreadId} (its : Placed is_done mine theirs fence id) (n : ℕ)
-      (below : n < x.count) (not_its : ¬ (x.thread n ≡ id)) (is_fence : x.does n ≡ dmb_ish)
-      (reached : fence ≤ n) (no_fence : NoFence x fence n)
+      (below : n < x.count) (is_fence : x.does n ≡ dmb_ish) (reached : fence ≤ n)
+      (no_fence : NoFence x fence n)
       (fences_done : (m : ℕ) → m < fence → x.does m ≡ dmb_ish → is_done m ≡ true)
       (fences_left : (m : ℕ)
         → fence ≤ m

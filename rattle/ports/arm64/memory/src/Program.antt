@@ -145,15 +145,3 @@ NeverClash p x =
     → p t (history y t y.count) ≡ some r
     → p u (history y u y.count) ≡ some s
     → ¬ Clash r s
-
--- No thread does an `str` after an `ldr`, unless a `dmb ish` is between them. So it is if all loads of the program's own
--- are `ldapr`, or if all its stores are `stlr`, and no system call stores with `str` after it loaded with `ldr`.
-abbrev pub HasNoLateStore : Execution → Type 0
-HasNoLateStore x =
-    (m n : ℕ) (old new : Span)
-    → x.thread m ≡ x.thread n
-    → m < n
-    → n < x.count
-    → x.does m ≡ ldr old
-    → x.does n ≡ str new
-    → (k : ℕ) × (m < k) × (k < n) × (x.thread k ≡ x.thread n) × (x.does k ≡ dmb_ish)

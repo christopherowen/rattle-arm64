@@ -512,7 +512,7 @@ mod _ {abi : Abi arm_chip} (host : Host (processor_of arm_chip abi))
           → ((k : ℕ) → k < number_of x id later → (story id).begins k ≡ starts k)
           → (m : ℕ) → x.thread m ≡ id
           → m < later
-          → Agrees host.image allowed story id starts m
+          → Agrees {x = x} story id starts m
       so_far {id} agrees m own h k less = agrees k (omega (less, is_longer x id own h))
 
       -- An instruction of Linux.

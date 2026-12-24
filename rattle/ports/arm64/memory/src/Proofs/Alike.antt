@@ -11,7 +11,6 @@ from ArmMemory.Needs use bytes_read
 from ArmMemory.Program use IsAlike
 from ArmMemory.Proofs.Decisions use past_end
 from ArmMemory.Proofs.Tables use is_small
-from ArmMemory.Runs use is_plain
 from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
 from native.List use get_elem?, length
 from std.Bool use true
@@ -36,9 +35,6 @@ fence_too i j alike e = grind_qf
 
 pub same_kind : (e : Effect) (i j : Instruction) → IsAlike i j → is_kind e i ≡ is_kind e j
 same_kind e i j alike = grind_qf
-
-pub same_plain : (i j : Instruction) → IsAlike i j → is_plain i ≡ is_plain j
-same_plain i j alike = grind_qf
 
 pub same_order : (a b : Effect) (i i' j j' : Instruction)
     → IsAlike i i'

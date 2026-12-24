@@ -331,16 +331,6 @@ no_trap image counter (sharing i) is_it =
     let it = is_fetched image counter (sharing i) is_it in
     rw (it.is_word, ← it.is_it.1) (shares_no_trap i it.is_it.0)
 
-pub stops_at_trap :
-    (image : Image) (own : Own) → is_trap image own.counter ≡ true → next_turn image own ≡ none
-stops_at_trap image own is_there = by_turn (next_turn image own) refl
-  where
-    by_turn : (it : Option Turn) → next_turn image own ≡ it → next_turn image own ≡ none
-    by_turn none is_none = is_none
-    by_turn (some turn) is_next =
-        let found = (is_taken image own turn is_next).is_there in
-        absurd (cc only (is_there, no_trap image own.counter turn found))
-
 -- It stands at a `casal` without its `cbz`.
 abbrev pub IsUntested : Image → Own → Type 0
 IsUntested image own =

@@ -243,10 +243,9 @@ mod _ (x : Execution) (allowed : IsAllowed x) where
     -- A store that stays and comes after what a load got now also comes after what it got then, or it is too late for it.
     comes_after : {r address value w : ℕ}
         → Reads x r address value
-        → kept w ≡ true
         → IsAfter x address (again x kept r address) w
         → IsBefore x address (read r) w ⊎ (IsStale x r × ¬ MayGive x kept r address w)
-    comes_after {r} {address} {value} {w} reads e after = elim (again_is x kept r address) [
+    comes_after {r} {address} {value} {w} reads after = elim (again_is x kept r address) [
       | inl (_, same) ↦ inl ((value, reads), subst (λ it. IsAfter x address it w) same after)
       | inr (f, last) ↦
           inr (stale_unless_fresh reads f, λ it. too_late (again x kept r address) last after it)
@@ -382,7 +381,7 @@ mod _ (x : Execution) (allowed : IsAllowed x) where
           let exists_r : Exists x (read r) = (old_reads.0, is_read r (x.does r) old_reads.1) in
           let writes = old_after.0.1 in
           let exists_w : Exists x (write w) = (writes.0, is_write w (x.does w) writes.1) in
-          elim (comes_after old_reads k old_after) [
+          elim (comes_after old_reads old_after) [
             | inl before ↦
                 let less =
                   goes_before {a = read r} {b = write w}
@@ -490,7 +489,7 @@ mod _ (x : Execution) (allowed : IsAllowed x) where
             let reads = same_reads e first.0.1 in
             let after = same_after (again x kept n address) f first.1 in
             let next = same_after (some w) e second.1 in
-            elim (comes_after reads.1 f after) [
+            elim (comes_after reads.1 after) [
               | inl before ↦ allowed.atomic address n w before (after.0, next)
               | inr (stale, _) ↦
                   is_no_swap (x.does n) (stale_is_plain n e stale) reads.1.1 next.0.1.1
@@ -522,7 +521,7 @@ mod _ (x : Execution) (allowed : IsAllowed x) where
           not_before address w (read r) f k order (reads, after) =
               let old_after = same_after (again x kept r address) f after in
               let old_reads = (same_reads k reads.1).1 in
-              elim (comes_after old_reads f old_after) [
+              elim (comes_after old_reads old_after) [
                 | inl before ↦ allowed.coWM address w (read r) order before
                 | inr (_, too_late) ↦ too_late (f, (old_after.0, inl order))
               ]

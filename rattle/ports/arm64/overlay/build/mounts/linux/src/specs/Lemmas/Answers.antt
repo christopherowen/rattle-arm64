@@ -87,8 +87,8 @@ mod _ {abi : Abi arm_chip} {host : Host (processor_of arm_chip abi)}
       (has : HasMemory mine.tasks mine.memory theirs) (id : ThreadId)
       {now after : Process (processor_of arm_chip abi)} {registers : Registers} {service : Service}
       {phase next : Phase} {seen : Patch} (same : shared_of mine ≡ shared_of now)
-      (is_at : now.tasks id ≡ in_kernel registers service phase) (drained : theirs.buffers id ≡ [])
-      (called : Called host registers service phase) (fresh : mine.tasks now.task_count ≡ absent)
+      (drained : theirs.buffers id ≡ []) (called : Called host registers service phase)
+      (fresh : mine.tasks now.task_count ≡ absent)
       (sleeping : (other : ThreadId) (address : ℕ)
         → sleeps_at address (mine.tasks other) || sleeps_at address (now.tasks other) ≡ true
         → mine.tasks other ≡ now.tasks other)

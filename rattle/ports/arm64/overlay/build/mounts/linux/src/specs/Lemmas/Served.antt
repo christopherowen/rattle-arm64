@@ -688,13 +688,12 @@ mod _ {abi : Abi arm_chip} {host : Host (processor_of arm_chip abi)}
                 λ address. in_range (whole_pages (range start size)) address || it.mapped address;
           })
           (λ _. leaves_be) refl
-          λ address. by_place address (in_range (whole_pages (range start size)) address) refl
+          λ address. by_place address (in_range (whole_pages (range start size)) address)
       where
         by_place : (address : ℕ) (inside : Bool)
-            → in_range (whole_pages (range start size)) address ≡ inside
             → (cond inside 0 (mine.memory.ram address) ≡ mine.memory.ram address) ⊎ (inside ≡ true)
-        by_place _ false _ = inl refl
-        by_place _ true _ = inr refl
+        by_place _ false = inl refl
+        by_place _ true = inr refl
     serves_here is_at alike _ (refuses_pages {size} error) _ _ =
         simply (from_there entered refl is_at alike) (refuses_pages error) refl
           (after_both λ it. record it {

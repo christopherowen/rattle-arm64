@@ -142,10 +142,6 @@ needs_store : (n : ℕ) (i : Instruction)
 unfolding main
 needs_store n i e = (grind_qf, λ plain. grind_qf)
 
-ldapr_is_quick : (i : Instruction) → is_ldapr i ≡ true → is_quick_load i ≡ true
-unfolding is_ldapr
-ldapr_is_quick i e = grind_qf
-
 no_quick : (i j k : Instruction)
     → (is_store j ≡ true) ⊎ (is_stlr i ≡ false)
     → is_store j && is_quick_load k ≡ false

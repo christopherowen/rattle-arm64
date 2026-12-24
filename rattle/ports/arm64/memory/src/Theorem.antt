@@ -3,17 +3,13 @@
 
 -- What ARM64 does with ordered accesses, Rattle's store buffers do too.
 
-from ArmMemory.Arm use
-    Effect, Execution, IsAllowed, Meets, Reads, Writes, fence, number, read, write
+from ArmMemory.Arm use Execution, IsAllowed
 from ArmMemory.Proofs.Keys use key, keyed
 from ArmMemory.Proofs.Walk use walked
-from ArmMemory.Runs use IsEnd, IsSettled, Run, is_plain
+from ArmMemory.Runs use IsEnd, IsSettled, Run
 from Prim.Native.Nat use ℕ
 from RattleThreads.Buffers use Buffered
-from std.Bool use Bool, true
-from std.Logic use inl, inr, ◌⊎◌
-from std.Option use none, some
-from std.Path use subst, sym, ◌≡◌
+from std.Bool use Bool
 
 -- In the run each load gives what it gives in the execution, since `Run` asks for `CanAct` at every instruction.
 pub is_buffered : (x : Execution)
@@ -21,47 +17,3 @@ pub is_buffered : (x : Execution)
     → IsSettled x
     → (is_done : ℕ → Bool) × (now : Buffered) × Run x is_done now × IsEnd x is_done now
 is_buffered x allowed settled = walked x (key x) allowed (keyed x allowed settled)
-
--- The simplest way to be settled: only one thread ever uses the bytes of a plain access.
-mod _ (x : Execution) where
-  abbrev pub Uses : (n address : ℕ) → Type 0
-  Uses n address = (value : ℕ) × (Reads x n address value ⊎ Writes x n address value)
-
-  abbrev pub IsPrivate : Type 0
-  IsPrivate =
-      (m n address : ℕ)
-      → is_plain (x.does m) ≡ true
-      → Uses m address
-      → Uses n address
-      → x.thread m ≡ x.thread n
-
-  pub settled_if_private : IsAllowed x → IsPrivate → IsSettled x
-  settled_if_private allowed private a b differs it plain =
-      let (address, first, second) = both a b it in
-      absurd (elim plain [
-        | inl p ↦ differs (private (number a) (number b) address p first second)
-        | inr p ↦ differs (sym (private (number b) (number a) address p second first))
-      ])
-    where
-      both : (a b : Effect)
-          → Meets x a b
-          → (address : ℕ) × Uses (number a) address × Uses (number b) address
-      both (write w) (read r) (address, ((value, reads), e)) = (address, (value,
-            inr (
-              subst
-                (λ it. elim it [
-                  | none ↦ x.start address ≡ value
-                  | some w ↦ Writes x w address value
-                ])
-                e (allowed.gives r address value reads))),
-          (value, inl reads))
-      both (read r) (write w) (address, ((v, reads), ((value, writes), _))) =
-          (address, (v, inl reads), (value, inr writes))
-      both (write v) (write w) (address, ((n, first), ((value, writes), _))) =
-          (address, (n, inr first), (value, inr writes))
-      both (fence _) (write _) (_, it) = absurd it
-      both (read _) (read _) it = absurd it
-      both (fence _) (read _) it = absurd it
-      both (read _) (fence _) it = absurd it
-      both (write _) (fence _) it = absurd it
-      both (fence _) (fence _) it = absurd it

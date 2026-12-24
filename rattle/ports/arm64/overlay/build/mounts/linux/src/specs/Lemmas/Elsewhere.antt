@@ -384,12 +384,6 @@ goes_alike_too i own a b t are is_after it is_done = by_sharing i.does is_after 
     old : Span
     old = span_of a start count
 
-    is_old : (last : Action)
-        → read_by last ≡ patch_of old
-        → Holds b (read_by last)
-        → bytes_in a start count ≡ bytes_in b start count
-    is_old last same holds = same_span a b start count (subst (Holds b) same holds)
-
     -- Each stores a word that comes from what was there.
     by_swap : (word : ℕ → ℕ)
         → t.bytes ≡ stored count start (word (number_at count start a)) a

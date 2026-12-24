@@ -1,7 +1,7 @@
 -- Copyright 2026 Anthropic PBC
 -- SPDX-License-Identifier: Apache-2.0
 
--- A small program for which all that the theorems of `Settled.antt` ask holds. So they are about something.
+-- A small program for which all that `is_settled` asks holds. So it is about something.
 --
 -- A thread stores to a place and starts another one, which loads it and stores it back. Both use plain accesses. Only the
 -- order that the kernel gives keeps them apart: that of the two `dmb ish` around the start.
@@ -15,13 +15,13 @@ from ArmMemory.Needs use
     HasNeeds, IsEnough, IsPath, IsSameWay, NeedsRead, ReadsOwn, Use, Uses, by_memory, directly,
     for_value, for_way, goes_on, read_at, starts
 from ArmMemory.Program use
-    Becomes, Follows, HasNoLateStore, IsAt, IsPart, NeverClash, Program, Request, fences, history,
-    loads, stores, stores_release
+    Becomes, Follows, IsAt, IsPart, NeverClash, Program, Request, fences, history, loads, stores,
+    stores_release
 from ArmMemory.Proofs.Cut use is_earlier
 from ArmMemory.Proofs.Histories use did_something, is_longer
 from ArmMemory.Proofs.Order use starts as first_exists
 from ArmMemory.Runs use IsSettled, MustFollow
-from ArmMemory.Settled use is_settled, is_settled_if_ordered
+from ArmMemory.Settled use is_settled
 from Prim.Native.Nat use suc, zero, ℕ, ◌<◌, ◌≤◌
 from RattleMemory.Memory use ThreadId
 from native.Bool use eqb, ltb
@@ -341,20 +341,6 @@ mod _ (count : ℕ) (is_part : count ≤ 5) where
           no_third u (history y (suc (suc u)) y.count) is_s
       go y part (suc zero) (suc (suc u)) r s _ _ is_s address _ _ =
           no_third u (history y (suc (suc u)) y.count) is_s
-
--- Without the last store, no `str` comes after an `ldr`.
-no_late_store : HasNoLateStore (example 4)
-unfolding example does
-no_late_store (suc (suc (suc zero))) n old new same less h _ _ = absurd omega
-no_late_store zero n old new same less h e _ = absurd grind
-no_late_store (suc zero) n old new same less h e _ = absurd grind
-no_late_store (suc (suc zero)) n old new same less h e _ = absurd grind
-no_late_store (suc (suc (suc (suc m)))) n old new same less h e _ = absurd grind
-
-pub four_are_settled : IsSettled (example 4)
-four_are_settled =
-    is_settled_if_ordered program (example 4) no_late_store (never_clash 4 omega)
-      (is_followed 4 omega) (is_allowed 4 omega)
 
 -- ## Its last store needs what was loaded
 

@@ -6,7 +6,7 @@ store buffers don't. That is stage 1 of "Threads: a design" in the port's README
 theorem about whole programs, rests on it.
 
 ```bash
-antt check --no-cache src    # 755 declarations, 1 s
+antt check --no-cache src    # 735 declarations, 1 s
 ./compare.py                 # the model against herd7, 10 minutes
 ```
 
@@ -19,7 +19,7 @@ antt check --no-cache src    # 755 declarations, 1 s
 | `Theorem.antt` | `is_buffered`, the theorem |
 | `Program.antt` | What a program is, which executions are its own, and when two of its threads clash |
 | `Needs.antt` | What an instruction needs of what its thread loaded before, and which stores Arm lets wait for that |
-| `Settled.antt` | `is_settled` and `is_settled_if_ordered`: when the plain accesses of a program are settled |
+| `Settled.antt` | `is_settled`: when the plain accesses of a program are settled |
 | `Example.antt` | A small program for which all that these ask holds |
 | `Proofs/` | The proofs, which need no trust |
 | `Litmus/` | All results of a small program in the model, for `compare.py` |
@@ -53,8 +53,8 @@ gives the same, and memory is the same in the end.
 
 An `ldr` or `str` is settled if an ordered access or a fence comes between it and each access of another thread that it
 *meets*, in Arm's order. Two accesses meet if one reads what the other stored, or if one is a store that comes after the
-other at some byte. Memory of one thread alone is settled (`settled_if_private`), and so is memory that nobody writes.
-Memory that is handed over with `stlr` and `ldapr` is settled too.
+other at some byte. Memory of one thread alone is settled, and so is memory that nobody writes. Memory that is handed
+over with `stlr` and `ldapr` is settled too.
 
 The proof gives each instruction a time. An ordered one has its place in Arm's order. A plain one comes right after the
 last ordered one that must be before it. A store reaches memory at its time. Only a store and a later `ldr` or `ldapr`
@@ -68,12 +68,7 @@ So no store ever comes before an older load, and no thread has to promise one.
 accesses of the program's executions on ARM64 are settled, as long as Arm orders what each store needs. Two accesses
 clash if they are at the same byte, one is plain, and one may store.
 
-- `is_settled` has it for all programs. It needs Arm's rule that a store waits for the loads that it depends on.
-- `is_settled_if_ordered` needs nothing on dependencies. It is for programs in which no thread does an `str` after an
-  `ldr`, unless a `dmb ish` is between them. So it is if all the program's own loads are `ldapr`, or if all its stores
-  are `stlr`, and no system call stores after it loaded.
-
-`is_settled` asks for more:
+That is `is_settled`. It needs Arm's rule that a store waits for the loads that it depends on, and it asks for more:
 
 - `IsEnough`: two ways of a thread that loaded the same wherever its way needs it go on the same way, to the same
   places. What they store is the same too if they loaded the same wherever that needs it. What a `casal` compares with

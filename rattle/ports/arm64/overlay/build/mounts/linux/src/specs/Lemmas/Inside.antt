@@ -45,12 +45,9 @@ pub only_ldapr : (i : Instruction) {v : Span} → IsAlike i (ldapr v) → i ≡ 
 only_ldapr i alike = grind_qf only alike
 
 -- What it stores is in what was asked for.
-pub only_stlr : (r : Request) (i : Instruction) {v : Span}
-    → IsAlike i (stlr v)
-    → Becomes r i
-    → Becomes r (stlr v)
-    → i ≡ stlr v
-only_stlr r i alike one other = grind_qf only (alike, one, other)
+pub only_stlr :
+    (r : Request) (i : Instruction) {v : Span} → Becomes r i → Becomes r (stlr v) → i ≡ stlr v
+only_stlr r i one other = grind_qf only (one, other)
 
 -- ## The first instructions
 
@@ -174,8 +171,8 @@ mod _ {y x : Execution} (part : IsPart y x) where
     IsAsThere m = y.thread m ≡ id → y.does m ≡ x.does (part.place m)
 
     mod _ {n j : ℕ} (up_to : UpTo n j) where
-      pub same_beside : ¬ (x.thread n ≡ id) → ¬ Has n → IsSame n j → IsSame (suc n) j
-      same_beside other _ same = same ∙ sym (other_step x id n other)
+      pub same_beside : ¬ (x.thread n ≡ id) → IsSame n j → IsSame (suc n) j
+      same_beside other same = same ∙ sym (other_step x id n other)
 
       its_thread : (has : Has n) → y.thread j ≡ x.thread n
       its_thread has =
@@ -273,7 +270,7 @@ mod _ {y x : Execution} (part : IsPart y x) where
                       | no f ↦ omega f
                     ] in
                     none_left up_to has_not (omega (part.is_inside m h, low)) its m late h own in
-                  (j, skips up_to has_not, same_beside up_to other has_not same)
+                  (j, skips up_to has_not, same_beside up_to other same)
             ]
 
     -- Before a `dmb ish` it is.

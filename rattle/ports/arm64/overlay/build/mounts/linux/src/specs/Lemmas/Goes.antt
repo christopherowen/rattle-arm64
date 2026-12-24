@@ -203,9 +203,9 @@ mod _ {abi : Abi arm_chip} {host : Host (processor_of arm_chip abi)}
       → seen_by theirs id address ≡ value
       → Carried right id mine theirs theirs (ready registers) (assigned seen address (some value))
   unfolding only_task
-  loads_first reached runs has id asks sends (has_entered bytes is_own asks_too holds is_found)
-        beside finds =
-      loads_for right reached runs has id asks sends beside is_own bytes holds
+  loads_first reached runs has id asks sends (has_entered bytes is_own asks_too _ is_found) beside
+        finds =
+      loads_for right reached runs has id asks sends beside is_own bytes
         (ap (found_in bytes) (same_some (sym asks ∙ asks_too)) ∙ is_found) finds
   loads_first {mine} {theirs} reached runs has id {registers} {seen} {find = find} asks sends
         (is_same same) beside finds =
@@ -227,7 +227,7 @@ mod _ {abi : Abi arm_chip} {host : Host (processor_of arm_chip abi)}
           λ address value seen_it. absurd (nothing_seen address value seen_it) in
       carried_then right one (
         loads_for right one.reached runs one.has_memory id asks sends one.beside
-          (at_own mine.tasks id next) bytes holds refl finds)
+          (at_own mine.tasks id next) bytes refl finds)
 
   mod _ {mine : Process (processor_of arm_chip abi)} {theirs : Buffered}
       (reached : Reached right mine) (runs : mine.ended ≡ none)

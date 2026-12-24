@@ -5,14 +5,13 @@
 
 from ArmMemory.Arm use Execution, IsAllowed
 from ArmMemory.Needs use HasNeeds, IsEnough, Uses
-from ArmMemory.Program use Follows, HasNoLateStore, NeverClash, Program
-from ArmMemory.Proofs.Ordered use settled_below
+from ArmMemory.Program use Follows, NeverClash, Program
 from ArmMemory.Proofs.Unordered use all_settled
 from ArmMemory.Runs use IsSettled
-from Prim.Native.Nat use suc, ℕ, ◌<◌
+from Prim.Native.Nat use ℕ, ◌<◌
 
--- For all programs, if each store waits for what it needs. What the way of a thread needs has to be all of it: also what
--- a `casal` compares with. A branch on that, right before the `casal`, makes later stores wait.
+-- Each store has to wait for what it needs, and what the way of a thread needs has to be all of it: also what a `casal`
+-- compares with. A branch on that, right before the `casal`, makes later stores wait.
 pub is_settled : {program : Program} {uses : Uses} (x : Execution)
     → IsEnough program uses
     → HasNeeds uses x
@@ -28,13 +27,3 @@ is_settled x enough needs never starts_small follows allowed = all_settled enoug
   never = never;
   starts_small = starts_small;
 })
-
--- For programs without an `str` after an `ldr`, unless a `dmb ish` is between them. Then it doesn't matter what a store
--- needs.
-pub is_settled_if_ordered : (program : Program) (x : Execution)
-    → HasNoLateStore x
-    → NeverClash program x
-    → Follows program x
-    → IsAllowed x
-    → IsSettled x
-is_settled_if_ordered program x = settled_below program (suc x.count) x omega

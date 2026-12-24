@@ -202,11 +202,10 @@ mod _ {abi : Abi arm_chip} {host : Host (processor_of arm_chip abi)}
           → in_ranges it.sent address ≡ true)
       → IsBeside host (mine.tasks id) mine.memory theirs id (ready registers) seen
       → {found : Service} → mine.tasks id ≡ in_kernel registers found entered
-      → (bytes : ℕ → ℕ) → Holds bytes seen
-      → found_in bytes (finds_transfer find) ≡ found
+      → (bytes : ℕ → ℕ) → found_in bytes (finds_transfer find) ≡ found
       → seen_by theirs id address ≡ value
       → Carried right id mine theirs theirs (ready registers) (assigned seen address (some value))
-  loads_for {registers} {seen} {address} {value} {find} asks sends beside {found} is_own bytes holds
+  loads_for {registers} {seen} {address} {value} {find} asks sends beside {found} is_own bytes
         is_found finds =
       let found_it = Option.get_or (find bytes) no_transfer in
       let is_it : mine.tasks id ≡ in_kernel registers (transfers found_it) entered =

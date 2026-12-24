@@ -25,7 +25,7 @@ from Rattle.linux.specs.Lemmas.Kernel use is_trap
 from Rattle.linux.specs.Lemmas.Steered use IsSteered, steered_for, still_steered
 from Rattle.linux.specs.Lemmas.Turn use
     Own, Turn, asked, asked_by, compared, flow_at, is_right, is_taken, next_turn, ordinary,
-    place_of, sharing, stops_at_trap
+    place_of, sharing
 from Rattle.linux.specs.Lemmas.Walk use
     End, Thread, asks, moved, stops, tires, used_at, value_at, walk
 from RattleFunction.Processor use Image
@@ -390,12 +390,3 @@ asks_same image one other told (asks _ _ _) tires never _ = absurd never
 asks_same image one other told (stops _ _ _) (asks _ _ _) never _ = absurd never
 asks_same image one other told (stops _ _ _) tires never _ = absurd never
 asks_same image one other told tires _ _ never = absurd (cc only never)
-
--- At a trap it asks for the fence, whatever it is told.
-pub asks_fence :
-    {image : Image} (told : Option Request) (fuel : ℕ) (now : Thread) (n : ℕ)
-    (done : List Arm.Instruction)
-    → is_trap image now.own.counter ≡ true
-    → request_at image told (walk image (suc fuel) now n done) ≡ some fences
-asks_fence {image} told fuel now n done is_there =
-    rw (stopping_step {now = now} fuel n done (stops_at_trap image now.own is_there), is_there) refl

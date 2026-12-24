@@ -140,11 +140,8 @@ mod _ {abi : Abi arm_chip} {host : Host (processor_of arm_chip abi)} {x y : Exec
                   (inr no_fence)
 
             -- One that sleeps, or hasn't begun, does a fence first, and `y` has none.
-            none_down : (id : ThreadId)
-                → ¬ (id ≡ own)
-                → IsDown (threads_of there) id
-                → NoneOf y id j y.count
-            none_down id other down m late h own_m =
+            none_down : (id : ThreadId) → IsDown (threads_of there) id → NoneOf y id j y.count
+            none_down id down m late h own_m =
                 let fence =
                   waits_for_fence start runs_first id down (part.place m)
                     (within.up_to.after m late h) (sym (part.same_thread m h) ∙ own_m) is_first
@@ -175,10 +172,10 @@ mod _ {abi : Abi arm_chip} {host : Host (processor_of arm_chip abi)} {x y : Exec
                       let still = still_there id other up in
                       as_there (is_mine ∙ sym still) is_seen
                         (same_beside part id within.up_to (λ own_n. other (sym own_n ∙ is_by.0))
-                          has_not same)
+                          same)
                         λ registers is_ready. sure registers (sym still ∙ is_ready)
                   | inr down ↦
-                      let none_there = none_down id other down in
+                      let none_there = none_down id down in
                       is_apart
                         (is_over none_there (
                           stands_there (before_it is_first) is_mine is_seen

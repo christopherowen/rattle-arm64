@@ -5,20 +5,19 @@
 -- them. If that much is allowed and settled, there is a run of it, and at its end two threads clash.
 
 from ArmMemory.Arm use
-    Before, Effect, Execution, Instruction, IsAllowed, Meets, Reads, ReadsFrom, Span, Writes,
-    at_once, by_memory, fence, is_one_access, number, patch_of, read, read_by, swaps, thread_of,
-    write, written_by
+    Before, Effect, Execution, Instruction, IsAllowed, Meets, Reads, Span, Writes, at_once,
+    by_memory, fence, is_one_access, number, patch_of, read, read_by, swaps, thread_of, write,
+    written_by
 from ArmMemory.Needs use IsSameWay
 from ArmMemory.Program use
     Becomes, Follows, IsAt, IsPart, NeverClash, Program, Request, compares, fences, history,
     is_plain_one, loads, loads_acquire, loads_pc, may_store, stores, stores_release, updates
 from ArmMemory.Proofs.Cut use cut, history_of_stopped, redone
 from ArmMemory.Proofs.Decisions use dec_either, past_end
-from ArmMemory.Proofs.First use AreLoose, IsStale, is_read, is_write, reads_later, stored
+from ArmMemory.Proofs.First use AreLoose, is_read, is_write, reads_later, stored
 from ArmMemory.Proofs.Order use join, starts
 from ArmMemory.Proofs.Past use
-    IsPast, dec_handed, dec_past, ends, from_other, handed_before, in_thread, past_if_follows,
-    past_join
+    IsPast, dec_past, ends, from_other, handed_before, in_thread, past_if_follows, past_join
 from ArmMemory.Runs use IsSettled, MustFollow, is_plain
 from ArmMemory.Theorem use is_buffered
 from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
@@ -279,26 +278,6 @@ mod _ (x : Execution) (allowed : IsAllowed x) where
         (m n : ℕ) → m < x.count → n < x.count → keeps n ≡ true → MustFollow x m n → keeps m ≡ true
     what_follows_stays m n h k e first =
         if_kept (kept_join (past_if_follows x h k first) (is_kept e))
-
-    -- If a load stays, so does what it read, or else it is stale.
-    pub source_stays : (address w r : ℕ)
-        → keeps r ≡ true
-        → ReadsFrom x address w r
-        → ¬ IsStale x r
-        → keeps w ≡ true
-    source_stays address w r e it fresh = elim (ℕ_discrete (x.thread w) (x.thread r)) [
-      | yes same ↦ earlier_stays w r e (allowed.coRW address w r it same) same
-      | no differ ↦ elim (dec_handed x w r) [
-        | yes handed ↦ if_kept (kept_join (from_other handed) (is_kept e))
-        | no f ↦ absurd (fresh (record {
-          address = address;
-          store = w;
-          reads = it;
-          differ = differ;
-          not_handed = f;
-        }))
-      ]
-    ]
 
     -- ## The clash
 

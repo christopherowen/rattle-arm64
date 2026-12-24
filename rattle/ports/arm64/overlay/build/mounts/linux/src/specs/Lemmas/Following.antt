@@ -275,12 +275,11 @@ mod _ {image : Image} {x : Execution} {id : ThreadId} {first : ℕ} {start : Reg
   }
 
   nothing_below : (at : Place) (m : ℕ)
-      → x.thread m ≡ id
       → sources_of no_sources at (number_of x id m) ≡ true
       → sources_of sources at m ≡ true
-  nothing_below (register _) m _ never = absurd (cc only never)
-  nothing_below (memory _) m _ never = absurd (cc only never)
-  nothing_below way m _ never = absurd (cc only never)
+  nothing_below (register _) m never = absurd (cc only never)
+  nothing_below (memory _) m never = absurd (cc only never)
+  nothing_below way m never = absurd (cc only never)
 
   -- It stands at a `casal` without its `cbz`.
   pub untested :
@@ -301,7 +300,7 @@ mod _ {image : Image} {x : Execution} {id : ThreadId} {first : ℕ} {start : Reg
     is_done = sym (append-nil (history x id first));
     thread = begun (own_of start);
     same_own = refl;
-    are_below = nothing_below;
+    are_below = λ at m _. nothing_below at m;
     walks = λ fuel _. let same : 0 + fuel ≡ fuel = omega in rw same refl;
   })
   is_followed (others {n = n} went other) =
