@@ -26,7 +26,8 @@ The last item ran on an ARM64 computer, with the image built there.
 
 Since the port has ordered accesses and threads, all 15 programs of `run_programs.sh` and `../threads.c` ran on both
 kinds of 6.8.0-163-generic and on 7.0.0-1019-nvidia-64k, `threads` 30 times in a row, with the checks above, and ended as
-they should. `cases.py` wasn't run again.
+they should. `cases.py` wasn't run again. The 16th program, `crowd`, ran there later, 10 times by itself and 10 times under
+`../without_threads.py`.
 
 The processor is still emulated. So this tests what `Kernel.antt` and `Inputs.antt` say about Linux, and says nothing new
 about the instructions or about the order of memory between threads.

@@ -18,6 +18,9 @@ applied.
 
 ## What is proved
 
+Both theorems are about Linux with pages of 64 KiB. The runs on the M5 and on the DGX Spark, below, had pages of 4 KiB,
+so they are tests that neither theorem covers.
+
 The theorem is `pieces_meet_claim`, in `overlay/bootstrap/proof/src/Theorem.antt`. Its parts:
 
 - `pieces_are_compiled`: the bytes that the backend prints are an executable of the program's MIR.
@@ -120,6 +123,11 @@ On an Apple M5, in a virtual machine with Linux 6.8 and pages of 4 KiB, with the
   and `main` waits until all have counted. It passed 1,000 times in a row, and 100 times each under QEMU 8.2 and 10.0.
   With one of its three wakes left out it hung, 3 times of 3 for each, and with a thread's stack 64 KiB too low or too
   high, or its parent's, it was killed. A second program waits for 1.2 seconds, by the clock.
+- `tests/programs/Crowd.antt`, by hand too: with 64 MiB of memory it starts threads until Linux refuses, three times
+  over. Each time, half of the memory can't be had before the threads end, and can be had after. It tries the same where
+  Linux refuses each `clone` (`tests/without_threads.py`). It passed 300 times each way on 6 busy cores. Without the
+  `munmap` at a thread's end, or the one after a refused start, it waits for ever, which `run_programs.sh` reports after
+  60 seconds.
 - `tests/threads.c`: a new thread starts with the registers and the stack that `Kernel.antt` says, a wait that is stopped
   keeps those that it should, and waits and wakes answered as expected.
 - The same 5 programs, and the first with a stack limit of 512 KiB, where it stops as an overflow does.
@@ -130,9 +138,9 @@ On an Apple M5, in a virtual machine with Linux 6.8 and pages of 4 KiB, with the
 - A panic's message, which `pwritev2` prints.
 - 15,500 starts with fixed and random arguments and variables. Their count, lists and strings were as `Inputs.antt`
   says (`tests/check_inputs.py`), and so were those of 200 starts on an x86-64 kernel (7.0).
-- 6,204 instructions against the model, atomics, `ldapr`, `stlr` and floats among them: no difference, and none under
-  QEMU 8.2 and 10.0. The floats include signed zeros, subnormals, infinities, NaNs of both kinds, and cases halfway
-  between two results.
+- 6,458 instructions against the model, branches ahead and back, atomics, `ldapr`, `stlr` and floats among them: no
+  difference, and none under QEMU 10.0. The floats include signed zeros, subnormals, infinities, NaNs of both kinds, and
+  cases halfway between two results.
 - `last_pages`, a small program that asks for pages until some lie in the last 64 KiB below `2 ^ 48`, and uses them.
 - All 93 system calls, in 360 requests of which some fail (`tests/compare_calls.py`). Linux got the same number and
   arguments as from C, and gave the same results and bytes. Where an answer is different each time, as that of
@@ -151,7 +159,8 @@ On real kernels in an emulated computer, with pages of 64 KiB, which is what the
   M5.
 - `check_inputs.py`: it passed 500 starts on each of three kernels, and 500 more with the stack at the very top, as when
   Linux doesn't place it at random.
-- `threads` of `Threads.antt`, 30 times in a row, `waits`, and `threads.c`, on each of the three.
+- `threads` of `Threads.antt`, 30 times in a row, `waits`, `threads.c`, and `crowd`, 10 times each way, on each of the
+  three.
 
 Not yet run: programs that Rattle's compiler made on an ARM64 processor, and one of those with floats,
 threads or `println!` anywhere.
@@ -161,6 +170,11 @@ threads or `println!` anywhere.
 - The operations on floats that Rattle's small backend lacks on x86-64 too, such as square roots, `min` and conversions
   between floats and integers. The port has `+`, `-`, `*`, `/`, the comparisons, negation, `abs`, and conversions between
   `f32` and `f64`.
+- Every `fetch` of an atomic but adding and subtracting, and atomics of 16 bytes, which that backend lacks too. The
+  standard library's bounded channel calls `fetch_or` and `fetch_and`.
+- A function in which a conditional jump would have to pass 1 MiB or more. On x86-64 that is 2 GiB. Ordered accesses made
+  loads about twice as long: a function with 13,000 loads and additions in one branch had 832,212 bytes before, and isn't
+  compiled now.
 - `epoll_ctl` and `epoll_pwait`. `struct epoll_event` has 12 bytes on x86-64 and 16 on ARM64, so
   Rattle's description of the call isn't true here. `ppoll` is proved.
 - `fstat` and `newfstatat`, whose structure differs (`statx` is proved).
@@ -181,10 +195,10 @@ A mistake in one of these, or in a definition that they use, could make the theo
 - The front end, for the step from the source to its MIR. The theorems and `recheck.sh` start from the MIR, as on x86-64.
 - `overlay/build/mounts/assembler/src/specs/Arm64`, with `Running.antt` and `Words.antt` beside it: what each
   instruction does. Compared with a processor as above, one thread at a time, but only the encodings of `br`, `blr`,
-  `ret`, `bl` and `svc`. Every program needs a processor with FEAT_LRCPC, for `ldapr`: ARMv8.3 and later have it, and
-  some older ones, such as the Neoverse N1. Atomics, and the runtime when Linux refuses pages or a thread, need
-  FEAT_LSE, and floats need FEAT_FP. The rules for floats are those for an `FPCR` of 0, with which Linux starts a
-  program.
+  `ret` and `svc`, and of branches further than two words. Every program needs a processor with FEAT_LRCPC, for `ldapr`:
+  ARMv8.3 and later have it, and some older ones, such as the Neoverse N1. Without it a program ends with status 132, as
+  after a panic. Atomics, and the runtime when Linux refuses pages or a thread, need FEAT_LSE, and floats need FEAT_FP.
+  The rules for floats are those for an `FPCR` of 0, with which Linux starts a program.
 - `overlay/build/mounts/linux/src/specs/Kernel.antt`: what Linux does at each call, for pages of 64 KiB.
   Nothing compares this file with a kernel, but for the programs above and `tests/threads.c`. The numbers and the
   flags agree with the header files of Linux 6.8 for both processors. In it:
@@ -303,12 +317,16 @@ their reply, as a `recvfrom` does that waits for more.
 - **An early store** only matters if another thread uses that byte, and not after the call. By `is_settled`, what told that
   thread to do so came before it, so it isn't from after the call either. Again some run here ends right there.
 
-That is an argument and no proof, and no kernel was tested for it. herd7 agrees with it, on random programs around a call:
+That is an argument and no proof, and no kernel was tested for it. herd7 agrees with it, on random programs around a call
+(`tests/litmus/compare_orders.py 10000`):
 
 | | Compared | Linux's order can do more | Refused by `hands_over` | The others, all refused by |
 |---|---|---|---|---|
-| Late loads (2,266 more took too long) | 17,734 | 3,095 | 2,489 | `steers_first`, 606 |
-| Early stores, where the answer waits for another thread's call (22 more) | 2,078 | 749 | 689 | `is_settled` or `steers_first`, 60 |
+| Late loads (631 more took too long) | 9,369 | 1,935 | 1,803 | `steers_first`, 132 |
+| Early stores, where the answer waits for another thread's call (80 more) | 9,920 | 3,966 | 3,667 | `is_settled` or `steers_first`, 299 |
+
+If `hands_over` left out what other threads load, nothing would refuse 567 of these programs, and 66 if it left out what
+they store.
 
 This is left out:
 
@@ -368,10 +386,12 @@ about each function keeps them out of storage that MIR hasn't written since then
   on that value goes right before it, to the next instruction. herd7 shows both, but `tests/litmus` doesn't have these
   programs. The processor of the proofs runs no `casal` without it, so by the theorem it is there.
 - The price, on an Apple M5: programs that sort, sieve, follow pointers, move structs and call themselves took 0.98 to
-  1.03 times as long as before. Copies of 32 KiB took 1.7 times as long, and 10 times from or to an address that isn't a
-  multiple of 8. A move to a higher address that overlaps goes from the end down, so it tests the ends and not the
-  starts: 32,769 bytes up by 8 took 6 to 9 times as long as 32,768. On a DGX Spark, the programs took 0.8 to 1.2 times as
-  long, the copies up to 1.1 times, and those that aren't at a multiple of 8 took 7 to 8 times.
+  1.03 times as long as before. But a loop that only moves a `[u32; 3]` took 4 times as long if that isn't at a multiple
+  of 8, and one with a `[u32; 6]` 8 times, as they go byte by byte. Copies of 32 KiB took 1.7 times as long, and 10
+  times from or to such an address. A function with 100 loads and additions grew from 6,612 to 13,012 bytes. A move to a
+  higher address that overlaps goes from the end down, so it tests the ends and not the starts: 32,769 bytes up by 8
+  took 6 to 9 times as long as 32,768. On a DGX Spark, the programs took 0.8 to 1.2 times as long, the copies up to 1.1
+  times, and those that aren't at a multiple of 8 took 7 to 8 times.
 
 *Proved, for finite executions:*
 
@@ -438,9 +458,12 @@ You need AnTT and the libraries that `bootstrap/mounts/generate.sh` writes. From
 ```bash
 ./merge.sh ../.. /tmp/rattle-arm64
 (cd /tmp/rattle-arm64/bootstrap/proof && antt check --no-cache src/)
+(cd /tmp/rattle-arm64/build/mounts/linux && antt check --no-cache src/)
+(cd /tmp/rattle-arm64/ports/arm64/memory && antt check --no-cache src/)
 ```
 
-That takes less than a minute, and checks everything that the theorem rests on.
+That takes less than a minute. The first check has everything that the theorems rest on. The others have what stands
+beside them: that bad processes are refused and a right one is accepted, and the example and the litmus tests of `memory`.
 
 ```bash
 tests/compare_with_arm.py "$(command -v antt)" /tmp/rattle-arm64
@@ -448,7 +471,15 @@ tests/check_plain_accesses.py
 mkdir /tmp/programs && ANTT=$(command -v antt) tests/run_programs.sh /tmp/rattle-arm64 /tmp/programs
 ```
 
-These need an ARM64 machine, or `aarch64-linux-gnu-gcc` and `qemu-aarch64`.
+These need an ARM64 machine, or `aarch64-linux-gnu-gcc` and `qemu-aarch64`. With the latter, `run_programs.sh` leaves out
+five programs, and names them.
+
+```bash
+aarch64-linux-gnu-gcc -static -O1 -o /tmp/threads tests/threads.c && /tmp/threads
+```
+
+This asks Linux itself what `Kernel.antt` says of the calls for threads, and prints `threads: ok`. It takes 2 seconds, on
+an ARM64 machine.
 
 ```bash
 tests/compare_headers.py
