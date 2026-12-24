@@ -3,7 +3,16 @@
 --
 -- New for ARM64, and in part follows Rattle's code and proofs for x86-64.
 
--- What a system call's registers stand for.
+-- An order of reading, by the parts of the theorem. What these files rest on isn't named here.
+--
+-- What a system call's registers stand for, and the claim for `RattleThreads.Machine`: `Operands`, `SystemCalls`,
+-- `Claim`.
+-- That `Parallel.antt` says what it should: `Turns`, `Accepted`, `Refused`.
+-- Each execution follows a program, and is settled if no two threads clash there: `Walk`, `Enough`, `Called`, `Settled`.
+-- Then the machine gets to where the threads of the execution are: `Moves`, `Stands`, `Whole`.
+-- It also gets to where a part of the execution ends: `Inside`, `Walks`, `Partly`.
+-- So the process runs well on ARM64: `Sound`, `HandsOver`, `NeverClash`, and last `OnArm`.
+
 pub mod Accepted
 pub mod Acts
 pub mod Ahead
@@ -45,19 +54,19 @@ pub mod Moves
 pub mod NeverClash
 pub mod OnArm
 pub mod OnBuffers
-pub mod Onward
-pub mod Pinned
-pub mod Places
-pub mod Refused
-pub mod Reloaded
-pub mod Reports
-pub mod Operands
 pub mod OneStep
+pub mod Onward
+pub mod Operands
 pub mod Others
 pub mod Owned
 pub mod Partly
 pub mod Parts
 pub mod Passed
+pub mod Pinned
+pub mod Places
+pub mod Refused
+pub mod Reloaded
+pub mod Reports
 pub mod Served
 pub mod Serves
 pub mod Settled
