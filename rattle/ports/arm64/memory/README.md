@@ -143,10 +143,11 @@ Nothing is proved of runs that never end, here or there.
 
 The theorem can't show that the model is right. A model that forbids too much would pass it too. So `compare.py`
 compares all results of many small programs in the model with those of herd7 7.59, in both directions. It has the 73
-tests of `tests/litmus`, sets of programs with two to four threads, and random ones with one and two bytes at a time,
-with `ldr` and `str`, and with stores that depend on a load.
+tests of `tests/litmus`, sets of programs with two to four threads, and random ones with one, two and four bytes at
+a time, with `ldr` and `str`, and with stores that depend on a load.
 
-These are all sets of `compare.py 12000`, run in two parts, which took hours:
+These are the sets of `compare.py 12000`, run in two parts, which took hours. The last two are newer and from
+`compare.py 2000`:
 
 | Programs | Number | Results in herd7 | In the model |
 |---|---|---|---|
@@ -160,6 +161,8 @@ These are all sets of `compare.py 12000`, run in two parts, which took hours:
 | Random, 1 and 2 bytes at a time, every operation | 12,000 | 32,487 | 32,487 |
 | The same with `ldr` and `str` | 12,000 | 36,566 | 38,685 |
 | Random, with `ldr`, `str` and dependencies | 12,000 | 32,089 | 33,478 |
+| Random, 1, 2 and 4 bytes at a time, every operation | 2,000 | 6,069 | 6,069 |
+| The same with `ldr` and `str` | 2,000 | 6,988 | 7,632 |
 
 No program lacks a result in the model. Where the model has more, one of the rules that it leaves out applies. The sets
 from "2 threads of 2" to "4 threads" have every such program with two places, but for 8,313 of 44,985: 3,890 have four or
@@ -174,4 +177,4 @@ proof doesn't need the one on dependencies (`by_need`), but `is_settled` does. T
 that keep to these three. Four rules too many were noticed as well. One of them, an `ldapr` that waits for an older
 `stlr`, makes the model too strict and leaves the proof as it is. Only the comparison notices that one.
 
-What isn't covered: programs larger than these, accesses of four and eight bytes, and system calls.
+What isn't covered: programs larger than these, accesses of eight bytes, and system calls.

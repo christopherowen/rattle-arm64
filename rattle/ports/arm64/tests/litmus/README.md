@@ -8,11 +8,18 @@ which was written before herd7 was run. It also runs each on store buffers, as x
 ARM64 has a result that store buffers don't have. The simulator of store buffers is itself compared with
 herd7's model of x86-64. This is a test of small programs and no proof.
 
+`compare_orders.py` is about system calls. Linux uses the bytes of a call in another order than the port's statement has
+them, and "A process on ARM64" in [the port's README](../../README.md) argues why that doesn't matter. The script runs
+random programs around a call in both orders. It fails if Linux's gives a new result and none of `hands_over`,
+`steers_first` and `is_settled` refuses the program. `fields.cat` has the first and the last of these as rules for
+herd7.
+
 You need Python 3 and herd7 (`opam install herdtools7`; version 7.59 was used) on the path.
 
 ```bash
-./run.py                 # some seconds
-JOBS=6 ./compare.py      # at most 1,000 programs of each larger set, chosen with seed 1
+./run.py                      # some seconds
+JOBS=6 ./compare.py           # at most 1,000 programs of each larger set, chosen with seed 1
+JOBS=6 ./compare_orders.py    # 1,000 programs of each of its two sets, with seed 1, some minutes
 ```
 
 `run_on_arm.py` runs the 73 programs on a real processor instead, with litmus7, which herdtools7 has too. It needs

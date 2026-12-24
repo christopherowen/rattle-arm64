@@ -10,8 +10,8 @@ from the trusted text itself: `src/Litmus` tries every execution, and what decid
 right.
 
 Needs herd7, and `antt` or its path in ANTT. Each of JOBS (4) processes may take 2 GB. Uses the programs of
-`../tests/litmus`, and some of its own: with one and two bytes at a time, and with stores that depend on what was
-loaded.
+`../tests/litmus`, and some of its own: with one, two and four bytes at a time, and with stores that depend on what
+was loaded.
 
 usage: compare.py [MOST] [SEED]    at most MOST programs of each larger set, taken at random
 """
@@ -51,11 +51,11 @@ def test(name, program, ties):
             if kind == 'ctrl': code += [f'CBNZ W{3 * load},L{t}{i}', f'L{t}{i}:']
             if op[0] == 'fence': code.append('DMB ISH'); continue
             (at, size), result, value, address = place(op), 3 * i, 3 * i + 1, 3 * i + 2
-            end = f'{dict([(1, "B"), (2, "H")])[size]} W'
+            end = f'{dict([(1, "B"), (2, "H"), (4, "")])[size]} W'
             if kind == 'addr': code += [f'EOR X{address},X{3 * load},X{3 * load}', f'ADD X{address},X20,X{address}', f'ADD X{address},X{address},#{at}']
             else: code.append(f'ADD X{address},X20,#{at}')
             if kind == 'data': code += [f'EOR W{value},W{3 * load},W{3 * load}', f'ADD W{value},W{value},#{op[-1]}']
-            elif op[0] != 'load': code.append(f'MOV W{value},#{op[-1]}')
+            elif op[0] != 'load': code += [f'MOV W{value},#{op[-1] % 2 ** 16}'] + [f'MOVK W{value},#{op[-1] >> 16},LSL #16'] * (size == 4)
             if kind == 'csel': code += [f'CMP W{3 * load},#1', f'CSEL W{value},W{value},W{value},EQ']
             if op[0] in ('load', 'store'): code.append(f'{op[1].upper()}{end}{result if op[0] == "load" else value},[X{address}]')
             if op[0] == 'cas': code += [f'MOV W{result},#{op[2]}', f'CASAL{end}{result},W{value},[X{address}]']
@@ -121,7 +121,7 @@ def chance(rng, kinds, places, is_tied=False):
             program.append([])
             for i in range(rng.randrange(1, 6 - threads)):
                 count += 1; p = rng.choice(places)
-                op = make[rng.choice(kinds)](p, count + 256 * (count + 16) * (p[1] == 2)); program[-1].append(op)
+                op = make[rng.choice(kinds)](p, sum(count + 16 * b << 8 * b for b in range(p[1]))); program[-1].append(op)
                 loads = [n for n, it in enumerate(program[-1][:i]) if it[0] == 'load']
                 if is_tied and loads and op[0] != 'fence' and rng.random() < .7:
                     ties[t, i] = (rng.choice(['addr', 'ctrl'] + ['data', 'csel'] * (op[0] == 'store')), rng.choice(loads))
@@ -171,13 +171,9 @@ def in_model(folder, programs):
 # ## The comparison
 
 def work(programs):
-    with tempfile.TemporaryDirectory() as folder:
-        tests = [test(f'T{n}', *it) for n, it in enumerate(programs)]
-        paths = [f'{folder}/T{n}.litmus' for n in range(len(tests))]
-        for path, (text, _) in zip(paths, tests):
-            with open(path, 'w') as file: file.write(text)
-        found = litmus.herd(paths, '-model', 'aarch64.cat', '-variant', 'mixed')
-        ours = in_model(folder, programs)
+    tests = [test(f'T{n}', *it) for n, it in enumerate(programs)]
+    found = litmus.in_herd({f'T{n}': text for n, (text, _) in enumerate(tests)}, '-model', 'aarch64.cat', '-variant', 'mixed')
+    with tempfile.TemporaryDirectory() as folder: ours = in_model(folder, programs)
     out = []
     for n, ((_, seen), model) in enumerate(zip(tests, ours, strict=True)):
         arm = {tuple(b for what, size in seen for b in it[what.lower()].to_bytes(size, 'little')) for it in found[f'T{n}'][1]}
@@ -205,6 +201,7 @@ if __name__ == '__main__':
         return programs if len(programs) <= most else rng.sample(programs, most)
     def chances(*how): return [chance(rng, *how) for _ in range(most)]
     named, one, two = litmus.named(), [(n, 1) for n in range(3)], [(0, 1), (1, 1), (2, 1), (0, 2), (0, 2), (2, 2)]
+    four = [(0, 4), (0, 4), (0, 2), (2, 2), (0, 1), (3, 1)]
     sets = [
         ('The named tests', [(on_bytes(program), {}) for program, _ in named.values()],
          [((on_bytes(named['CoRR+ldr+str'][0]), {}), [(1, 0, 1, 0, 0, 0)])]),
@@ -218,6 +215,8 @@ if __name__ == '__main__':
         ('1 and 2 bytes at a time, every operation', chances(ordered + ['ldapr', 'stlr'] * 2, two)),
         ('The same with ldr and str', chances(ordered + plain * 4, two)),
         ('ldr, str and dependencies', chances(ordered + plain * 4, one, True)),
+        ('1, 2 and 4 bytes at a time, every operation', chances(ordered + ['ldapr', 'stlr'] * 2, four)),
+        ('The same with ldr and str', chances(ordered + plain * 4, four)),
     ]
     with multiprocessing.Pool(int(os.environ.get('JOBS', '4'))) as pool: bad = [check(pool, *it) for it in sets]
     print('FAIL' if any(bad) else 'PASS'); sys.exit(any(bad))

@@ -1,0 +1,40 @@
+AArch64
+(* Copyright 2026 Anthropic PBC *)
+(* SPDX-License-Identifier: Apache-2.0 *)
+
+(* For compare_orders.py: what `hands_over` and `is_settled` of `RunsWellOnArm` refuse, as flags. `aarch64.cat` says which
+   runs there are. It has some rules that the port's model leaves out, so the order in the flags is the port's own. *)
+
+catdep
+include "aarch64.cat"
+
+(* All that the threads did. *)
+let done = M \ IW
+
+(* `Before` of memory/src/Arm.antt, between loads and stores. No address here comes from a load. *)
+let by-thread =
+  [M]; po; [dmb.full]; po; [M]
+  | [A | Q]; po; [M]
+  | [M]; po; [L]
+  | [L]; po; [A]
+  | [range(rmw)]; po; [M]
+let by-need = data | ctrl; [W] | data; lmrs; [A | Q]; po; [W]
+let by-memory = [done]; (rfe | coe | fre); [done]
+let before = (by-thread | by-need | rmw | by-memory)+
+
+(* The call that still runs is behind the only `dmb sy`, and has loaded with `ldapr` and stored with `stlr`. *)
+let begins = [DMB.SY]
+let read = range(begins; po; [R & Q])
+let filled = range(begins; po; [W & L])
+let in-time = domain(before?; [M]; po; begins)
+let same = loc & ext
+
+(* A `casal` that fails may store what it read. That leaves the byte as it was. *)
+let keeps = range(rmw \ different-values(rmw))
+flag ~empty (done & R & domain(same; [filled])) \ in-time as hands-over-loads
+flag ~empty ((done & W \ keeps) & domain(same; [filled | read])) \ in-time as hands-over-stores
+
+let ordered = done & (A | Q | L)
+let plain = done \ ordered
+let apart = before; [ordered]; before | before?; [M]; po; [dmb.full]; po; [M]; before?
+flag ~empty ([plain]; by-memory | by-memory; [plain]) \ apart as is_settled
