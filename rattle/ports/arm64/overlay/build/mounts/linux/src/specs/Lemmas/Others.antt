@@ -18,7 +18,7 @@ from Rattle.linux.specs.Lemmas.Between use NoneOf, is_awake
 from Rattle.linux.specs.Lemmas.Following use number_of
 from Rattle.linux.specs.Lemmas.Inside use IsSame, UpTo, dec_alike, none_left, stays_same
 from Rattle.linux.specs.Lemmas.Moves use Comes, Threads
-from Rattle.linux.specs.Lemmas.Onward use IsOnlyBy, is_not_true, same_count, still_up
+from Rattle.linux.specs.Lemmas.Onward use IsOnlyBy, same_count, still_up
 from Rattle.linux.specs.Lemmas.Parts use IsFirst, by_linux, is_begun
 from Rattle.linux.specs.Lemmas.Settled use starts_of
 from Rattle.linux.specs.Lemmas.Turn use own_of
@@ -27,6 +27,7 @@ from Rattle.linux.specs.Lemmas.Whole use threads_of
 from Rattle.linux.specs.Lemmas.Within use
     Apart, LiesIn, Shares, Stands, Sure, Within, as_there, is_apart, is_over, walks
 from Rattle.linux.specs.Parallel use Reaches, State
+from RattleLists.Cases use unless_true
 from RattleMemory.Memory use ThreadId
 from RattleThreads.Buffers use Patch
 from RattleThreads.Kernel use Service
@@ -226,7 +227,7 @@ mod _ {abi : Abi arm_chip} {host : Host (processor_of arm_chip abi)} {x y : Exec
                   ]
               | yes (at, late, h, (own, differ)) ↦
                   let no_linux = λ (m : ℕ) (late : j ≤ m) (h : m < y.count) (own : y.thread m ≡ id).
-                    is_not_true (by_linux run.reaches (part.place m))
+                    unless_true (by_linux run.reaches (part.place m))
                       λ it. never (m, late, h, (own, it)) in
                   let low : id < there.process.task_count =
                     is_begun start run is_first id λ gone. cc only (is_ready, gone) in

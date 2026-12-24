@@ -31,7 +31,7 @@ from Rattle.linux.specs.Parallel use
     serves, sleeps, stores
 from RattleBehavior.Behavior use Status
 from RattleFunction.Processor use Cpu
-from RattleLists.Cases use same_some
+from RattleLists.Cases use none_or_some, same_some
 from RattleMemory.Memory use ThreadId
 from RattleThreads.Buffers use Patch, assigned
 from RattleThreads.Kernel use Service
@@ -287,10 +287,6 @@ pub record FenceUpTo (x : Execution) (n : ℕ) (id : ThreadId) (e : ℕ) : Type 
 mod _ {abi : Abi arm_chip} {host : Host (processor_of arm_chip abi)}
     {first : Process (processor_of arm_chip abi)} {x : Execution} {n : ℕ} {now : State host}
     {part : Reaches host x first n now} where
-  ends_or_not : (it : Option Status) → (it ≡ none) ⊎ ((status : Status) × (it ≡ some status))
-  ends_or_not none = inl refl
-  ends_or_not (some status) = inr (status, refl)
-
   only_a_fence_ends : {n later : ℕ} {own : ThreadId} {now next : State host} {status : Status}
       → Step host x n now own later next
       → now.process.ended ≡ none
@@ -361,13 +357,13 @@ mod _ {abi : Abi arm_chip} {host : Host (processor_of arm_chip abi)}
         → e < last
         → FenceUpTo x n id e
     waits_for_fence {going = going} {next = next} {step = step} itself more below =
-        elim (ends_or_not next.process.ended) [
+        elim (none_or_some next.process.ended) [
           | inl runs_on ↦ before_end {going = going} {step = step} itself more runs_on below
           | inr (_, is_ended) ↦ at_end_of_it (only_a_fence_ends step going is_ended) above below
         ]
     waits_for_fence (further {last = last} {next = next} {going = going} {step = step} is_first)
           more below =
-        elim (ends_or_not next.process.ended) [
+        elim (none_or_some next.process.ended) [
           | inl runs_on ↦
               before_end (further {going = going} {step = step} is_first) more runs_on below
           | inr (_, is_ended) ↦ elim (dec_lt e last) [

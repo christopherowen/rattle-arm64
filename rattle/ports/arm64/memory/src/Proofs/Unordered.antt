@@ -69,11 +69,10 @@ mod _ {program : Program} {uses : Uses} (enough : IsEnough program uses) {x : Ex
         λ k. clean.none_before_fence h (is_kept x ready.allowed loose e) was_fence in
       same_if_bytes (again_done.does m) (x.does m) it.alike
         (it.same_read (none m same less) λ w own k needs.
-          let (own_too, earlier) = is_earlier_load enough x ready.allowed ready.follows needs in
-          none k (own_too ∙ own.0 ∙ same)
-            (omega (earlier, own_is_older enough x ready.allowed ready.follows own, less)))
+          let (own_too, earlier) = is_earlier_load x ready.allowed needs in
+          none k (own_too ∙ own.0 ∙ same) (omega (earlier, own_is_older x ready.allowed own, less)))
         (it.same_stored λ k needs.
-          let (own, earlier) = is_earlier_load enough x ready.allowed ready.follows needs in
+          let (own, earlier) = is_earlier_load x ready.allowed needs in
           none k (own ∙ same) (omega (earlier, less)))
 
   smaller : Execution
@@ -105,12 +104,10 @@ mod _ {program : Program} {uses : Uses} (enough : IsEnough program uses) {x : Ex
   unfolding smaller
   smaller_has_needs = record {
     waits = λ _ n m _ _ h k it.
-        at_once h k
-          (by_need (is_earlier_load enough smaller smaller_is_allowed smaller_follows it) refl);
+        at_once h k (by_need (is_earlier_load smaller smaller_is_allowed it) refl);
     waits_after = λ n l w m _ _ h k same less _ own it.
-        let (own_too, earlier) =
-          is_earlier_load enough smaller smaller_is_allowed smaller_follows it in
-        let older = own_is_older enough smaller smaller_is_allowed smaller_follows own in
+        let (own_too, earlier) = is_earlier_load smaller smaller_is_allowed it in
+        let older = own_is_older smaller smaller_is_allowed own in
         at_once h k (by_need (own_too ∙ own.0 ∙ same, omega (earlier, older, less)) refl);
   }
 

@@ -14,6 +14,7 @@ from ArmMemory.Needs use
     NeedsRead, ReadsOwn, Use, Uses, UsesAt, by_memory, directly, for_value, for_way
 from ArmMemory.Program use history
 from ArmMemory.Proofs.First use is_read
+from ArmMemory.Proofs.Needed use is_earlier_load, own_is_older
 from ArmMemory.Runs use is_plain
 from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
 from Rattle.linux.specs.Effects use
@@ -227,15 +228,6 @@ mod _ (x : Execution) (allowed : IsAllowed x) (uses : Uses) (id : ThreadId) wher
               (λ address. before (memory address)) (read_places i) m it
       ]
 
-  is_older : {m w : ℕ} → ReadsOwn x m w → w < m
-  is_older {m} {w} (same, (address, from)) = allowed.coRW address w m from same
-
-  is_earlier : {why : _} {n m : ℕ} → NeedsRead uses x why n m → (x.thread m ≡ x.thread n) × m < n
-  is_earlier (directly it) = (it.0, it.1)
-  is_earlier (by_memory first own then) =
-      let (s, h) = is_earlier first in
-      let (t, k) = is_earlier then in (t ∙ own.0 ∙ s, omega (h, is_older own, k))
-
   -- What a load finds of its own thread is what that stored there last.
   own_is_last : {address w n : ℕ}
       → ReadsFrom x address w n
@@ -279,11 +271,11 @@ mod _ (x : Execution) (allowed : IsAllowed x) (uses : Uses) (id : ThreadId) wher
   still_behind :
       {n m w k : ℕ} → ReadsOwn x m w → NeedsRead uses x for_value w k → IsBehind m n → IsBehind k n
   still_behind own then it =
-      let (same, h) = is_earlier then in
+      let (same, h) = is_earlier_load x allowed then in
       record {
         at = it.at;
         same_thread = it.same_thread ∙ sym own.0 ∙ sym same;
-        is_later = omega (it.is_later, h, is_older own);
+        is_later = omega (it.is_later, h, own_is_older x allowed own);
         is_ahead = it.is_ahead;
         is_fence = it.is_fence;
       }
@@ -361,7 +353,7 @@ mod _ (x : Execution) (allowed : IsAllowed x) (uses : Uses) (id : ThreadId) wher
         let ((value, (_, reads)), _) = gets in
         more (was.memory address) (loaded n flow (some (x.does n)) was)
           (λ has. let it = brings_place was.memory k (x.does n) reads has in grind_qf only it) omega
-          (tracked.is_last address w k (same ∙ own) (is_older from)
+          (tracked.is_last address w k (same ∙ own) (own_is_older x allowed from)
             (own_is_last gets own (same ∙ own)) needs)
 
     loaded_closed : IsClosed (suc n) (loaded n flow (some (x.does n)) was)
@@ -463,11 +455,12 @@ mod _ (x : Execution) (allowed : IsAllowed x) (uses : Uses) (id : ThreadId) wher
         → WaitsFor n
     waits_for_all waits = record {
       waits = λ why m h k needs.
-          let (same, less) = is_earlier needs in
+          let (same, less) = is_earlier_load x allowed needs in
           comes_before h k (same ∙ own) less (by_use why h needs);
       waits_after = λ l w m h k same less is_ordered from needs.
-          let (same_too, less_too) = is_earlier needs in
-          comes_before h k (same_too ∙ from.0 ∙ same ∙ own) (omega (less_too, is_older from, less))
+          let (same_too, less_too) = is_earlier_load x allowed needs in
+          comes_before h k (same_too ∙ from.0 ∙ same ∙ own)
+            (omega (less_too, own_is_older x allowed from, less))
             (enough was.way (λ e. grind_qf only e)
               (tracked.is_ordered l w m (same ∙ own) less is_ordered from needs));
     }
@@ -559,7 +552,7 @@ mod _ (x : Execution) (allowed : IsAllowed x) (uses : Uses) (id : ThreadId) wher
     are_own = λ place m it. let (same, less) = are_before place m it in (same, omega (less, ahead));
     are_closed = λ place m w k it from needs.
         let (same, less) = are_before place m it in
-        inr (behind w k (from.0 ∙ same) (omega (is_older from, less)) needs);
+        inr (behind w k (from.0 ∙ same) (omega (own_is_older x allowed from, less)) needs);
     is_last = λ address w k own_too less last needs.
         inr (behind w k own_too (before w own_too less last.0 needs) needs);
     is_ordered = λ l w k own_too less _ from needs.
@@ -567,14 +560,15 @@ mod _ (x : Execution) (allowed : IsAllowed x) (uses : Uses) (id : ThreadId) wher
         let own_w = from.0 ∙ own_too in
         inr (
           behind w k own_w
-            (before w own_w (omega (is_older from, less)) (own_is_last reads own_too own_w).0 needs)
+            (before w own_w (omega (own_is_older x allowed from, less))
+              (own_is_last reads own_too own_w).0 needs)
             needs);
   }
     where
       behind :
           (w m : ℕ) → x.thread w ≡ id → w < at → NeedsRead uses x for_value w m → IsBehind m later
       behind w m same less needs =
-          let (same_too, less_too) = is_earlier needs in
+          let (same_too, less_too) = is_earlier_load x allowed needs in
           record {
             at = at;
             same_thread = own ∙ sym (same_too ∙ same);

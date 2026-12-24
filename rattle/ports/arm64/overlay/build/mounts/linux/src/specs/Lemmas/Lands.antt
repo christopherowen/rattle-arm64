@@ -15,6 +15,7 @@ from Rattle.linux.specs.Lemmas.Stands use
     AreSmall, AreZeros, HasMemory, IsBeside, answered_rests, is_resting, not_new, through_at
 from Rattle.linux.specs.Lemmas.Turns use at_other, at_own
 from RattleLanguage.Options use any, is_some
+from RattleLemmas.Proofs.Tests use or_of_left
 from RattleMemory.Memory use ThreadId
 from RattleThreads.Buffers use Buffered, Patch, Store, assigned, patched, through
 from RattleThreads.Machine use Host, Process, Task, flushes, is_new
@@ -80,11 +81,7 @@ mod _ {abi : Abi arm_chip} {host : Host (processor_of arm_chip abi)}
     unwritten other address new (some n) is_it _ = absurd (
         cc only (has.new_unbuffered other id address new,
           ap (any λ (it : Store). is_some (it.patch address)) own_oldest
-            ∙ in_first (is_some (oldest.patch address)) (ap is_some is_it)))
-      where
-        in_first : (first : Bool) {others : Bool} → first ≡ true → first || others ≡ true
-        in_first true _ = refl
-        in_first false never = absurd (cc only never)
+            ∙ or_of_left (is_some (oldest.patch address)) _ (ap is_some is_it)))
 
     -- And no call of another thread uses it.
     unseen : (other : ThreadId)

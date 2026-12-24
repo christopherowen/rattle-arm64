@@ -19,11 +19,12 @@ from Rattle.linux.specs.Lemmas.Served use same_phase
 from Rattle.linux.specs.Lemmas.Stands use
     AreZeros, HasMemory, IsAt, IsBeside, NobodyNew, answered_rests, both_act, has_entered,
     has_looked, is_action, is_resting, is_same, not_new, same_view, through_last
-from Rattle.linux.specs.Lemmas.Turns use at_other, at_own
+from Rattle.linux.specs.Lemmas.Turns use at_other, at_own, no_transfer
 from Rattle.linux.specs.Parallel use IsAlike
 from RattleIntegers.Integer use ℤ
 from RattleLanguage.Bytes use Range, in_range, range
 from RattleLanguage.Options use any, is_some
+from RattleLemmas.Proofs.Tests use or_of_right
 from RattleLists.Cases use same_some
 from RattleMemory.Memory use ThreadId
 from RattleThreads.Buffers use
@@ -65,10 +66,6 @@ is_byte address value other n is_it =
     by_place true here same = (grind only here, cc only same)
     by_place false _ never = absurd (cc only never)
 
--- What `found_in` has for a request that isn't there.
-abbrev pub no_transfer : Transfer
-no_transfer = record { name = ""; arguments = []; sent = []; unshown = 0; filled = []; lent = none }
-
 abbrev pub byte_store : (address value : ℕ) → Store
 byte_store address value = record { patch = one_byte address value; is_unordered = false }
 
@@ -77,11 +74,7 @@ is_buffered_last : (buffer : List Store) (address value : ℕ)
       ≡ true
 is_buffered_last [] address value = rw (at_byte address value) refl
 is_buffered_last (oldest ∷ rest) address value =
-    by_first (is_some (oldest.patch address)) (is_buffered_last rest address value)
-  where
-    by_first : (first : Bool) {others : Bool} → others ≡ true → first || others ≡ true
-    by_first true _ = refl
-    by_first false is_it = is_it
+    or_of_right (is_some (oldest.patch address)) _ (is_buffered_last rest address value)
 
 still_buffered : (buffer : List Store) (last : Store) (address : ℕ)
     → any (λ (it : Store). is_some (it.patch address)) buffer ≡ true

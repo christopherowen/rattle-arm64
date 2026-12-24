@@ -20,6 +20,7 @@ from ArmMemory.Proofs.Alike use
     stores_small, writes_too
 from ArmMemory.Proofs.Clean use AreClean, IsClean
 from ArmMemory.Proofs.Cut use redone
+from ArmMemory.Proofs.Decisions use clash
 from ArmMemory.Proofs.First use AreLoose, IsStale, from_smaller, is_write
 from ArmMemory.Proofs.Histories use from_history, in_history, same_history, same_length
 from ArmMemory.Proofs.Needed use is_earlier_load, path_of
@@ -351,7 +352,7 @@ mod _ {program : Program} {uses : Uses} (enough : IsEnough program uses) (x : Ex
       gives = λ address value reads.
           let ordered_too : is_plain (x.does n) ≡ false = ap is_plain is_old ∙ ordered in
           still_gives (h, rw is_old reads)
-            (λ stale. absurd (plain_or_not (clean.stale_is_plain stays stale) ordered_too))
+            (λ stale. absurd (clash (clean.stale_is_plain stays stale) ordered_too))
             λ w own. clean.own_is_clean stays ordered_too own;
       request = request;
       is_next = is_next;
@@ -359,9 +360,6 @@ mod _ {program : Program} {uses : Uses} (enough : IsEnough program uses) (x : Ex
       same_read = λ _ _. refl;
       same_stored = λ _. refl;
     }
-      where
-        plain_or_not : {b : Bool} → b ≡ true → ¬ (b ≡ false)
-        plain_or_not p q = grind
 
     -- What a load gets now.
     now_gives : {address : ℕ} (from : Option ℕ)
@@ -470,7 +468,7 @@ mod _ {program : Program} {uses : Uses} (enough : IsEnough program uses) (x : Ex
     -- A swap stores what it did, since no stale load is before it.
     swap_is_clean : {old new : Span} → x.does n ≡ swaps old new → IsClean uses x n
     swap_is_clean is_swap m it =
-        let (same, less) = is_earlier_load enough x allowed follows it in
+        let (same, less) = is_earlier_load x allowed it in
         clean.none_before_swap h stays is_swap same less
 
     ordered_again : (s : Request) (old : Instruction)

@@ -31,6 +31,7 @@ from Rattle.linux.specs.Lemmas.Turn use
     turn_of, went_with, word_at
 from Rattle.linux.specs.Lemmas.Words use length_of_bytes_in
 from RattleFunction.Processor use Cpu, Image
+from RattleLemmas.Proofs.Tests use false_of_not
 from RattleLists.Cases use both_true, same_some
 from RattleThreads.Kernel use bytes_in
 from native.Bool use eqb, eqb-eq-true_iff
@@ -42,10 +43,6 @@ from std.Option use Option, none, some
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
 -- ## Which turn it is
-
-not_true : (test : Bool) → not test ≡ true → test ≡ false
-not_true true never = absurd (cc only never)
-not_true false _ = refl
 
 pub record IsStep (around : Around) (pc : ℕ) (s : Core) (i : Instruction) (after : ℕ) (t : Core)
     : Type 0 where
@@ -77,7 +74,7 @@ is_step around pc s i after t is_it goes = by_place (eqb (pc % 4) 0) is_it
       is_word = is_word;
       is_it = is_i;
       may = may;
-      no_call = not_true (is_call i) (both_true (not (is_call i)) _ may).0;
+      no_call = false_of_not (is_call i) (both_true (not (is_call i)) _ may).0;
       goes_to = ap (λ (it : ℕ × Core). it.0) (same_some {A = ℕ × Core} goes);
       becomes = ap (λ (it : ℕ × Core). it.1) (same_some {A = ℕ × Core} goes);
     }

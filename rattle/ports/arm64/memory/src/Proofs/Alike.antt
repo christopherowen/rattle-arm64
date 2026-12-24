@@ -9,12 +9,12 @@ from ArmMemory.Arm use
     read_by, stlr, str, swaps, written_by
 from ArmMemory.Needs use bytes_read
 from ArmMemory.Program use IsAlike
-from ArmMemory.Proofs.Decisions use past_end
+from ArmMemory.Proofs.Decisions use byte_at, past_end
 from ArmMemory.Proofs.Tables use is_small
-from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
 from native.List use get_elem?, length
 from std.Bool use true
-from std.List use List, [], ◌∷◌
+from std.List use List, []
 from std.Option use some
 from std.Path use ap, refl, subst, ◌≡◌
 
@@ -60,12 +60,6 @@ same_order a b i i' j j' first second =
     of_swap e i j alike = grind_qf
 
 -- ## At which bytes
-
-pub byte_at :
-    (bytes : List ℕ) (i : ℕ) → i < length bytes → (value : ℕ) × (get_elem? bytes i ≡ some value)
-byte_at [] i h = absurd omega
-byte_at (first ∷ rest) zero h = (first, refl)
-byte_at (first ∷ rest) (suc i) h = byte_at rest i omega
 
 pub same_bytes : (v w : Span) {address value : ℕ}
     → v.start ≡ w.start
@@ -187,7 +181,7 @@ pub in_patch : (it : Span) {address : ℕ}
 in_patch it {address} h k =
     let (value, is_it) = byte_at it.bytes (address - it.start) (omega (h, k)) in (value, grind)
 
-small_in : (it : Span) {address value : ℕ}
+pub small_in : (it : Span) {address value : ℕ}
     → is_single it ≡ true
     → patch_of it address ≡ some value
     → value < 256

@@ -17,13 +17,13 @@ from RattleMini.Arm64.Code use emit, if_zero
 from RattleMini.Arm64.Commands use store_byte, store_bytes, store_ordered
 from RattleMini.Arm64.Words use excess, is_working, load_byte, load_bytes, load_ordered, size_for
 from RattleMini.Code use ◌++◌
-from RattleMiniProof.Arm64.Leaves use apart, chain, read_small
+from RattleMiniProof.Arm64.Leaves use apart, chain, read_small, read_word
 from RattleMiniProof.Arm64.Loops use loops, picks_code
 from RattleMiniProof.Arm64.Operators use Gives
 from RattleMiniProof.Arm64.Running use Goal, Runs, assume_words, run, same_place
 from RattleMiniProof.Arm64.Station use read_same
 from RattleMiniProof.Arm64.Streams use
-    CanTouch, IsWhole, go_load, go_store, read_word, runs_excess, width_range
+    CanTouch, IsWhole, go_load, go_store, runs_excess, width_range
 from RattleMiniProof.Machine.Commands.Written use Written, nothing_written, written_more
 from RattleMiniProof.Machine.Placed use At, first_of, past-join, rest_of
 from native.Bool use eqb

@@ -219,11 +219,9 @@ mod _ {program : Program} {uses : Uses} (enough : IsEnough program uses) (x : Ex
         → IsClean uses x w
     unfolding IsNeeded
     own_is_clean {n} {w} kept ordered own m it =
-        let (same, less) = is_earlier_load enough x allowed follows it in
+        let (same, less) = is_earlier_load x allowed it in
         elim (given_or_before kept) [
-          | inl given ↦
-              none_given given (same ∙ own.0)
-                (omega (less, own_is_older enough x allowed follows own))
+          | inl given ↦ none_given given (same ∙ own.0) (omega (less, own_is_older x allowed own))
           | inr (inl order) ↦ solid_p m ((starts x first).0, inr (held (number p) order))
           | inr (inr order) ↦ solid_q m ((ends x first).0, inr (held (number q) order))
         ]
@@ -242,7 +240,7 @@ mod _ {program : Program} {uses : Uses} (enough : IsEnough program uses) (x : Ex
     handed_is_clean : {w r : ℕ} → IsKept x allowed loose r → IsHanded x w r → IsClean uses x w
     unfolding IsGiven
     handed_is_clean kept handed m it =
-        let (same, less) = is_earlier_load enough x allowed follows it in
+        let (same, less) = is_earlier_load x allowed it in
         none_given
           (elim kept [
             | inl past ↦ inl (handed_past x handed past)

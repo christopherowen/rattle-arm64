@@ -10,6 +10,7 @@ from ArmMemory.Arm use
     write
 from ArmMemory.Program use Follows, FollowsAt, IsAlike, IsPart, Program, history
 from ArmMemory.Proofs.Alike use alike_join, fence_only, fence_too
+from ArmMemory.Proofs.Decisions use either
 from ArmMemory.Proofs.Order use starts
 from ArmMemory.Runs use MustFollow
 from Prim.Native.Nat use suc, zero, ℕ, ◌<◌, ◌≤◌
@@ -18,7 +19,7 @@ from native.Bool use eqb
 from native.Decide use dec_lt, ℕ_discrete
 from std.Bool use Bool, cond, false, true, ◌&&◌
 from std.List use List, [], append-nil, ◌++◌, ◌∷◌
-from std.Logic use inl, inr, ◌⊎◌
+from std.Logic use inl, inr
 from std.Option use Option, none, some
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
@@ -75,14 +76,10 @@ mod _ (keeps : ℕ → Bool) where
       → (at limit i < limit) × (keeps (at limit i) ≡ true) × (below (at limit i) ≡ i)
   unfolding below at
   at_is zero h = absurd omega
-  at_is (suc n) {i} h = elim (either_way (keeps n && eqb (below n) i)) [
+  at_is (suc n) {i} h = elim (either (keeps n && eqb (below n) i)) [
     | inl e ↦ rw e (omega, grind, grind)
     | inr e ↦ let (less, stays, is_it) = at_is n {i = i} grind in rw e (omega less, stays, is_it)
   ]
-    where
-      either_way : (b : Bool) → (b ≡ true) ⊎ (b ≡ false)
-      either_way true = inl refl
-      either_way false = inr refl
 
   pub at_below : {limit n : ℕ} → n < limit → keeps n ≡ true → at limit (below n) ≡ n
   at_below {limit} {n} h e =

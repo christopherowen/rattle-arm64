@@ -6,7 +6,7 @@ store buffers don't. That is stage 1 of "Threads: a design" in the port's README
 theorem about whole programs, rests on it.
 
 ```bash
-antt check --no-cache src    # 735 declarations, 1 s
+antt check --no-cache src    # 727 declarations, 2 s
 ./compare.py                 # the model against herd7, 10 minutes
 ```
 

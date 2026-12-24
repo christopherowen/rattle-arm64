@@ -12,17 +12,16 @@ from Prim.Native.Nat use ℕ, ◌<◌
 from Rattle.assembler.specs.Arm64.Processor use Registers, arm_chip
 from Rattle.assembler.specs.Running use Abi, processor_of
 from Rattle.linux.specs.Effects use Does, Flow
-from Rattle.linux.specs.Lemmas.Acts use no_transfer
 from Rattle.linux.specs.Lemmas.Beside use IsInKernel, IsRight, IsSameTask, Keeps
 from Rattle.linux.specs.Lemmas.Calls use same_ready
 from Rattle.linux.specs.Lemmas.Carries use Reached, permits_read, permits_written, reach
 from Rattle.linux.specs.Lemmas.Elsewhere use goes_in, last_by
 from Rattle.linux.specs.Lemmas.Stands use NobodyNew, not_new
-from Rattle.linux.specs.Lemmas.Turns use at_other, at_own
+from Rattle.linux.specs.Lemmas.Turns use at_other, at_own, no_transfer
 from Rattle.linux.specs.Parallel use MayLoad
 from RattleFunction.Processor use Cpu, Rights, atomic, plain, reads, updates, writes
 from RattleLanguage.Options use is_some
-from RattleLists.Cases use same_some
+from RattleLists.Cases use same_some, unless_true
 from RattleMemory.Memory use ThreadId
 from RattleThreads.Buffers use
     Action, CanAct, Holds, IsLocked, Patch, Permits, assigned, lets_read, lets_write, loads, locks,
@@ -232,12 +231,8 @@ mod _ {abi : Abi arm_chip} {host : Host (processor_of arm_chip abi)}
         pinned_not_new (mine.tasks id) address
           (subst (λ id. is_pinned (mine.tasks id) address ≡ true) same pins)
     | no apart ↦
-        by_test (is_new (mine.tasks id) address) (no_new_page right reached runs apart pins)
+        unless_true (is_new (mine.tasks id) address) (no_new_page right reached runs apart pins)
   ]
-    where
-      by_test : (test : Bool) → ¬ (test ≡ true) → test ≡ false
-      by_test false _ = refl
-      by_test true never = absurd (never refl)
 
 -- ## A call begins
 

@@ -20,12 +20,6 @@ from std.Path use ap, refl, ◌∙◌, ◌≡◌
 
 -- ---- Counts of bits
 
-pub leading_at_most : (width n : ℕ) → count_leading_zeros width n ≤ width
-unfolding count_leading_zeros
-leading_at_most zero _ = omega
-leading_at_most (suc width) zero = omega
-leading_at_most (suc width) (suc n) = omega only (leading_at_most width (suc n / 2))
-
 -- A zero in front adds one.
 leading_more : (width n : ℕ)
     → n < 2 ^ width

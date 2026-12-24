@@ -30,7 +30,7 @@ from Prim.Native.Nat use suc, ℕ, ◌<◌, ◌≤◌
 from Rattle.assembler.specs.Arm64.Processor use Registers, arm_chip
 from Rattle.assembler.specs.Running use Abi, processor_of
 from Rattle.linux.specs.Effects use span_of
-from Rattle.linux.specs.Lemmas.Acts use at_byte, no_transfer
+from Rattle.linux.specs.Lemmas.Acts use at_byte
 from Rattle.linux.specs.Lemmas.Asked use
     Calls, IsOut, Loaded, Since, about_to, all_since, is_in, none_yet, not_yet, one_more
 from Rattle.linux.specs.Lemmas.Beside use IsInKernel, IsRight, IsSameTask, IsThere, Keeps, Shared
@@ -46,7 +46,7 @@ from Rattle.linux.specs.Lemmas.Pinned use Begun, begins_it, filled_is_pinned, no
 from Rattle.linux.specs.Lemmas.Settled use is_ready, its_program, its_uses, says_enough
 from Rattle.linux.specs.Lemmas.Stands use NobodyNew, not_new
 from Rattle.linux.specs.Lemmas.Tasks use filled, some_bytes
-from Rattle.linux.specs.Lemmas.Turns use at_other, at_own
+from Rattle.linux.specs.Lemmas.Turns use at_other, at_own, no_transfer
 from Rattle.linux.specs.Lemmas.Within use
     AtEnd, LiesIn, Stopped, is_done, is_down, is_left_out, is_nearly_asleep, is_over, is_paused,
     stands_there, walks

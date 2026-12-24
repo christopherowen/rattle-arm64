@@ -19,6 +19,7 @@ from ArmMemory.Program use
     stores_release
 from ArmMemory.Proofs.Cut use is_earlier
 from ArmMemory.Proofs.Histories use did_something, is_longer
+from ArmMemory.Proofs.Needed use way_refl
 from ArmMemory.Proofs.Order use starts as first_exists
 from ArmMemory.Runs use IsSettled, MustFollow
 from ArmMemory.Settled use is_settled
@@ -421,9 +422,6 @@ is_enough = record {
   stores_bytes = bytes_of_stores;
 }
   where
-    way_refl : (r : Request) → IsSameWay r r
-    way_refl r = grind_qf
-
     way : {t : ThreadId} {one other : List Instruction} {r : Request}
         → AskSame t one other
         → program t one ≡ some r

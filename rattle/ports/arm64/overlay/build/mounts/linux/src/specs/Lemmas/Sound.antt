@@ -7,7 +7,7 @@
 -- there: what Linux is about to copy, calls that begin earlier, and new pages that Linux hasn't filled with zeroes yet.
 -- No sound thread uses such a page.
 
-from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌
+from Prim.Native.Nat use ℕ
 from Rattle.assembler.specs.Arm64.Processor use Registers, arm_chip
 from Rattle.assembler.specs.Running use Abi, processor_of
 from Rattle.linux.specs.Lemmas.Beside use IsInKernel, IsSameTask, Shared, shared_of
@@ -19,17 +19,18 @@ from Rattle.linux.specs.Lemmas.Served use is_copying, same_phase
 from Rattle.linux.specs.Lemmas.Stands use NobodyNew
 from RattleFunction.Processor use Rights
 from RattleIntegers.Integer use ℤ
-from RattleLanguage.Bytes use end_of, in_range, range
+from RattleLanguage.Bytes use in_range
 from RattleLanguage.Options use is_some
 from RattleLists.Cases use both_true
 from RattleMemory.Memory use ThreadId
 from RattleThreads.Buffers use
     CanAct, Holds, Log, Patch, lets_read, lets_write, locks, replayed, seen_by
 from RattleThreads.Kernel use
-    LentStack, Service, Transfer, changes_pages, ends_thread, in_lent, in_ranges, transfers, unmaps
+    Service, Transfer, changes_pages, ends_thread, in_lent, in_ranges, transfers, unmaps
 from RattleThreads.Machine use
-    HasReturn, Host, MayBeAlone, MayRetire, Phase, Process, Task, absent, copying, entered,
-    executing, in_kernel, is_new, long_at, ready
+    Host, MayBeAlone, MayRetire, Phase, Process, Task, absent, copying, entered, executing,
+    in_kernel, is_new, ready
+from RattleThreads.Proofs.Lending use still_returns
 from RattleThreads.Proofs.Protocol use same_sent
 from RattleThreads.Runs use
     IsDelivered, IsSound, MayRead, MayWrite, is_answered, is_being_filled, is_leaving, is_pinned,
@@ -38,7 +39,6 @@ from native.Decide use ℕ_discrete
 from std.Bool use Bool, false, not, true, ◌&&◌, ◌||◌
 from std.List use []
 from std.Logic use inl, inr, ◌⊎◌
-from std.Option use Option, none, some
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
 mod _ {abi : Abi arm_chip} where
@@ -99,24 +99,6 @@ mod _ {abi : Abi arm_chip} where
                 address
       by_service _ (unmaps _) = refl
       by_service _ _ = refl
-
-same_long : (a b : ℕ → ℕ) (place : ℕ)
-    → ((address : ℕ) → in_range (range place 8) address ≡ true → a address ≡ b address)
-    → long_at a place ≡ long_at b place
-same_long _ _ place same = rw (same place grind_qf, same (place + 1) grind_qf,
-    same (place + 2) grind_qf, same (place + 3) grind_qf, same (place + 4) grind_qf,
-    same (place + 4 + 1) grind_qf, same (place + 4 + 2) grind_qf, same (place + 4 + 3) grind_qf)
-
-same_return : (lent : Option LentStack) {a b : ℕ → ℕ}
-    → ((address : ℕ) → in_lent lent address ≡ true → a address ≡ b address)
-    → HasReturn lent a
-    → HasReturn lent b
-same_return none _ _ = tt
-same_return (some it) {a} {b} same (is_big, returns) = (is_big,
-    sym (
-        same_long a b (end_of it.bytes - 8)
-          λ address inside. same address (grind_qf only (is_big, inside)))
-      ∙ returns)
 
 mod _ {abi : Abi arm_chip} {host : Host (processor_of arm_chip abi)}
     {mine theirs : Process (processor_of arm_chip abi)} {id : ThreadId}
@@ -352,7 +334,8 @@ mod _ {abi : Abi arm_chip} {host : Host (processor_of arm_chip abi)}
     lends = λ registers it is_it.
         let own = in_call refl is_it in
         let (returns, apart) = sound.lends registers it own in
-        (same_return it.lent (lent_view own) returns, apart);
+        (still_returns it.lent _ _ (λ address inside. sym (lent_view own address inside)) returns,
+          apart);
     gathered = λ registers it sent is_it.
         let own = in_call refl is_it in
         sym (

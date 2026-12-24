@@ -15,7 +15,7 @@ from Rattle.assembler.specs.Arm64.Processor use MayRun, Registers, arm_chip, cod
 from Rattle.assembler.specs.Running use Abi, processor_of
 from Rattle.linux.specs.Effects use Does, Flow, span_of
 from Rattle.linux.specs.Kernel use dmb_word
-from Rattle.linux.specs.Parallel use IsAlike, MayLoad, MayStore, just
+from Rattle.linux.specs.Parallel use IsAlike, IsBy, MayLoad, MayStore, just
 from RattleFunction.Processor use Cpu, Rights
 from RattleIntegers.Integer use ℤ
 from RattleLanguage.Bytes use Range
@@ -45,9 +45,6 @@ mod _ {abi : Abi arm_chip} (host : Host (processor_of arm_chip abi)) where
         → ¬ MayRun host.image rights (record { registers = registers; bytes = bytes })
 
   mod _ (x : Execution) where
-    abbrev pub IsBy : ThreadId → (n : ℕ) → Arm.Instruction → Type 0
-    IsBy id n it = (x.thread n ≡ id) × (x.does n ≡ it)
-
     -- What changes nothing but the thread's own task, and what Linux has seen for it.
     pub data Own (n : ℕ) (id : ThreadId)
         : Task (processor_of arm_chip abi)
@@ -62,7 +59,7 @@ mod _ {abi : Abi arm_chip} (host : Host (processor_of arm_chip abi)) where
       shows : {before after : Cpu Registers} {flow : Flow} {seen : Patch} {it : Arm.Instruction}
           → host.kernel.service_at before.registers ≡ none
           → Does host.image before after flow (some it)
-          → IsBy id n it
+          → IsBy host x id n it
           → Own n id (ready before.registers) seen (suc n) (ready after.registers) seen
       -- No thread gets there. Until that is proved, nothing is said of what it does next.
       is_lost : {registers : Registers} {seen : Patch}
@@ -72,11 +69,11 @@ mod _ {abi : Abi arm_chip} (host : Host (processor_of arm_chip abi)) where
           → Own n id (ready registers) seen (suc n) (ready registers) seen
       loads : {task : Task (processor_of arm_chip abi)} {seen : Patch} {address value : ℕ}
           → MayLoad host seen task address
-          → IsBy id n (ldapr (record { start = address; bytes = [ value ] }))
+          → IsBy host x id n (ldapr (record { start = address; bytes = [ value ] }))
           → Own n id task seen (suc n) task (assigned seen address (some value))
       stores : {task : Task (processor_of arm_chip abi)} {seen : Patch} {address value : ℕ}
           → MayStore host task address value
-          → IsBy id n (stlr (record { start = address; bytes = [ value ] }))
+          → IsBy host x id n (stlr (record { start = address; bytes = [ value ] }))
           → Own n id task seen (suc n) task (assigned seen address (some value))
       enters : {registers : Registers} {service found : Service} {seen : Patch}
           → host.kernel.service_at registers ≡ some service
@@ -86,9 +83,9 @@ mod _ {abi : Abi arm_chip} (host : Host (processor_of arm_chip abi)) where
           {registers : Registers} {address expected : ℕ} {timeout : Option Range} {seen : Patch}
           (bytes : ℕ → ℕ)
           → word_at bytes address ≡ expected
-          → IsBy id n dmb_ish
-          → IsBy id (suc n) (ldapr (span_of bytes address 4))
-          → IsBy id (suc (suc n)) dmb_ish
+          → IsBy host x id n dmb_ish
+          → IsBy host x id (suc n) (ldapr (span_of bytes address 4))
+          → IsBy host x id (suc (suc n)) dmb_ish
           → Own n id
               (in_kernel registers (waits address expected timeout) entered)
               seen
@@ -100,8 +97,8 @@ mod _ {abi : Abi arm_chip} (host : Host (processor_of arm_chip abi)) where
           {registers : Registers} {address expected : ℕ} {timeout : Option Range} {seen : Patch}
           (bytes : ℕ → ℕ)
           → word_at bytes address ≡ expected
-          → IsBy id n dmb_ish
-          → IsBy id (suc n) (ldapr (span_of bytes address 4))
+          → IsBy host x id n dmb_ish
+          → IsBy host x id (suc n) (ldapr (span_of bytes address 4))
           → ((m : ℕ) → suc n < m → m < x.count → ¬ (x.thread m ≡ id) × ¬ (x.does m ≡ dmb_ish))
           → Own n id
               (in_kernel registers (waits address expected timeout) entered)
@@ -111,7 +108,7 @@ mod _ {abi : Abi arm_chip} (host : Host (processor_of arm_chip abi)) where
               seen
       -- Or what Linux does at this fence isn't counted.
       pauses : {registers : Registers} {service : Service} {phase : Phase} {seen : Patch}
-          → IsBy id n dmb_ish
+          → IsBy host x id n dmb_ish
           → Own n id
               (in_kernel registers service phase)
               seen
@@ -146,7 +143,7 @@ mod _ {abi : Abi arm_chip} (host : Host (processor_of arm_chip abi)) where
                     (record after { memory = memory }))
           → ¬ (next ≡ asleep true)
           → after.ended ≡ none
-          → IsBy id n dmb_ish
+          → IsBy host x id n dmb_ish
           → Move n now id
               (suc n)
               (record now { process = with_task after id (in_kernel registers service next) })

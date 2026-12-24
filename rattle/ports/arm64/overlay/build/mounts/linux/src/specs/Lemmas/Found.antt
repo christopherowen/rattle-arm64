@@ -9,7 +9,7 @@
 from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌<◌, ◌≤◌
 from Rattle.assembler.specs.Arm64.Processor use Registers
 from Rattle.linux.specs.Kernel use called_at
-from Rattle.linux.specs.Lemmas.Complete use same_bytes, same_sent
+from Rattle.linux.specs.Lemmas.Complete use same_bytes
 from Rattle.linux.specs.Lemmas.Covered use of_called
 from Rattle.linux.specs.Lemmas.Listed use
     Extras, Fields, after_header, as_listed, attribute_at, extras_of, fields_at, find_attribute,
@@ -27,6 +27,7 @@ from RattleLinux.Proofs use
     Indirect, Row, Vectored, attribute_row, by_attribute, by_header, by_list, call_of, kinds_of
 from RattleLinux.Translation use Kind
 from RattleThreads.Kernel use Transfer, finds_transfer, in_ranges
+from RattleThreads.Proofs.Protocol use same_sent
 from native.Bool use eqb, leb, ltb
 from native.Decide use ℕ_discrete
 from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌

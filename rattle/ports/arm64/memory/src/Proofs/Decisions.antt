@@ -11,7 +11,7 @@ from ArmMemory.Arm use
 from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌
 from native.Decide use dec_lt, map_dec, ℕ_discrete
 from native.List use get_elem?, length
-from std.Bool use Bool, false, true
+from std.Bool use Bool, false, true, ◌||◌
 from std.List use List, [], ◌∷◌
 from std.Logic use inl, inr, ◌⊎◌
 from std.Logic.Dec use and, not
@@ -21,6 +21,15 @@ from std.Path use ap, refl, subst, ◌≡◌
 pub either : (b : Bool) → (b ≡ true) ⊎ (b ≡ false)
 either true = inl refl
 either false = inr refl
+
+pub clash : {b : Bool} → b ≡ true → ¬ (b ≡ false)
+clash p q = grind
+
+pub or_right : (p q : Bool) → p ≡ true → p || q ≡ true
+or_right p q e = grind_qf
+
+pub or_left : (p q : Bool) → q ≡ true → p || q ≡ true
+or_left p q e = grind_qf
 
 pub dec_either : {A B : Type 0} → Dec A → Dec B → Dec (A ⊎ B)
 dec_either (yes a) _ = yes (inl a)
@@ -69,6 +78,12 @@ pub past_end : (bytes : List ℕ) (i value : ℕ) → get_elem? bytes i ≡ some
 past_end [] i value e = absurd grind
 past_end (first ∷ rest) zero value e = omega
 past_end (first ∷ rest) (suc i) value e = omega (past_end rest i value e)
+
+pub byte_at :
+    (bytes : List ℕ) (i : ℕ) → i < length bytes → (value : ℕ) × (get_elem? bytes i ≡ some value)
+byte_at [] i h = absurd omega
+byte_at (first ∷ rest) zero h = (first, refl)
+byte_at (first ∷ rest) (suc i) h = byte_at rest i omega
 
 in_span :
     (it : Span) (address value : ℕ) → patch_of it address ≡ some value → address < end_of_span it

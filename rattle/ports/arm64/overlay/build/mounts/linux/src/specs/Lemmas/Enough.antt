@@ -8,8 +8,8 @@
 use ArmMemory.Arm as Arm
 from ArmMemory.Arm use are_bytes
 from ArmMemory.Needs use IsSameWay, bytes_read, for_value, for_way, read_at
-from ArmMemory.Program use
-    Request, compares, fences, loads, loads_acquire, loads_pc, stores, stores_release, updates
+from ArmMemory.Program use Request, fences, stores, stores_release
+from ArmMemory.Proofs.Needed use way_refl
 from Prim.Native.Nat use suc, zero, ℕ, ◌+◌
 from Rattle.assembler.specs.Arm64.Atomics use Sharing, casal, ldaddal, ldar, swpal
 from Rattle.assembler.specs.Arm64.Instructions use
@@ -352,16 +352,6 @@ mod _ (one other : List Arm.Instruction) where
         → EndAlike (walk image fuel now n rest) (walk image fuel next n rest')
     ends_alike fuel now next n rest rest' = alike fuel now next n rest rest' (stands now rest)
 
-same_request : (r : Request) → IsSameWay r r
-same_request (loads _ _) = (refl, refl)
-same_request (loads_pc _ _) = (refl, refl)
-same_request (loads_acquire _ _) = (refl, refl)
-same_request (stores _) = (refl, refl)
-same_request (stores_release _) = (refl, refl)
-same_request (updates _ _ _) = (refl, refl)
-same_request (compares _ _) = (refl, refl, refl)
-same_request fences = tt
-
 pub record AsksSame (image : Image) (one other : List Arm.Instruction) (told : Option Request)
     (e f : End) (r : Request) : Type 0 where
   pub other_request : Request
@@ -382,7 +372,7 @@ asks_same image one other told (asks turn r now) (asks turn' s now') it is_r =
 asks_same image one other told (stops now _ _) (stops now' _ _) {r} (close, _, _) is_r = record {
   other_request = r;
   is_asked = rw (sym close.counter) is_r;
-  same_way = same_request r;
+  same_way = way_refl r;
   same_value = λ _. refl;
 }
 asks_same image one other told (asks _ _ _) (stops _ _ _) never _ = absurd never

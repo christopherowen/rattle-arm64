@@ -13,7 +13,7 @@ from ArmMemory.Program use
     Becomes, Follows, IsAt, IsPart, NeverClash, Program, Request, compares, fences, history,
     is_plain_one, loads, loads_acquire, loads_pc, may_store, stores, stores_release, updates
 from ArmMemory.Proofs.Cut use cut, history_of_stopped, redone
-from ArmMemory.Proofs.Decisions use dec_either, past_end
+from ArmMemory.Proofs.Decisions use dec_either, or_left, past_end
 from ArmMemory.Proofs.First use AreLoose, is_read, is_write, reads_later, stored
 from ArmMemory.Proofs.Order use join, starts
 from ArmMemory.Proofs.Past use
@@ -336,11 +336,8 @@ mod _ (x : Execution) (allowed : IsAllowed x) where
               one_of asks_p.same_plain asks_q.same_plain loose.has_plain,
               elim writes [
                 | inl it ↦ rw (asks_p.stores_too address it.0 it.1) refl
-                | inr it ↦ last_too (may_store r) (asks_q.stores_too address it.0 it.1)
+                | inr it ↦ or_left (may_store r) _ (asks_q.stores_too address it.0 it.1)
               ])
         where
-          last_too : (b : Bool) {c : Bool} → c ≡ true → b || c ≡ true
-          last_too b e = grind_qf
-
           one_of : {b c d e : Bool} → b ≡ d → c ≡ e → (d ≡ true) ⊎ (e ≡ true) → b || c ≡ true
           one_of same too either = grind_qf

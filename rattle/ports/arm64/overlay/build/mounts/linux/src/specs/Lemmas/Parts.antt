@@ -39,6 +39,7 @@ from RattleThreads.Buffers use assigned
 from RattleThreads.Kernel use Service, waits
 from RattleThreads.Machine use
     Host, Process, Task, absent, asleep, entered, executing, in_kernel, ready
+from RattleThreads.Proofs.Landing.Facts use found_after
 from native.Decide use dec_lt, ℕ_discrete
 from native.List use
     drop, drop-append_of_le, drop-length, get_elem?, length, length-append, take, take-append_of_le,
@@ -429,11 +430,6 @@ mod _ {abi : Abi arm_chip} {host : Host (processor_of arm_chip abi)} {x : Execut
 
 -- ## What a thread did up to one of its instructions
 
-after_them : (before after : List Arm.Instruction) (it : Arm.Instruction)
-    → get_elem? (before ++ it ∷ after) (length before) ≡ some it
-after_them [] _ _ = refl
-after_them (_ ∷ before) after it = after_them before after it
-
 mod _ (y : Execution) (id : ThreadId) where
   pub takes_history : (m n : ℕ) → m ≤ n → take (number_of y id m) (history y id n) ≡ history y id m
   takes_history m zero h = let same : m ≡ 0 = omega h in rw same (take-length (history y id 0))
@@ -477,7 +473,7 @@ mod _ (y : Execution) (id : ThreadId) where
             sym (in_history y id n own less)
             ∙ ap (get_elem? (history y id n)) there
             ∙ ap (λ all. get_elem? all (length before)) split
-            ∙ after_them before after it);
+            ∙ found_after before it after);
       }
 
 -- ## In a run

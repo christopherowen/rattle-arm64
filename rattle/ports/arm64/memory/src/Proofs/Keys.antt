@@ -13,17 +13,15 @@ from ArmMemory.Arm use
     by_swap, by_thread, casal_fails, dmb_ish, fence, is_kind, is_one_access, keeps_order, ldapr,
     ldar, ldr, number, patch_of, read, read_by, stlr, str, swaps, thread_of, through, write,
     written_by
-from ArmMemory.Proofs.Decisions use either, past_end
+from ArmMemory.Proofs.Decisions use byte_at, clash, either, past_end
 from ArmMemory.Proofs.Order use
     lexicographic, rank, rank_differs, rank_grows, rank_is_positive, starts
 from ArmMemory.Runs use IsSettled, is_plain
 from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
 from native.Bool use eqb, ltb
 from native.Decide use dec_lt, ℕ_discrete
-from native.List use get_elem?, length
 from native.Nat use mul-le-mul_right
 from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
-from std.List use List, [], ◌∷◌
 from std.Logic use inl, inr, ◌⊎◌
 from std.Option use none, some
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
@@ -66,9 +64,6 @@ pub record Keyed (x : Execution) (key : ℕ → ℕ) : Type 0 where
       → x.does n ≡ dmb_ish
       → x.kernel_orders m n ≡ true
       → key m < key n
-
-clash : {b : Bool} → b ≡ true → ¬ (b ≡ false)
-clash p q = grind
 
 -- The effect that gives an instruction its time. For one that swaps, that is its store.
 main : ℕ → Instruction → Effect
@@ -154,12 +149,6 @@ no_load : (i : Instruction) {address value : ℕ}
     → ¬ (is_quick_load i ≡ true)
 no_load i e f = grind_qf
 
-has_byte :
-    (bytes : List ℕ) (i : ℕ) → i < length bytes → (value : ℕ) × (get_elem? bytes i ≡ some value)
-has_byte [] i h = absurd omega
-has_byte (first ∷ rest) zero h = (first, refl)
-has_byte (first ∷ rest) (suc i) h = has_byte rest i (omega h)
-
 -- A swap stores to each byte that it reads.
 pub swap_stores : (old new : Span) {address value : ℕ}
     → is_one_access (swaps old new) ≡ true
@@ -167,7 +156,7 @@ pub swap_stores : (old new : Span) {address value : ℕ}
     → (other : ℕ) × (patch_of new address ≡ some other)
 swap_stores old new {address} {value} fits e =
     let (stored, f) =
-      has_byte new.bytes (address - new.start)
+      byte_at new.bytes (address - new.start)
         (grind (past_end old.bytes (address - old.start) value)) in
     (stored, grind)
 
@@ -178,7 +167,7 @@ pub swap_reads : (old new : Span) {address value : ℕ}
     → (other : ℕ) × (patch_of old address ≡ some other)
 swap_reads old new {address} {value} fits e =
     let (got, f) =
-      has_byte old.bytes (address - old.start)
+      byte_at old.bytes (address - old.start)
         (grind (past_end new.bytes (address - new.start) value)) in
     (got, grind)
 

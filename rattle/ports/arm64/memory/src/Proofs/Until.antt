@@ -9,14 +9,14 @@ from ArmMemory.Arm use
     dmb_ish, fence, is_fence, is_kind, keeps_order, number, read, write
 from ArmMemory.Needs use IsEnough, Uses
 from ArmMemory.Program use Program
-from ArmMemory.Proofs.Decisions use dec_either, either
+from ArmMemory.Proofs.Decisions use dec_either, either, or_right
 from ArmMemory.Proofs.First use is_write
 from ArmMemory.Proofs.Kept use kept_part
 from ArmMemory.Proofs.Left use swap_finds
 from ArmMemory.Proofs.Order use join, starts
 from ArmMemory.Proofs.Past use
     IsPast, at_or_before, dec_past, ends, from_other, handed_before, in_thread, is_giving,
-    is_taking, or_right, past_join
+    is_taking, past_join
 from ArmMemory.Proofs.Stop use if_yes, is_yes, yes_if
 from ArmMemory.Proofs.Unordered use IsReady
 from ArmMemory.Runs use IsEnd
@@ -88,7 +88,7 @@ mod _ (x : Execution) (allowed : IsAllowed x) where
         let round =
           at_or_before x (ends x it) (starts x it)
             (handed.to.0 ∙ sym same ∙ handed.from.0, omega (handed.to.1, late, handed.from.1))
-            (or_right x _ (is_taking handed.taken (x.does (number handed.taken))) handed.gives) in
+            (or_right _ (is_taking handed.taken (x.does (number handed.taken))) handed.gives) in
         absurd (elim round [
           | inl one ↦ allowed.external handed.given (subst (Before x handed.given) one it)
           | inr back ↦ allowed.external handed.given (join x it back)

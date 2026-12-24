@@ -11,6 +11,7 @@ from ArmMemory.Arm use
     patch_of, read, stlr, str, swaps, write
 from ArmMemory.Proofs.Alike use stores_small
 from ArmMemory.Proofs.Keys use swap_reads
+from ArmMemory.Proofs.Walk use same_write
 from ArmMemory.Runs use action_of
 from Prim.Native.Nat use ℕ, ◌<◌
 from Rattle.assembler.specs.Arm64.Processor use Registers, arm_chip
@@ -33,7 +34,7 @@ from RattleFunction.Processor use Cpu
 from RattleIntegers.Integer use ℤ
 from RattleLanguage.Bytes use Range, in_range, range
 from RattleMemory.Memory use ThreadId
-from RattleThreads.Buffers use Buffered, IsLocked, Patch, read_by, seen_by, through, written_by
+from RattleThreads.Buffers use Buffered, IsLocked, Patch, read_by, seen_by, through
 from RattleThreads.Kernel use Service, kernel_reads, kernel_writes, waits
 from RattleThreads.Machine use
     Host, Phase, Process, Task, abandoned, absent, answered, asking, asleep, copying, entered,
@@ -68,18 +69,6 @@ read_too (casal_fails _) it = it
 read_too (str _) never = absurd (cc only never)
 read_too (stlr _) never = absurd (cc only never)
 read_too dmb_ish never = absurd (cc only never)
-
-written_too : (i : Arm.Instruction) {address value : ℕ}
-    → Arm.written_by i address ≡ some value
-    → written_by (action_of i) address ≡ some value
-written_too (str _) it = it
-written_too (stlr _) it = it
-written_too (swaps _ _) it = it
-written_too (ldr _) never = absurd (cc only never)
-written_too (ldapr _) never = absurd (cc only never)
-written_too (ldar _) never = absurd (cc only never)
-written_too (casal_fails _) never = absurd (cc only never)
-written_too dmb_ish never = absurd (cc only never)
 
 -- What doesn't look at what Linux is about to copy is the same for both.
 pub same_on : {abi : Abi arm_chip} (test : Task (processor_of arm_chip abi) → Bool)
@@ -229,7 +218,7 @@ mod _ {abi : Abi arm_chip} {host : Host (processor_of arm_chip abi)}
           λ pins writes_it. elim (swap_or_not i writes_it) [
             | inr unlocked ↦ absurd (
                 no_write right reached going apart is_ready asks does pins unlocked
-                  (written_too i writes_it))
+                  (same_write i writes_it))
             | inl (old, new, is_swap) ↦
                 let one : is_one_access (swaps old new) ≡ true =
                   subst (λ i. is_one_access i ≡ true) (is_i ∙ is_swap) is_one in

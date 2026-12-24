@@ -7,7 +7,7 @@ from ArmMemory.Arm use
     Before, Effect, Execution, Exists, Instruction, IsSwap, ReadsFrom, Writes, at_once, by_kernel,
     by_memory, by_swap, by_thread, fence, is_acquire, is_acquire_pc, is_fence, is_kind, is_release,
     keeps_order, number, read, read_by, through, write, written_by
-from ArmMemory.Proofs.Decisions use dec_either, dec_true
+from ArmMemory.Proofs.Decisions use clash, dec_either, dec_true, or_left, or_right
 from ArmMemory.Proofs.Order use Among, all_effects, dec_before, effects, join, starts
 from ArmMemory.Runs use AreApart, MustFollow, is_plain
 from Prim.Native.Nat use ℕ, ◌<◌, ◌≤◌
@@ -26,9 +26,6 @@ is_giving e i = is_fence e || is_release e i
 -- All that its thread does later stays after it.
 abbrev pub is_taking : Effect → Instruction → Bool
 is_taking e i = is_fence e || is_acquire e i || is_acquire_pc e i
-
-clash : {b : Bool} → b ≡ true → ¬ (b ≡ false)
-clash p q = grind
 
 gives_ordered :
     (e : Effect) (i : Instruction) → is_kind e i ≡ true → is_giving e i ≡ true → is_plain i ≡ false
@@ -107,12 +104,6 @@ mod _ (x : Execution) where
   before_then : {a b c : Effect} → Before x a b → (b ≡ c) ⊎ Before x b c → Before x a c
   before_then {a} it (inl same) = subst (λ e. Before x a e) same it
   before_then it (inr last) = join x it last
-
-  pub or_right : (p q : Bool) → p ≡ true → p || q ≡ true
-  or_right p q e = grind_qf
-
-  or_left : (p q : Bool) → q ≡ true → p || q ≡ true
-  or_left p q e = grind_qf
 
   mod _ {m n : ℕ} (it : IsHanded m n) where
     to_given : {a : Effect} → Exists x a → number a ≡ m → (a ≡ it.given) ⊎ Before x a it.given

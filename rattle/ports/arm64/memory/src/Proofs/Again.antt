@@ -12,7 +12,7 @@ from ArmMemory.Arm use
 from ArmMemory.Program use IsAlike
 from ArmMemory.Proofs.Alike use reads_too, same_kind, same_order, writes_too
 from ArmMemory.Proofs.Cut use IsAllowedIn, redone
-from ArmMemory.Proofs.Decisions use dec_either, dec_has, dec_true, either
+from ArmMemory.Proofs.Decisions use clash, dec_either, dec_has, dec_true, either
 from ArmMemory.Proofs.First use AreLoose, IsStale, is_read, is_write, reads_later, stored
 from ArmMemory.Proofs.Order use rank, rank_grows
 from ArmMemory.Proofs.Past use IsHanded, before_taken, dec_handed, ends, from_other, is_taking
@@ -119,9 +119,6 @@ mod _ (x : Execution) (keeps : ℕ → Bool) where
 abbrev is_quick : Effect → Instruction → Bool
 is_quick (read _) (ldr _) = true
 is_quick _ _ = false
-
-quick_and_slow : {b : Bool} → b ≡ true → ¬ (b ≡ false)
-quick_and_slow e f = grind
 
 both_quick : (a b : Effect) (i j : Instruction)
     → is_quick a i ≡ true
@@ -371,7 +368,7 @@ mod _ (x : Execution) (allowed : IsAllowed x) where
                       (goes_before (reads_later x allowed old differ))
                 | inr (f, _) ↦
                     let plain = stale_is_plain r k (stale_unless_fresh old_reads f) in
-                    absurd (quick_and_slow (quick_if_plain r (x.does r) exists_r.1 plain) slow)
+                    absurd (clash (quick_if_plain r (x.does r) exists_r.1 plain) slow)
               ]
             ]
           ]

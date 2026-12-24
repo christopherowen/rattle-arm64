@@ -17,6 +17,7 @@ from RattleBehavior.Budget use bytes_for
 from RattleDenotation.Platform use replied, requested
 from RattleIntegers.Integer use negsuc, pos, ℤ
 from RattleLanguage.Bytes use Range, in_range, range
+from RattleLemmas.Proofs.Tests use or_of_left
 from RattleMemory.Memory use ThreadId
 from RattleThreads.Buffers use Buffered, assigned, seen_by
 from RattleThreads.Kernel use
@@ -830,9 +831,6 @@ mod _ {abi : Abi arm_chip} {host : Host (processor_of arm_chip abi)}
             ]))
           refl same (λ other. woken other (is_woken other) refl) refl λ _. inl refl
       where
-        both_sleep : {here there : Bool} → here ≡ true → here || there ≡ true
-        both_sleep is_it = rw is_it refl
-
         woken : (other : ThreadId) (test : Bool)
             → is_woken other ≡ test
             → Touches
@@ -845,7 +843,8 @@ mod _ {abi : Abi arm_chip} {host : Host (processor_of arm_chip abi)}
         woken other true is_it =
             let sleeps_now = sleep other is_it in
             let is_same : mine.tasks other ≡ theirs.tasks other =
-              sleeping other address (both_sleep (sym (same_sleep address other) ∙ sleeps_now)) in
+              sleeping other address
+                (or_of_left _ _ (sym (same_sleep address other) ∙ sleeps_now)) in
             subst
               (λ (task : Task (processor_of arm_chip abi)).
                 Touches (eqb other theirs.task_count) (theirs.tasks other)

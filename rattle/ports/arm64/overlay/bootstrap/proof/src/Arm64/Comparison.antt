@@ -49,7 +49,7 @@ nothing_left : (left right : ℕ) (bytes : ℕ → ℕ) → compared 0 left righ
 unfolding compared
 nothing_left _ _ _ = refl
 
-read_one : (address : ℕ) (bytes : ℕ → ℕ) → bytes address < 256 → wrap (read 1 address bytes) ≡ bytes address
+pub read_one : (address : ℕ) (bytes : ℕ → ℕ) → bytes address < 256 → wrap (read 1 address bytes) ≡ bytes address
 unfolding read
 read_one _ _ small = omega only small
 

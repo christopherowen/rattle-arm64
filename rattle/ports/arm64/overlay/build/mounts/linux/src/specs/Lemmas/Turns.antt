@@ -7,10 +7,11 @@
 -- leaves out.
 
 from ArmMemory.Arm use
-    Execution, Instruction, Span, are_bytes, dmb_ish, is_one_access, is_single, ldapr, ldr,
-    patch_of, read_by, stlr, str, swaps, write, written_by
+    Execution, Instruction, Span, dmb_ish, is_one_access, is_single, ldapr, ldr, patch_of, read_by,
+    stlr, write, written_by
+from ArmMemory.Proofs.Alike use stores_small
 from ArmMemory.Runs use IsEnd, is_plain
-from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌-◌, ◌<◌, ◌≤◌
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌<◌, ◌≤◌
 from Rattle.assembler.specs.Arm64.Atomics use Atomic, casal
 from Rattle.assembler.specs.Arm64.Instructions use bits32
 use Rattle.assembler.specs.Arm64.Processor as Arm64
@@ -54,7 +55,7 @@ from RattleThreads.Machine use
 from RattleThreads.Runs use IsSound, is_pinned
 from native.Bool use eqb
 from native.Decide use ℕ_discrete
-from native.List use get_elem?, length
+from native.List use length
 from std.Bool use Bool, cond, false, true, ◌||◌
 from std.List use List, [], ◌++◌, ◌∷◌
 from std.Option use Option, get_or, none, some
@@ -135,39 +136,11 @@ at_other _ own _ other apart =
 
 -- ## What is stored is bytes
 
-is_byte_in : (bytes : List ℕ) (i value : ℕ)
-    → are_bytes bytes ≡ true
-    → get_elem? bytes i ≡ some value
-    → value < 256
-is_byte_in [] _ _ _ never = absurd (cc only never)
-is_byte_in (first ∷ _) zero value are found = grind only (are, found)
-is_byte_in (_ ∷ rest) (suc i) value are found = is_byte_in rest i value (grind_qf only are) found
-
-mod _ (it : Span) (address value : ℕ) where
-  is_in_span : is_single it ≡ true → patch_of it address ≡ some value → value < 256
-  is_in_span is_one found = by_place _ found
-    where
-      by_place : (inside : Bool)
-          → cond inside (get_elem? it.bytes (address - it.start)) none ≡ some value
-          → value < 256
-      by_place true found = is_byte_in it.bytes (address - it.start) value (grind only is_one) found
-      by_place false never = absurd (cc only never)
-
-is_stored : (it : Instruction) (address value : ℕ)
-    → is_one_access it ≡ true
-    → written_by it address ≡ some value
-    → value < 256
-is_stored (str new) address value is_one found = is_in_span new address value is_one found
-is_stored (stlr new) address value is_one found = is_in_span new address value is_one found
-is_stored (swaps old new) address value is_one found =
-    is_in_span new address value (grind only is_one) found
-is_stored _ _ _ _ never = absurd (cc only never)
-
 are_after : (it : Instruction) {bytes : ℕ → ℕ}
     → is_one_access it ≡ true
     → AreBytes bytes
     → AreBytes (patched (written_by it) bytes)
-are_after it {bytes} is_one are address = by_patch _ (is_stored it address)
+are_after it {bytes} is_one are address = by_patch _ λ _. stores_small it
   where
     by_patch : (new : Option ℕ)
         → ((value : ℕ) → is_one_access it ≡ true → new ≡ some value → value < 256)
@@ -176,7 +149,7 @@ are_after it {bytes} is_one are address = by_patch _ (is_stored it address)
     by_patch (some n) are_new = are_new n is_one refl
 
 -- What `found_in` gives if there is no such call.
-abbrev no_transfer : Transfer
+abbrev pub no_transfer : Transfer
 no_transfer = record { name = ""; arguments = []; sent = []; unshown = 0; filled = []; lent = none }
 
 -- ## Byte after byte

@@ -20,6 +20,7 @@ from RattleMini.Code use ◌++◌
 from RattleMini.Runtime use
     find_inputs, find_lists, pass_list, past_text, record_bounds, record_next
 from RattleMiniProof.Arm64.Accesses use acquires, puts, releases
+from RattleMiniProof.Arm64.Comparison use read_one
 from RattleMiniProof.Arm64.Loops use loops
 from RattleMiniProof.Arm64.Running use From, Goal, Runs, assume_bytes, run, same_place
 from RattleMiniProof.Arm64.Station use one_allowed
@@ -30,11 +31,6 @@ from native.Bool use eqb
 from std.Bool use false, true
 from std.List use List, [], ◌∷◌
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
-
-read_one : (address : ℕ) (bytes : ℕ → ℕ) → bytes address < 256
-    → wrap (read 1 address bytes) ≡ bytes address
-unfolding read
-read_one _ _ small = omega only small
 
 -- Six stores in a row record six words.
 six_words : (at a b c d e f : ℕ) (bytes : ℕ → ℕ)

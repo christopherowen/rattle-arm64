@@ -11,6 +11,7 @@ from Rattle.assembler.specs.Instructions use Bits16, Bits32, Bits64, Bits8, Widt
 from Rattle.assembler.specs.Words use byte_count, load as read, stored, wrap
 from Rattle.x64_refinement.specs.Convention use word_bytes
 from Rattle.x64_refinement.specs.Lemmas.Values use word_bytes-load
+from RattleLemmas.Proofs.Tests use eqb_self
 from RattleMini.Arm64.Code use emit, until_zero
 from RattleMini.Arm64.Commands use Way, all, by_words, down, each_byte, fill, turn, up, way_excess
 from Rattle.assembler.specs.Arm64.Instructions use
@@ -18,7 +19,8 @@ from Rattle.assembler.specs.Arm64.Instructions use
 use Rattle.assembler.specs.Arm64.Instructions as A64
 from Rattle.assembler.specs.Arm64.Machine use Around, Core, all_from
 use Rattle.assembler.specs.Arm64.Machine as Arm
-from RattleMiniProof.Arm64.Leaves use Sets, apart, chain, read_small, sets, sets_as, sets_twice
+from RattleMiniProof.Arm64.Leaves use
+    Sets, apart, chain, read_word, same_count, sets, sets_as, sets_twice
 from RattleMiniProof.Arm64.Loops use loops, picks_code
 from RattleMiniProof.Arm64.Running use From, Goal, Runs, assume_words, run, same_place
 from RattleMiniProof.Arm64.Station use Station, all_allowed, is_multiple
@@ -32,9 +34,6 @@ from native.Bool use eqb
 from native.Nat use mod-lt
 from std.Bool use Bool, false, true
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
-
-itself : (r : ℕ) → eqb r r ≡ true
-itself _ = grind_qf
 
 -- ---- Places that code may touch
 
@@ -96,19 +95,6 @@ width_range Bits16 = omega
 width_range Bits32 = omega
 width_range Bits64 = omega
 
-pub same_size : (w : Width) → Arm.byte_count (size_for w) ≡ byte_count w
-same_size Bits8 = refl
-same_size Bits16 = refl
-same_size Bits32 = refl
-same_size Bits64 = refl
-
-pub read_word : (w : Width) (start : ℕ) (bytes : ℕ → ℕ)
-    → wrap (read (byte_count w) start bytes) ≡ read (byte_count w) start bytes
-read_word Bits8 start bytes = omega only (read_small 1 start bytes)
-read_word Bits16 start bytes = omega only (read_small 2 start bytes)
-read_word Bits32 start bytes = omega only (read_small 4 start bytes)
-read_word Bits64 start bytes = omega only (read_small 8 start bytes)
-
 mod _ {around : Around} {goal : Goal around} where
   -- `ldr rt, [rn, #n]` and `str rt, [rn, #n]`, within a place that is the function's own.
   pub go_load_at : (w : Width) (rt rn units : ℕ) {from start size : ℕ} {s : Core} (more : ℕ)
@@ -126,7 +112,7 @@ mod _ {around : Around} {goal : Goal around} where
         rest =
       let some_bytes = width_range w in
       let there : wrap (s.register rn + Arm.byte_count (size_for w) * units) ≡ start + more =
-        rw (same_size w, is_there)
+        rw (same_count w, is_there)
           (omega only (can.is_low (omega only (fits, some_bytes)), fits, some_bytes)) in
       let may : all_from around.may_read (byte_count w) (start + more) ≡ true =
         all_allowed around.may_read (byte_count w) (start + more) λ a above below.
@@ -136,7 +122,8 @@ mod _ {around : Around} {goal : Goal around} where
           λ a above below. own a (omega only above) (omega only (below, fits)) in
       let whole = is_multiple (byte_count w) (start + more) is_whole in
       run (load (size_for w) rt rn units) at
-        (rw (not_sp, there, same_size w, whole, may, owns) refl) refl (rw (there, same_size w) rest)
+        (rw (not_sp, there, same_count w, whole, may, owns) refl) refl
+        (rw (there, same_count w) rest)
 
   pub go_store_at : (w : Width) (rt rn units : ℕ) {from start size : ℕ} {s : Core} (more : ℕ)
       → eqb rn 31 ≡ false
@@ -151,14 +138,15 @@ mod _ {around : Around} {goal : Goal around} where
   go_store_at w rt rn units {start = start} {s = s} more not_sp at can is_whole fits is_there rest =
       let some_bytes = width_range w in
       let there : wrap (s.register rn + Arm.byte_count (size_for w) * units) ≡ start + more =
-        rw (same_size w, is_there)
+        rw (same_count w, is_there)
           (omega only (can.is_low (omega only (fits, some_bytes)), fits, some_bytes)) in
       let may : all_from around.may_write (byte_count w) (start + more) ≡ true =
         all_allowed around.may_write (byte_count w) (start + more) λ a above below.
           can.each a (omega only above) (omega only (below, fits)) in
       let whole = is_multiple (byte_count w) (start + more) is_whole in
-      run (store (size_for w) rt rn units) at (rw (not_sp, there, same_size w, whole, may) refl) refl
-        (rw (there, same_size w) rest)
+      run (store (size_for w) rt rn units) at
+        (rw (not_sp, there, same_count w, whole, may) refl) refl
+        (rw (there, same_count w) rest)
 
   -- `ldapr rt, [rn]` and `stlr rt, [rn]`, within a place that code may touch.
   pub go_load : (w : Width) (rt rn : ℕ) {from start size : ℕ} {s : Core} (more : ℕ)
@@ -176,8 +164,8 @@ mod _ {around : Around} {goal : Goal around} where
         all_allowed around.may_read (byte_count w) (start + more)
           λ a above below. can.each a (omega only above) (omega only (below, fits)) in
       let whole = is_multiple (byte_count w) (start + more) is_whole in
-      run (ldapr (size_for w) rt rn) at (rw (there, same_size w, whole, may) refl) refl
-        (rw (there, same_size w) rest)
+      run (ldapr (size_for w) rt rn) at (rw (there, same_count w, whole, may) refl) refl
+        (rw (there, same_count w) rest)
 
   pub go_store : (w : Width) (rt rn : ℕ) {from start size : ℕ} {s : Core} (more : ℕ)
       → At around.text (emit (stlr (size_for w) rt rn)) from
@@ -194,8 +182,8 @@ mod _ {around : Around} {goal : Goal around} where
         all_allowed around.may_write (byte_count w) (start + more)
           λ a above below. can.each a (omega only above) (omega only (below, fits)) in
       let whole = is_multiple (byte_count w) (start + more) is_whole in
-      run (stlr (size_for w) rt rn) at (rw (there, same_size w, whole, may) refl) refl
-        (rw (there, same_size w) rest)
+      run (stlr (size_for w) rt rn) at (rw (there, same_count w, whole, may) refl) refl
+        (rw (there, same_count w) rest)
 
   -- What an address is past a multiple of the width.
   pub runs_excess : (r rn : ℕ) (w : Width) {from : ℕ} {s : Core}
@@ -210,7 +198,7 @@ mod _ {around : Around} {goal : Goal around} where
             rest _ (
               sets_twice (sets r _ s) (
                 sets_as (sets r _ _)
-                  (rw (differs, itself r) (masks w (s.register rn) (words rn))))))))
+                  (rw (differs, eqb_self r) (masks w (s.register rn) (words rn))))))))
     where
       masks : (w : Width) (n : ℕ)
           → n < 2 ^ 64
@@ -381,7 +369,7 @@ mod _ {around : Around} (goal : Goal around) (first : Core) (target size source 
                             rw (is_counter.1, is_counter.2, new_source, new_target)
                               (next_whole w _ from_whole, next_whole w _ to_whole);
                         less =
-                          rw (is_apart.0, is_apart.1, is_apart.2, itself counter)
+                          rw (is_apart.0, is_apart.1, is_apart.2, eqb_self counter)
                             (omega only (some_left, words counter));
                         others = λ r (not_0, not_1, not_3, not_counter).
                           rw (not_0, not_1, not_3, not_counter) refl;
@@ -425,7 +413,7 @@ mod _ {around : Around} (goal : Goal around) (first : Core) (target size source 
                             rw (is_counter.1, is_counter.2, new_source, new_target)
                               (from_whole, to_whole);
                         less =
-                          rw (is_apart.0, is_apart.1, is_apart.2, itself counter)
+                          rw (is_apart.0, is_apart.1, is_apart.2, eqb_self counter)
                             (omega only (some_left, words counter));
                         others = λ r (not_0, not_1, not_3, not_counter).
                           rw (not_0, not_1, not_3, not_counter) refl;
@@ -460,7 +448,7 @@ mod _ {around : Around} (goal : Goal around) (first : Core) (target size source 
                       };
                     whole = rw (is_counter.2, new_target) (next_whole w _ to_whole);
                     less =
-                      rw (is_apart.1, itself counter)
+                      rw (is_apart.1, eqb_self counter)
                         (omega only (some_left, words counter));
                     others = λ r (_, not_1, _, not_counter). rw (not_1, not_counter) refl;
                   })))))

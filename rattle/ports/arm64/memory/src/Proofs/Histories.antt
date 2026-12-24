@@ -7,11 +7,12 @@ from ArmMemory.Arm use Execution
 from ArmMemory.Program use history
 from Prim.Native.Nat use suc, zero, ℕ, ◌<◌, ◌≤◌
 from RattleMemory.Memory use ThreadId
+from RattleThreads.Proofs.Landing.Facts use found_after, found_in_longer
 from native.Bool use eqb
 from native.Decide use dec_lt, ℕ_discrete
 from native.List use get_elem?, length, length-append
 from std.Bool use Bool, cond, false, true
-from std.List use List, [], append-nil, ◌++◌, ◌∷◌
+from std.List use [], append-nil, ◌++◌, ◌∷◌
 from std.Option use some
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
@@ -62,17 +63,6 @@ mod _ (x : Execution) (t : ThreadId) where
         (m, omega less, same)
   ]
 
-at_end : {A : Type 0} (l : List A) (last : A) → get_elem? (l ++ [ last ]) (length l) ≡ some last
-at_end [] last = refl
-at_end (_ ∷ rest) last = at_end rest last
-
-still_there : {A : Type 0} (l more : List A) (i : ℕ) {it : A}
-    → get_elem? l i ≡ some it
-    → get_elem? (l ++ more) i ≡ some it
-still_there [] more i e = absurd grind
-still_there (_ ∷ rest) more zero e = e
-still_there (_ ∷ rest) more (suc i) e = still_there rest more i e
-
 mod _ (x : Execution) (t : ThreadId) where
   -- An instruction is in the list at the place that has as many before it.
   pub in_history : {m : ℕ} (n : ℕ)
@@ -83,11 +73,12 @@ mod _ (x : Execution) (t : ThreadId) where
   in_history {m} (suc n) same h = elim (ℕ_discrete m n) [
     | yes last ↦
         subst (λ n. get_elem? (history x t (suc n)) (length (history x t m)) ≡ some (x.does m)) last
-          (rw (own_step x t m same) (at_end (history x t m) (x.does m)))
+          (rw (own_step x t m same) (found_after (history x t m) (x.does m) []))
     | no f ↦
         let before = in_history n same (omega (h, f)) in
         elim (ℕ_discrete (x.thread n) t) [
-          | yes own ↦ rw (own_step x t n own) (still_there (history x t n) [ x.does n ] _ before)
+          | yes own ↦
+              rw (own_step x t n own) (found_in_longer (history x t n) [ x.does n ] _ before)
           | no g ↦ rw (other_step x t n g) before
         ]
   ]

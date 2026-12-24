@@ -9,7 +9,7 @@ from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌�
 from Rattle.assembler.specs.Arm64.Atomics use
     Atomic, access_by, casal, gets_old, ldaddal, ldar, performed, swpal
 use Rattle.assembler.specs.Arm64.Machine as Arm
-from Rattle.assembler.specs.Instructions use Bits16, Bits32, Bits64, Bits8, Width
+from Rattle.assembler.specs.Instructions use Bits8, Width
 from Rattle.assembler.specs.Lemmas.Bytes use load-lt, stored_writes
 from Rattle.assembler.specs.Lemmas.Running use Goal
 from Rattle.assembler.specs.Loaded use Linked
@@ -39,11 +39,11 @@ from RattleMachine.World use atomic_answer, may_write, needs_a_number, written
 from RattleMemory.Memory use Memory, load_bytes, store_bytes
 from RattleMemory.Result use Result, done, require, ◌>>=◌
 from RattleMini.Arm64.Code use emit_atomic
-from RattleMini.Arm64.Words use size_for
 from RattleMini.Statements.Atomics use at_address
 from RattleMiniProof.Activation.Accesses use IsHidden, afresh, is_hidden
 from RattleMiniProof.Activation.Changes use with_others_changes
 from RattleMiniProof.Activation.Trees use world_on
+from RattleMiniProof.Arm64.Leaves use same_count
 from RattleMiniProof.Control.Atomics.Spelling use Spells, some_found, spelled_number
 from RattleMiniProof.Control.Atomics.Synchronizing use FromTested, MatchesAtomic, go_atomic
 from RattleMiniProof.Control.Running use still_has_registers
@@ -100,12 +100,6 @@ new_word _ register _ _ = register 0
 
 abbrev or_old : (old : Bytes) → Option Bytes → Bytes
 or_old old new = elim new [ some bytes ↦ bytes | none ↦ old ]
-
-pub same_count : (w : Width) → Arm.byte_count (size_for w) ≡ byte_count w
-same_count Bits8 = refl
-same_count Bits16 = refl
-same_count Bits32 = refl
-same_count Bits64 = refl
 
 pub performed_keeps : (i : Atomic) (s : Core) → gets_old i ≡ 0 → KeepsSaved s (performed i s)
 performed_keeps i s is_low r saved =

@@ -7,7 +7,7 @@
 -- Linux has seen what the call uses.
 
 from ArmMemory.Arm use Execution, dmb_ish, ldapr
-from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌
 from Rattle.assembler.specs.Arm64.Processor use Registers, arm_chip
 from Rattle.assembler.specs.Running use Abi, processor_of
 from Rattle.linux.specs.Effects use span_of
@@ -18,8 +18,7 @@ from RattleLanguage.Bytes use Range, in_range, range
 from RattleMemory.Memory use ThreadId
 from RattleThreads.Buffers use Buffered, CanAct, Store, seen_by, stores
 from RattleThreads.Kernel use
-    Service, Size, answer_at, bytes_in, filled_with, in_ranges, kernel_fills, kernel_reads,
-    kernel_writes, memory_size, stack_limit, transfers, waits
+    Service, Size, answer_at, bytes_in, kernel_reads, kernel_writes, memory_size, stack_limit, waits
 use RattleThreads.Machine as Machine
 from RattleThreads.Machine use
     Host, IsAnswer, KernelStep, Phase, Process, abandoned, abandons, answered, asleep, clobbers,
@@ -29,9 +28,10 @@ from RattleThreads.Machine use
     refuses_thread, removes_pages, replies, reserves_pages, retries, sends, set_up, settles,
     skips_sleep, starts_discard, stops_sleeping, takes_advice, tells_size, uses_stack, wakes_some,
     with_task, withdrawn, withdraws, word_at
-from native.List use get_or, length
-from std.Bool use Bool, cond, false, true, ◌||◌
-from std.List use List, [], map, ◌∷◌
+from RattleThreads.Proofs.Lending use filled_is_written
+from RattleThreads.Proofs.Protocol use same_sent
+from RattleThreads.Proofs.Steps.Veil use same_filled
+from std.Bool use Bool, false, true, ◌||◌
 from std.Option use Option, some
 from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
 
@@ -62,37 +62,6 @@ mod _ (a b : ℕ → ℕ) where
   same_word : (at : ℕ) → AgreeAt (in_range (range at 4)) → word_at a at ≡ word_at b at
   same_word at same =
       cc only (same at grind, same (at + 1) grind, same (at + 2) grind, same (at + 3) grind)
-
-  pub same_sent : (parts : List Range)
-      → AgreeAt (in_ranges parts)
-      → map (λ (part : Range). bytes_in a part.start part.size) parts
-        ≡ map (λ (part : Range). bytes_in b part.start part.size) parts
-  same_sent [] _ = refl
-  same_sent (part ∷ parts) same =
-      let first = same_bytes part.start part.size λ address inside. same address (rw inside refl) in
-      let rest = same_sent parts λ address inside. same address (grind only inside) in
-      cc only (first, rest)
-
-same_filled : (parts : List Range) (received : List (List ℕ)) (a b : ℕ → ℕ) (address : ℕ)
-    → a address ≡ b address
-    → filled_with parts received a address ≡ filled_with parts received b address
-same_filled [] _ _ _ _ same = same
-same_filled (_ ∷ _) [] _ _ _ same = same
-same_filled (part ∷ parts) (first ∷ rest) _ _ address same =
-    let put = λ (old : ℕ).
-      cond (in_range (range part.start (length first)) address)
-        (get_or first (address - part.start) 0) old in
-    same_filled parts rest _ _ address (ap put same)
-
-written_if_filled : (service : Service) (address : ℕ)
-    → kernel_fills service address ≡ true
-    → kernel_writes service address ≡ true
-written_if_filled service address =
-    elim service
-      as (λ service. kernel_fills service address ≡ true → kernel_writes service address ≡ true) [
-        | transfers it ↦ λ is_filled. grind only is_filled
-        | _ ↦ λ is_filled. is_filled
-      ]
 
 -- What it stores doesn't depend on memory.
 stores_too : {memory : Buffered} (other : ℕ → ℕ) {id : ThreadId} (piece : Store)
@@ -188,7 +157,7 @@ mod _ {abi : Abi arm_chip} (host : Host (processor_of arm_chip abi))
       (_, _, (λ _ _. refl, refl), copies piece (stores_too b piece can) inside)
   same_step a b {service} _ same _ (has_copied copied) = (_, _, refl,
       has_copied λ address is_filled.
-        sym (same address (written_if_filled service address is_filled)) ∙ copied address is_filled)
+        sym (same address (filled_is_written service address is_filled)) ∙ copied address is_filled)
   same_step _ _ _ _ _ abandons = (_, _, refl, abandons)
   same_step _ b _ _ _ (clobbers piece can inside) =
       (_, _, refl, clobbers piece (stores_too b piece can) inside)

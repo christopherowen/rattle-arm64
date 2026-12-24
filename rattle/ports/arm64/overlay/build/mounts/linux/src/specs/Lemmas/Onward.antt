@@ -22,11 +22,12 @@ from Rattle.linux.specs.Lemmas.Tasks use Changed, is_same, is_started, is_woken
 from Rattle.linux.specs.Lemmas.Turn use own_of
 from Rattle.linux.specs.Lemmas.Turns use at_other, at_own
 from Rattle.linux.specs.Parallel use IsBy, just
+from RattleLists.Cases use unless_true
 from RattleMemory.Memory use ThreadId
 from RattleThreads.Buffers use Patch, assigned
 from RattleThreads.Machine use
     Host, Process, Task, absent, executing, in_kernel, ready, sleeps_at, with_task
-from std.Bool use Bool, false, true
+from std.Bool use true
 from std.List use List, [], ◌∷◌
 from std.Logic use inl, inr, ◌⊎◌
 from std.Option use some
@@ -164,15 +165,11 @@ mod _ {abi : Abi arm_chip} {host : Host (processor_of arm_chip abi)} where
       passes = stays;
     }
 
-pub is_not_true : (b : Bool) → ¬ (b ≡ true) → b ≡ false
-is_not_true true never = absurd (never refl)
-is_not_true false _ = refl
-
 mod _ {abi : Abi arm_chip} where
   pub awake_at_none :
       (task : Task (processor_of arm_chip abi)) → is_awake task ≡ true → IsAwake task
   awake_at_none task awake address =
-      is_not_true (sleeps_at address task)
+      unless_true (sleeps_at address task)
         λ sleeps. cc only (ap is_awake (is_asleep address task sleeps).is_it, awake)
 
   pub started_new : (task : Task (processor_of arm_chip abi)) (child : Registers)

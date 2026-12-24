@@ -8,8 +8,8 @@ from ArmMemory.Arm use
     Execution, Instruction, IsAllowed, Span, at_once, by_thread, is_kind, is_one_access,
     keeps_order, read, str, write
 from ArmMemory.Needs use
-    HasNeeds, IsEnough, IsPath, NeedsRead, ReadsOwn, Use, Uses, by_memory, directly, for_value,
-    for_way, goes_on, starts
+    HasNeeds, IsEnough, IsPath, IsSameWay, NeedsRead, ReadsOwn, Use, Uses, by_memory, directly,
+    for_value, for_way, goes_on, starts
 from ArmMemory.Program use Follows, FollowsAt, Program, Request, history
 from ArmMemory.Proofs.First use AreNeeds, exists_load
 from ArmMemory.Proofs.Histories use other_step, own_step
@@ -43,6 +43,21 @@ mod _ {program : Program} where
               goes_on before (subst (λ t. program t (history x t n) ≡ some r) same is_r) becomes
                 one)
       ]
+
+pub way_refl : (r : Request) → IsSameWay r r
+way_refl r = grind_qf
+
+mod _ (x : Execution) (allowed : IsAllowed x) where
+  pub own_is_older : {m w : ℕ} → ReadsOwn x m w → w < m
+  own_is_older {m} {w} (same, (address, from)) = allowed.coRW address w m from same
+
+  pub is_earlier_load : {uses : Uses} {why : Use} {n m : ℕ}
+      → NeedsRead uses x why n m
+      → (x.thread m ≡ x.thread n) × m < n
+  is_earlier_load (directly it) = (it.0, it.1)
+  is_earlier_load (by_memory first own then) =
+      let (s, h) = is_earlier_load first in
+      let (t, k) = is_earlier_load then in (t ∙ own.0 ∙ s, omega (h, own_is_older own, k))
 
 mod _ {program : Program} {uses : Uses} (enough : IsEnough program uses) (x : Execution)
     (allowed : IsAllowed x) (follows : Follows program x) where
@@ -94,16 +109,6 @@ mod _ {program : Program} {uses : Uses} (enough : IsEnough program uses) (x : Ex
         ]
   ]
 
-  pub own_is_older : {m w : ℕ} → ReadsOwn x m w → w < m
-  own_is_older {m} {w} (same, (address, from)) = allowed.coRW address w m from same
-
-  pub is_earlier_load :
-      {why : Use} {n m : ℕ} → NeedsRead uses x why n m → (x.thread m ≡ x.thread n) × m < n
-  is_earlier_load (directly it) = (it.0, it.1)
-  is_earlier_load (by_memory first own then) =
-      let (s, h) = is_earlier_load first in
-      let (t, k) = is_earlier_load then in (t ∙ own.0 ∙ s, omega (h, own_is_older own, k))
-
   way_needs_later : {why : Use} {m n k : ℕ}
       → n < x.count
       → x.thread m ≡ x.thread n
@@ -138,10 +143,10 @@ mod _ {program : Program} {uses : Uses} (enough : IsEnough program uses) (x : Ex
 
   pub needed_before : {n m : ℕ} → IsNeeded n m → (x.thread m ≡ x.thread n) × m < n
   unfolding IsNeeded
-  needed_before (_, inl it) = is_earlier_load it
+  needed_before (_, inl it) = is_earlier_load x allowed it
   needed_before (_, inr it) =
-      let (s, h) = is_earlier_load it.needs in
-      (s ∙ it.own.0 ∙ it.same_thread, omega (h, own_is_older it.own, it.is_older))
+      let (s, h) = is_earlier_load x allowed it.needs in
+      (s ∙ it.own.0 ∙ it.same_thread, omega (h, own_is_older x allowed it.own, it.is_older))
 
   pub needed_later :
       {m n k : ℕ} → n < x.count → x.thread m ≡ x.thread n → m < n → IsNeeded m k → IsNeeded n k

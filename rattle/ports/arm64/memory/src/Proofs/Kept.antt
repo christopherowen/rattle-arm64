@@ -235,13 +235,13 @@ mod _ {program : Program} {uses : Uses} (enough : IsEnough program uses) {x : Ex
   unfolding kept_part waits
   has_needs = record {
     waits = λ why n m new is_store h k it. at_once h k (
-        by_need (is_earlier_load enough kept_part is_allowed follows it) (
+        by_need (is_earlier_load kept_part is_allowed it) (
           yes_if (dec_before x (read (in_whole m)) (write (in_whole n))) (
             ready.needs.waits why (in_whole n) (in_whole m) new is_store
               (is_old waiting keep h.0, h.1) (is_old waiting keep k.0, k.1) (needed_too k.0 it))));
     waits_after = λ n l w m new is_store h k same less is_ordered own it.
-        let (own_too_, earlier) = is_earlier_load enough kept_part is_allowed follows it in
-        let older = own_is_older enough kept_part is_allowed follows own in
+        let (own_too_, earlier) = is_earlier_load kept_part is_allowed it in
+        let older = own_is_older kept_part is_allowed own in
         at_once h k (
           by_need (own_too_ ∙ own.0 ∙ same, omega (earlier, older, less))
             (yes_if (dec_before x (read (in_whole m)) (write (in_whole n))) (

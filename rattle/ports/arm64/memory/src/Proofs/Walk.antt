@@ -6,34 +6,26 @@
 
 use ArmMemory.Arm as Arm
 from ArmMemory.Arm use
-    Execution, Instruction, IsAfter, IsAllowed, Reads, Span, Writes, are_bytes, casal_fails,
-    dmb_ish, is_one_access, is_single, ldapr, ldar, ldr, patch_of, read, stlr, str, swaps, write
+    Execution, Instruction, IsAfter, IsAllowed, Reads, Writes, casal_fails, dmb_ish, is_one_access,
+    ldapr, ldar, ldr, read, stlr, str, swaps, write
+from ArmMemory.Proofs.Alike use small_in
 from ArmMemory.Proofs.Decisions use dec_below, either
 from ArmMemory.Proofs.Keys use Keyed, is_quick_load, is_store
 from ArmMemory.Proofs.Pending use
-    none_or_some, pending, pending_first, pending_last, pending_none, pending_same, store_of,
-    what_is_seen
+    pending, pending_first, pending_last, pending_none, pending_same, store_of, what_is_seen
 from ArmMemory.Runs use IsEnd, MustFollow, Run, action_of, acts, begins, lands
-from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌≤◌
 from RattleThreads.Buffers use
     Buffered, CanAct, IsLocked, Store, after_action, assigned, patched, read_by, seen_by, through,
     written_by
+from RattleThreads.Proofs.Landing.Facts use assigned_at, assigned_off, none_or_some
 from native.Bool use eqb, leb
 from native.Decide use dec_lt, ℕ_discrete
-from native.List use get_elem?
 from std.Bool use Bool, false, true, ◌&&◌
 from std.List use List, [], ◌++◌, ◌∷◌
 from std.Logic use inl, inr, ◌⊎◌
 from std.Option use Option, none, some
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
-
-assigned_here : {A : Type 0} (table : ℕ → A) {id : ℕ} {new : A} → assigned table id new id ≡ new
-assigned_here table = grind_qf
-
-assigned_there : {A : Type 0} (table : ℕ → A) {id other : ℕ} {new : A}
-    → ¬ (other ≡ id)
-    → assigned table id new other ≡ table other
-assigned_there table f = grind_qf
 
 -- ## What an instruction's action does
 
@@ -91,28 +83,14 @@ store_reads_none : (i : Instruction) {address value : ℕ}
     → ¬ (Arm.read_by i address ≡ some value)
 store_reads_none i e f = grind_qf
 
-below_256 : (bytes : List ℕ) (i : ℕ) {value : ℕ}
-    → are_bytes bytes ≡ true
-    → get_elem? bytes i ≡ some value
-    → value < 256
-below_256 [] i e f = absurd grind
-below_256 (first ∷ rest) zero e f = grind_qf
-below_256 (first ∷ rest) (suc i) e f = below_256 rest i grind_qf f
-
-span_below_256 : (it : Span) {address value : ℕ}
-    → is_single it ≡ true
-    → patch_of it address ≡ some value
-    → value < 256
-span_below_256 it {address} e f = below_256 it.bytes (address - it.start) grind_qf grind_qf
-
 writes_bytes : (i : Instruction) {address value : ℕ}
     → is_one_access i ≡ true
     → written_by (action_of i) address ≡ some value
     → value < 256
-writes_bytes (str new) e f = span_below_256 new e f
-writes_bytes (stlr new) e f = span_below_256 new e f
-writes_bytes (swaps old new) e f = span_below_256 new grind_qf f
-writes_bytes (casal_fails old) e f = span_below_256 old e f
+writes_bytes (str new) e f = small_in new e f
+writes_bytes (stlr new) e f = small_in new e f
+writes_bytes (swaps old new) e f = small_in new grind_qf f
+writes_bytes (casal_fails old) e f = small_in old e f
 writes_bytes (ldr _) e f = absurd grind
 writes_bytes (ldapr _) e f = absurd grind
 writes_bytes (ldar _) e f = absurd grind
@@ -131,7 +109,7 @@ locked_is_slow (ldar _) it = absurd it
 locked_is_slow (str _) it = absurd it
 locked_is_slow (stlr _) it = absurd it
 
-same_write : (i : Instruction) {address value : ℕ}
+pub same_write : (i : Instruction) {address value : ℕ}
     → Arm.written_by i address ≡ some value
     → written_by (action_of i) address ≡ some value
 same_write i e = grind_qf
@@ -275,7 +253,7 @@ mod _ (x : Execution) (key : ℕ → ℕ) (allowed : IsAllowed x) (keyed : Keyed
               ≡ pending x.does (waits time (assigned at.is_done n true) id) x.count)
             same own_buffer
       | no f ↦
-          assigned_there at.now.buffers (λ e. f (sym e))
+          assigned_off at.now.buffers _ (λ e. f (sym e))
           ∙ at.buffers id
           ∙ pending_same x.does x.count λ m k. elsewhere m id f
     ];
@@ -313,12 +291,12 @@ mod _ (x : Execution) (key : ℕ → ℕ) (allowed : IsAllowed x) (keyed : Keyed
             (x.thread n)
           ≡ pending x.does (waits time (assigned at.is_done n true) (x.thread n)) x.count
       own_buffer =
-          assigned_here at.now.buffers
+          assigned_at at.now.buffers _ refl
           ∙ ap (λ it. it ++ [ store_of (x.does n) ]) (at.buffers (x.thread n))
           ∙ sym (
               pending_last x.does x.count n h (grind_qf new)
                 (is_waiting {is_done = assigned at.is_done n true} n
-                  (assigned_here at.is_done {id = n}) store late refl)
+                  (assigned_at at.is_done true {id = n} refl) store late refl)
                 (λ m k f. grind_qf) none_later)
 
       follows : (m : ℕ) → m < x.count → MustFollow x m n → at.is_done m ≡ true
@@ -386,7 +364,7 @@ mod _ (x : Execution) (key : ℕ → ℕ) (allowed : IsAllowed x) (keyed : Keyed
             is_done_below =
                 with_this_one (assigned it.at.is_done m true)
                   (λ k less also. grind_qf (it.is_done_below k less also))
-                  (assigned_here it.at.is_done);
+                  (assigned_at it.at.is_done _ refl);
           }
         ]
       ]
@@ -423,6 +401,14 @@ mod _ (x : Execution) (key : ℕ → ℕ) (allowed : IsAllowed x) (keyed : Keyed
           ]
         ]
 
+    its_store : {address value w : ℕ}
+        → x.source n address ≡ some w
+        → Reads x n address value
+        → Writes x w address value
+    its_store {address} {value} e reads =
+        subst (λ it. elim it [ none ↦ x.start address ≡ value | some w ↦ Writes x w address value ])
+          e (allowed.gives n address value reads)
+
     -- Memory has what the last store before `n`, in the order of the times, left there.
     from_memory : (address value : ℕ) (source : Option ℕ)
         → x.source n address ≡ source
@@ -443,10 +429,7 @@ mod _ (x : Execution) (key : ℕ → ℕ) (allowed : IsAllowed x) (keyed : Keyed
         at.has_newest w address value writes is_past is_newest
       where
         writes : Writes x w address value
-        writes =
-            subst
-              (λ it. elim it [ none ↦ x.start address ≡ value | some w ↦ Writes x w address value ])
-              e (allowed.gives n address value reads)
+        writes = its_store e reads
 
         is_past : key w < time
         is_past = elim (keyed.from_store address n value w reads e) [
@@ -496,10 +479,7 @@ mod _ (x : Execution) (key : ℕ → ℕ) (allowed : IsAllowed x) (keyed : Keyed
         ]
       where
         from_w : Writes x w address value
-        from_w =
-            subst
-              (λ it. elim it [ none ↦ x.start address ≡ value | some w ↦ Writes x w address value ])
-              e (allowed.gives n address value reads)
+        from_w = its_store e reads
 
         is_later : ¬ (w ≡ j) → x.place address j < x.place address w
         is_later f = elim (dec_lt (x.place address w) (x.place address j)) [
@@ -644,9 +624,9 @@ mod _ (x : Execution) (key : ℕ → ℕ) (allowed : IsAllowed x) (keyed : Keyed
           (λ id. elim (ℕ_discrete (x.thread n) id) [
             | yes same ↦
                 subst (λ id. assigned at.now.buffers (x.thread n) (rest (x.thread n)) id ≡ rest id)
-                  same (assigned_here at.now.buffers)
+                  same (assigned_at at.now.buffers _ refl)
             | no f ↦
-                assigned_there at.now.buffers (λ e. f (sym e))
+                assigned_off at.now.buffers _ (λ e. f (sym e))
                 ∙ at.buffers id
                 ∙ pending_same x.does x.count λ m k. elsewhere m id k f
           ])
@@ -689,7 +669,7 @@ mod _ (x : Execution) (key : ℕ → ℕ) (allowed : IsAllowed x) (keyed : Keyed
         → At (suc time)
     act other earlier =
         moves_on (assigned at.is_done n true) _ (acts n at.run h new follows can_act)
-          (assigned_here at.is_done) (λ m f. assigned_there at.is_done f) earlier
+          (assigned_at at.is_done _ refl) (λ m f. assigned_off at.is_done _ f) earlier
           (λ id.
             ap (λ it. it id)
               (ap (λ it. it.buffers) (after_other at.now (x.thread n) (x.does n) other))
@@ -700,7 +680,7 @@ mod _ (x : Execution) (key : ℕ → ℕ) (allowed : IsAllowed x) (keyed : Keyed
                   is_no_store m no_store ∙ sym (is_no_store m no_store)
               | no f ↦
                   still_waits m (λ e. f (keyed.differ m n k h (e ∙ sym now)))
-                  ∙ same_waits m (sym (assigned_there at.is_done f))
+                  ∙ same_waits m (sym (assigned_off at.is_done _ f))
             ])
           (λ address value writes. memory address ∙ rw (same_write (x.does n) writes.1) refl)
           λ address nothing. memory address ∙ unchanged address nothing
@@ -773,8 +753,8 @@ mod _ (x : Execution) (key : ℕ → ℕ) (allowed : IsAllowed x) (keyed : Keyed
     | inl done ↦ land it.at n h now store done it.is_done_below
     | inr new ↦
         land (enter it.at n h store new it.is_done_below) n h now store
-          (assigned_here it.at.is_done)
-          λ m less same. assigned_there it.at.is_done (omega less) ∙ it.is_done_below m less same
+          (assigned_at it.at.is_done _ refl)
+          λ m less same. assigned_off it.at.is_done _ (omega less) ∙ it.is_done_below m less same
   ]
 
   walk : (time : ℕ) → At time

@@ -7,19 +7,16 @@ from ArmMemory.Arm use Instruction, written_by
 from ArmMemory.Proofs.Decisions use either
 from Prim.Native.Nat use suc, zero, ℕ, ◌<◌
 from RattleThreads.Buffers use Store, patched, through
+from RattleThreads.Proofs.Landing.Facts use none_or_some
 from native.Decide use ℕ_discrete
 from std.Bool use Bool, cond, false, true
 from std.List use List, [], append-nil, ◌++◌, ◌∷◌
 from std.Logic use inl, inr, ◌⊎◌
-from std.Option use Option, none, some
+from std.Option use none, some
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
 unfoldable pub store_of : Instruction → Store
 store_of i = record { patch = written_by i; is_unordered = false }
-
-pub none_or_some : (byte : Option ℕ) → (byte ≡ none) ⊎ ((value : ℕ) × (byte ≡ some value))
-none_or_some none = inl refl
-none_or_some (some value) = inr (value, refl)
 
 mod _ (does : ℕ → Instruction) where
   -- Oldest first.

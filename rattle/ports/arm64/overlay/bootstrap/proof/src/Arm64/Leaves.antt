@@ -9,6 +9,7 @@ from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌
 from Rattle.assembler.specs.Instructions use Bits16, Bits32, Bits64, Bits8, Width
 from Rattle.assembler.specs.Words use load as read, wrap
 use Rattle.assembler.specs.Words as Mini
+from RattleLemmas.Proofs.Tests use eqb_self
 from RattleMini.Arm64.Code use emit
 from Rattle.assembler.specs.Arm64.Instructions use add_imm, load, movk, movz, sub_imm, three
 use Rattle.assembler.specs.Arm64.Instructions as A64
@@ -40,9 +41,6 @@ pub record Sets (r n : ℕ) (s t : Core) : Type 0 where
   pub others : (other : ℕ) → eqb other r ≡ false → t.register other ≡ s.register other
   pub bytes : (address : ℕ) → t.bytes address ≡ s.bytes address
   pub flags : t.flags ≡ s.flags
-
-itself : (r : ℕ) → eqb r r ≡ true
-itself _ = grind_qf
 
 pub sets : (r n : ℕ) (s : Core) → Sets r (wrap n) s (set_register r n s)
 sets r n s = record {
@@ -80,7 +78,7 @@ sets_is r n {s} {t} small it =
       by_test (eqb other r)
         (λ same.
           let is_it : other ≡ r = grind_qf only same in
-          rw (is_it, itself r) (it.has ∙ omega only small))
+          rw (is_it, eqb_self r) (it.has ∙ omega only small))
         λ differs. rw differs (it.others other differs) in
     λ i. record { register = register i; flags = it.flags i; bytes = fun_ext it.bytes i }
 
@@ -89,6 +87,19 @@ unfolding read
 read_small zero _ _ = omega
 read_small (suc count) start bytes =
     omega only (read_small count (start + 1) bytes, pow-succ' 256 count)
+
+pub same_count : (w : Width) → byte_count (size_for w) ≡ Mini.byte_count w
+same_count Bits8 = refl
+same_count Bits16 = refl
+same_count Bits32 = refl
+same_count Bits64 = refl
+
+pub read_word : (w : Width) (start : ℕ) (bytes : ℕ → ℕ)
+    → wrap (read (Mini.byte_count w) start bytes) ≡ read (Mini.byte_count w) start bytes
+read_word Bits8 start bytes = omega only (read_small 1 start bytes)
+read_word Bits16 start bytes = omega only (read_small 2 start bytes)
+read_word Bits32 start bytes = omega only (read_small 4 start bytes)
+read_word Bits64 start bytes = omega only (read_small 8 start bytes)
 
 mod _ {around : Around} (goal : Goal around) where
   -- Code after code.
@@ -233,18 +244,6 @@ mod _ {around : Around} (goal : Goal around) (station : Station around) {bytes :
                     (sets_as (sets r _ t) (rw (pointer, has.has) (omega only inside))))))
             rest
 
-  same_count : (w : Width) → byte_count (size_for w) ≡ Mini.byte_count w
-  same_count Bits8 = refl
-  same_count Bits16 = refl
-  same_count Bits32 = refl
-  same_count Bits64 = refl
-
-  read_word : (w : Width) (start : ℕ) → wrap (read (Mini.byte_count w) start bytes) ≡ read (Mini.byte_count w) start bytes
-  read_word Bits8 start = omega only (read_small 1 start bytes)
-  read_word Bits16 start = omega only (read_small 2 start bytes)
-  read_word Bits32 start = omega only (read_small 4 start bytes)
-  read_word Bits64 start = omega only (read_small 8 start bytes)
-
   -- Bytes in a home are the function's own, and at a multiple of their size.
   pub is_own : (size : ℕ) (w : Width) (address : Word)
       → is_home size w address ≡ true
@@ -305,7 +304,7 @@ mod _ {around : Around} (goal : Goal around) (station : Station around) {bytes :
         rw (same_count w) (read_same _ address s.bytes bytes λ a above below.
           at_frame.has_bytes a (station.reads a (may a above below)).1) in
       run (load (size_for w) r r 0) code (rw (not_sp, there, whole, allowed, owns) refl) refl
-        (rest _ (sets_as (sets r _ s) (rw there (ap wrap same ∙ read_word w address))))
+        (rest _ (sets_as (sets r _ s) (rw there (ap wrap same ∙ read_word w address bytes))))
 
   twice : (n : ℕ) → n % 2 ^ 64 % 2 ^ 64 ≡ n % 2 ^ 64
   twice _ = omega
