@@ -71,7 +71,7 @@ process doesn't go there. The proof picks one with each item that the linker put
 | ARM64's memory with several threads, and that an execution does nothing there that the machine of the proofs doesn't | `memory`, `overlay/build/mounts/linux/src/specs/{Effects,Parallel}.antt`, `…/specs/Lemmas` |
 | The theorem about whole programs, with ARM64's pages | Rattle's own `compiler/backend/refinement/threads` |
 
-The seven libraries that `merge.sh` changes have 383 files with 6,415 declarations, and Rattle's library
+The seven libraries that `merge.sh` changes have 383 files with 6,394 declarations, and Rattle's library
 about whole programs has 131 files with 2,575. Many of them are Rattle's own, which `merge.sh` and
 `shared.py` change only in their numbers, target or imports, in a few lines about where a function's frame
 has its locals, and for `pieces_never_clash`; 241 files are in `overlay/`. All of them were checked from nothing,
@@ -340,10 +340,11 @@ A statement about all runs is worth nothing if it leaves out runs by mistake. So
   at a time, with each store in memory at once. Then all that `RattleThreads.Machine` does is a run here, but for two
   things. A thread doesn't sleep at an address that isn't a multiple of 4, where Linux gives EINVAL. And the main stack
   doesn't change when it is claimed.
-- **Seven bad processes are refused** (`Refused.antt`). One traps after a `write`, one uses a page after `munmap`, one
-  breaks its claim after a `read`, one has a second thread that traps, one stores to a buffer from one thread while the
-  other calls `write`, one loads with `ldrb` what another thread stores, with nothing ordered between, and one compares in
-  a `casal` with what an `ldr` just gave.
+- **Nine bad processes are refused** (`Refused.antt`). One traps after a `write`, one writes what its source doesn't, one
+  uses a page after `munmap`, one breaks its claim after a `read`, one has a second thread that traps, one stores to a
+  buffer from one thread while the other calls `write`, one loads from a buffer while the other calls `read`, one loads
+  with `ldrb` what another thread stores, with nothing ordered between, and one compares in a `casal` with what an `ldr`
+  just gave.
 - **A right one is accepted** (`Accepted.antt`): a `dmb ish` and `exit_group(3)`. That is all of it, so it says nothing of
   calls that return.
 

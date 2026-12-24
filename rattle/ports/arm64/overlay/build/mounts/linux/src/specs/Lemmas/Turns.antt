@@ -7,8 +7,8 @@
 -- leaves out.
 
 from ArmMemory.Arm use
-    Execution, Instruction, Span, dmb_ish, is_one_access, is_single, ldapr, ldr, patch_of, read_by,
-    stlr, write, written_by
+    Before, Effect, Execution, Instruction, Span, dmb_ish, fence, is_one_access, is_single, ldapr,
+    ldr, patch_of, read, read_by, stlr, thread_of, write, written_by
 from ArmMemory.Proofs.Alike use stores_small
 from ArmMemory.Runs use IsEnd, is_plain
 from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌<◌, ◌≤◌
@@ -17,7 +17,7 @@ from Rattle.assembler.specs.Arm64.Instructions use bits32
 use Rattle.assembler.specs.Arm64.Processor as Arm64
 from Rattle.assembler.specs.Arm64.Processor use IsNext, MayRun, Registers, arm_chip
 from Rattle.assembler.specs.Running use Abi, processor_of
-from Rattle.linux.specs.Claim use KeepsClaim, snapshot
+from Rattle.linux.specs.Claim use KeepsClaim, MayShow, snapshot
 from Rattle.linux.specs.Effects use Does, Flow, Sources, no_sources, sources_after, span_of
 from Rattle.linux.specs.Kernel use called_at, linux_for
 from Rattle.linux.specs.Lemmas.Alone use AreBytes, IsDone, at_span, finds, is_one, is_shown
@@ -25,12 +25,12 @@ from Rattle.linux.specs.Lemmas.Complete use falls_asleep, is_served, is_used
 from Rattle.linux.specs.Lemmas.Covered use IsCovered, is_covered
 from Rattle.linux.specs.Lemmas.Found use Includes, Looks, Set, can_find, knows, looks, nothing
 from Rattle.linux.specs.Lemmas.InOrder use
-    in_order, is_allowed, is_end, is_too_late, is_unsettled, left
+    in_order, is_allowed, is_end, is_too_late, is_unsettled, left, load_is_too_late
 from Rattle.linux.specs.Lemmas.Tasks use count_grows
 use Rattle.linux.specs.Parallel as Parallel
 from Rattle.linux.specs.Parallel use
-    IsBy, IsRun, MayLoad, MayStore, Reaches, RunsWellOnArm, Step, begun, goes_on, is_looking, just,
-    loads, stores
+    Disturbs, IsBy, IsRun, MayLoad, MayStore, Reaches, RunsWellOnArm, Step, begun, goes_on,
+    is_looking, just, loads, stores
 from RattleBehavior.Behavior use Source
 from RattleFunction.Processor use Cpu, Processor, Rights
 from RattleGuarantees.Guarantee use Claim
@@ -52,12 +52,13 @@ from RattleThreads.Machine use
     pages_from, ready, refuses_move, refuses_pages, reserves_pages, retires, retries, settles,
     sleeps_at, stops_sleeping, uses_stack, wakes_some, with_task, withdrawn, withdraws, woken_up,
     working
-from RattleThreads.Runs use IsSound, is_pinned
+from RattleThreads.Runs use IsSound, is_being_filled, is_pinned
 from native.Bool use eqb
 from native.Decide use ℕ_discrete
 from native.List use length
 from std.Bool use Bool, cond, false, true, ◌||◌
 from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
 from std.Option use Option, get_or, none, some
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
@@ -1255,34 +1256,38 @@ mod _ {abi : Abi arm_chip} (host : Host (processor_of arm_chip abi)) where
         pub keeps_claim : KeepsClaim claim (snapshot now)
         keeps_claim = let (x, _, _, _, is_run, _) = is_run turns in well.keeps x _ is_run
 
+        pub shows_then : now.ended ≡ none → MayShow source (snapshot now)
+        shows_then runs =
+            let (x, _, _, _, is_run, _) = is_run turns in well.may_show x _ is_run runs
+
         -- ## Nor two threads that meet too soon
 
-        -- Another thread stores to memory, and then this one goes on.
+        -- Another thread loads or stores, and then this one goes on.
         mod _ (runs : now.ended ≡ none) {id other : ThreadId} (apart : ¬ (other ≡ id))
             {before : Registers} {after : Cpu Registers} {flow : Flow} {it : Instruction}
             (is_ready : now.tasks other ≡ ready before)
             (none_asked : host.kernel.service_at before ≡ none)
-            (does_store : Does host.image
+            (does_access : Does host.image
               (record { registers = before; bytes = bytes })
               after flow
               (some it))
             (is_done : IsDone bytes after.bytes (some it)) {own next : Registers} {next_flow : Flow}
             (is_own : now.tasks id ≡ ready own) (none_yet : host.kernel.service_at own ≡ none) where
-          abbrev stored_too : Process (processor_of arm_chip abi)
-          stored_too = with_task now other (ready after.registers)
+          abbrev after_access : Process (processor_of arm_chip abi)
+          after_access = with_task now other (ready after.registers)
 
-          is_still_ready : stored_too.tasks id ≡ ready own
+          is_still_ready : after_access.tasks id ≡ ready own
           is_still_ready = at_other now.tasks other _ id (λ same. apart (sym same)) ∙ is_own
 
-          unfoldable has_stored : IsReached stored_too after.bytes (gets_there turns).0
-          has_stored =
+          unfoldable has_accessed : IsReached after_access after.bytes (gets_there turns).0
+          has_accessed =
               does_one other (gets_there turns).1 runs it is_done.0 is_done.1 is_done.2
                 λ x needs is_by.
-                  Parallel.runs is_ready none_asked does_store (is_by, λ m _. needs _ m)
+                  Parallel.runs is_ready none_asked does_access (is_by, λ m _. needs _ m)
 
           -- It has a `dmb ish` and begins a call. Without a fence of the other thread, the call can't use what that
-          -- stored.
-          pub is_not_pinned :
+          -- stored, nor fill what it loaded.
+          pub is_not_handed_over :
               Does host.image
                 (record { registers = own; bytes = after.bytes })
                 (record { registers = next; bytes = after.bytes })
@@ -1290,39 +1295,58 @@ mod _ {abi : Abi arm_chip} (host : Host (processor_of arm_chip abi)) where
                 (some dmb_ish)
               → {service found : Service} → host.kernel.service_at next ≡ some service
               → ((bytes : ℕ → ℕ) → found_in bytes service ≡ found)
-              → (address value : ℕ) → written_by it address ≡ some value
-              → read_by it address ≡ none
-              → ¬ (
-                  is_pinned {processor = processor_of arm_chip abi}
-                    (in_kernel next found entered)
-                    address
-                  ≡ true)
-          unfolding does_one does_none has_stored
-          is_not_pinned does_fence asks is_found address value stores_it loads_none uses_it =
+              → (address value : ℕ)
+              → (let calling : Task (processor_of arm_chip abi) = in_kernel next found entered in
+                  ((written_by it address ≡ some value)
+                    × (read_by it address ≡ none)
+                    × (is_pinned calling address ≡ true))
+                  ⊎ ((read_by it address ≡ some value) × (is_being_filled calling address ≡ true)))
+              → ⊥
+          unfolding does_one does_none has_accessed
+          is_not_handed_over does_fence asks is_found address value how =
               let m = length (gets_there turns).1.events in
               let has_fence =
-                does_one id has_stored runs dmb_ish refl (λ _ _ never. absurd (cc only never)) refl
+                does_one id has_accessed runs dmb_ish refl (λ _ _ never. absurd (cc only never))
+                  refl
                   λ x needs is_by.
                     Parallel.runs is_still_ready none_yet does_fence (is_by, λ m _. needs _ m) in
               let asked = does_none id has_fence runs λ x.
-                Parallel.enters (at_own stored_too.tasks id _) asks λ bytes _. is_found bytes in
+                Parallel.enters (at_own after_access.tasks id _) asks λ bytes _. is_found bytes in
               let (is_run, _) = runs_so asked in
               let (_, _, (is_by, does_it, _)) =
                 has_done first.memory.ram asked.events asked.events λ _ _. refl in
-              let (n, less, (is_own_fence, _), before) =
-                well.hands_over _ _ is_run id (write m) (λ same. apart (sym is_by ∙ same)) (address,
-                    value,
-                    ap (λ (task : Task (processor_of arm_chip abi)). is_pinned task address)
-                        (at_own (with_task stored_too id (ready next)).tasks id _)
-                      ∙ uses_it,
-                    (omega, ap (λ (it : Instruction). written_by it address) does_it ∙ stores_it),
-                    λ (_, reads).
-                      cc only (ap (λ (it : Instruction). read_by it address) does_it, reads,
-                        loads_none)) in
-              is_too_late _ _ _ _ m n (λ same. apart (sym is_by ∙ same ∙ is_own_fence))
-                (omega only (
-                  subst (λ (count : ℕ). n < count) (at_own has_fence.called id (suc (suc m))) less))
-                before
+              let is_calling = at_own (with_task after_access id (ready next)).tasks id _ in
+              let refuses =
+                λ (e : Effect) (is_by : thread_of (its asked) e ≡ other)
+                    (is_late : (n : ℕ)
+                      → ¬ (thread_of (its asked) e ≡ (its asked).thread n)
+                      → n ≤ suc m
+                      → ¬ Before (its asked) e (fence n))
+                    (disturbs : Disturbs host (its asked) _ e).
+                  let (n, less, (is_own_fence, _), before) =
+                    well.hands_over _ _ is_run id e (λ same. apart (sym is_by ∙ same)) disturbs in
+                  is_late n (λ same. apart (sym is_by ∙ same ∙ is_own_fence))
+                    (omega only (
+                      subst (λ (count : ℕ). n < count) (at_own has_fence.called id (suc (suc m)))
+                        less))
+                    before in
+              elim how [
+                | inl (stores_it, loads_none, uses_it) ↦
+                    refuses (write m) is_by (is_too_late _ _ _ _ m) (address, value,
+                      ap (λ (task : Task (processor_of arm_chip abi)). is_pinned task address)
+                          is_calling
+                        ∙ uses_it,
+                      (omega, ap (λ (it : Instruction). written_by it address) does_it ∙ stores_it),
+                      λ (_, reads).
+                        cc only (ap (λ (it : Instruction). read_by it address) does_it, reads,
+                          loads_none))
+                | inr (loads_it, fills_it) ↦
+                    refuses (read m) is_by (load_is_too_late _ _ _ _ m) (address, value,
+                      ap (λ (task : Task (processor_of arm_chip abi)). is_being_filled task address)
+                          is_calling
+                        ∙ fills_it,
+                      (omega, ap (λ (it : Instruction). read_by it address) does_it ∙ loads_it))
+              ]
 
           -- Or it loads what the other one stored, by an `ldr`.
           pub is_not_loaded : {old : Span}
@@ -1334,10 +1358,10 @@ mod _ {abi : Abi arm_chip} (host : Host (processor_of arm_chip abi)) where
               → IsDone after.bytes after.bytes (some (ldr old))
               → (address value : ℕ) → written_by it address ≡ some value
               → ¬ (patch_of old address ≡ some value)
-          unfolding does_one has_stored
+          unfolding does_one has_accessed
           is_not_loaded {old} does_load is_done_too address value stores_it loads_it =
               let has_loaded =
-                does_one id has_stored runs (ldr old) is_done_too.0 is_done_too.1 is_done_too.2
+                does_one id has_accessed runs (ldr old) is_done_too.0 is_done_too.1 is_done_too.2
                   λ x needs is_by.
                     Parallel.runs is_still_ready none_yet does_load (is_by, λ m _. needs _ m) in
               let (is_run, _) = runs_so has_loaded in

@@ -20,7 +20,7 @@ from native.Decide use dec_lt, ℕ_discrete
 from std.Bool use cond, true
 from std.Logic use inr
 from std.Option use Option, none, some
-from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
 mod _ (does : (n : ℕ) → Instruction) where
   -- Which of the first `n` stored there last.
@@ -169,6 +169,23 @@ mod _ (start : (address : ℕ) → ℕ) (count : ℕ) (thread : (n : ℕ) → Th
       by_step (by_kernel never) = never
   is_too_late m n _ next (through {b} _ step rest) =
       omega only (rises (write m) b step, climbs rest, next)
+
+  -- Nor is a load.
+  pub load_is_too_late :
+      (m n : ℕ) → ¬ (thread m ≡ thread n) → n ≤ suc m → ¬ Before in_order (read m) (fence n)
+  load_is_too_late m n apart next (at_once _ _ step) = by_step step
+    where
+      by_step : ¬ Directly in_order (read m) (fence n)
+      by_step (by_thread (same, _) _) = apart same
+      by_step (by_need _ never) = never
+      by_step (by_swap never) = never
+      by_step (by_memory _ never) = never
+      by_step (by_kernel never) = never
+  load_is_too_late m n apart next (through {b = write w} _ step rest) =
+      let same : w ≡ m = omega only (rises (read m) (write w) step, climbs rest, next) in
+      is_too_late m n apart next (subst (λ w. Before in_order (write w) (fence n)) same rest)
+  load_is_too_late m n _ next (through {b} _ step rest) =
+      omega only (rises (read m) b step, climbs rest, next, within b)
 
   -- Nothing comes between a store and the load that comes next, in another thread.
   pub is_unsettled : (m address value : ℕ)

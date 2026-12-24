@@ -322,7 +322,7 @@ mod _ {abi : Abi arm_chip} {host : Host (processor_of arm_chip abi)}
     runs = it.runs;
   }
 
-  pub serves :
+  unfoldable pub serves :
       {registers : Registers} {service : Service} {phase next : Phase} {bytes left : ℕ → ℕ}
       {mapped later : ℕ → Bool} {after : Process (processor_of arm_chip abi)}
       (it : Gets (in_kernel registers service phase) bytes mapped)
@@ -349,7 +349,7 @@ mod _ {abi : Abi arm_chip} {host : Host (processor_of arm_chip abi)}
       }
 
   -- What Linux does for a call that shows in the trace.
-  pub answers :
+  unfoldable pub answers :
       {registers : Registers} {it : Transfer} {row : SystemCall} {bytes : ℕ → ℕ} {mapped : ℕ → Bool}
       (received : List (List ℕ)) (result : ℤ) (piece : Store)
       → Gets (in_kernel registers (transfers it) entered) bytes mapped
