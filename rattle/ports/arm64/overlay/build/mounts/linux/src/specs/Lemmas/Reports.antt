@@ -31,7 +31,7 @@ from std.Bool use Bool, false, true, ◌||◌
 from std.List use List, [], ◌∷◌
 from std.Logic use inl
 from std.Option use Option, none-ne-some, some, some-injective
-from std.Path use ap, refl, subst, subst⁻¹, ◌∙◌, ◌≡◌
+from std.Path use refl, subst, subst⁻¹, ◌∙◌, ◌≡◌
 
 abbrev pub report_list : Core → Range
 report_list start = range (start.register 31 - 16) 16

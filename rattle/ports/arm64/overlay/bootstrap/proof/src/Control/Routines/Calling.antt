@@ -16,7 +16,7 @@ from Rattle.assembler.specs.Running use From, Goal, state_of, the_processor
 from Rattle.object.types use symbol-Runtime as Runtime
 from Rattle.x64_refinement.specs.Convention use
     HasArguments, HasReturned, Holds, IsStart, Passing, Signature, Taken, after_arguments,
-    arguments_end, next_word, return_address, signature_by, slot_word, stack_slot, take_slot,
+    arguments_end, next_word, signature_by, slot_word, stack_slot, take_slot,
     type_of, word_bytes, word_passing, word_register, word_slot
 from RattleDenotation.Context use performs
 from RattleDenotation.Denotation use Flow, finish_with, or_fault, run_action
@@ -26,7 +26,6 @@ from RattleFunction.Agreement use is_private, lies_on, own_part
 from RattleFunction.Frames use Frame, frames_after
 from RattleFunction.Operations use IsRoutine, at_builtin, maps, routine_result, spawns
 from RattleFunction.Processor use Routine
-from RattleFunction.Proofs.Blocks use by_test
 from RattleFunction.Proofs.Frame use frame_after_others, whose_block
 use RattleFunction.Simulation as Simulation
 from RattleFunction.Simulation use
@@ -39,7 +38,7 @@ from RattleMachine.Thread use Computation
 from RattleMemory.Memory use Block, Memory
 from RattleMini.Arm64.Code use emit
 from RattleMini.Arm64.Words use into, under_frame
-from RattleMini.Code use given, size_of, ◌++◌
+from RattleMini.Code use given, ◌++◌
 from RattleMini.Frames use Home
 from RattleMini.Item use routine_item
 from RattleMini.Statements.Calls use Passed, call_code, pass_all, routine_call
@@ -61,7 +60,7 @@ from RattleMiniProof.Control.Routines.Words use AreWords, InRegisters, passes_al
 from RattleMiniProof.Control.Running use has_place, run_word
 from RattleMiniProof.Host use Host, any_view, item_for, runner_of
 from RattleMiniProof.Invariant use
-    Activation, At, Described, HasRegisters, Heap, IsFrame, Ready, Scope, encoding_in, entry_core,
+    Activation, At, Described, HasRegisters, Heap, IsFrame, Ready, Scope, encoding_in,
     frame_pointer, stack_pointer, the_frame, the_start, world_at
 from RattleMiniProof.Machine.Meaning use CanCompute, value
 from RattleMiniProof.Machine.Placed use

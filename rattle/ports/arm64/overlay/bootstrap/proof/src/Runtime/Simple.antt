@@ -5,13 +5,13 @@
 
 -- What the simplest routines do on the machine.
 
-from Prim.Native.Nat use zero, ℕ, ◌%◌, ◌+◌, ◌<◌, ◌^◌
+from Prim.Native.Nat use ℕ, ◌%◌
 from Rattle.assembler.specs.Arm64.Decoding use or_else, pick
-from Rattle.assembler.specs.Arm64.Instructions use movz, svc
+from Rattle.assembler.specs.Arm64.Instructions use movz
 from Rattle.assembler.specs.Arm64.Machine use Core, set_register
 from Rattle.assembler.specs.Arm64.Processor use arm_chip
 from Rattle.assembler.specs.Running use Abi, processor_of
-from Rattle.linux.specs.Kernel use own_service, service_of, svc_word
+from Rattle.linux.specs.Kernel use own_service
 from RattleBehavior.Behavior use exited, overflowed, panicked
 from RattleIntegers.Integer use ℤ
 from RattleLanguage.Bytes use range
@@ -23,13 +23,12 @@ from RattleMiniProof.Arm64.Running use AreWords, run, set_words, word_fetched
 from RattleMiniProof.Machine.Placed use At, first_of, rest_of
 from RattleMiniProof.Runtime.Running use
     Answered, Here, IsForLinux, Keeps, Serves, answers, asking_at, asks, gets, goes_back,
-    is_untouched, serves, shown_words, text
+    is_untouched, serves, text
 from RattleThreads.Build use Build
 from RattleThreads.Kernel use ends_process, unmaps
 from RattleThreads.Stubs use Condition, OnResult, Requests, RunsWithin
 from native.Bool use eqb, leb, ltb
 from std.Bool use Bool, false, true
-from std.Option use some
 from std.Path use refl, ◌∙◌, ◌≡◌
 
 -- A routine may change this register.

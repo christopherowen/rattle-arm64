@@ -29,42 +29,41 @@ from Rattle.linux.specs.Lemmas.Vectored use is_shared
 from Rattle.base.specs.Item use item_id
 use Rattle.x64_refinement.specs.Convention
 from Rattle.x64_refinement.specs.Convention use
-    HasReturned, Holds, Passing, Signature, in_word, is_callee_saved, signature_by, type_of,
+    HasReturned, Holds, Passing, Signature, in_word, signature_by, type_of,
     word_bytes, word_passing
 from RattleDenotation.Intrinsics use null
 use RattleDenotation.Operations as Operations
 from RattleDenotation.Operations use Builtin
 from RattleDenotation.Platform use Footprint, SystemCall
-from RattleFunction.Agreement use IsPublic, is_private
-from RattleFunction.Operations use IsRoutine, IsShared, wake_count
+from RattleFunction.Agreement use is_private
+from RattleFunction.Operations use IsRoutine, wake_count
 from RattleFunction.Processor use Cpu, Routine
 use RattleFunction.Processor as Routines
 from RattleFunction.Proofs.Blocks use by_test
-from RattleIntegers.Integer use negsuc, pos, ℤ
+from RattleIntegers.Integer use pos, ℤ
 from RattleLanguage.Bytes use end_of, range
 from RattleLanguage.Syntax use Ty, i64, u32, u64, u8
 from RattleLanguage.Target use aarch64
 from RattleLanguage.Types use scalar
 from RattleLanguage.Value use
-    Callee, Pointer, Provenance, Value, bool, fits, from_bits, int, ptr, to_block, to_function, unit
+    Callee, Pointer, Provenance, Value, bool, fits, from_bits, int, ptr, to_function, unit
 from RattleLinux.Proofs use
     Indirect, Row, by_attribute, by_header, by_list, call_of, indirect_row, kinds_of, rows
 from RattleLinux.SystemCalls use exit_group, linux_calls, same_name
 from RattleLinux.Vectored use at_cursor, at_offset, with_flags
-from RattleMemory.Memory use Memory, pointer_into
+from RattleMemory.Memory use pointer_into
 from RattleMini.Arm64.Code use image_start
 from RattleMini.Code use Code
 from RattleMini.Item use Places, descriptor_item
 from RattleMini.Runtime use
     call_code, call_named, exit_code, map_code, numbered_calls, overflow_code, panic_code,
     remap_code, report_code, spawn_code, unmap_code, wait_code, wake_code
-from RattleMiniProof.Arm64.Running use AreWords
 from RattleMiniProof.Host use HasWord, IsAt, mini_abi
 from RattleMiniProof.Machine.Placed use At
 from RattleMiniProof.Runtime.Calls use runs_call
 from RattleMiniProof.Runtime.Mapping use runs_map
 from RattleMiniProof.Runtime.Report use HasFrame, list_is_scratch, runs_report
-from RattleMiniProof.Runtime.Running use Here, IsForLinux, Keeps, shown_words, text
+from RattleMiniProof.Runtime.Running use IsForLinux, shown_words, text
 from RattleMiniProof.Runtime.Simple use
     Returning, overflows, panics, runs_empty_unmap, runs_exit, runs_remap, runs_unmap
 from RattleMiniProof.Runtime.Waiting use runs_wait, runs_wake
@@ -75,17 +74,17 @@ from RattleMiniProof.Runtime.Values use
     write_i64,
     write_pointer, write_unit
 from RattleThreads.Build use Build, IsRegion, Region, region_in, setting_of
-from RattleThreads.Kernel use IsEnough, Kernel, Service, finds_transfer, maps, unmaps, wakes
+from RattleThreads.Kernel use IsEnough, Kernel, Service, maps, unmaps, wakes
 use RattleThreads.Stubs
 from RattleThreads.Stubs use
     Begins, Does, DoesCall, DoesExit, DoesMap, DoesRemap, DoesSpawn, DoesUnmap, DoesWait, IsCalled, IsPublicIn,
-    Knowledge, RequestsOnly, encoding_in, provenance_of, stack_below
+    Knowledge, RequestsOnly, encoding_in, provenance_of
 from RattleLanguage.Options use all
 from RattleLemmas.Text use codes
-from native.Bool use eqb, leb, ltb
+from native.Bool use eqb, ltb
 from native.List use get_elem?, take
-from std.Bool use Bool, beq, cond, false, not, true, ◌&&◌
-from std.List use List, [], map, ◌∷◌
+from std.Bool use Bool, beq, cond, false, true, ◌&&◌
+from std.List use List, [], ◌∷◌
 from std.Logic use inl, inr, ◌⊎◌
 from std.Option use Option, none, some, some-injective
 from std.Path use ap, refl, subst, subst⁻¹, sym, transport, ◌∙◌, ◌≡◌

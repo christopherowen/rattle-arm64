@@ -19,7 +19,7 @@ from RattleFunction.Proofs.Frame use InFrame, frame_at_start, is_spill, no_slots
 from RattleMachine.Thread use Thread
 from RattleMini.Arm64.Code use emit, image_start
 from RattleMini.Arm64.Words use put
-from RattleMini.Code use Code, nothing, ◌++◌
+from RattleMini.Code use Code, nothing
 from RattleMini.Frames use image_depth, result_depth, spare_depth
 from RattleMini.Statements.Calls use link, note, spill_registers
 from RattleMiniProof.Activation.Changes use arguments_top, is_even, is_ordered, same_load
@@ -37,7 +37,7 @@ from RattleMiniProof.Machine.Placed use
 from native.Bool use eqb, ltb
 from std.Bool use Bool, false, true, ◌||◌
 from std.Logic use inl, inr, ◌⊎◌
-from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+from std.Path use refl, sym, ◌∙◌, ◌≡◌
 
 -- The words that the caller passes, and where the result goes.
 abbrev pub is_incoming : (r : ℕ) → Bool

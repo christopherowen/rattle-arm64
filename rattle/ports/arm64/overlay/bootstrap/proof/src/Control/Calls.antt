@@ -60,7 +60,7 @@ from RattleMiniProof.Control.Returned use HasReturned, Made, after_return, calle
 from RattleMiniProof.Host use runner_of
 from RattleMiniProof.Invariant use
     Activation, At, Described, HasRegisters, HasValue, Heap, IsFrame, IsLaidOut, Ready, Scope,
-    frame_pointer, stack_pointer, the_start, world_at
+    frame_pointer, the_start, world_at
 from RattleMiniProof.Machine.Placed use first_of, past, rest_of, size_of-join, size_of-nothing
 from RattleMiniProof.Objects.Layouts use is_type_size
 from RattleMiniProof.Operands.Callees use code_found

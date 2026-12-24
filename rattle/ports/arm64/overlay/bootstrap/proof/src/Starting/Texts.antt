@@ -15,7 +15,7 @@ from RattleLanguage.Options use all
 from RattleLinuxInputs.Inputs use Inputs, are_possible, input_bytes, is_string, terminated
 from native.Bool use ltb
 from native.List use get_or, length
-from std.Bool use Bool, true, ◌&&◌
+from std.Bool use Bool, true
 from std.List use List, [], ◌++◌, ◌∷◌
 from std.Logic use inl, inr, ◌⊎◌
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌

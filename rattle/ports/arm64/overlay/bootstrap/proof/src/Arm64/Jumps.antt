@@ -14,7 +14,7 @@ from RattleFunction.Proofs.Blocks use by_test
 from RattleMini.Code use given, size_of
 from RattleMiniProof.Machine.Placed use At, ends_low, given_code, past, was_given
 from native.Bool use eqb, ltb
-from std.Bool use Bool, cond, false, true
+from std.Bool use Bool, false, true
 from std.Option use Option
 from std.Path use ap, refl, ◌∙◌, ◌≡◌
 
@@ -56,12 +56,6 @@ mod _ {text : ℕ → Option ℕ} {from : ℕ} where
   pub ahead_size : (distance : ℕ) → At text (ahead distance) from → size_of (ahead distance) ≡ 4
   unfolding ahead
   ahead_size distance at = (guarded _ (jump (distance / 4 + 1)) at).2
-
-  pub ahead_if_size : (c : Condition) (distance : ℕ)
-      → At text (ahead_if c distance) from
-      → size_of (ahead_if c distance) ≡ 4
-  unfolding ahead_if
-  ahead_if_size c distance at = (guarded _ (jump_if c (distance / 4 + 1)) at).2
 
   pub ahead_if_zero_size : (r distance : ℕ)
       → At text (ahead_if_zero r distance) from

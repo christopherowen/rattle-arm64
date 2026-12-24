@@ -36,7 +36,7 @@ from RattleThreads.Kernel use
     Kernel, Service, claims_stack, ends_process, ends_thread, maps, reads_size, sets_up,
     stack_limit, starts_thread, unmaps, waits, wakes, yields
 from native.Bool use eqb, leb, ltb
-from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.Bool use Bool, cond, false, not, ◌&&◌, ◌||◌
 from std.List use List, [], ◌∷◌
 from std.Option use Option, none, some
 from std.Path use ◌≡◌

@@ -8,7 +8,7 @@
 
 -- Division a bit at a time, as numbers.
 
-from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
 from RattleFunction.Proofs.Blocks use by_test
 from native.Bool use ltb
 from native.Nat use div-add-mod, div-eq_of_lt-le, mul-le-mul_left, mul-le-mul_right, pow-succ'

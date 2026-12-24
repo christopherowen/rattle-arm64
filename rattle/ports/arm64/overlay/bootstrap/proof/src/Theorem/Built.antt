@@ -6,24 +6,21 @@
 -- The linked executable, once it is loaded, has the runtime's routines where MIR's operations look for
 -- them.
 
-from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
-from Prim.Native.String use String
-from Rattle.assembler.specs.Arm64.Processor use arm_chip, code_text
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Arm64.Processor use code_text
 from Rattle.assembler.specs.Loaded use HasText
-from Rattle.assembler.specs.Running use processor_of
 from Rattle.link.specs.Internal.Elf use load_address
 from Rattle.link.specs.Internal.Sections use in_pages
-from Rattle.link.specs.Link use definitions_of, is_code
+from Rattle.link.specs.Link use is_code
 from Rattle.link.specs.Loading use ProcessImage
 from Rattle.link.specs.Memory use HasProgram, initial_bytes
 from Rattle.link.specs.Placement use end_of_item, start_of_item
 from Rattle.object.specs.Contents use size_of
 from Rattle.object.specs.Object use Definition, Object, symbol_of
 from Rattle.object.types use
-    IgnoreAction, MapPages, Overflow, Panic, RemapPages, Settings, Spawn, SystemCall, UnmapPages, Wait,
-    Wake, contents-Contents as Kinds, symbol-Symbol as Symbol
+    Settings, contents-Contents as Kinds, symbol-Symbol as Symbol
 from Rattle.runtime_theory.specs.Lemmas.Memory.Items use
-    HasStart, Mapped, Owns, address_of, constant_is_in_image, image_of, is_fixed, is_on_stack,
+    HasStart, Mapped, Owns, address_of, constant_is_in_image, image_of, is_fixed,
     item_is_inside, items, place_of, text_range
 from Rattle.runtime_theory.specs.Lemmas.Memory.Lists use IsIn, holds_of_one
 from RattleFunction.Processor use Routine
@@ -43,10 +40,10 @@ from RattleMini.Item use
 from RattleMini.Linker.Directory use Hints, compare_symbols, offset_of, places, same_symbol
 from RattleMini.Linker.Slots use first_named, is_from_runtime, named
 from RattleMini.Program use
-    as_contents, code_for, define, first_local, is_among, is_an_input, is_complete, may_keep,
+    as_contents, code_for, define, first_local, is_among, is_complete, may_keep,
     program_of, runtime, runtime_or_nothing, usual_config
 from RattleMini.Runtime use
-    coded, input_bounds, map_code, region_for, runtime_definitions, start_code
+    coded, input_bounds, region_for, runtime_definitions
 from RattleMini.Source use Source
 from RattleMini.Symbols use symbol_at, symbol_for
 from RattleMiniProof.Data.Given use Defines, IsGiven

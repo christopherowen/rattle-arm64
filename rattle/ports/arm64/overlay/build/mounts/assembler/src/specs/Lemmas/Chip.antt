@@ -13,7 +13,7 @@ from Rattle.assembler.specs.Arm64.Instructions use Instruction
 from Rattle.assembler.specs.Arm64.Machine use
     Around, Core, byte_count, execute, fetch, fetched, may_run, next, step
 from Rattle.assembler.specs.Arm64.Processor use
-    Is, IsNext, IsWord, Registers, Step, arm_chip, around, code_text, core_in
+    IsWord, Registers, Step, arm_chip, around, code_text, core_in
 from Rattle.assembler.specs.Follows use Follows, HasText, Shows
 from Rattle.assembler.specs.Lemmas.Atomics use same_atomic
 from Rattle.assembler.specs.Loaded use Text
@@ -22,7 +22,7 @@ from RattleLists.Cases use same_some
 from native.Bool use eqb
 from std.Bool use Bool, false, true
 from std.Option use Option, none, some, some-injective
-from std.Path use ap, refl, subst⁻¹, sym, ◌∙◌, ◌≡◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
 
 mod _ {image : Image} {text : Text} (has : HasText image text) where
   same_byte : (address n : ℕ) → text address ≡ some n → code_text image address ≡ some n

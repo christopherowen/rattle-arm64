@@ -5,13 +5,13 @@
 
 -- From the bytes that code has written to those that a command means.
 
-from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌
+from Prim.Native.Nat use ℕ, ◌+◌, ◌/◌, ◌<◌, ◌^◌
 from Rattle.assembler.specs.Machine use stored
 from Rattle.x64_refinement.specs.Convention use word_bytes
 from Rattle.x64_refinement.specs.Lemmas.Values use bytes_of_low_part, word_bytes-suc
 from RattleMiniProof.Machine.Commands.Written use is_written, nothing_written, written_more
 from RattleMiniProof.Machine.Meaning use joined, written
-from std.Path use ap, sym, ◌∙◌, ◌≡◌
+from std.Path use ap, ◌∙◌, ◌≡◌
 
 pub stored_is_written : (count address word : ℕ) (bytes : ℕ → ℕ) (a : ℕ)
     → stored count address word bytes a ≡ written address count (word_bytes word) bytes a

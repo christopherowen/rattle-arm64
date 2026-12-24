@@ -6,32 +6,31 @@
 
 -- A command's code does what the command means.
 
-from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
 from Rattle.assembler.specs.Instructions use Bits64, Width
-from Rattle.assembler.specs.Words use byte_count, load as read, stored, wrap
+from Rattle.assembler.specs.Words use byte_count
 from Rattle.x64_refinement.specs.Convention use word_bytes
 from RattleMini.Arm64.Code use ahead, ahead_if_zero, emit
 from RattleMini.Arm64.Commands use
-    all, command_code, either_way, filling, short_copy, spreading, store_two, store_word,
+    all, command_code, short_copy, store_two, store_word,
     three_words, two_words, up, widest
-from Rattle.assembler.specs.Arm64.Instructions use add_imm, bits64
-use Rattle.assembler.specs.Arm64.Instructions as A64
+from Rattle.assembler.specs.Arm64.Instructions use add_imm
 from Rattle.assembler.specs.Arm64.Machine use Around, Core
 from RattleMiniProof.Arm64.Bulk use
     Writes, copies_up, fills, moves_either_way, part_of, short_copies, spreads
 from RattleMiniProof.Arm64.Jumps use ahead_size, jumps, jumps_if_zero
 from RattleMiniProof.Arm64.Leaves use
-    Sets, apart, chain, is_own, put_runs, runs_nothing, sets, sets_as, sets_changed
+    apart, chain, is_own, put_runs, runs_nothing, sets, sets_as, sets_changed
 from RattleMiniProof.Arm64.Ordered use stores_ordered
 from RattleMiniProof.Arm64.Running use
-    AreWords, From, Goal, Runs, assume_bytes, assume_words, run, same_place
+    AreWords, Goal, Runs, assume_bytes, assume_words, run, same_place
 from RattleMiniProof.Arm64.Station use
-    Changed, IsAt, Station, read_same, set_changed, still_at, then_changed
+    Changed, IsAt, Station, read_same, still_at, then_changed
 from RattleMiniProof.Arm64.Streams use
-    CanTouch, IsWhole, can_read, can_write, go_store_at, width_range
+    CanTouch, IsWhole, can_read, can_write, go_store_at
 from RattleMiniProof.Arm64.Words use
-    Aside, Computes, later, later_sets, puts_aside, takes_back, word_runs
-from RattleMini.Arm64.Words use into, is_home, is_working, put, reload, size_for, spill
+    later, later_sets, puts_aside, takes_back, word_runs
+from RattleMini.Arm64.Words use is_home, is_working, put, reload
 from RattleFunction.Proofs.Blocks use by_test
 from RattleLanguage.Bytes use in_range, range
 from RattleMini.Code use Code, size_of, ◌++◌
@@ -40,9 +39,9 @@ from RattleMini.Words use
     Command, Word, branch, copy, fill_bytes, move_bytes, skip, spread, store, store_long, ◌⨾◌
 from RattleMiniProof.Machine.Commands.Ending use high_bytes, low_bytes, stored_is_written
 from RattleMiniProof.Machine.Commands.Written use
-    Written, is_written, nothing_written, written_more
+    is_written, nothing_written, written_more
 from RattleMiniProof.Machine.Meaning use AllIn, CanCompute, CanRun, after, joined, value, written
-from RattleMiniProof.Machine.Placed use At, first_of, past, past-join, rest_of
+from RattleMiniProof.Machine.Placed use At, first_of, past-join, rest_of
 from native.Bool use eqb, leb, ltb
 from native.Nat use mod-lt
 from std.Bool use Bool, cond, false, true

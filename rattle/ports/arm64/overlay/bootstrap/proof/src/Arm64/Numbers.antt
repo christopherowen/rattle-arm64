@@ -6,17 +6,16 @@
 -- Facts about 64-bit numbers: counts of bits, bounds, and what the flags say after a comparison.
 
 from Prim.Native.Nat use
-    bit_and, bit_or, bit_xor, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+    bit_and, bit_or, bit_xor, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
 from Rattle.assembler.specs.Loaded use sign_extend
-from Rattle.assembler.specs.Words use flip_sign, invert, is_negative, signed_shr, wrap
-from Rattle.assembler.specs.Arm64.Instructions use Condition, eq, hi, lo, lt
-from Rattle.assembler.specs.Arm64.Machine use bit, flags_of, holds, reversed
+from Rattle.assembler.specs.Words use flip_sign, invert, is_negative, signed_shr
+from Rattle.assembler.specs.Arm64.Instructions use eq, hi, lo, lt
+from Rattle.assembler.specs.Arm64.Machine use flags_of, holds, reversed
 from RattleFunction.Proofs.Blocks use by_test
-from RattleLemmas.Bits use count_leading_zeros, count_low_ones, count_trailing_zeros
+from RattleLemmas.Bits use count_leading_zeros, count_trailing_zeros
 from native.Bits use bit_and-le_left, bit_or-lt-two-pow, bit_xor-lt-two-pow
-from native.Bool use eqb, leb, ltb
+from native.Bool use eqb, ltb
 from native.Nat use div-le_self, pow-succ'
-from std.Bool use Bool, cond, false, true
 from std.Path use ap, refl, ◌∙◌, ◌≡◌
 
 -- ---- Counts of bits

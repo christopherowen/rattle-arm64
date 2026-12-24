@@ -26,7 +26,7 @@ from RattleMachine.Thread use Caller, Computation, Thread, at_node
 from RattleMemory.Memory use Memory
 from RattleTrees.Node use choose, ω
 from std.Bool use Bool, true, ◌&&◌, ◌||◌
-from std.List use List, []
+from std.List use List
 
 -- The rest of a `Processor`.
 pub record Abi (chip : Chip) : Type 1 where

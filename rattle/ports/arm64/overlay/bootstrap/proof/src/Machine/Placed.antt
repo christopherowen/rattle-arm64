@@ -5,7 +5,7 @@
 
 -- Code that is in memory.
 
-from Prim.Native.Nat use Ordering, compare, ℕ, ◌+◌, ◌-◌, ◌<◌
+from Prim.Native.Nat use Ordering, compare, ℕ, ◌+◌, ◌-◌
 from Rattle.assembler.specs.Loaded use HasText, IsUserAddress, Text
 from Rattle.object.specs.Code use little_endian
 from Rattle.object.specs.Lemmas.Relocate use length-little_endian

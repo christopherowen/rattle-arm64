@@ -8,9 +8,8 @@
 from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
 from Prim.Native.String use String
 from Rattle.assembler.specs.Arm64.Processor use arm_chip, code_text
-from Rattle.assembler.specs.Follows use HasCode
 from Rattle.assembler.specs.Lemmas.Chip use arm_follows
-from Rattle.assembler.specs.Running use Abi, processor_of, the_processor
+from Rattle.assembler.specs.Running use Abi, processor_of
 from Rattle.link.specs.Internal.Elf use load_address
 from Rattle.link.specs.Internal.Sections use in_pages
 from Rattle.link.specs.Loading use ProcessImage
@@ -21,7 +20,7 @@ from Rattle.linux.specs.Lemmas.Operands use IsListed, is_indirect, which_row
 from Rattle.object.specs.Object use Definition, symbol_of
 from Rattle.object.types use
     FirstLocal, LocalsAlign, LocalsEnd, LocalsStart, MapPages, Overflow, Panic, RemapPages, Settings, Spawn, SystemCall,
-    UnmapPages, Wait, Wake, contents-Contents as Kinds, symbol-Marker as Marker,
+    UnmapPages, Wait, Wake,
     symbol-Runtime as Runtime, symbol-Symbol as Symbol
 from Rattle.runtime_theory.specs.Lemmas.Memory.Items use
     HasStart, Mapped, address_of, has_item, image_of, items, linked_of
@@ -30,19 +29,15 @@ from Rattle.runtime_theory.specs.Lemmas.Memory.Loads use
     build_of, is_laid_out, locals_size, region_fits
 from Rattle.runtime_theory.specs.Lemmas.Theorem.Core use HasOffsets
 use RattleBehavior.Behavior
-from RattleBehavior.Budget use bytes_for
-from RattleBehavior.Locals use layout_of_local
-from RattleDenotation.Operations use call
 use RattleDenotation.Platform
 from RattleDenotation.Platform use Event, Exchange, calls_in
 from RattleFunction.Function use CallSite, Implements, routine_of
 from RattleFunction.Proofs.Blocks use by_test
 from RattleFunction.Processor use Image, Routine, function
 from RattleLanguage.Bytes use Range, end_of
-from RattleLanguage.Layout use Layout
 from RattleLanguage.Options use all, bind, find
 from RattleLanguage.Proofs.Options use bind_found
-from RattleLanguage.Syntax use FunctionId, StaticId, Ty, u8
+from RattleLanguage.Syntax use FunctionId, StaticId, Ty
 from RattleLanguage.Target use aarch64
 from RattleLanguage.Types use scalar
 from RattleLanguage.Value use Callee
@@ -51,13 +46,12 @@ from RattleLinux.SystemCalls use linux_calls, same_name
 from RattleMini.Arm64.Code use ahead_if_zero, emit, image_start
 from RattleMini.Arm64.Words use put, put_part
 from RattleMini.Code use Code, before, bytes_of, given, is_valid, nothing, parts_of, ◌++◌
-from RattleMini.Control use function_code
 from RattleMini.Item use
-    Item, Places, descriptor_item, function_item, routine_item, static_item
+    Item, descriptor_item, function_item, routine_item, static_item
 from RattleMini.Linker.Directory use Hints, compare_symbols, offset_of, places, same_symbol
 from RattleMini.Linker.Slots use first_named
 from RattleMini.Program use
-    define, first_local, is_among, is_complete, main_callee, program_of, runtime_or_nothing, usual_config
+    define, first_local, is_among, is_complete, program_of, runtime_or_nothing, usual_config
 from RattleMini.Runtime use
     ask, back, call_code, call_named, coded, coded_calls, exit_code, find_time, map_code, move_flags,
     narrow_from, need_time, numbered_calls, overflow_code, report_code, panic_code, region_for,
@@ -69,7 +63,7 @@ from RattleMiniProof.Data.Given use IsGiven
 use RattleMiniProof.Data.Statics
 from RattleMiniProof.Data.Tables use has_tables
 from RattleMiniProof.Functions use simulates
-from RattleMiniProof.Host use HasWord, Host, IsAt, is_code, item_for, mini_abi, runner_of
+from RattleMiniProof.Host use HasWord, Host, IsAt, is_code, item_for, mini_abi
 from RattleMiniProof.Link.Claim use IsLinked
 from RattleMiniProof.Link.Directory use same_symbol-eq, same_symbol_of_eq
 from RattleMiniProof.Machine.Placed use At
@@ -88,7 +82,7 @@ from std.Bool use Bool, beq, false, true
 from std.List use List, [], ◌∷◌
 from std.Logic use inl, inr
 from std.Option use Option, some, some-injective
-from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
 
 first_has_symbol : (symbol : Symbol) (all : List Definition) {it : Definition}
     → first_named symbol all ≡ some it

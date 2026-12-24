@@ -45,7 +45,7 @@ from RattleMiniProof.Activation.Changes use
 from RattleMiniProof.Activation.Trees use assuming, unless_fault, world_on
 from RattleMiniProof.Arm64.Accesses use goes_under, loads, puts, set_twice, stores
 from RattleMiniProof.Arm64.Leaves use read_small
-from RattleMiniProof.Arm64.Worlds use code_goal, run_code, then_mir
+from RattleMiniProof.Arm64.Worlds use run_code, then_mir
 from RattleMiniProof.Control.Claims use GoesOn, IsAt
 from RattleMiniProof.Host use runner_of
 from RattleMiniProof.Invariant use

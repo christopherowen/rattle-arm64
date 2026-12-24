@@ -6,7 +6,6 @@
 -- What a function's code assumes of the executable around it.
 
 from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌<◌, ◌^◌
-from Prim.Native.String use String
 from Rattle.assembler.specs.Follows use Chip, Follows, HasCode, core_of
 from Rattle.assembler.specs.Loaded use Linked
 from Rattle.assembler.specs.Running use Abi, Runner

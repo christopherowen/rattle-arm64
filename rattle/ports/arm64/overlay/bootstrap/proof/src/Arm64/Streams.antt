@@ -6,7 +6,7 @@
 -- What the loops that copy and fill bytes do. The way to state it follows Rattle's
 -- `bootstrap/proof/src/Machine/Commands/Streams.antt`.
 
-from Prim.Native.Nat use bit_and, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Prim.Native.Nat use bit_and, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
 from Rattle.assembler.specs.Instructions use Bits16, Bits32, Bits64, Bits8, Width
 from Rattle.assembler.specs.Words use byte_count, load as read, stored, wrap
 from Rattle.x64_refinement.specs.Convention use word_bytes
@@ -20,10 +20,10 @@ from Rattle.assembler.specs.Arm64.Machine use Around, Core, all_from
 use Rattle.assembler.specs.Arm64.Machine as Arm
 from RattleMiniProof.Arm64.Leaves use Sets, apart, chain, read_small, sets, sets_as, sets_twice
 from RattleMiniProof.Arm64.Loops use loops, picks_code
-from RattleMiniProof.Arm64.Running use AreWords, From, Goal, Runs, assume_words, run, same_place
+from RattleMiniProof.Arm64.Running use From, Goal, Runs, assume_words, run, same_place
 from RattleMiniProof.Arm64.Station use Station, all_allowed, is_multiple
 from RattleMini.Arm64.Words use excess, is_working, size_for
-from RattleMini.Code use Code, size_of, ◌++◌
+from RattleMini.Code use ◌++◌
 from RattleMiniProof.Machine.Commands.Written use Joins, Written, nothing_written, written_more
 from RattleMiniProof.Machine.Meaning use AllIn
 from RattleMiniProof.Machine.Placed use At, first_of, past, past-join, rest_of

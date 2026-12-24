@@ -13,7 +13,7 @@ from RattleMiniProof.Arm64.Jumps use
 from RattleMiniProof.Arm64.Running use From, Goal, Runs, same_place
 from RattleMini.Code use Code, size_of, ◌++◌
 from RattleMiniProof.Machine.Placed use At, first_of, past, past-join, rest_of
-from std.Path use refl, ◌∙◌, ◌≡◌
+from std.Path use ◌∙◌, ◌≡◌
 
 mod _ {around : Around} (goal : Goal around) where
   -- The code that `if_zero` picks.

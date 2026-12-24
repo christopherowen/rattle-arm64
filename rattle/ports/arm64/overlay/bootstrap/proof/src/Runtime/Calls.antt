@@ -5,7 +5,7 @@
 
 -- What the routine for a call that transfers data does on the machine.
 
-from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
 from Rattle.assembler.specs.Arm64.Instructions use
     add, lsl, lsr, movz, msub, mul, three, two, uxtw
 from Rattle.assembler.specs.Arm64.Machine use Around, Core, set_register
@@ -18,7 +18,7 @@ from RattleIntegers.Integer use ℤ
 from RattleLanguage.Syntax use i64
 from RattleLanguage.Value use fits, from_bits
 from RattleMini.Arm64.Code use emit
-from RattleMini.Code use Code, nothing, ◌++◌
+from RattleMini.Code use Code, nothing
 from RattleMini.Runtime use
     answer_register, call_code, flags_register, move_flags, moves_flags, narrow_from
 from RattleMiniProof.Arm64.Leaves use chain, runs_nothing

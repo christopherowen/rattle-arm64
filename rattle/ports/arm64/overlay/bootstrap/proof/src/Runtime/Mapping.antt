@@ -6,11 +6,11 @@
 -- Mapping pages. After a refusal the routine unmaps the regions that wait for a thread. It takes them
 -- by an atomic swap.
 
-from Prim.Native.Nat use max, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Prim.Native.Nat use max, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
 from Rattle.assembler.specs.Arm64.Atomics use Atomic, performed
 from Rattle.assembler.specs.Arm64.Decoding use or_else, pick
 from Rattle.assembler.specs.Arm64.Instructions use
-    add_imm, cmp, cset, eq, lsr, movz, sub_imm, svc, three
+    add_imm, cmp, cset, eq, lsr, movz, sub_imm, three
 use Rattle.assembler.specs.Arm64.Instructions as A64
 from Rattle.assembler.specs.Arm64.Machine use Around, Core, bit, fetched, set_register
 from Rattle.assembler.specs.Arm64.Processor use Is, arm_chip, register_in
@@ -32,13 +32,13 @@ from RattleMini.Code use Code, size_of, ◌++◌
 from RattleMini.Runtime use
     ask, ask_for_pages, back, if_refused, make_room, map_code, release, take_slot, unmap_region
 from RattleMiniProof.Arm64.Jumps use jumps_if_zero
-from RattleMiniProof.Arm64.Leaves use Sets, chain, put_runs
+from RattleMiniProof.Arm64.Leaves use put_runs
 from RattleMiniProof.Arm64.Running use
     From, Goal, assume_words, atomic_emitted, run, same_place, stored_small
 from RattleMiniProof.Machine.Placed use At, first_of, past, past-join, rest_of
 from RattleMiniProof.Runtime.Running use
-    Answered, Goes, Here, IsForLinux, Keeps, SameBytes, Serves, Within, answers, asking_at, asks,
-    gets, goes_back, goes_here, running, shown_words, stops, text
+    Goes, Here, IsForLinux, Keeps, SameBytes, Serves, Within, answers, asking_at, asks,
+    gets, goes_back, goes_here, running, stops, text
 from RattleMiniProof.Runtime.Simple use Returning, still
 from RattleMiniProof.Runtime.Values use sign_of
 from RattleThreads.Build use ArePages, Build, kept_at, slot_at, slot_value
@@ -48,7 +48,7 @@ from RattleThreads.Stubs use
     Condition, IsAtLock, OnResult, Releases, Requests, RunsWithin
 from native.Bool use eqb, leb, ltb
 from std.Bool use Bool, cond, false, not, true, ◌&&◌
-from std.Option use Option, some
+from std.Option use Option
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
 -- Where the two slots are, and the size of the regions that they name.

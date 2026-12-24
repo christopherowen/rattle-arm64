@@ -16,19 +16,17 @@ from Rattle.assembler.specs.Running use Abi, processor_of
 from Rattle.assembler.specs.Words use stored
 from Rattle.link.specs.Internal.Elf use load_address
 from Rattle.link.specs.Internal.Sections use in_pages
-from Rattle.link.specs.Link use definitions_of
 use Rattle.link.specs.Loading
 from Rattle.link.specs.Loading use ProcessImage
 from Rattle.link.specs.Memory use HasProgram
 from Rattle.linux.specs.Executable use IsFirst, IsHostOf
 from Rattle.linux.specs.Inputs use HasInputs, HoldsEach
-from Rattle.linux.specs.Kernel use holds_ignore, holds_long, linux_for
+from Rattle.linux.specs.Kernel use holds_ignore, linux_for
 from Rattle.linux.specs.Lemmas.Kernel use is_not_run
 from RattleLanguage.Options use is_some
 from Rattle.object.specs.Object use Definition
 from Rattle.object.types use
-    FirstLocal, IgnoreAction, Settings, Start, contents-Contents as Kinds, symbol-Marker as Marker,
-    symbol-Runtime as Runtime, symbol-Symbol as Symbol
+    FirstLocal, IgnoreAction, symbol-Symbol as Symbol
 from Rattle.runtime_theory.specs.Lemmas.Bounds use beside_bounds, holds_bounds, with_words
 from Rattle.runtime_theory.specs.Lemmas.Memory.FirstMemory use
     IsFirstMemory, IsPrepared, bounds_words, has_first_memory, lists_fit
@@ -46,7 +44,6 @@ use RattleBehavior.Behavior
 from RattleBehavior.Behavior use
     Shows as Displays, Status, as_loaded, has_aborted, has_exited, has_returned, is_deadlocked, is_running
 from RattleBehavior.Budget use bytes_for
-from RattleBehavior.Locals use LocalsNeed
 from RattleDenotation.Operations use call
 from RattleDenotation.Platform use Event
 use RattleDenotation.Program as Mir
@@ -104,8 +101,8 @@ from RattleThreads.Start use
     AreFree, IsPreparedIn, IsStart, Layouts, Prepares, no_pages
 from RattleThreads.Stubs use Begins
 use RattleThreads.Theorem as Threads
-from native.List use get_or, length, replicate
-from std.Bool use false, true, ◌&&◌, ◌||◌
+from native.List use get_or, replicate
+from std.Bool use false, true, ◌||◌
 from std.List use List, [], ◌∷◌
 from std.HLevel use ⊥_prop
 from std.Logic use ∥∥₁_elim

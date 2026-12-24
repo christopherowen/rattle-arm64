@@ -5,7 +5,7 @@
 
 -- Linux maps the segments that our headers describe.
 
-from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
 from Rattle.link.specs.Internal.Bytes use HasAt
 from Rattle.link.specs.Internal.Elf use
     CanWrite, MapsBody, Sections, bounds_of, encode_segment, header_with, headers_with,

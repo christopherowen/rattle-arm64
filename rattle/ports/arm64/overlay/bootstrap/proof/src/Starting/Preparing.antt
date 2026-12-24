@@ -6,27 +6,26 @@
 -- What the start code does before MIR runs: it claims a stack, and asks not to end when a pipe breaks.
 -- Whatever Linux answers, it goes on or gives up.
 
-from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Prim.Native.Nat use ℕ, ◌%◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
 from Rattle.assembler.specs.Arm64.Instructions use add_imm, dmb, movz, sub_imm, svc, three
 use Rattle.assembler.specs.Arm64.Instructions as A64
 from Rattle.assembler.specs.Arm64.Machine use Core, execute
 from Rattle.assembler.specs.Arm64.Processor use
-    Registers, arm_chip, around, code_text, core_in, counter_in, register_in
+    Registers, arm_chip, around, code_text, core_in, register_in
 from Rattle.assembler.specs.Follows use Shows
 from Rattle.assembler.specs.Lemmas.Chip use arm_follows
 from Rattle.assembler.specs.Arm64.Decoding use or_else, pick
 from Rattle.assembler.specs.Running use Abi, processor_of
 from Rattle.linux.specs.Kernel use
     brk_word, holds_ignore, linux_for, own_service, service_of, svc_word
-from RattleBehavior.Behavior use overflowed
-from RattleFunction.Processor use Cpu, Image
+from RattleFunction.Processor use Cpu
 from RattleIntegers.Integer use negsuc, pos, ℤ
-from RattleLanguage.Bytes use Range, end_of, in_range, is_inside, range
+from RattleLanguage.Bytes use Range, in_range, is_inside, range
 from RattleLanguage.Syntax use i64
 from RattleLanguage.Value use from_bits
 from RattleMini.Arm64.Code use ahead_if_zero, emit
 from RattleMini.Arm64.Words use put
-from RattleMini.Code use size_of, ◌++◌
+from RattleMini.Code use size_of
 from RattleMini.Runtime use
     ask, claim_below, claim_stack, ignore_pipes, main_stack, need_zero, overflow_code, step_down
 from RattleMiniProof.Arm64.Jumps use jumps_if_zero
@@ -38,7 +37,7 @@ from RattleMiniProof.Runtime.Running use
     Answered, answered_at, asking, asking_at, ends_asking, fences, is_answered, is_between, is_code,
     serves
 from RattleMiniProof.Runtime.Values use sign_of
-from RattleThreads.Kernel use Kernel, Service, claims_stack, ends_process, sets_up
+from RattleThreads.Kernel use Kernel, Service
 from RattleThreads.Machine use Host, stack_above, with_bytes
 from RattleThreads.Start use
     AreFree, Prepares, asks_for_stack, gives_up, has_prepared, no_pages, prepares_more

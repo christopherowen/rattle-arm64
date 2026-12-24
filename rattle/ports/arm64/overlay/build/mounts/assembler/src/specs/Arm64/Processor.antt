@@ -15,7 +15,7 @@ from Rattle.assembler.specs.Arm64.Machine use Around, Core, Flags, byte_count, f
 from Rattle.assembler.specs.Follows use Chip
 from RattleFunction.Processor use Cpu, Image, Rights, atomic, plain
 from RattleLanguage.Bytes use in_range
-from std.Bool use Bool, cond, false, true
+from std.Bool use Bool, cond, true
 from std.Option use Option, none, some
 from std.Path use ◌≡◌
 

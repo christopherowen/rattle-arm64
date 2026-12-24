@@ -15,7 +15,7 @@ from Rattle.assembler.specs.Words use flip_sign, invert
 from Rattle.object.types use symbol-Runtime as Runtime
 from RattleMini.Arm64.Code use ahead_if, emit
 from RattleMini.Arm64.Words use put
-from RattleMini.Code use size_of, ◌++◌
+from RattleMini.Code use size_of
 from RattleMini.Item use routine_item
 from RattleMini.Frames use Plan
 from RattleMini.Statements.Calls use check_room, to_overflow

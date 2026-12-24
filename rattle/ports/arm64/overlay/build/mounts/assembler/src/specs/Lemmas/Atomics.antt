@@ -83,15 +83,6 @@ mod _ (i : Atomic) (fits : fits_atomic i ≡ true) where
   pub has_top : encode_atomic i / 0x200000 % 512 ≡ sharing_top i.does
   has_top = omega only (registers_fit i fits, sharing_fits i.does)
 
-  pub is_small : encode_atomic i < 0x100000000
-  is_small = omega only (registers_fit i fits, sharing_fits i.does, code_fits i.size)
-    where
-      code_fits : (size : Size) → size_code size < 4
-      code_fits bits8 = omega
-      code_fits bits16 = omega
-      code_fits bits32 = omega
-      code_fits bits64 = omega
-
   pub decodes : decoded (encode_atomic i) ≡ i
   unfolding decoded
   decodes =

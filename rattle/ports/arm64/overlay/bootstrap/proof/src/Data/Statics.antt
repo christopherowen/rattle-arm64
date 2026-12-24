@@ -15,7 +15,7 @@ from Rattle.object.types use contents-Contents as Kinds, symbol-Symbol as Symbol
 from Rattle.runtime_theory.specs.Lemmas.Memory.Items use
     Mapped, address_of, image_of, is_on_stack, local_has_offset, static_at, static_in_image
 from Rattle.runtime_theory.specs.Lemmas.Memory.Locals use FitsRoom
-from Rattle.runtime_theory.specs.Lemmas.Memory.Statics use IsEmitted, each_weaken
+from Rattle.runtime_theory.specs.Lemmas.Memory.Statics use IsEmitted
 from RattleBehavior.Locals use layout_of_local, room_for_local
 from RattleDenotation.Context use Context, concrete, type_layout
 from RattleDenotation.Program use Program

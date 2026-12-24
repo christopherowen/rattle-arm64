@@ -7,7 +7,7 @@
 
 from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌/◌, ◌^◌, ◌≤◌
 from Rattle.linux.specs.Lemmas.Listed use
-    Fields, as_listed, attribute_at, fields_at, find_attribute, find_by_fields, find_indirect,
+    Fields, as_listed, attribute_at, fields_at, find_by_fields, find_indirect,
     half_from, has_known_flags, if_asked, is_valid_header, is_valid_list, may_be_listed, message_extras, spread_words, transfer_over, word_from
 from Rattle.linux.specs.Lemmas.SystemCalls use
     AreHeld, HoldsFirst, IsHeldAs, are_passed, is_a_transfer, one_more_shared
@@ -31,7 +31,7 @@ from RattleLinux.Proofs use
     kinds_of, message_flags, message_row
 from RattleLinux.Translation use no_load
 from RattleLinux.Vectored use
-    at_cursor, at_offset, buffers_in, list_at, list_footprint, may_list, pointer_in, with_flags
+    buffers_in, list_at, list_footprint, may_list, pointer_in
 from RattleMemory.Memory use Memory
 from RattleThreads.Kernel use sent_from
 from RattleThreads.Proofs.Protocol use ranges_of

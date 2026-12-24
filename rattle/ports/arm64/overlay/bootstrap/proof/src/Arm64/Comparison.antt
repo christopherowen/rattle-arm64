@@ -5,12 +5,12 @@
 
 -- The loop that compares bytes.
 
-from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
 from Rattle.assembler.specs.Words use invert, load as read, wrap
-from RattleMini.Arm64.Code use ahead_if, emit, until_zero
+from RattleMini.Arm64.Code use ahead_if, emit
 from Rattle.assembler.specs.Arm64.Instructions use add_imm, bits8, cmp, hi, ldapr, lo, movz, sub_imm
 from Rattle.assembler.specs.Arm64.Machine use Around, Core, flags_of, holds
-from RattleMiniProof.Arm64.Jumps use ahead_if_size, jumps_if
+from RattleMiniProof.Arm64.Jumps use jumps_if
 from RattleMiniProof.Arm64.Leaves use apart, put_runs
 from RattleMiniProof.Arm64.Loops use loops_or_leaves
 from RattleMiniProof.Arm64.Numbers use tests_above, tests_below
@@ -18,12 +18,12 @@ from RattleMiniProof.Arm64.Running use
     From, Goal, Runs, assume_bytes, assume_words, run, same_place
 from RattleMiniProof.Arm64.Station use one_allowed
 from RattleMini.Arm64.Words use comparison, comparison_step, is_working, next_byte, put
-from RattleMini.Code use Code, size_of, ◌++◌
+from RattleMini.Code use size_of, ◌++◌
 from RattleMiniProof.Machine.Meaning use AllIn, compared
 from RattleMiniProof.Machine.Placed use At, first_of, past, past-join, rest_of
 from native.Bool use eqb, ltb
 from std.Bool use false, true
-from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
 
 mod _ (count left right : ℕ) (bytes : ℕ → ℕ) where
   is_below :

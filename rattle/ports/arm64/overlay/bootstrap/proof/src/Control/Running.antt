@@ -46,10 +46,10 @@ from RattleMiniProof.Machine.Placed use
 from RattleMiniProof.Machine.Processor use IsAside, KeepsSaved, Kept
 from native.Bool use ltb
 from std.Bool use false, true
-from std.List use List, [], ◌∷◌
+from std.List use List
 from std.Logic use inl, inr
 from std.Option use Option, none, some
-from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
 
 was_kept : {stack : ℕ} {s t : Core} → Changed stack 0 s t → Kept stack 0 s t
 was_kept it = record { registers = λ r is. it.registers r (grind_qf only is); bytes = it.bytes }

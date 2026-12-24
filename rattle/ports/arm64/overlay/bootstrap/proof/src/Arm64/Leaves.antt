@@ -13,9 +13,9 @@ from RattleMini.Arm64.Code use emit
 from Rattle.assembler.specs.Arm64.Instructions use add_imm, load, movk, movz, sub_imm, three
 use Rattle.assembler.specs.Arm64.Instructions as A64
 from Rattle.assembler.specs.Arm64.Machine use Around, Core, all_from, byte_count, set_register
-from RattleMiniProof.Arm64.Running use From, Goal, Runs, assume_words, run, same_place
+from RattleMiniProof.Arm64.Running use Goal, Runs, assume_words, run, same_place
 from RattleMiniProof.Arm64.Station use
-    Changed, IsAt, Station, all_allowed, is_multiple, read_same, set_changed, still_at
+    Changed, IsAt, Station, all_allowed, is_multiple, read_same, still_at
 from RattleMini.Arm64.Words use
     is_home, is_leaf, is_working, leaf_code, over_frame, put, put_part, size_for, under_frame
 from RattleFunction.Proofs.Blocks use by_test
@@ -27,8 +27,8 @@ from RattleMiniProof.Machine.Meaning use AllIn, CanCompute, value
 from RattleMiniProof.Machine.Placed use At, first_of, past, past-join, rest_of, size_of-nothing
 from native.Bool use eqb, ltb
 from native.Nat use pow-succ'
-from std.Bool use Bool, cond, false, true
-from std.Path use ap, fun_ext, refl, subst, sym, ◌∙◌, ◌≡◌
+from std.Bool use Bool, false, true
+from std.Path use ap, fun_ext, refl, ◌∙◌, ◌≡◌
 
 -- A register that is kept is not one of those that code uses.
 pub apart : (r used : ℕ) → is_working used ≡ true → is_working r ≡ false → eqb r used ≡ false

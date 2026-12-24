@@ -30,7 +30,7 @@ from RattleMiniProof.Invariant use Activation, Heap, IsFrame, IsLaidOut, Scope, 
 from RattleMiniProof.Machine.Placed use first_of, past, past-join, rest_of, size_of-nothing
 from native.Bool use eqb, leb, ltb
 from native.List use length, take
-from std.Bool use cond, false, true
+from std.Bool use false, true
 from std.List use List, [], ◌++◌ as append, ◌∷◌
 from std.Option use Option, some, some-injective
 from std.Path use ap, refl, subst, subst⁻¹, ◌∙◌, ◌≡◌

@@ -6,7 +6,7 @@
 -- A routine's code on the small machine, as the theorem about whole programs sees it. An ordinary
 -- instruction of a routine writes only below the stack pointer.
 
-from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌<◌, ◌^◌
 from Rattle.assembler.specs.Arm64.Instructions use Instruction, dmb, encode, movz, ret, svc
 from Rattle.assembler.specs.Arm64.Machine use Core, fetched, set_register
 from Rattle.assembler.specs.Arm64.Processor use
@@ -23,7 +23,6 @@ from RattleLanguage.Options use is_some, only_if
 from RattleLanguage.Syntax use i64
 from RattleLanguage.Value use from_bits
 from RattleMini.Arm64.Code use emit
-from RattleMini.Code use size_of, ◌++◌
 from RattleMini.Runtime use ask, back
 from RattleMiniProof.Arm64.Running use
     AreWords, From, Goal, emitted, run, same_place, step_to, steps_to
@@ -217,17 +216,6 @@ mod _ {abi : Abi arm_chip} (build : Build (processor_of arm_chip abi)) where
 
   abbrev pub SameBytes : (old new : ℕ → ℕ) → Type 0
   SameBytes old new = (address : ℕ) → new address ≡ old address
-
-  -- The same where scratch bytes have changed.
-  pub stops_within : {scratch readable writable : ℕ → Bool} {bytes : ℕ → ℕ} {Then : Condition build}
-      {pc : ℕ} {s : Core}
-      → ((address : ℕ) → scratch address ≡ false → s.bytes address ≡ bytes address)
-      → Here Then pc s
-      → From (running readable writable (Within scratch bytes Then)) pc s
-  unfolding running
-  stops_within same done = record {
-    reaches = λ _ _ _ registers shows. has_run (same, done registers shows);
-  }
 
   pub stops : {scratch readable writable : ℕ → Bool} {bytes : ℕ → ℕ} {Then : Condition build}
       {pc : ℕ} {s : Core}

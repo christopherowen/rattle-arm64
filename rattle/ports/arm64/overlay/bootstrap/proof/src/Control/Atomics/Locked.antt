@@ -23,7 +23,7 @@ from RattleDenotation.Operations use
     update_if
 from RattleFunction.Agreement use Encodes, IsWellFormed, has_byte
 from RattleFunction.Operations use IsAtomic, IsShared, at_builtin, atomic_access
-from RattleFunction.Processor use Encoding, Setting, updates
+from RattleFunction.Processor use Encoding, Setting
 from RattleFunction.Proofs.Blocks use by_test
 from RattleFunction.Proofs.Frame use
     Grows, grows_reflexive, grows_transitive, stays_encoded, stays_public
@@ -54,7 +54,7 @@ from RattleMiniProof.Machine.Placed use At, past
 from RattleMiniProof.Machine.Processor use KeepsSaved
 from native.Bool use eqb
 from std.Bool use Bool, cond, false, not, true, ◌||◌
-from std.Logic use inl, inr
+from std.Logic use inl
 from std.Option use Option, none, some
 from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
 

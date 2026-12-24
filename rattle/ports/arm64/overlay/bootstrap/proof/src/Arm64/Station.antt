@@ -6,27 +6,22 @@
 -- Where a function's code stands while it computes: its frame, its temporaries, and what it keeps.
 
 from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
-from Rattle.assembler.specs.Instructions use Bits16, Bits32, Bits64, Bits8, Width
-from Rattle.assembler.specs.Words use load as read, stored, wrap
-use Rattle.assembler.specs.Words as Mini
+from Rattle.assembler.specs.Words use load as read, stored
 from RattleMini.Arm64.Code use emit
-from Rattle.assembler.specs.Arm64.Instructions use Size, load, load_under, store_under
-from Rattle.assembler.specs.Arm64.Machine use Around, Core, all_from, at_under, byte_count, set_bytes, set_register
-from RattleMiniProof.Arm64.Jumps use jumps
+from Rattle.assembler.specs.Arm64.Instructions use load_under, store_under
+from Rattle.assembler.specs.Arm64.Machine use Around, Core, all_from, at_under, set_bytes, set_register
 from RattleMiniProof.Arm64.Running use AreWords, From, Goal, Runs, assume_words, run, same_place
-from RattleMini.Arm64.Words use depth_under, is_working, reload, size_for, spill
-from RattleFunction.Proofs.Blocks use by_test
-from RattleMini.Code use Code, size_of, ◌++◌
+from RattleMini.Arm64.Words use depth_under, is_working, reload, spill
 from RattleMini.Frames use image_depth, temporary_bytes
 from RattleMiniProof.Machine.Meaning use AllIn, Frame, Rights
-from RattleMiniProof.Machine.Placed use At, first_of, given_code, past, past-join, rest_of, was_given
+from RattleMiniProof.Machine.Placed use At, given_code, past, was_given
 from RattleMiniProof.Machine.Processor use IsAside
 from RattleMiniProof.Machine.Scene use Fits
-from native.Bool use eqb, leb, ltb
+from native.Bool use eqb
 from native.Nat use pow-succ'
-from std.Bool use Bool, cond, false, true, ◌&&◌
-from std.Logic use inl, inr, ◌⊎◌
-from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+from std.Bool use Bool, false, true, ◌&&◌
+from std.Logic use ◌⊎◌
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
 
 -- What stays true while MIR stands still. `stack` is `sp`.
 pub record Station (around : Around) : Type 0 where
@@ -66,9 +61,6 @@ pub record Changed (stack depth : ℕ) (s t : Core) : Type 0 where
   pub bytes : (address : ℕ) → IsAside stack depth address → t.bytes address ≡ s.bytes address
 
 mod _ {stack depth : ℕ} where
-  pub unchanged : {s : Core} → Changed stack depth s s
-  unchanged = record { registers = λ _ _. refl; bytes = λ _ _. refl }
-
   pub then_changed : {s t u : Core}
       → Changed stack depth s t
       → Changed stack depth t u

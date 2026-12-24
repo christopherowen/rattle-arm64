@@ -7,23 +7,21 @@
 
 from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
 from Rattle.assembler.specs.Arm64.Instructions use
-    bits64, ldapr, load, load_under, stlr, store, store_under, sub_imm, three
-use Rattle.assembler.specs.Arm64.Instructions as A64
-from Rattle.assembler.specs.Arm64.Machine use Around, Core, all_from, set_bytes, set_register
+    bits64, ldapr, load, stlr, store, store_under
+from Rattle.assembler.specs.Arm64.Machine use Around, Core, set_bytes, set_register
 from Rattle.assembler.specs.Words use load as read
-from RattleFunction.Proofs.Blocks use by_test
 from RattleMini.Arm64.Code use emit
 from RattleMini.Arm64.Words use put, under_frame
-from RattleMini.Code use Code, ◌++◌
-from RattleMiniProof.Arm64.Leaves use Sets, read_small, sets, sets_as, sets_is, sets_twice
+from RattleMini.Code use Code
+from RattleMiniProof.Arm64.Leaves use Sets, sets, sets_as, sets_is, sets_twice
 use RattleMiniProof.Arm64.Leaves as Leaves
 from RattleMiniProof.Arm64.Running use From, Goal, assume_words, run
 from RattleMiniProof.Arm64.Station use all_allowed, is_multiple
 from RattleMiniProof.Machine.Meaning use AllIn
-from RattleMiniProof.Machine.Placed use At, first_of, past, past-join, rest_of
-from native.Bool use eqb, ltb
-from std.Bool use Bool, false, not, true, ◌||◌
-from std.Path use refl, subst, sym, ◌∙◌, ◌≡◌
+from RattleMiniProof.Machine.Placed use At, past
+from native.Bool use eqb
+from std.Bool use false, not, true, ◌||◌
+from std.Path use refl, subst, sym, ◌≡◌
 
 pub set_twice : (r m n : ℕ) (s : Core) → n < 2 ^ 64
     → set_register r n (set_register r m s) ≡ set_register r n s

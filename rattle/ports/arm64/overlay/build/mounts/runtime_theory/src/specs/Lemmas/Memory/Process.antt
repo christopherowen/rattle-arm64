@@ -5,29 +5,28 @@
 
 -- What Linux lets the process do with the executable's bytes.
 
-from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌≤◌
 from Rattle.link.specs.Link use is_code
-from Rattle.link.specs.Loading use HasByte, HasBytes, ProcessImage, Rights, executable, writable
+from Rattle.link.specs.Loading use HasByte, Rights, executable, writable
 from Rattle.link.specs.Memory use rights_of
 from Rattle.link.specs.Placement use end_of_item, start_of_item
 from Rattle.object.specs.Object use Definition
 from Rattle.object.specs.Types.Contents use Contents
-from Rattle.object.types use LocalsEnd, LocalsStart, contents-Contents as Kinds, symbol-Symbol as Symbol,
+from Rattle.object.types use LocalsStart, contents-Contents as Kinds, symbol-Symbol as Symbol,
     symbol-Symbol as Symbols
 from Rattle.runtime_theory.specs.Lemmas.Memory.Items use
-    Mapped, Owns, address_of, image_of, in_an_item, inputs_range, strings_are_above, is_fixed, is_in_item, is_outside_locals, is_per_thread, is_present,
-    item_has, items, locals_range, may_be_written, may_change, not_in_other_item, text_range, which_item
+    Mapped, address_of, image_of, in_an_item, inputs_range, strings_are_above, is_fixed, is_in_item, is_outside_locals, is_per_thread, is_present,
+    item_has, locals_range, may_be_written, may_change, not_in_other_item, text_range, which_item
 from Rattle.runtime_theory.specs.Lemmas.Memory.Lists use holds_of_one, length-replicate
 from RattleFunction.Processor use Routine
 from RattleFunction.Proofs.Blocks use by_test
 from RattleLanguage.Bytes use in_range
 from RattleLemmas.Tests use MatchBool
 from RattleThreads.Machine use code_bytes
-from native.List use length, replicate
-from std.Bool use false, true, ◌&&◌
+from std.Bool use false, true
 from std.Logic use ◌⊎◌
 from std.Option use Option, some
-from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
 
 code_is_executable : (contents : Contents)
     → is_code contents ≡ true

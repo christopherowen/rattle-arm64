@@ -15,23 +15,10 @@ from Rattle.assembler.specs.Arm64.Instructions use
     store_top, store_under, sub_imm, svc, three, three_mid, three_top, two, two_mid, two_top
 from Rattle.assembler.specs.Instructions use Precision
 from Rattle.assembler.specs.Words use other_precision
-from native.Bool use eqb, leb, ltb
-from std.Bool use Bool, false, true
-from std.Option use Option, none, some, some-injective
-from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
-
--- What `decode` finds is what the word encodes.
-pub decode_is : (w : ℕ) (i : Instruction)
-    → decode w ≡ some i
-    → (fits i ≡ true) × (encode i ≡ w)
-unfolding decode checked
-decode_is w i found = by_guess (guess w) found
-  where
-    by_guess : (it : Option Instruction)
-        → checked w it ≡ some i
-        → (fits i ≡ true) × (encode i ≡ w)
-    by_guess none never = absurd (cc only never)
-    by_guess (some j) it = grind_qf only it
+from native.Bool use eqb, leb
+from std.Bool use false, true
+from std.Option use some
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
 
 mod _ (top rm mid rn rd : ℕ) (rm_fits : rm < 32) (mid_fits : mid < 64) (rn_fits : rn < 32)
     (rd_fits : rd < 32) where
