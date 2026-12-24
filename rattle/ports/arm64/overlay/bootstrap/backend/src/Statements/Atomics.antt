@@ -6,7 +6,7 @@
 -- Atomics. The address is in `x1`, and the old value comes back in `x0`.
 
 from Prim.Native.Nat use ℕ, ◌/◌
-from Rattle.assembler.specs.Arm64.Atomics use Atomic, Sharing, casal, ldaddal, ldar, swpal
+from Rattle.assembler.specs.Arm64.Atomics use Atomic, Sharing, casal, ldaddal, ldar
 from Rattle.assembler.specs.Arm64.Instructions use dmb, movz, sub, sub_imm, three
 use Rattle.assembler.specs.Arm64.Instructions as A64
 from Rattle.assembler.specs.Instructions use Bits8, Width

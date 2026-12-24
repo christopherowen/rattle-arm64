@@ -10,8 +10,7 @@ from Prim.Native.String use String, slice, ◌++◌
 from Rattle.base.specs.Item use item_id
 from Rattle.object.specs.Contents use align_of, size_of as contents_size
 from Rattle.object.specs.Object use Definition, symbol_of
-from Rattle.object.types use
-    contents-Contents as Kinds, symbol-Runtime as Runtime, symbol-Symbol as Symbol
+from Rattle.object.types use contents-Contents as Kinds, symbol-Runtime as Runtime
 from RattleIeee.Float use Format, binary32, binary64
 from RattleLanguage.Options use any
 from RattleLanguage.Syntax use

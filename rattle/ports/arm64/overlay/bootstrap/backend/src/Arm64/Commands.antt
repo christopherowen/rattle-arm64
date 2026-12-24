@@ -13,7 +13,7 @@
 --   x4   the turns that are left, of 8 bytes each
 --   x5   for a moment, a mask or an address
 
-from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌
 from Rattle.assembler.specs.Instructions use Bits16, Bits32, Bits64, Bits8, Width
 from Rattle.assembler.specs.Words use byte_count
 from RattleMini.Arm64.Code use ahead, ahead_if, ahead_if_zero, emit, if_zero, until_zero

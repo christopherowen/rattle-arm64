@@ -30,7 +30,7 @@ from RattleMini.Words use
     Command, Word, above, address_of, below, binary, load, number, skip, subtract, ◌⨾◌
 from native.Bool use eqb, leb, ltb
 from native.List use length
-from std.Bool use Bool, false, true, ◌&&◌
+from std.Bool use Bool, false, true
 from std.List use List, [], ◌∷◌
 from std.Option use Option, none, some
 
