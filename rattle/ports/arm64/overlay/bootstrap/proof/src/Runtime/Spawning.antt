@@ -35,7 +35,7 @@ from RattleMiniProof.Machine.Placed use At, first_of, past, past-join, rest_of
 from RattleMiniProof.Runtime.Mapping use
     HasSlots, asks_for_pages, makes_room, refusal_at, tested, tested_keeps, tests_answer
 from RattleMiniProof.Runtime.Running use
-    Here, IsForLinux, Keeps, SameBytes, Serves, Within, answers, asking, asks, asking_at, gets,
+    Here, IsForLinux, Keeps, SameBytes, Serves, Within, answers, asking, asking_at, asks, gets,
     gets_from_image, goes_back, goes_here, running, text
 from RattleMiniProof.Runtime.Simple use Returning, still
 from RattleMiniProof.Runtime.Values use sign_of
@@ -492,73 +492,76 @@ mod _ {abi : Abi arm_chip} {build : Build (processor_of arm_chip abi)}
         run (sub_imm 11 0 8) (first_of at) refl refl (
           acquires 11 11 descriptor there is_aligned
             (λ a above below. may a (word_is_there has_code a above below)) (first_of c1)
-          (run (add_imm 12 1 0) (first_of c2) refl refl (
-            finds_size region locals size (omega only regions.has_slots.fits) regions.are_aligned
-              (λ is_zero.
-                ap build.region_size (sym has_asked ∙ is_zero) ∙ regions.has_slots.is_size)
-              (λ is_some.
-                regions.is_size asked (omega only (is_some, has_asked))
-                ∙ ap (λ n. in_pages (min n (2 ^ 48)) + locals) (sym has_asked))
-              (first_of c3)
-              λ t has. run (add_imm 0 13 0) (first_of c4) refl refl (
-                asks_for_pages for_linux regions.has_slots size
-                  (omega only (has.has_size, some_size, fits_size)) (first_of c5)
-                  (λ address. has.bytes address)
-                  λ u own (own_at, ends) is_number kept registers shows.
-                    let is_code : t.register 11 ≡ code =
-                      has.others 11 refl
-                      ∙ omega only (loads_word has_code has_image.1, has_code.is_word) in
-                    let is_argument : t.register 12 ≡ start.register 1 =
-                      has.others 12 refl ∙ omega only (words 1) in
-                    let u_keeps : Keeps build start u = λ r is_high.
-                      let n0 : eqb r 0 ≡ false = grind_qf only is_high in
-                      let n11 : eqb r 11 ≡ false = grind_qf only is_high in
-                      let n12 : eqb r 12 ≡ false = grind_qf only is_high in
-                      kept r (grind_qf only is_high)
-                      ∙ rw n0 (has.others r (grind_qf only is_high) ∙ rw (n11, n12) refl) in
-                    (λ error.
-                        answers build 222 for_linux own_at
-                          (λ v answered. goes_here build λ bytes same may_read may_write.
-                            assume_words λ now.
+            (run (add_imm 12 1 0) (first_of c2) refl refl (
+              finds_size region locals size (omega only regions.has_slots.fits) regions.are_aligned
+                (λ is_zero.
+                  ap build.region_size (sym has_asked ∙ is_zero) ∙ regions.has_slots.is_size)
+                (λ is_some.
+                  regions.is_size asked (omega only (is_some, has_asked))
+                  ∙ ap (λ n. in_pages (min n (2 ^ 48)) + locals) (sym has_asked))
+                (first_of c3)
+                λ t has. run (add_imm 0 13 0) (first_of c4) refl refl (
+                  asks_for_pages for_linux regions.has_slots size
+                    (omega only (has.has_size, some_size, fits_size)) (first_of c5)
+                    (λ address. has.bytes address)
+                    λ u own (own_at, ends) is_number kept registers shows.
+                      let is_code : t.register 11 ≡ code =
+                        has.others 11 refl
+                        ∙ omega only (loads_word has_code has_image.1, has_code.is_word) in
+                      let is_argument : t.register 12 ≡ start.register 1 =
+                        has.others 12 refl ∙ omega only (words 1) in
+                      let u_keeps : Keeps build start u = λ r is_high.
+                        let n0 : eqb r 0 ≡ false = grind_qf only is_high in
+                        let n11 : eqb r 11 ≡ false = grind_qf only is_high in
+                        let n12 : eqb r 12 ≡ false = grind_qf only is_high in
+                        kept r (grind_qf only is_high)
+                        ∙ rw n0 (has.others r (grind_qf only is_high) ∙ rw (n11, n12) refl) in
+                      (λ error.
+                          answers build 222 for_linux own_at
+                            (λ v answered. goes_here build λ bytes same may_read may_write.
+                              assume_words λ now.
+                                same_place ends
+                                  let is_error : 2 ^ 63 ≤ v.register 0 =
+                                      sign_of (v.register 0) (now 0) (negsuc error)
+                                        (rw is_number at answered.has_result) in
+                                    let keeps : Keeps build start v = λ r is_high.
+                                      answered.keeps r (grind_qf only is_high)
+                                      ∙ u_keeps r is_high in
+                                    tests_answer v (first_of c6)
+                                      (λ _.
+                                        let refusal = (refusal_at (first_of c6)).0 in
+                                        makes_room for_linux regions.has_slots start (tested v)
+                                          (first_of refusal) (rest_of refusal) is_whole
+                                          (tested_keeps build start v keeps) no bytes same may_read
+                                          may_write)
+                                      λ succeeds. absurd (omega only (succeeds, is_error)))
+                            registers shows,
+                        λ address are_pages.
+                          answers build 222 for_linux own_at
+                            (λ v answered. gets build λ _ now _ _.
                               same_place ends
-                                let is_error : 2 ^ 63 ≤ v.register 0 =
-                                    sign_of (v.register 0) (now 0) (negsuc error)
+                                let is_address =
+                                    sign_of (v.register 0) (now 0) (pos address)
                                       (rw is_number at answered.has_result) in
                                   let keeps : Keeps build start v = λ r is_high.
                                     answered.keeps r (grind_qf only is_high) ∙ u_keeps r is_high in
                                   tests_answer v (first_of c6)
-                                    (λ _.
-                                      let refusal = (refusal_at (first_of c6)).0 in
-                                      makes_room for_linux regions.has_slots start (tested v)
-                                        (first_of refusal) (rest_of refusal) is_whole
-                                        (tested_keeps build start v keeps) no bytes same may_read
-                                        may_write)
-                                    λ succeeds. absurd (omega only (succeeds, is_error)))
-                          registers shows,
-                      λ address are_pages.
-                        answers build 222 for_linux own_at
-                          (λ v answered. gets build λ _ now _ _.
-                            same_place ends
-                              let is_address =
-                                  sign_of (v.register 0) (now 0) (pos address)
-                                    (rw is_number at answered.has_result) in
-                                let keeps : Keeps build start v = λ r is_high.
-                                  answered.keeps r (grind_qf only is_high) ∙ u_keeps r is_high in
-                                tests_answer v (first_of c6)
-                                  (λ failed. absurd (omega only (failed, is_address)))
-                                  λ _.
-                                    clones code (start.register 1) address size (first_of c7) refl
-                                      (first_of c8) (first_of c9) (tested_keeps build start v keeps)
-                                      (record {
-                                        has_code = answered.keeps 11 refl ∙ kept 11 refl ∙ is_code;
-                                        has_argument =
-                                            answered.keeps 12 refl ∙ kept 12 refl ∙ is_argument;
-                                        has_size =
-                                            answered.keeps 13 refl ∙ kept 13 refl ∙ has.has_size;
-                                      })
-                                      is_address.0 are_pages
-                                      (λ w own is_own parts places.
-                                        child address w own _ are_pages is_own (first_of c8)
-                                          (rest_of c9) parts places)
-                                      λ _. refl)
-                          registers shows)))))
+                                    (λ failed. absurd (omega only (failed, is_address)))
+                                    λ _.
+                                      clones code (start.register 1) address size (first_of c7) refl
+                                        (first_of c8) (first_of c9)
+                                        (tested_keeps build start v keeps)
+                                        (record {
+                                          has_code =
+                                              answered.keeps 11 refl ∙ kept 11 refl ∙ is_code;
+                                          has_argument =
+                                              answered.keeps 12 refl ∙ kept 12 refl ∙ is_argument;
+                                          has_size =
+                                              answered.keeps 13 refl ∙ kept 13 refl ∙ has.has_size;
+                                        })
+                                        is_address.0 are_pages
+                                        (λ w own is_own parts places.
+                                          child address w own _ are_pages is_own (first_of c8)
+                                            (rest_of c9) parts places)
+                                        λ _. refl)
+                            registers shows)))))

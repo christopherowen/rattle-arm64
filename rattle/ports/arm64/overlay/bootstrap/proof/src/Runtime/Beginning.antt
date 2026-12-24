@@ -106,8 +106,9 @@ mod _ {abi : Abi arm_chip} {build : Build (processor_of arm_chip abi)}
           leaves_by dmb (first_of (rest_of at)) first (λ _. (refl, refl))
             λ last _ second is_last.
               let (_, _, is_word) = emitted svc (first_of (rest_of (rest_of at))) in
-              has_left
-                (serves build.host for_linux.is_linux is_word (rw is_last (is_between 93 at)) refl second)
+              has_left (
+                serves build.host for_linux.is_linux is_word (rw is_last (is_between 93 at)) refl
+                  second)
 
   -- After its function has returned.
   unmaps_own : (region : Region) (last : Cpu Registers) {pc : ℕ}
@@ -139,7 +140,8 @@ mod _ {abi : Abi arm_chip} {build : Build (processor_of arm_chip abi)}
                   let (shown, _) =
                     is_answered 215 (λ _. 0) (first_of c3) shows
                       (has_resumed build for_linux resumes) in
-                  leaves_by dmb (rest_of (rest_of (rest_of (first_of c3)))) shown (λ _. (refl, refl))
+                  leaves_by dmb (rest_of (rest_of (rest_of (first_of c3)))) shown
+                    (λ _. (refl, refl))
                     λ last _ still _.
                       leaves (subst (At (text build) (ask 93)) (ends_asking 215 _) (rest_of c3))
                         still)))
@@ -244,8 +246,7 @@ mod _ {places : Places}
                           run (add_imm 19 14 0) (first_of c7) refl refl (
                             run (add_imm 20 13 0) (first_of c8) refl refl (
                               assume_whole λ is_whole.
-                                step_to (A64.call_to 11) (first_of c9) refl is_target
-                                  (λ _. is_code)
+                                step_to (A64.call_to 11) (first_of c9) refl is_target (λ _. is_code)
                                   (stops build
                                     (λ address. has_first.bytes address ∙ has_reserve.bytes address)
                                     λ now shown.

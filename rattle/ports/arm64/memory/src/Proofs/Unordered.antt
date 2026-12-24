@@ -157,8 +157,7 @@ mod _ {program : Program} {uses : Uses} (enough : IsEnough program uses) {x : Ex
             becomes_s))
 
 -- If smaller executions are settled, no two accesses are loose.
-none_if_settled :
-    {program : Program} {uses : Uses} (enough : IsEnough program uses) {x : Execution}
+none_if_settled : {program : Program} {uses : Uses} (enough : IsEnough program uses) {x : Execution}
     → IsReady program uses x
     → ((y : Execution) → y.count < x.count → IsReady program uses y → IsSettled y)
     → (a b : Effect) → ¬ AreLoose x a b
@@ -188,15 +187,13 @@ all_settled_below enough (suc limit) x less = λ ready a b differ meet plain.
             (record { differ = differ; meet = meet; has_plain = plain; not_handed = f }))
     ]
 
-pub all_settled :
-    {program : Program} {uses : Uses} (enough : IsEnough program uses) {x : Execution}
+pub all_settled : {program : Program} {uses : Uses} (enough : IsEnough program uses) {x : Execution}
     → IsReady program uses x
     → IsSettled x
 all_settled enough {x} = all_settled_below enough (suc x.count) x omega
 
 -- More than that: all that a thread got from another one was handed to it.
-pub never_loose :
-    {program : Program} {uses : Uses} (enough : IsEnough program uses) {x : Execution}
+pub never_loose : {program : Program} {uses : Uses} (enough : IsEnough program uses) {x : Execution}
     → IsReady program uses x
     → (a b : Effect) → ¬ AreLoose x a b
 never_loose enough ready = none_if_settled enough ready λ _ _. all_settled enough

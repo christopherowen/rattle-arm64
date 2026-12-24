@@ -21,14 +21,13 @@ pub is_settled : {program : Program} {uses : Uses} (x : Execution)
     → Follows program x
     → IsAllowed x
     → IsSettled x
-is_settled x enough needs never starts_small follows allowed =
-    all_settled enough (record {
-      allowed = allowed;
-      follows = follows;
-      needs = needs;
-      never = never;
-      starts_small = starts_small;
-    })
+is_settled x enough needs never starts_small follows allowed = all_settled enough (record {
+  allowed = allowed;
+  follows = follows;
+  needs = needs;
+  never = never;
+  starts_small = starts_small;
+})
 
 -- For programs without an `str` after an `ldr`, unless a `dmb ish` is between them. Then it doesn't matter what a store
 -- needs.
