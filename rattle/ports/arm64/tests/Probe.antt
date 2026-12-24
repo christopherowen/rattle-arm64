@@ -63,16 +63,17 @@ shown word access (some (pc, s)) =
     word ∷ registers s.register 16 0
       ++ [ s.register 31,
         8 * bit s.flags.negative + 4 * bit s.flags.zero + 2 * bit s.flags.carry + bit s.flags.overflow,
-        bit (eqb pc 0x40008), touched access s.bytes ]
+        pc, s.register 30, touched access s.bytes ]
       ++ registers s.register 16 (in_float 0)
 
--- `d0` starts with what `x15` has, `d1` with `x14`, and so on. So a mix-up of the two kinds shows.
+-- `d0` starts with what `x15` has, `d1` with `x14`, and so on. So a mix-up of the two kinds shows. `x30`
+-- starts with 1, so it shows if a branch that isn't `bl` changes it.
 start : (x0 x1 x2 x3 x4 x5 x6 x7 x8 x9 x10 x11 x12 x13 x14 x15 sp flags : ℕ) → Core
 start x0 x1 x2 x3 x4 x5 x6 x7 x8 x9 x10 x11 x12 x13 x14 x15 sp flags =
     record {
-      register = λ r. cond (eqb r 31) sp
+      register = λ r. cond (eqb r 31) sp (cond (eqb r 30) 1
           (nth [ x0, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15 ]
-            (cond (ltb r 32) r (47 - r)));
+            (cond (ltb r 32) r (47 - r))));
       flags = record {
         negative = eqb (flags / 8) 1;
         zero = eqb (flags / 4 % 2) 1;
@@ -88,11 +89,11 @@ probe _ i s =
       record { text = text_of i; may_read = in_buffer; may_write = in_buffer } in
     shown (encode i) (access_of i s) (step around 0x40000 s)
 
--- Whether an instruction may run with this address in `x1`, if the thread may read and write below these ends.
+-- Whether an instruction may run with this address in `x1` and `sp`, if the thread may read and write below these ends.
 allowed : Instruction → (address readable writable : ℕ) → ℕ
 allowed i address readable writable =
     bit (may_run (record { text = λ _. none; may_read = λ a. ltb a readable; may_write = λ a. ltb a writable }) i
-      (start 0 address 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0))
+      (start 0 address 0 0 0 0 0 0 0 0 0 0 0 0 0 0 address 0))
 
 -- The kernel's model has these apart from `step`, since other threads can see them.
 probe_atomic : ℕ → Atomic → Core → List ℕ

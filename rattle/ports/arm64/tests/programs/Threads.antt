@@ -112,6 +112,24 @@ waits_while index n rest =
           ⨾ skip)
       ⨾ rest)
 
+-- The last thread that leaves wakes the one that waits for all.
+abbrev pub leaves : Body
+leaves =
+    on running (
+      assign seen (adds (2 ^ 32 - 1))
+      ⨾ if (int u32) seen 1 (wakes_all ⨾ skip) skip (return (constant unit 0) ⨾ skip))
+
+abbrev pub waits_until_none : Body → Body
+waits_until_none rest =
+    on running (
+      block (
+          loop (
+              assign seen (intrinsic (atomic_load seq_cst (int u32)) [ copy place ])
+              ⨾ if (int u32) seen 0 (exit 1 ⨾ skip)
+                  (assign nothing (intrinsic wait [ copy place, copy seen ]) ⨾ skip) skip)
+          ⨾ skip)
+      ⨾ rest)
+
 abbrev pub takes_lock : Body → Body
 takes_lock rest =
     on lock (
@@ -193,10 +211,7 @@ worker =
                     ⨾ assign sum (load (at place))
                     ⨾ assign test (binary eq word (copy sum) (copy own))
                     ⨾ cond (copy test) skip stops
-                    ⨾ on running (
-                        assign seen (adds (2 ^ 32 - 1))
-                        ⨾ if (int u32) seen 1 (wakes_all ⨾ skip) skip (
-                            return (constant unit 0) ⨾ skip))))))))
+                    ⨾ leaves))))))
 
 abbrev pub starts : (stack_size : ℕ) → (started refused : Body) → Body → Body
 starts stack_size started refused rest =
@@ -217,17 +232,6 @@ round stack_size rest =
                 ⨾ if (int u32) seen (thread_count * counts) skip stops (
                     assign nothing (intrinsic unmap_pages [ copy page, constant usize 65536 ])
                     ⨾ rest)))))
-  where
-    waits_until_none : Body → Body
-    waits_until_none rest =
-        on running (
-          block (
-              loop (
-                  assign seen (intrinsic (atomic_load seq_cst (int u32)) [ copy place ])
-                  ⨾ if (int u32) seen 0 (exit 1 ⨾ skip)
-                      (assign nothing (intrinsic wait [ copy place, copy seen ]) ⨾ skip) skip)
-              ⨾ skip)
-          ⨾ rest)
 
 abbrev pub threads : Source
 threads = record (with_main skip) {

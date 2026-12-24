@@ -71,10 +71,17 @@ def at_start(address): return ((address - BUFFER) * 37 + (address - BUFFER) // 2
 
 def reg(r): return 'sp' if r == 31 else f'x{r}'
 
+def branches(c, n):
+    """Each branch, two words ahead and two back. A field counts up to its limit and then from below zero."""
+    for term, asm, limit in (('jump', 'b', 0x4000000), ('call', 'bl', 0x4000000), (f'jump_if {c}', f'b.{c}', 0x80000),
+                             (f'cbz {n}', f'cbz x{n},', 0x80000), (f'cbnz {n}', f'cbnz x{n},', 0x80000)):
+        yield f'{term} 2', f'{asm} 1f'
+        yield f'{term} {limit - 2}', f'{asm} 2b'
+
 def make(rng):
     """One case: the AnTT term, the assembly, and the base register that has to be an address."""
     d, n, m, a = (rng.randrange(16) for _ in range(4))
-    kind = rng.choice(['three'] * 8 + ['two'] * 3 + 'msub cmp cset movz movk add_imm sub_imm load store load_under store_under jump jump_if cbz cbnz dmb float'.split())
+    kind = rng.choice(['three'] * 8 + ['two'] * 3 + ['branch'] * 4 + 'msub cmp cset movz movk add_imm sub_imm load store load_under store_under dmb float'.split())
     if kind == 'three':
         op = rng.choice(list(THREE)); return f'three {op} {d} {n} {m}', f'{THREE[op]} x{d}, x{n}, x{m}', None
     if kind == 'two':
@@ -102,9 +109,7 @@ def make(rng):
         return f'{kind} {d} {n} {under}', f'{"ldur" if kind == "load_under" else "stur"} x{d}, [{reg(n)}, #-{under}]', n
     if kind == 'dmb': return 'dmb', 'dmb ish', None
     if kind == 'float': return *rng.choice([*forms('Single', d, n, m), *forms('Double', d, n, m), *moves(d, n)]), None
-    if kind == 'jump': return 'jump 2', 'b 1f', None
-    if kind == 'jump_if': c = rng.choice(CONDITIONS); return f'jump_if {c} 2', f'b.{c} 1f', None
-    return f'{kind} {n} 2', f'{kind} x{n}, 1f', None
+    return *rng.choice([*branches(rng.choice(CONDITIONS), n)]), None
 
 # Forms that this harness can't run in place, so only their encodings are compared.
 def only_encoded(rng):
@@ -117,11 +122,14 @@ def only_encoded(rng):
             (f'jump_if {c} {0x80000 - k}', f'b.{c} .-{4 * k}'), (f'cbz {n} {0x80000 - k}', f'cbz x{n}, .-{4 * k}'), (f'cbnz {n} {0x80000 - k}', f'cbnz x{n}, .-{4 * k}')]
 
 def systematic(rng):
-    """Every condition on all flags, and each operator on operands whose sum or difference is at an edge."""
+    """Every condition on all flags, each branch on 0 and other numbers, and each operator on operands whose sum or difference is at an edge."""
     for c in CONDITIONS:
         for flags in range(16):
             yield f'cset {c} 3', f'cset x3, {c}', {}, flags
-            yield f'jump_if {c} 2', f'b.{c} 1f', {}, flags
+            for term, asm in branches(c, 2):
+                if term.startswith('jump_if'): yield term, asm, {}, flags
+    for x in (0, 1, 2**63):
+        for term, asm in branches('eq', 2): yield term, asm, {2: x}, 0
     for op in THREE:
         for k in range(36):
             x = word(rng)
@@ -145,14 +153,18 @@ def floats(rng):
 
 def rights():
     """Accesses whose last byte the thread may read or write or not, at any address, and whether the model has to allow them."""
-    forms = [(f'{op} {size} 0 1{" 0" * (op in ("load", "store"))}', width, 0) for op in ('load', 'store', *ORDERED) for size, (width, *_) in SIZES.items()]
-    for term, width, under in forms + [('load_under 0 1 8', 8, 8), ('store_under 0 1 8', 8, 8)]:
-        for at in range(MIDDLE, MIDDLE + 9):
+    forms = [(f'{op} {size} 0 1', width, 0) for op in ORDERED for size, (width, *_) in SIZES.items()]
+    for base in (1, 31):
+        forms += [(f'{op} {size} 0 {base} 0', width, 0) for op in ('load', 'store') for size, (width, *_) in SIZES.items()]
+        forms += [(f'{op} 0 {base} 8', 8, 8) for op in ('load_under', 'store_under')]
+    for term, width, under in forms:
+        unit = 16 if ' 31 ' in term else width  # `sp` has to be a multiple of 16 for any access
+        for at in range(MIDDLE, MIDDLE + 17):
             for reads in (0, 1):
                 for writes in (0, 1):
                     end = at - under + width - 1
                     yield (f'({term}) {at} {end + reads} {end + writes}',
-                           at % width == 0 and (reads or term[:2] == 'st') and (writes or term[:5] == 'ldapr'))
+                           at % unit == 0 and (reads or term[:2] == 'st') and (writes or term[:5] == 'ldapr'))
 
 def word(rng): return rng.choice(EDGES) if rng.random() < .5 else rng.getrandbits(rng.choice([8, 32, 64]))
 
@@ -208,7 +220,7 @@ def main():
     wrong = [case for (case, allowed), may in zip(rules, model) if may != bool(allowed)]
     if wrong: sys.exit(f'the model has other rules for memory: {wrong[:5]}')
     model = model[len(rules):]
-    per = 1 + 16 + 1 + 1 + 1 + 1 + 16
+    per = 1 + 16 + 1 + 1 + 1 + 1 + 1 + 16
     assert len(model) == len(more) + per * len(cases), (len(model), out.stdout[:500])
 
     # ---- The processor
@@ -216,19 +228,22 @@ def main():
     for i, (_, code, *_rest) in enumerate(cases): asm.append(f'  .quad case{i}, word{i}')
     asm += ['.global more', 'more:'] + [f'  .quad more{i}' for i in range(len(more))]
     for i, (_, code) in enumerate(more): asm.append(f'more{i}: {code}')
+    # `x21` says where it goes on: two words ahead, two back, or right after it.
     for i, (_, code, *_rest) in enumerate(cases):
         asm += [f'case{i}: stp x19, x30, [sp, #-16]!', '  mov x19, sp', '  mov x20, x0', '  ldr x1, [x20, #128]', '  mov sp, x1', '  ldr x1, [x20, #136]', '  msr nzcv, x1',
-                *[f'  ldr x{r}, [x20, #{8 * r}]\n  fmov d{15 - r}, x{r}' for r in range(16)], '  mov x21, #1', f'word{i}: {code}', '  mov x21, #0', '1:',
+                *[f'  ldr x{r}, [x20, #{8 * r}]\n  fmov d{15 - r}, x{r}' for r in range(16)], '  mov x30, #1', f'  adr x21, word{i} + 8', f'  b word{i}',
+                f'2: adr x21, word{i} - 8', '  b 1f', f'word{i}: {code}', f'  adr x21, word{i} + 4', '1:',
                 *[f'  str x{r}, [x20, #{8 * r}]' for r in range(16)], '  mov x1, sp', '  str x1, [x20, #128]', '  mrs x1, nzcv', '  str x1, [x20, #136]',
-                '  str x21, [x20, #144]', *[f'  str d{r}, [x20, #{152 + 8 * r}]' for r in range(16)], '  mov sp, x19', '  ldp x19, x30, [sp], #16', '  ret']
+                '  str x21, [x20, #144]', '  str x30, [x20, #152]', *[f'  str d{r}, [x20, #{160 + 8 * r}]' for r in range(16)], '  mov sp, x19', '  ldp x19, x30, [sp], #16', '  ret']
     asm.append('.section .note.GNU-stack,"",@progbits')
-    data = ',\n'.join('{{' + ', '.join(f'{x}ull' for x in r) + f'}}, {sp}ull, {f << 28}ull, 0, {{0}}}}' for _, _, r, sp, f in cases)
+    data = ',\n'.join('{{' + ', '.join(f'{x}ull' for x in r) + f'}}, {sp}ull, {f << 28}ull, 0, 0, {{0}}}}' for _, _, r, sp, f in cases)
     main_c = f'''
 #include <stdio.h>
 #include <stdint.h>
 #include <sys/mman.h>
-struct state {{ uint64_t x[16], sp, flags, taken, d[16]; }} states[] = {{ {data} }};
+struct state {{ uint64_t x[16], sp, flags, pc, link, d[16]; }} states[] = {{ {data} }};
 extern uint64_t cases[], more[];
+#define AT(address) ((address) - cases[2 * i + 1] + 0x40000)  /* where Probe.antt has it */
 static void call(uint64_t f, struct state *s) {{
   register uint64_t x0 asm("x0") = (uint64_t)s; register uint64_t x9 asm("x9") = f;
   asm volatile("blr x9" : "+r"(x0), "+r"(x9) :: "x1","x2","x3","x4","x5","x6","x7","x8","x10","x11","x12","x13","x14","x15","x20","x21","x30",{", ".join(f'"v{r}"' for r in range(16))},"memory","cc");
@@ -244,7 +259,7 @@ int main(void) {{
     for (int a = 0; a < {SPAN}; a++) if (b[a] != (a * 37 + a / 256 * 11 + 5) % 256) sum += (uint64_t)(a + 1) * (b[a] + 1);
     printf("%u", *(uint32_t *)cases[2 * i + 1]);
     for (int r = 0; r < 16; r++) printf(" %lu", states[i].x[r]);
-    printf(" %lu %lu %lu %lu", states[i].sp, states[i].flags >> 28, states[i].taken, sum);
+    printf(" %lu %lu %lu %lu %lu", states[i].sp, states[i].flags >> 28, AT(states[i].pc), states[i].link == 1 ? 1 : AT(states[i].link), sum);
     for (int r = 0; r < 16; r++) printf(" %lu", states[i].d[r]);
     puts("");
   }}
@@ -263,7 +278,7 @@ int main(void) {{
     bad = 0
     for i, (t, code) in enumerate(more):
         if model[i] != real[i]: bad += 1; print(f'ENCODING {t} / {code}: model {model[i]:#x}, assembler {real[i]:#x}')
-    names = ['encoding'] + [f'x{r}' for r in range(16)] + ['sp', 'flags', 'taken', 'bytes'] + [f'd{r}' for r in range(16)]
+    names = ['encoding'] + [f'x{r}' for r in range(16)] + ['sp', 'flags', 'pc', 'x30', 'bytes'] + [f'd{r}' for r in range(16)]
     for i, (t, code, regs, sp, flags) in enumerate(cases):
         start = len(more) + per * i
         a, b = (v[start:start + per] for v in (model, real))
