@@ -97,7 +97,7 @@ mod _ {abi : Abi arm_chip} (host : Host (processor_of arm_chip abi))
   IsOutside _ = Unit {0}
 
   -- A thread's `cbz` was its last instruction, or a call ended and a `dmb ish` comes next.
-  abbrev IsFine : Task (processor_of arm_chip abi) → Sources → Type 0
+  abbrev pub IsFine : Task (processor_of arm_chip abi) → Sources → Type 0
   IsFine (ready registers) was =
       IsSteered registers.last was ⊎ IsAtFence host.image (counter_in registers)
   IsFine (in_kernel registers service phase) _ = HasReturn host.image registers service phase
@@ -169,7 +169,7 @@ mod _ {abi : Abi arm_chip} (host : Host (processor_of arm_chip abi))
         by_own true = fine
         by_own false = others
 
-  AreFine : State host → Type 0
+  unfoldable pub AreFine : State host → Type 0
   AreFine now = (id : ThreadId) → IsFine (now.process.tasks id) (now.sources id)
 
   step_fine : {x : Execution} {n : ℕ} {own : ThreadId} {later : ℕ} {now next : State host}
@@ -208,7 +208,7 @@ mod _ {abi : Abi arm_chip} (host : Host (processor_of arm_chip abi))
   step_fine {own = own} {now = now} (leaves _) fine id =
       with_new own id now.process.tasks now.sources (fine id) λ _. tt
 
-  all_fine :
+  pub all_fine :
       {x : Execution} {first : Process (processor_of arm_chip abi)} {n : ℕ} {now : State host}
       → ((id : ThreadId) → IsOutside (first.tasks id))
       → Reaches host x first n now

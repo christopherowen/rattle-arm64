@@ -3,9 +3,9 @@
 This is a port of Rattle's small, verified backend (`bootstrap/backend` and `bootstrap/proof`) to ARM64
 Linux. **Its theorem covers whole executables:** if Rattle has proved that a program keeps `main`'s
 contract, then the process that ARM64 Linux makes of the executable keeps it too, down to the machine
-code. AnTT admits all of it, with no holes and no axioms. A program that starts threads is covered only if the
-processor orders its memory as x86-64 does. The code is made for that, but it isn't proved yet that ARM64 then does
-("Threads", below).
+code. AnTT admits all of it, with no holes and no axioms. This theorem has memory ordered as on x86-64, so for a
+program that starts threads there is a second one, about ARM64's own memory. That one doesn't promise that the process
+ends ("What is proved", below).
 
 It compiles programs written in Rattle: `retarget.sh` has the prover state a program's verdict for ARM64, and
 `bootstrap/recheck` compiles the program and has AnTT's core check the whole claim again. The code isn't optimized,
@@ -30,12 +30,31 @@ The theorem is `pieces_meet_claim`, in `overlay/bootstrap/proof/src/Theorem.antt
   holds for every list of arguments and every environment that Linux may start it with (`HasInputs`, in
   `overlay/build/mounts/linux/src/specs/Inputs.antt`), and the claim may speak of them.
 
-`assemble.sh` checks `pieces_are_compiled` for each program, and `recheck.sh` checks its claim too. Both hold for the
-pieces that the backend computes (`AreComputed`).
+`assemble.sh` checks `pieces_are_compiled` for each program, and `recheck.sh` checks its claim too, through
+`pieces_meet_claim`. Both hold for the pieces that the backend computes (`AreComputed`).
 
 `pieces_never_clash` stands beside them, for a program whose MIR is safe. In every state that it reaches on store
 buffers, until it ends, what a thread may write with `ldr` or `str` is touched by no other thread, and Linux doesn't
-look at it for another thread's wait. ARM64's memory will need that ("Threads").
+look at it for another thread's wait. ARM64's memory needs that ("Threads").
+
+**`pieces_run_well_on_arm` is about ARM64's own memory**, however many threads there are. It has the premises of
+`pieces_meet_claim` and no others, so it holds for what `recheck.sh` has checked, though the script doesn't state it.
+In each finite execution that Arm's rules allow, the process keeps to `RunsWellOnArm` ("A process on ARM64"). No thread
+uses memory that it doesn't have, and none traps, but where the runtime ends the process: with `brk #0` on an overflow,
+as when the stack or memory runs out, and with `udf #0` on a panic. The claim holds for the trace and the exit status.
+It always allows an overflow, and a panic if the contract does. While the process runs, some run of its MIR explains
+what shows. The theorem rests on what Arm and Linux are taken to do ("What is trusted"), and it doesn't promise
+
+- that the process ends when the contract says so. Only `pieces_meet_claim` does, with memory ordered as on x86-64;
+- that nobody can tell in which order Linux uses the bytes of a call. The statement leaves it less free than Linux 6.8
+  does. "A process on ARM64" argues why that doesn't matter, but that isn't proved;
+- one run of the MIR for all that a process does. Each state may have another, and for one that has ended, nothing says
+  that a run has both its trace and its exit status. `pieces_meet_claim` has it that way too.
+
+Both theorems pick the machine that they speak of. The statement says that it has no code and no memory that the
+process lacks (`IsHostOf`), and not that it has all of the process's. Where it has less, the theorem says that the
+process doesn't go there. The proof picks one with each item that the linker put into the file (`host` in
+`overlay/bootstrap/proof/src/Theorem/Started.antt`).
 
 | Part | Where |
 |---|---|
@@ -46,12 +65,13 @@ look at it for another thread's wait. ARM64's memory will need that ("Threads").
 | The linker: Linux maps each item at its place, with its bytes and rights | `overlay/bootstrap/proof/src/{Link,Link.antt}` |
 | Constants, tables and statics are in memory as MIR has them | `overlay/bootstrap/proof/src/Data` |
 | The start code: from the first instruction to `main`, with its stack claimed, and the arguments and environment where `std::env` reads them | `overlay/bootstrap/proof/src/{Starting,Data/Given.antt,Theorem/Started.antt}` |
+| ARM64's memory with several threads, and that an execution does nothing there that the machine of the proofs doesn't | `memory`, `overlay/build/mounts/linux/src/specs/{Effects,Parallel}.antt`, `…/specs/Lemmas` |
 | The theorem about whole programs, with ARM64's pages | Rattle's own `compiler/backend/refinement/threads` |
 
-The seven libraries that `merge.sh` changes have 377 files with 6,232 declarations, and Rattle's library
+The seven libraries that `merge.sh` changes have 383 files with 6,415 declarations, and Rattle's library
 about whole programs has 131 files with 2,575. Many of them are Rattle's own, which `merge.sh` and
 `shared.py` change only in their numbers, target or imports, in a few lines about where a function's frame
-has its locals, and for `pieces_never_clash`; 235 files are in `overlay/`. All of them were checked from nothing,
+has its locals, and for `pieces_never_clash`; 241 files are in `overlay/`. All of them were checked from nothing,
 without AnTT's cache.
 
 The system calls are those of Rattle's standard library that mean the same on both processors:
@@ -156,13 +176,15 @@ theorem allows. `assemble.sh` lists such functions in `stubs`, so look there bef
 
 ## What is trusted
 
-A mistake in one of these could make the theorem say less than it seems to.
+A mistake in one of these, or in a definition that they use, could make the theorems say less than they seem to.
 
-- `overlay/build/mounts/assembler/src/specs/Arm64`: what each instruction does. Compared with a processor
-  as above, one thread at a time, but only the encodings of `br`, `blr`, `ret`, `bl` and `svc`. Every program needs a
-  processor with FEAT_LRCPC, for `ldapr`: ARMv8.3 and later have it, and some older ones, such as the Neoverse N1.
-  Atomics, and the runtime when Linux refuses pages or a thread, need FEAT_LSE, and floats need FEAT_FP. The rules for
-  floats are those for an `FPCR` of 0, with which Linux starts a program.
+- The front end, for the step from the source to its MIR. The theorems and `recheck.sh` start from the MIR, as on x86-64.
+- `overlay/build/mounts/assembler/src/specs/Arm64`, with `Running.antt` and `Words.antt` beside it: what each
+  instruction does. Compared with a processor as above, one thread at a time, but only the encodings of `br`, `blr`,
+  `ret`, `bl` and `svc`. Every program needs a processor with FEAT_LRCPC, for `ldapr`: ARMv8.3 and later have it, and
+  some older ones, such as the Neoverse N1. Atomics, and the runtime when Linux refuses pages or a thread, need
+  FEAT_LSE, and floats need FEAT_FP. The rules for floats are those for an `FPCR` of 0, with which Linux starts a
+  program.
 - `overlay/build/mounts/linux/src/specs/Kernel.antt`: what Linux does at each call, for pages of 64 KiB.
   Nothing compares this file with a kernel, but for the programs above and `tests/threads.c`. The numbers and the
   flags agree with the header files of Linux 6.8 for both processors. In it:
@@ -175,12 +197,17 @@ A mistake in one of these could make the theorem say less than it seems to.
   - `moved_flags` changes the four flags of `open` that have other bits, from `arch/arm64/include/uapi/asm/fcntl.h`.
     `as_usual` does so for `openat` and `pipe2`, and `usual_answer` for what `fcntl` answers to `F_GETFL`;
   - `asked_by` reads lists and headers of buffers with Rattle's `Listed.list_service`, which takes `struct iovec` and
-    `struct user_msghdr` to be the same on both;
+    `struct user_msghdr` to be the same on both. The other calls go through `service_by` and `are_clear`,
+    in `Lemmas/{Operands,Words}.antt`;
   - `clone`, `futex`, `exit`, `sched_yield` and what a new thread starts with (`Forked`), from Linux 6.8's
     `kernel/fork.c`, `kernel/exit.c`, `kernel/futex` and `arch/arm64/kernel/process.c`. A call may change `x8`:
     `arch/arm64/kernel/signal.c` does so when a wait with a time is stopped and goes on. That Linux keeps memory in order
     from a `clone` to the new thread, and from a wake to the return of the wait, is assumed, and that no access to a
-    page is under way once `munmap` has taken it away.
+    page is under way once `munmap` has taken it away;
+  - what the start and the end of a process ask for isn't refused: `getrlimit` and `rt_sigaction` succeed,
+    `rt_sigprocmask`, which looks at the stack, fails with EINVAL or EFAULT, and `exit_group` ends the process. So the
+    theorems say nothing of a process whose seccomp filter refuses one of these, or of one that a signal from outside
+    kills. Rattle's [`DETAILS.md`](../../compiler/backend/refinement/DETAILS.md) has more such conditions, for x86-64.
 - `overlay/build/mounts/linux/src/specs/Inputs.antt`: where Linux puts the arguments and the environment (`HoldsEach`,
   `addresses_from`, `HasInputs`), from `create_elf_tables` in `fs/binfmt_elf.c` and `copy_strings` in `fs/exec.c`. It
   takes for granted that there is at least one argument, as Linux does since 5.18.
@@ -189,30 +216,43 @@ A mistake in one of these could make the theorem say less than it seems to.
 - `antt nf` and the end of Rattle's `bootstrap/assemble.sh`, which compute the program's pieces and join them to a file.
 - `overlay/build/mounts/linux/src/specs/{Executable,Claim}.antt`: the statement, now for all inputs. It assumes that a
   probe within 8 MiB of the stack pointer grows the stack, or is refused.
-- `RattleThreads.Machine`, the semantics of MIR, and AnTT, as on x86-64, but for the size of pages and where addresses
-  end. The machine orders memory as x86-64 does. Nothing proves yet that ARM64 does so for this code, so **don't rely on
-  the theorem yet for a program that starts a thread**. "Threads" says what is missing. AnTT computes with native
-  numbers, characters and strings here, as Rattle's own project files have it.
+- `AreComputed`, `file_from`, `program_of` and `usual_config`, which both theorems speak of, as in Rattle's
+  [`BACKEND.md`](../../bootstrap/BACKEND.md).
+- For `pieces_run_well_on_arm`, also `Effects.antt` and `Parallel.antt` beside `Claim.antt`, `memory/src/Arm.antt`, and
+  `IsEnd`, `IsSettled`, `AreApart` and `is_plain` in `memory/src/Runs.antt`: what ARM64's memory and Linux do with
+  several threads. For `pieces_never_clash`, `Apart` of `RattleThreads`, and `NeverClashes` in
+  `overlay/bootstrap/proof/src/Theorem/Executable.antt`.
+- `Machine`, `Kernel`, `Buffers`, `Runs` and `Start` of `RattleThreads`, `Behavior`, `Budget` and `Locals` of
+  `RattleBehavior`, the semantics of MIR, the claims, and AnTT, as on x86-64, but for the size of pages and where
+  addresses end (`overlay/logic/semantics/language/src/Target.antt`). The machine orders memory as x86-64 does. So
+  **for a program that starts a thread, rely on `pieces_run_well_on_arm`**, and not on `pieces_meet_claim`. AnTT computes
+  with native numbers, characters and strings here, as Rattle's own project files have it.
 
 ## A process on ARM64
 
-What the theorem about threads will have to be about: `RunsWellOnArm`, in two files of
-`overlay/build/mounts/linux/src/specs`. **It isn't proved for any of Rattle's programs yet.** Once the theorem speaks of
-it, both files are trusted, and so are `memory/src/Arm.antt` and `IsEnd`, `is_plain` and `IsSettled` in
-`memory/src/Runs.antt`.
+What `pieces_run_well_on_arm` proves: `RunsWellOnArm`, in `Effects.antt` and `Parallel.antt` of
+`overlay/build/mounts/linux/src/specs`.
 
 An execution, as in [`memory`](memory/README.md), is a numbered list of what the threads do to memory. Arm's rules say
 which bytes each load may get. The numbers follow each thread, and the `dmb ish` of all threads. They say nothing else
 about time, so only the end of a run means something. A run can end anywhere. Then
 
-- no thread may be about to trap, or to use memory that it doesn't have or that Linux is using (`is_sound`);
+- no thread may be about to trap, to use memory that it doesn't have, or to race with Linux: to write what a call reads,
+  or to use what it writes (`is_sound`). `brk #0` and `udf #0` aren't traps here. They end the process, as an overflow
+  and as a panic;
 - if a call runs, what other threads did with its bytes has to come before a `dmb ish` that the caller did ahead of it
-  (`hands_over`). That leaves out the word of a wait, bytes that both only read, and a swap that changes nothing;
+  (`hands_over`). That leaves out the word of a wait, bytes that both only read, and what a swap writes if it changes
+  nothing;
 - what a `casal` compares with has to have steered its thread already, by a branch or by an ordered load
   (`steers_first`). The processor of the proofs runs a `casal` only right after a `cbz` on that;
 - where an `ldr` or `str` meets an access of another thread, an ordered access or a fence has to come between them
   (`is_settled`);
-- the claim has to hold, and the source has to allow what shows (`keeps`, `may_show`).
+- the claim has to hold for the trace and the exit status (`keeps`), and while the process runs, some run of its MIR has
+  to explain what shows (`may_show`).
+
+`may_show` needn't have the same run for each state, and it says nothing of a process that has ended. `MeetsClaim` has
+it that way too. So neither says that a run has both this trace and this exit status, only that the claim holds for the
+two.
 
 | What | Where | Taken from |
 |---|---|---|
@@ -291,21 +331,21 @@ A statement about all runs is worth nothing if it leaves out runs by mistake. So
 
 ## Threads: a design
 
-The port has the ordered accesses and the routines of stage 1, and a proof about ARM64's memory in
-[`memory`](memory/README.md). Nothing yet joins the two, so nothing proves that ARM64 stays within the machine. What is
-said here of ARM's memory model was run in herd7 7.59 with Arm's `aarch64.cat` (`tests/litmus`), except where it says
-otherwise. Those are tests of small programs, and no proof.
+The port has the ordered accesses and the routines of stage 1, and it is proved that ARM64 then stays within the
+machine, in each finite execution. What is said here of ARM's memory model was run in herd7 7.59 with Arm's
+`aarch64.cat` (`tests/litmus`), except where it says otherwise. Those are tests of small programs, and no proof.
 System calls, and accesses that aren't aligned, weren't run in it.
 
-**Why it needs work.** `RattleThreads.Machine` gives each thread a buffer of stores, as x86-64 has. There, only a load
-may pass an older store. ARM64 lets other pairs pass each other too, even a store an older load ("load buffering"). So
-the theorem about a program with threads says nothing certain about ARM64 yet.
+**Why that has to be proved.** `RattleThreads.Machine` gives each thread a buffer of stores, as x86-64 has. There, only
+a load may pass an older store. ARM64 lets other pairs pass each other too, even a store an older load ("load
+buffering"). So a theorem about that machine alone says nothing certain about a program with threads on ARM64.
 
-**Stage 1, ordered accesses.** Any memory that another thread can reach is read with `ldapr` (or `ldar`) and written with
-`stlr`, `swpal`, `ldaddal` or `casal`; the fence is `dmb ish`. `ldr` and `str` stay only for places in the frame that
-MIR has no address of. Then a load may pass an older store and nothing else, as on x86-64, so the machine and its proofs
-can stay: 41,356 lines in `threads/src/Proofs`. [`memory`](memory/README.md) proves that for accesses, and not yet for
-whole programs. With `ldar`, not even that load may pass, so `ldapr` is the weaker of the two.
+**Stage 1, ordered accesses.** Any memory that another thread can reach is read with `ldapr` (or `ldar`) and written
+with `stlr`, `swpal`, `ldaddal` or `casal`; the fence is `dmb ish`. `ldr` and `str` stay only for places in the frame
+that MIR has no address of. Then a load may pass an older store and nothing else, as on x86-64, so the machine and its
+proofs can stay: 41,356 lines in `threads/src/Proofs`. [`memory`](memory/README.md) proves that for accesses, and
+`pieces_run_well_on_arm` for whole programs. With `ldar`, not even that load may pass, so `ldapr` is the weaker of the
+two.
 
 *Done:* the compiled code and the routines are like this. The check `may_run` wants each access at a multiple of its
 size, and `ldr` and `str` only where the thread has the right to write. `RattleThreads.Runs` gives that right for any
@@ -333,30 +373,28 @@ about each function keeps them out of storage that MIR hasn't written since then
   starts: 32,769 bytes up by 8 took 6 to 9 times as long as 32,768. On a DGX Spark, the programs took 0.8 to 1.2 times as
   long, the copies up to 1.1 times, and those that aren't at a multiple of 8 took 7 to 8 times.
 
-*To do:*
+*Proved, for finite executions:*
 
-- a trusted model of ARM64's memory for the instructions used, and a proof that such accesses do nothing in it that the
-  machine's store buffers don't. Both are done for runs that end, in [`memory`](memory/README.md). The model has Arm's
-  axioms and no steps. A store never comes before an older load here (LB is forbidden, even if only the loads or only
-  the stores are ordered), so no thread has to promise a store before it does it, as in Promising-ARM. Stage 2 needs
-  that;
-- the step from there to `RattleThreads.Machine`. For it, `ldr` and `str` have to be kept from what other threads use in
-  each execution that ARM64 allows, and not only on store buffers. `is_settled` in that folder is a part of this: each
-  execution has a run there, if no two threads clash on store buffers and Arm orders what each store needs. The first is
-  `never_clash` in `Lemmas/NeverClash.antt`, for each execution (`IsRun`) of a process whose machine is sound in each
-  state that it reaches (`IsRight`) and whose threads stay apart (`StaysApart`, which `pieces_never_clash` gives). Take
-  a part of it that Arm allows, that follows the program, and that has a finished run there (`IsEnd`): at its end, no
-  two threads ask for what clashes. That isn't put together yet for Rattle's programs. The second is shown too, from
-  `Effects.antt`, for all executions of a process that starts as Linux starts one (`IsStart`), across its system calls
-  and with the threads that it starts (`Lemmas/Settled.antt`).
-  Between two calls a thread does what its registers say, and in a call what Linux did for it in the execution. At a
-  trap, that is only a `dmb ish`. The one that ends a call puts all that the thread loaded before it ahead of its later
-  stores (`Lemmas/Called.antt`). A `casal` without its `cbz` ends the walk through the thread's instructions, as a call
-  does, so nothing has to be known of it first. `Lemmas/Tested.antt` has `steers_first` for such a process, if the
-  machine is sound and gets to where the threads of the execution are. It does get there (`gets_to` in
-  `Lemmas/Whole.antt`), if the machine is sound in each state that it reaches (`IsRight`), and the execution has a run on
-  store buffers with everything done and all stores in memory. Memory is then the same, but for new pages whose call
-  hasn't returned yet. "A process on ARM64" says what the executions of a program are.
+- such accesses do nothing in ARM64's memory that the machine's store buffers don't. That and a trusted model of this
+  memory, for the instructions used, are in [`memory`](memory/README.md). The model has Arm's axioms and no steps. A
+  store never comes before an older load here (LB is forbidden, even if only the loads or only the stores are ordered),
+  so no thread has to promise a store before it does it, as in Promising-ARM. Stage 2 needs that;
+- the step from there to `RattleThreads.Machine`. `is_settled` in that folder is a part of this: each execution has a
+  run there, if no two threads clash on store buffers and Arm orders what each store needs. The second is shown for all
+  executions of a process that starts as Linux starts one (`IsStart`), across its system calls and with the threads
+  that it starts (`Lemmas/Settled.antt`). Between two calls a thread does what its registers say, and in a call what
+  Linux did for it in the execution. At a trap, that is only a `dmb ish`. The one that ends a call puts all that the
+  thread loaded before it ahead of its later stores (`Lemmas/Called.antt`). A `casal` without its `cbz` ends the walk
+  through the thread's instructions, as a call does, so nothing has to be known of it first.
+  With such a run, the machine gets to where the threads of the execution are (`gets_to` in `Lemmas/Whole.antt`), if it
+  is sound in each state that it reaches (`IsRight`). Memory is then the same, but for new pages whose call hasn't
+  returned yet. So all of `RunsWellOnArm` follows from what is proved of the machine (`Lemmas/OnArm.antt`).
+  Two things take most of that. Were something not handed over, the machine would get to right before it, and not be
+  sound (`Lemmas/HandsOver.antt`). Were two threads about to clash, it would get there too, and `pieces_never_clash`
+  excludes that (`never_clash` in `Lemmas/NeverClash.antt`). Both times it does only a part of the execution, and that
+  has a run of its own (`ends` in `Lemmas/Partly.antt`).
+
+*Not proved:* anything of executions that never end, and so not that a process with threads ends.
 
 A `casal` that fails needs no fence after it in stage 1. It changes nothing, but it still reads with acquire, and such a
 read waits for an older `stlr`: SB and R are forbidden with it. After a plain `str` they are allowed. Stage 2 needs no
@@ -366,7 +404,7 @@ read waits for an older `stlr`: SB and R are forbidden with it. After a plain `s
 replaces `Buffers.antt` and the program's steps in `Machine.antt`, and most of `Landing` (6,220 lines), `Sharing`
 (13,985) and `Steps` (11,214) has to be proved again. Do it only if stage 1 is measured to be too slow.
 
-**The statement** stays `MeetsClaim`, which speaks of processes with many threads.
+**The statement** stays `MeetsClaim`, which speaks of processes with many threads, and `RunsWellOnArm` is beside it.
 
 **The routines** are done, and proved on the machine as it is, in
 `overlay/bootstrap/proof/src/Runtime/{Waiting,Spawning,Beginning}.antt`. A new thread gets a region of its own, with its

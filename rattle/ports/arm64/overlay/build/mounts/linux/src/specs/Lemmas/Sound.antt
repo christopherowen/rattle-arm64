@@ -1,0 +1,443 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- New for ARM64.
+
+-- A thread is sound in an execution if it is sound where the machine has it (`Beside.IsThere`). Three things differ
+-- there: what Linux is about to copy, calls that begin earlier, and new pages that Linux hasn't filled with zeroes yet.
+-- No sound thread uses such a page.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌
+from Rattle.assembler.specs.Arm64.Processor use Registers, arm_chip
+from Rattle.assembler.specs.Running use Abi, processor_of
+from Rattle.linux.specs.Lemmas.Beside use IsInKernel, IsSameTask, Shared, shared_of
+from Rattle.linux.specs.Lemmas.Calls use same_call
+from Rattle.linux.specs.Lemmas.Carries use permits_read, permits_written
+from Rattle.linux.specs.Lemmas.Disturbed use in_memory, none_waits, same_on
+from Rattle.linux.specs.Lemmas.Pinned use pinned_not_new
+from Rattle.linux.specs.Lemmas.Served use is_copying, same_phase
+from Rattle.linux.specs.Lemmas.Stands use NobodyNew
+from RattleFunction.Processor use Rights
+from RattleIntegers.Integer use ℤ
+from RattleLanguage.Bytes use end_of, in_range, range
+from RattleLanguage.Options use is_some
+from RattleLists.Cases use both_true
+from RattleMemory.Memory use ThreadId
+from RattleThreads.Buffers use
+    CanAct, Holds, Log, Patch, lets_read, lets_write, locks, replayed, seen_by
+from RattleThreads.Kernel use
+    LentStack, Service, Transfer, changes_pages, ends_thread, in_lent, in_ranges, transfers, unmaps
+from RattleThreads.Machine use
+    HasReturn, Host, MayBeAlone, MayRetire, Phase, Process, Task, absent, copying, entered,
+    executing, in_kernel, is_new, long_at, ready
+from RattleThreads.Proofs.Protocol use same_sent
+from RattleThreads.Runs use
+    IsDelivered, IsSound, MayRead, MayWrite, is_answered, is_being_filled, is_leaving, is_pinned,
+    is_unmapping, is_update, is_waiting_on, service_of
+from native.Decide use ℕ_discrete
+from std.Bool use Bool, false, not, true, ◌&&◌, ◌||◌
+from std.List use []
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+mod _ {abi : Abi arm_chip} where
+  same_running : (own : Task (processor_of arm_chip abi)) {start : Registers} {log : Log}
+      → IsSameTask own (executing start log)
+      → own ≡ executing start log
+  same_running (executing _ _) same = same
+  same_running (ready _) same = same
+  same_running absent same = same
+  same_running (in_kernel _ _ _) never = absurd never
+
+  same_service : (own task : Task (processor_of arm_chip abi))
+      → IsSameTask own task
+      → service_of own ≡ service_of task
+  same_service (in_kernel _ _ _) (in_kernel _ _ _) (_, same, _) = same
+  same_service (in_kernel _ _ _) (ready _) never = absurd never
+  same_service (in_kernel _ _ _) (executing _ _) never = absurd never
+  same_service (in_kernel _ _ _) absent never = absurd never
+  same_service (ready _) _ same = ap service_of same
+  same_service (executing _ _) _ same = ap service_of same
+  same_service absent _ same = ap service_of same
+
+  same_absent : (own : Task (processor_of arm_chip abi)) {task : Task (processor_of arm_chip abi)}
+      → own ≡ absent
+      → IsSameTask own task
+      → absent ≡ task
+  same_absent absent _ same = same
+  same_absent (ready _) never _ = absurd (cc only never)
+  same_absent (executing _ _) never _ = absurd (cc only never)
+  same_absent (in_kernel _ _ _) never _ = absurd (cc only never)
+
+  same_leaving : (own task : Task (processor_of arm_chip abi))
+      → IsSameTask own task
+      → is_leaving own ≡ is_leaving task
+  same_leaving = same_on is_leaving λ before service _ _ _ _. by_service before service
+    where
+      by_service : (before : Registers) (service : Service) {own other : ℕ → ℕ} {result next : ℤ}
+          → is_leaving {processor = processor_of arm_chip abi}
+              (in_kernel before service (copying own result))
+            ≡ is_leaving {processor = processor_of arm_chip abi}
+                (in_kernel before service (copying other next))
+      by_service _ ends_thread = refl
+      by_service _ _ = refl
+
+  same_unmapping : (address : ℕ) (own task : Task (processor_of arm_chip abi))
+      → IsSameTask own task
+      → is_unmapping own address ≡ is_unmapping task address
+  same_unmapping address =
+      same_on (λ task. is_unmapping task address)
+        λ before service _ _ _ _. by_service before service
+    where
+      by_service : (before : Registers) (service : Service) {own other : ℕ → ℕ} {result next : ℤ}
+          → is_unmapping {processor = processor_of arm_chip abi}
+              (in_kernel before service (copying own result))
+              address
+            ≡ is_unmapping {processor = processor_of arm_chip abi}
+                (in_kernel before service (copying other next))
+                address
+      by_service _ (unmaps _) = refl
+      by_service _ _ = refl
+
+same_long : (a b : ℕ → ℕ) (place : ℕ)
+    → ((address : ℕ) → in_range (range place 8) address ≡ true → a address ≡ b address)
+    → long_at a place ≡ long_at b place
+same_long _ _ place same = rw (same place grind_qf, same (place + 1) grind_qf,
+    same (place + 2) grind_qf, same (place + 3) grind_qf, same (place + 4) grind_qf,
+    same (place + 4 + 1) grind_qf, same (place + 4 + 2) grind_qf, same (place + 4 + 3) grind_qf)
+
+same_return : (lent : Option LentStack) {a b : ℕ → ℕ}
+    → ((address : ℕ) → in_lent lent address ≡ true → a address ≡ b address)
+    → HasReturn lent a
+    → HasReturn lent b
+same_return none _ _ = tt
+same_return (some it) {a} {b} same (is_big, returns) = (is_big,
+    sym (
+        same_long a b (end_of it.bytes - 8)
+          λ address inside. same address (grind_qf only (is_big, inside)))
+      ∙ returns)
+
+mod _ {abi : Abi arm_chip} {host : Host (processor_of arm_chip abi)}
+    {mine theirs : Process (processor_of arm_chip abi)} {id : ThreadId}
+    (sound : IsSound host mine id) (same : shared_of mine ≡ shared_of theirs)
+    (same_own : IsSameTask (mine.tasks id) (theirs.tasks id))
+    (same_others : (other : ThreadId)
+      → ¬ (other ≡ id)
+      → IsSameTask (mine.tasks other) (theirs.tasks other)
+        ⊎ IsInKernel host (mine.tasks other) (theirs.tasks other))
+    (same_stable : (start : Registers) (log : Log)
+      → theirs.tasks id ≡ executing start log
+      → mine.stable id ≡ theirs.stable id)
+    (has_landed : mine.memory.buffers id ≡ []) (is_empty : theirs.memory.buffers id ≡ [])
+    (same_ram : (address : ℕ)
+      → NobodyNew mine.tasks address
+      → mine.memory.ram address ≡ theirs.memory.ram address) where
+  -- ## The same threads
+
+  -- What a call that has begun early is used for, the other side doesn't say.
+  of_other : (test : Task (processor_of arm_chip abi) → Bool)
+      → ((registers : Registers) (service : Service) (own other : ℕ → ℕ) (result next : ℤ)
+          → test (in_kernel registers service (copying own result))
+            ≡ test (in_kernel registers service (copying other next)))
+      → ((registers : Registers) → test (ready registers) ≡ false)
+      → (other : ThreadId) → test (theirs.tasks other) ≡ true
+      → test (mine.tasks other) ≡ true
+  of_other test alike not_yet other it = elim (ℕ_discrete other id) [
+    | yes itself ↦
+        ap (λ id. test (mine.tasks id)) itself
+        ∙ same_on test alike (mine.tasks id) (theirs.tasks id) same_own
+        ∙ ap (λ id. test (theirs.tasks id)) (sym itself)
+        ∙ it
+    | no beside ↦ elim (same_others other beside) [
+      | inl one ↦ same_on test alike (mine.tasks other) (theirs.tasks other) one ∙ it
+      | inr early ↦ absurd (cc only (it, ap test early.is_ready, not_yet early.registers))
+    ]
+  ]
+
+  own_test : (test : Task (processor_of arm_chip abi) → Bool)
+      → ((registers : Registers) (service : Service) (own other : ℕ → ℕ) (result next : ℤ)
+          → test (in_kernel registers service (copying own result))
+            ≡ test (in_kernel registers service (copying other next)))
+      → test (theirs.tasks id) ≡ true
+      → test (mine.tasks id) ≡ true
+  own_test test alike it = same_on test alike (mine.tasks id) (theirs.tasks id) same_own ∙ it
+
+  in_call : {registers : Registers} {service : Service} {phase : Phase}
+      → is_copying phase ≡ false
+      → theirs.tasks id ≡ in_kernel registers service phase
+      → mine.tasks id ≡ in_kernel registers service phase
+  in_call {registers} {service} {phase} simple is_it =
+      let its = same_call (mine.tasks id) (subst (IsSameTask (mine.tasks id)) is_it same_own) in
+      its.is_it
+      ∙ ap (in_kernel registers service)
+          (same_phase service its.now phase (inr simple) its.is_alike)
+
+  running : {start : Registers} {log : Log}
+      → theirs.tasks id ≡ executing start log
+      → mine.tasks id ≡ executing start log
+  running is_it = same_running (mine.tasks id) (subst (IsSameTask (mine.tasks id)) is_it same_own)
+
+  -- ## The same bytes
+
+  abbrev shares : {A : Type 0} (part : Shared → A) → part (shared_of theirs) ≡ part (shared_of mine)
+  shares part = ap part (sym same)
+
+  may_read : {address : ℕ} → MayRead host mine id address → MayRead host theirs id address
+  may_read {address} it = record {
+    is_mapped =
+        ap (λ (it : Shared). host.is_loaded address || it.mapped address) (sym same) ∙ it.is_mapped;
+    no_race = λ other fills. it.no_race other (
+        of_other (λ task. is_being_filled task address) (λ _ _ _ _ _ _. refl) (λ _. refl) other
+          fills);
+  }
+
+  may_write : {address : ℕ} → MayWrite host mine id address → MayWrite host theirs id address
+  may_write {address} it = record {
+    is_mapped =
+        ap (λ (it : Shared). host.is_loaded_writable address || it.mapped address) (sym same)
+        ∙ it.is_mapped;
+    no_race = λ other pins.
+        it.no_race other
+          (of_other (λ task. is_pinned task address) (λ _ _ _ _ _ _. refl) (λ _. refl) other pins);
+  }
+
+  delivered : {address : ℕ} → IsDelivered host mine id address → IsDelivered host theirs id address
+  delivered {address} it other new =
+      it other (of_other (λ task. is_new task address) (λ _ _ _ _ _ _. refl) (λ _. refl) other new)
+
+  -- So the pages that differ aren't used.
+  same_view : {address : ℕ}
+      → is_new (mine.tasks id) address ≡ false
+      → IsDelivered host mine id address
+      → (mine.memory.ram address ≡ theirs.memory.ram address)
+        × (seen_by mine.memory id address ≡ seen_by theirs.memory id address)
+  same_view {address} old it =
+      let there = same_ram address nobody in
+      (there,
+        in_memory mine.memory id has_landed address
+          ∙ there
+          ∙ sym (in_memory theirs.memory id is_empty address))
+    where
+      by_test :
+          (other : ThreadId) (test : Bool) → is_new (mine.tasks other) address ≡ test → test ≡ false
+      by_test _ false _ = refl
+      by_test other true new =
+          sym new ∙ ap (λ id. is_new (mine.tasks id) address) (it other new) ∙ old
+
+      nobody : NobodyNew mine.tasks address
+      nobody other = let test = is_new (mine.tasks other) address in by_test other test refl
+
+  used_view : {address : ℕ}
+      → is_pinned (mine.tasks id) address ≡ true
+      → seen_by mine.memory id address ≡ seen_by theirs.memory id address
+  used_view {address} pins =
+      (same_view (pinned_not_new (mine.tasks id) address pins)
+        (sound.uses_delivered address (rw pins refl))).1
+
+  used_ram : {address : ℕ} {start : Registers} {log : Log}
+      → mine.tasks id ≡ executing start log
+      → IsDelivered host mine id address
+      → mine.memory.ram address ≡ theirs.memory.ram address
+  used_ram {address} is_it gets = (same_view (rw is_it refl) gets).0
+
+  -- ## Each field
+
+  instruction_too : (start : Registers) (log : Log)
+      → theirs.tasks id ≡ executing start log
+      → (rights : Rights) × (bytes : ℕ → ℕ) × MayBeAlone host
+          (theirs.stable id)
+          start log rights bytes
+        × ((address : ℕ) → lets_read rights address ≡ true → MayRead host theirs id address)
+        × ((address : ℕ)
+            → lets_write rights address ≡ true
+            → is_update rights ≡ false
+            → MayWrite host theirs id address)
+        × ((address : ℕ)
+            → lets_read rights address ≡ true
+            → replayed log bytes address ≡ seen_by theirs.memory id address)
+        × ((address : ℕ)
+            → lets_read rights address || lets_write rights address ≡ true
+            → IsDelivered host theirs id address)
+  instruction_too start log is_it =
+      let own = running is_it in
+      let (rights, bytes, alone, reads, writes, sees, gets) = sound.instruction start log own in
+      (rights, bytes,
+        subst (λ stable. MayBeAlone host stable start log rights bytes)
+          (same_stable start log is_it) alone,
+        λ address it. may_read (reads address it),
+        λ address it plain. may_write (writes address it plain),
+        λ address it. sees address it ∙ (same_view (rw own refl) (gets address (rw it refl))).1,
+        λ address it. delivered (gets address it))
+
+  update_too : (start registers : Registers) (log : Log) (old new : Patch)
+      → theirs.tasks id ≡ executing start log
+      → CanAct theirs.memory id (locks old new)
+      → MayRetire host (theirs.stable id) start log (locks old new) registers
+      → (other : ThreadId) (address : ℕ)
+      → is_some (new address) && is_pinned (theirs.tasks other) address ≡ true
+      → (other ≡ id) ⊎ Holds theirs.memory.ram new
+  update_too start registers log old new is_it can retires other address pins =
+      let own = running is_it in
+      let (rights, bytes, alone, _, _, _, gets) = sound.instruction start log own in
+      let retires_here : MayRetire host (mine.stable id) start log (locks old new) registers =
+        subst (λ stable. MayRetire host stable start log (locks old new) registers)
+          (sym (same_stable start log is_it)) retires in
+      let permits = (retires_here rights bytes alone).0 in
+      let reads : (at : ℕ) → is_some (old at) ≡ true → IsDelivered host mine id at =
+        λ at it. gets at (rw (permits_read rights (locks old new) permits at it) refl) in
+      let writes : (at : ℕ) → is_some (new at) ≡ true → IsDelivered host mine id at =
+        λ at it. gets at (grind_qf only (permits_written rights (locks old new) permits at it)) in
+      let (stored, pinned) = both_true (is_some (new address)) _ pins in
+      elim (sound.update start registers log old new own
+        (record {
+          finds = λ at value it.
+              (same_view (rw own refl) (reads at (ap is_some it))).1 ∙ can.finds at value it;
+          writes_bytes = can.writes_bytes;
+          is_drained = λ _. has_landed;
+        })
+        retires_here other address
+        (rw (stored,
+            of_other (λ task. is_pinned task address) (λ _ _ _ _ _ _. refl) (λ _. refl) other
+              pinned)
+          refl)) [
+            | inl itself ↦ inl itself
+            | inr holds ↦
+                inr
+                  λ at value it. sym (used_ram own (writes at (ap is_some it))) ∙ holds at value it
+          ]
+
+  sent_view : {registers : Registers} {it : Transfer} {phase : Phase}
+      → mine.tasks id ≡ in_kernel registers (transfers it) phase
+      → is_answered {processor = processor_of arm_chip abi}
+          (in_kernel registers (transfers it) phase)
+        ≡ false
+      → (address : ℕ) → in_ranges it.sent address ≡ true
+      → seen_by mine.memory id address ≡ seen_by theirs.memory id address
+  sent_view is_it no_answer address inside = used_view (rw (is_it, no_answer, inside) refl)
+
+  lent_view : {registers : Registers} {it : Transfer}
+      → mine.tasks id ≡ in_kernel registers (transfers it) entered
+      → (address : ℕ) → in_lent it.lent address ≡ true
+      → seen_by mine.memory id address ≡ seen_by theirs.memory id address
+  lent_view is_it address inside = used_view (rw (is_it, inside) grind_qf)
+
+  pub carried : IsSound host theirs id
+  carried = record {
+    instruction = instruction_too;
+    update = update_too;
+    is_set_up = λ it asks.
+        shares (λ it. it.is_set_up)
+        ∙ sound.is_set_up it (same_service (mine.tasks id) (theirs.tasks id) same_own ∙ asks);
+    has_stack = λ changes.
+        shares (λ it. it.has_stack)
+        ∙ sound.has_stack
+            (ap changes_pages (same_service (mine.tasks id) (theirs.tasks id) same_own) ∙ changes);
+    claims_once = λ registers probe is_it.
+        let (not_yet, has_room) = sound.claims_once registers probe (in_call refl is_it) in
+        (shares (λ it. it.has_stack) ∙ not_yet, has_room);
+    main_stays = λ is_main.
+        sym (same_leaving (mine.tasks id) (theirs.tasks id) same_own) ∙ sound.main_stays is_main;
+    buffer = λ address never. absurd (cc only (never, is_empty));
+    pins = λ address it.
+        may_read
+          (sound.pins address (own_test (λ task. is_pinned task address) (λ _ _ _ _ _ _. refl) it));
+    fills = λ address it. may_write (
+        sound.fills address
+          (own_test (λ task. is_being_filled task address) (λ _ _ _ _ _ _. refl) it));
+    is_found = λ registers it find is_it asks bytes sees.
+        let own = in_call refl is_it in
+        sound.is_found registers it find own asks bytes
+          λ address inside. sees address inside ∙ sym (sent_view own refl address inside);
+    lends = λ registers it is_it.
+        let own = in_call refl is_it in
+        let (returns, apart) = sound.lends registers it own in
+        (same_return it.lent (lent_view own) returns, apart);
+    gathered = λ registers it sent is_it.
+        let own = in_call refl is_it in
+        sym (
+          same_sent (seen_by mine.memory id) (seen_by theirs.memory id) it.sent
+            (sent_view own refl))
+        ∙ sound.gathered registers it sent own;
+    futex = λ address it. may_read (
+        sound.futex address (
+          own_test (λ task. is_waiting_on task address)
+            (λ before service _ _ _ _. none_waits {abi = abi} before service) it));
+    unmapping = λ address it.
+        shares (λ it. it.mapped address || it.leaving address)
+        ∙ sound.unmapping address
+            (same_unmapping address (mine.tasks id) (theirs.tasks id) same_own ∙ it);
+    discarding = λ registers part address is_it inside.
+        shares (λ it. it.mapped address && not (in_range it.main_stack address))
+        ∙ sound.discarding registers part address (in_call refl is_it) inside;
+    still_leaving = λ registers part address is_it inside.
+        shares (λ it. it.leaving address)
+        ∙ sound.still_leaving registers part address (in_call refl is_it) inside;
+    remapping = λ registers part size is_it.
+        let its = sound.remapping registers part size (in_call refl is_it) in
+        record {
+          is_mapped = λ address inside.
+              shares (λ it. it.mapped address && not (in_range it.main_stack address))
+              ∙ its.is_mapped address inside;
+          stays_low = elim its.stays_low [
+            | inl low ↦ inl low
+            | inr (above, later, there) ↦
+                inr (above, later, shares (λ it. host.is_loaded above || it.mapped above) ∙ there)
+          ];
+        };
+    uses_delivered = λ address it. delivered (
+        sound.uses_delivered address (
+          own_test (λ task. is_pinned task address || is_waiting_on task address)
+            (λ before service _ _ _ _.
+              ap
+                (λ test.
+                  is_pinned {processor = processor_of arm_chip abi}
+                    (in_kernel before service entered) address
+                  || test)
+                (none_waits {abi = abi} before service))
+            it));
+    claims_alone = λ probe other asks.
+        elim (sound.claims_alone probe other
+          (same_service (mine.tasks id) (theirs.tasks id) same_own ∙ asks)) [
+            | inl itself ↦ inl itself
+            | inr gone ↦ elim (ℕ_discrete other id) [
+              | yes itself ↦ inl itself
+              | no beside ↦ elim (same_others other beside) [
+                | inl one ↦ inr (sym (same_absent (mine.tasks other) gone one))
+                | inr early ↦ absurd (cc only (early.is_it, gone))
+              ]
+            ]
+          ];
+  }
+
+-- What runs nothing and asks for nothing is sound with an empty buffer.
+pub at_rest :
+    {abi : Abi arm_chip} (host : Host (processor_of arm_chip abi))
+    (now : Process (processor_of arm_chip abi)) (id : ThreadId) {registers : Registers}
+    → now.tasks id ≡ ready registers
+    → now.memory.buffers id ≡ []
+    → IsSound host now id
+at_rest _ _ _ is_it is_empty = record {
+  instruction = λ _ _ other. absurd (cc only (is_it, other));
+  update = λ _ _ _ _ _ other. absurd (cc only (is_it, other));
+  is_set_up = λ _ asks. absurd (cc only (ap service_of is_it, asks));
+  has_stack =
+      λ changes. absurd (cc only (ap (λ task. changes_pages (service_of task)) is_it, changes));
+  claims_once = λ _ _ other. absurd (cc only (is_it, other));
+  main_stays = λ _. ap is_leaving is_it;
+  buffer = λ _ never. absurd (cc only (never, is_empty));
+  pins = λ address it. absurd (cc only (ap (λ task. is_pinned task address) is_it, it));
+  fills = λ address it. absurd (cc only (ap (λ task. is_being_filled task address) is_it, it));
+  is_found = λ _ _ _ other. absurd (cc only (is_it, other));
+  lends = λ _ _ other. absurd (cc only (is_it, other));
+  gathered = λ _ _ _ other. absurd (cc only (is_it, other));
+  futex = λ address it. absurd (cc only (ap (λ task. is_waiting_on task address) is_it, it));
+  unmapping = λ address it. absurd (cc only (ap (λ task. is_unmapping task address) is_it, it));
+  discarding = λ _ _ _ other. absurd (cc only (is_it, other));
+  still_leaving = λ _ _ _ other. absurd (cc only (is_it, other));
+  remapping = λ _ _ _ other. absurd (cc only (is_it, other));
+  uses_delivered = λ address it.
+      absurd
+        (cc only (ap (λ task. is_pinned task address || is_waiting_on task address) is_it, it));
+  claims_alone = λ _ _ asks. absurd (cc only (ap service_of is_it, asks));
+}

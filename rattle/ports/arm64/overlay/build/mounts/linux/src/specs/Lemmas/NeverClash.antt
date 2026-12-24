@@ -37,7 +37,7 @@ from std.Path use ap, sym, ◌∙◌, ◌≡◌
 
 mod _ {abi : Abi arm_chip} {host : Host (processor_of arm_chip abi)} {x : Execution}
     {first : Process (processor_of arm_chip abi)} {last : State host} where
-  fits_too : {y : Execution} → IsRun host x first last → IsPart y x → Fits host first y
+  pub fits_too : {y : Execution} → IsRun host x first last → IsPart y x → Fits host first y
   fits_too {y} run part = record {
     has_memory = λ address. part.same_start address ∙ run.has_memory address;
     in_order = λ m n less inside one two.

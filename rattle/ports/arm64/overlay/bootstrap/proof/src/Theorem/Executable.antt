@@ -36,7 +36,7 @@ from std.Bool use true
 from std.List use List, []
 from std.Path use ◌≡◌
 
--- As `IsExecutableOf.follows`, and no two threads clash.
+-- As `IsExecutableOf.follows`, and no two threads clash. Nothing can be written that can't be read.
 abbrev pub NeverClashes : Instances.Source → (bytes : List ℕ) (locals_size : ℕ) → Type 1
 NeverClashes source bytes locals_size =
     (process : ProcessImage) (stack_limit : ℕ) (inputs : Inputs)
@@ -44,6 +44,9 @@ NeverClashes source bytes locals_size =
     → HasInputs process inputs
     → (abi : Abi arm_chip) × (host : Host (processor_of arm_chip abi))
       × IsHostOf process stack_limit host
+      × ((address : ℕ)
+          → host.is_loaded_writable address ≡ true
+          → host.is_loaded address ≡ true)
       × ((first : Process (processor_of arm_chip abi))
           → IsFirst process first
           → IsSafe (launched inputs locals_size source)
@@ -74,6 +77,8 @@ mod _ (source : Source) (ids : List StaticId) where
             inputs has_inputs,
           Started.is_host source ids hints complete is_for_arm64 linked process loaded stack_limit
             inputs has_inputs,
+          Started.writable_is_loaded source ids hints complete is_for_arm64 linked process loaded
+            stack_limit inputs has_inputs,
           λ first it is_safe.
             (Started.follows source ids hints complete is_for_arm64 linked process loaded
                 stack_limit inputs has_inputs first it is_safe,
@@ -95,6 +100,6 @@ mod _ (source : Source) (ids : List StaticId) where
         locals_size = size;
         has_locals = has_size;
         follows = λ process stack_limit inputs loaded has_inputs.
-            let (abi, host, is_host, both) = runs process stack_limit inputs loaded has_inputs in
+            let (abi, host, is_host, _, both) = runs process stack_limit inputs loaded has_inputs in
             (abi, host, is_host, λ first it is_safe. (both first it is_safe).0);
       }

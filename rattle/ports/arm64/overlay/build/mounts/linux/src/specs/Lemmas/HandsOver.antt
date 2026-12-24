@@ -1,0 +1,851 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- New for ARM64.
+
+-- What other threads did with the bytes of a call comes before the `dmb ish` ahead of it: `hands_over` of
+-- `Parallel.antt`. If something didn't, take what is past for it and for the fence. That is a part of the execution, so
+-- `RattleThreads.Machine` gets there: the thread is about to do it, and the call has begun or can begin. The machine
+-- isn't sound there.
+
+from ArmMemory.Arm use
+    Before, Effect, Execution, Exists, Span, Writes, at_once, by_swap, dmb_ish, fence, is_fence,
+    is_one_access, ldapr, number, patch_of, read, read_by, swaps, thread_of, write, written_by
+from ArmMemory.Needs use IsEnough
+from ArmMemory.Program use NeverClash, history
+from ArmMemory.Proofs.Decisions use dec_same_option
+from ArmMemory.Proofs.First use is_read, is_write
+use ArmMemory.Proofs.Kept as Kept
+from ArmMemory.Proofs.Kept use are_first, is_as_it_was, is_part, kept_part
+from ArmMemory.Proofs.Keys use swap_stores
+from ArmMemory.Proofs.Left use is_left
+from ArmMemory.Proofs.Order use dec_before, join, starts
+from ArmMemory.Proofs.Past use IsPast, in_thread
+from ArmMemory.Proofs.Unordered use IsReady, all_settled
+from ArmMemory.Proofs.Until use
+    if_until, is_earlier, is_out, is_until, no_kind, swap_is_left, until, until_closed
+from ArmMemory.Runs use IsEnd
+from ArmMemory.Theorem use is_buffered
+from Prim.Native.Nat use suc, ℕ, ◌<◌, ◌≤◌
+from Rattle.assembler.specs.Arm64.Processor use Registers, arm_chip
+from Rattle.assembler.specs.Running use Abi, processor_of
+from Rattle.linux.specs.Effects use span_of
+from Rattle.linux.specs.Lemmas.Acts use at_byte, no_transfer
+from Rattle.linux.specs.Lemmas.Asked use
+    Calls, IsOut, Loaded, Since, about_to, all_since, is_in, none_yet, not_yet, one_more
+from Rattle.linux.specs.Lemmas.Beside use IsInKernel, IsRight, IsSameTask, IsThere, Keeps, Shared
+from Rattle.linux.specs.Lemmas.Carries use Reached
+from Rattle.linux.specs.Lemmas.Disturbed use in_memory, no_next, no_wait_load, same_on
+from Rattle.linux.specs.Lemmas.Fences use fine
+from Rattle.linux.specs.Lemmas.Moves use Threads
+from Rattle.linux.specs.Lemmas.NeverClash use fits_too
+from Rattle.linux.specs.Lemmas.OnBuffers use gets_there
+from Rattle.linux.specs.Lemmas.Partly use ends
+from Rattle.linux.specs.Lemmas.Parts use is_longer_run, step_thread
+from Rattle.linux.specs.Lemmas.Pinned use Begun, begins_it, filled_is_pinned, nobody_new, sends_it
+from Rattle.linux.specs.Lemmas.Settled use is_ready, its_program, its_uses, says_enough
+from Rattle.linux.specs.Lemmas.Stands use NobodyNew, not_new
+from Rattle.linux.specs.Lemmas.Tasks use filled, some_bytes
+from Rattle.linux.specs.Lemmas.Turns use at_other, at_own
+from Rattle.linux.specs.Lemmas.Within use
+    AtEnd, LiesIn, Stopped, is_done, is_down, is_left_out, is_nearly_asleep, is_over, is_paused,
+    stands_there, walks
+from Rattle.linux.specs.Parallel use Disturbs, IsBy, IsRun, MayLoad, State, Step
+from RattleLanguage.Bytes use Range
+from RattleLanguage.Options use is_some
+from RattleLists.Cases use same_some
+from RattleMemory.Memory use ThreadId
+from RattleThreads.Buffers use Buffered, Holds, Patch, assigned, seen_by
+from RattleThreads.Kernel use
+    Service, Transfer, finds_transfer, found_in, kernel_reads, kernel_writes, transfers, waits
+from RattleThreads.Machine use
+    Host, Phase, Process, Task, absent, answered, asleep, entered, executing, in_kernel, is_new,
+    ready
+from RattleThreads.Runs use is_answered, is_being_filled, is_pinned
+from native.Decide use dec_lt, ℕ_discrete
+from native.List use length
+from std.Bool use Bool, false, true, ◌||◌
+from std.List use [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, get_or, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- What a swap reads comes before all that its store comes before.
+swap_too : (x : Execution) (e : Effect) {n o : ℕ} {old new : Span}
+    → number e ≡ n
+    → is_fence e ≡ false
+    → x.does n ≡ swaps old new
+    → n < x.count
+    → Before x (write n) (fence o)
+    → Before x e (fence o)
+swap_too x (write m) {o = o} is_n _ _ _ it = subst (λ n. Before x (write n) (fence o)) (sym is_n) it
+swap_too x (read m) {o = o} is_n _ is_swap exists it =
+    subst (λ n. Before x (read n) (fence o)) (sym is_n)
+      (join x (at_once (exists, rw is_swap refl) (starts x it) (by_swap refl)) it)
+swap_too x (fence _) _ never _ _ _ = absurd (cc only never)
+
+mod _ {abi : Abi arm_chip} (host : Host (processor_of arm_chip abi)) (x : Execution)
+    (task : Task (processor_of arm_chip abi)) where
+  disturbs_no_fence : (e : Effect) → Disturbs host x task e → is_fence e ≡ false
+  disturbs_no_fence (read _) _ = refl
+  disturbs_no_fence (write _) _ = refl
+  disturbs_no_fence (fence _) never = absurd never
+
+  is_inside : (e : Effect) → Disturbs host x task e → number e < x.count
+  is_inside (read _) (_, _, _, reads) = reads.0
+  is_inside (write _) (_, _, _, stores_it, _) = stores_it.0
+  is_inside (fence _) never = absurd never
+
+  unused :
+      ((address : ℕ) → is_pinned task address ≡ false) → (e : Effect) → ¬ Disturbs host x task e
+  unused never (read _) (address, _, fills, _) =
+      cc only (filled_is_pinned task address fills, never address)
+  unused never (write _) (address, _, pins, _, _) = cc only (pins, never address)
+  unused _ (fence _) never = never
+
+mod _ {abi : Abi arm_chip} {host : Host (processor_of arm_chip abi)}
+    {first : Process (processor_of arm_chip abi)} (right : IsRight host first) {x : Execution}
+    {now : State host} (run : IsRun host x first now)
+    (never : NeverClash (its_program right.start run) x) where
+  enough : IsEnough (its_program right.start run) (its_uses right.start run)
+  enough = says_enough right.start run
+
+  settled : IsReady (its_program right.start run) (its_uses right.start run) x
+  settled = is_ready right.start run never
+
+  -- ## The machine where a part of the execution is done
+
+  mod _ (keep : ℕ → Bool) (closed : (m n : ℕ) → IsPast x m n → keep n ≡ true → keep m ≡ true) where
+    abbrev part_of : Execution
+    part_of = kept_part enough settled keep closed
+
+    abbrev part_settled : IsReady (its_program right.start run) (its_uses right.start run) part_of
+    part_settled = Kept.is_ready enough settled keep closed
+
+    abbrev lies : LiesIn host x first now part_of
+    lies = record {
+      start = right.start;
+      runs_first = right.runs;
+      run = run;
+      part = is_part enough settled keep closed;
+      follows = part_settled.follows;
+      allowed = part_settled.allowed;
+    }
+
+    abbrev StandsAt : Threads host → ThreadId → Type 0
+    StandsAt at id = AtEnd lies id (at.process.tasks id) (at.seen id)
+
+    record AtPart : Type 0 where
+      pub at : Threads host
+      pub stands : (id : ThreadId) → StandsAt at id
+      pub mine : Process (processor_of arm_chip abi)
+      pub reached : Reached right mine
+      pub runs : mine.ended ≡ none
+      pub is_done : ℕ → Bool
+      pub memory : Buffered
+      pub is_end : IsEnd part_of is_done memory
+      pub there : IsThere host at memory mine
+
+    at_part : AtPart
+    at_part =
+        let same = is_as_it_was enough settled keep closed in
+        let end_there = ends lies in
+        let (done, memory, goes, end) =
+          is_buffered part_of part_settled.allowed (all_settled enough part_settled) in
+        let (labels, mine, steps, there) =
+          gets_there right end_there.comes (fits_too run lies.part) goes end.all_done
+            end.all_landed in
+        record {
+          at = end_there.at;
+          stands = λ id. elim (end_there.stands id) [
+            | is_over _ it ↦ it
+            | walks _ _ _ other ↦ absurd (other.is_other (same other.at))
+          ];
+          mine = mine;
+          reached = (labels, steps);
+          runs =
+              ap (λ (it : Shared). it.ended) there.same
+              ∙ (fine right.start right.runs end_there.comes).runs;
+          is_done = done;
+          memory = memory;
+          is_end = end;
+          there = there;
+        }
+
+  -- ## A call
+
+  mod _ {c : ThreadId} {registers : Registers} {service : Service} {called : ℕ}
+      (calls : Calls host c registers service called run.reaches) where
+    abbrev o : ℕ  -- the fence ahead of it
+    o = calls.after.fence
+
+    inside : o < x.count
+    inside = omega (calls.after.is_before, calls.is_later)
+
+    -- What the `n`-th instruction and the fence need, and the fence.
+    mod _ (n : ℕ) where
+      abbrev its_part : Execution
+      its_part = part_of (until x o n) (until_closed x o n)
+
+      there : AtPart (until x o n) (until_closed x o n)
+      there = at_part (until x o n) (until_closed x o n)
+
+      has_fence : until x o n o ≡ true
+      has_fence = if_until x o n (inl refl)
+
+      -- After the fence it has only loaded.
+      abbrev IsLoading : Type 0
+      IsLoading =
+          (m : ℕ)
+          → until x o n m ≡ true
+          → m < x.count
+          → x.thread m ≡ c
+          → o < m
+          → (old : Span) × (x.does m ≡ ldapr old)
+
+      data CallerIs : Type 0 where
+        before_it : there.at.process.tasks c ≡ ready registers → IsLoading → CallerIs
+        in_it : {phase : Phase}
+            → there.at.process.tasks c ≡ in_kernel registers service phase
+            → is_answered (there.at.process.tasks c) ≡ false
+            → CallerIs
+
+      caller_is : CallerIs
+      caller_is = by_end (there.stands c)
+        where
+          is_kept :
+              {m : ℕ} → m ≤ x.count → history its_part c its_part.count ≡ history x c m → o < m
+          is_kept low same_did =
+              (are_first enough settled (until x o n) (until_closed x o n) c low
+                  (ap length same_did) o inside calls.after.is_by.0).0
+                has_fence
+
+          not_out : (registers : Registers) (own : Service) (phase : Phase)
+              → is_answered {processor = processor_of arm_chip abi} (in_kernel registers own phase)
+                ≡ false
+              → ¬ IsOut {abi = abi} (in_kernel registers own phase)
+          not_out _ _ (answered _) never _ = cc only never
+          not_out _ _ _ _ never = never
+
+          in_same : {own : Service} {phase : Phase}
+              → there.at.process.tasks c ≡ in_kernel registers own phase
+              → some service ≡ some own
+              → there.at.process.tasks c ≡ in_kernel registers service phase
+          in_same is_at same = is_at ∙ cc only same
+
+          by_end : StandsAt (until x o n) (until_closed x o n) there.at c → CallerIs
+          by_end (stands_there {count = m} {then} {before} is_first is_there _ same_did _) =
+              let low = is_longer_run is_first in
+              let past = is_kept low same_did in
+              elim (calls.since m then before is_first (omega past)) [
+                | not_yet same _ ↦ absurd (omega (same, past))
+                | about_to at_svc only_loads ↦
+                    before_it (is_there ∙ at_svc) λ k kept in_all own more.
+                      only_loads k more
+                        ((are_first enough settled (until x o n) (until_closed x o n) c low
+                            (ap length same_did) k in_all own).0
+                          kept)
+                        own
+                | is_in {phase = phase} in_call no_answer same ↦
+                    in_it {phase = phase} (in_same (is_there ∙ in_call) same)
+                      (ap is_answered is_there ∙ no_answer)
+              ]
+          by_end
+                (is_paused {count = m} {then} {before} {registers = its_start}
+                  {service = its_service} {phase = its_phase} is_first is_there is_call no_answer _
+                  same_did how) =
+              let low : suc m ≤ x.count = elim how [
+                | inl last ↦ omega last
+                | inr reading ↦ omega reading.is_inside
+              ] in
+              elim (calls.since m then before is_first (omega (is_kept low same_did))) [
+                | not_yet _ out ↦ absurd (
+                    not_out its_start its_service its_phase (rw is_call at no_answer)
+                      (subst IsOut (sym is_there ∙ is_call) out))
+                | about_to at_svc _ ↦ absurd (cc only (is_there, at_svc, is_call))
+                | is_in {phase = phase} in_call _ same ↦
+                    in_it {phase = phase} (in_same (is_there ∙ in_call) same) no_answer
+              ]
+          by_end
+                (is_nearly_asleep {count = m} {then} {before} is_first is_there is_at same_did low
+                  two _) =
+              let past = is_kept (omega low) same_did in
+              let not_two : ¬ (o ≡ suc m) =
+                λ same. cc only (ap x.does same, calls.after.is_by.1, two.1) in
+              elim (calls.since m then before is_first (omega (past, not_two))) [
+                | not_yet _ out ↦ absurd (rw is_there at out)
+                | about_to never _ ↦ absurd (cc only (never, is_there))
+                | is_in in_call _ same ↦
+                    in_it {phase = asleep true} (is_at ∙ cc only (in_call, is_there, same))
+                      (rw is_at refl)
+              ]
+
+      -- The call has begun, and nothing else has changed.
+      record IsBegun (later : Process (processor_of arm_chip abi)) : Type 0 where
+        pub reached_it : Reached right later
+        pub runs_on : later.ended ≡ none
+        pub others : (id : ThreadId) → ¬ (id ≡ c) → later.tasks id ≡ there.mine.tasks id
+        pub same_memory : later.memory ≡ there.mine.memory
+        pub no_page : (address : ℕ) → is_new (there.mine.tasks c) address ≡ false
+
+      -- What is there of a byte that no call gives a page for.
+      in_ram : {later : Process (processor_of arm_chip abi)} {id : ThreadId} {address : ℕ}
+          → IsBegun later
+          → NobodyNew later.tasks address
+          → seen_by later.memory id address ≡ there.memory.ram address
+      in_ram {later} {id} {address} it nobody =
+          ap (λ memory. seen_by memory id address) it.same_memory
+          ∙ in_memory there.mine.memory id (there.there.has_landed id) address
+          ∙ there.there.same_ram address λ id. elim (ℕ_discrete id c) [
+            | yes same ↦ ap (λ id. is_new (there.mine.tasks id) address) same ∙ it.no_page address
+            | no other ↦ ap (λ task. is_new task address) (sym (it.others id other)) ∙ nobody id
+          ]
+
+      -- The thread that does the `n`-th, if that isn't in it.
+      mod _ (exists : n < x.count) (is_out : until x o n n ≡ false)
+          (no_fence : ¬ (x.does n ≡ dmb_ish)) where
+        abbrev u : ThreadId
+        u = x.thread n
+
+        data OtherIs : Type 0 where
+          before_step_of_it :
+              {later : ℕ} {then next : State host} (step : Step host x n then u later next)
+              → n < later
+              → there.at.process.tasks u ≡ then.process.tasks u
+              → there.at.seen u ≡ then.seen u
+              → OtherIs
+          within_a_wait :
+              {before : Registers} {address expected : ℕ} {timeout : Option Range} (bytes : ℕ → ℕ)
+              → there.at.process.tasks u ≡ in_kernel before (waits address expected timeout) entered
+              → x.does n ≡ ldapr (span_of bytes address 4)
+              → OtherIs
+
+        other_is : OtherIs
+        other_is = by_end (there.stands u)
+          where
+            -- It has done all before the `n`-th.
+            is_next : {m : ℕ}
+                → m ≤ x.count
+                → history its_part u its_part.count ≡ history x u m
+                → (m ≤ n) × ((k : ℕ) → m ≤ k → k ≤ n → x.thread k ≡ u → k ≡ n)
+            is_next {m} low same_did =
+                let its =
+                  are_first enough settled (until x o n) (until_closed x o n) u low
+                    (ap length same_did) in
+                (elim (dec_lt n m) [
+                  | yes done ↦ absurd (cc only ((its n exists refl).1 done, is_out))
+                  | no late ↦ omega late
+                ],
+                  λ k from to own. elim (dec_lt k n) [
+                    | yes less ↦
+                        let kept = if_until x o n (inr (inr (in_thread own less))) in
+                        absurd (omega ((its k (omega (less, exists)) own).0 kept, from))
+                    | no late ↦ omega (to, late)
+                  ])
+
+            by_end : StandsAt (until x o n) (until_closed x o n) there.at u → OtherIs
+            by_end (stands_there {count = m} {before} is_first is_there is_seen same_did stopped) =
+                by_stop stopped
+              where
+                its : (m ≤ n) × ((k : ℕ) → m ≤ k → k ≤ n → x.thread k ≡ u → k ≡ n)
+                its = is_next (is_longer_run is_first) same_did
+
+                by_stop : Stopped (lies (until x o n) (until_closed x o n)) u before → OtherIs
+                by_stop (is_done no_more) = absurd (no_more n its.0 exists refl)
+                by_stop (is_left_out {later} {step = step} _ more) =
+                    let is_n = its.1 m omega its.0 (step_thread step m omega more) in
+                    before_step_of_it (subst (λ n. Step host x n _ u later _) is_n step)
+                      (subst (λ n. n < later) is_n more) is_there is_seen
+                by_stop (is_down _ has_one) =
+                    let it = has_one n its.0 exists refl in
+                    absurd (no_fence
+                      (ap x.does (sym (its.1 it.at it.is_later it.is_before it.own)) ∙ it.is_it))
+            by_end (is_paused _ _ _ _ _ same_did (inl last)) =
+                absurd (omega ((is_next (omega last) same_did).0, last, exists))
+            by_end (is_paused {count = m} _ _ _ _ _ same_did (inr reading)) =
+                let its = is_next (omega reading.is_inside) same_did in
+                within_a_wait reading.bytes reading.is_it (
+                  ap x.does (sym (its.1 (suc m) omega its.0 reading.is_next.0)) ∙ reading.is_next.1)
+            by_end (is_nearly_asleep {count = m} _ _ _ same_did low _ three) =
+                let its = is_next (omega low) same_did in
+                absurd (no_fence
+                  (ap x.does (sym (its.1 (suc (suc m)) omega its.0 three.0)) ∙ three.1))
+
+        -- The machine is sound there, so that instruction doesn't disturb the call, begun or not.
+        mod _ (apart : ¬ (c ≡ u)) {later : Process (processor_of arm_chip abi)}
+            (begun : IsBegun later) where
+          refused : (e : Effect)
+              → number e ≡ n
+              → ¬ Before x e (fence o)
+              → ¬ Disturbs host x (later.tasks c) e
+          refused e is_n late disturbs = by_place other_is
+            where
+              same_u : later.tasks u ≡ there.mine.tasks u
+              same_u = begun.others u λ same. apart (sym same)
+
+              same_now : {task : Task (processor_of arm_chip abi)}
+                  → there.at.process.tasks u ≡ task
+                  → IsSameTask (later.tasks u) task ⊎ IsInKernel host (later.tasks u) task
+              same_now is_at = rw (same_u, sym is_at) (there.there.same_tasks u)
+
+              keeps_it : {seen : Patch}
+                  → there.at.seen u ≡ seen
+                  → Keeps (later.tasks u) later.memory u seen
+              keeps_it is_seen = rw (same_u, begun.same_memory, sym is_seen) (there.there.keeps u)
+
+              finds : (old new : Span)
+                  → x.does n ≡ swaps old new
+                  → (place got : ℕ) → patch_of old place ≡ some got
+                  → NobodyNew later.tasks place
+                  → seen_by later.memory u place ≡ got
+              finds old new is_swap place got reads_it nobody =
+                  let one : is_one_access (swaps old new) ≡ true =
+                    subst (λ i. is_one_access i ≡ true) is_swap
+                      (settled.allowed.has_accesses n exists) in
+                  let (kept, stores_it) = swap_stores old new one reads_it in
+                  in_ram begun nobody
+                  ∙ swap_is_left enough settled {address = place} {old = got} {kept = kept} inside
+                      calls.after.is_by.1 (rw is_swap refl)
+                      (λ early. late (
+                        swap_too x e is_n (disturbs_no_fence host x (later.tasks c) e disturbs)
+                          is_swap exists early))
+                      (exists, ap (λ i. read_by i place) is_swap ∙ reads_it)
+                      (exists, ap (λ i. written_by i place) is_swap ∙ stores_it) there.is_end
+
+              by_place : OtherIs → ⊥
+              by_place (before_step_of_it {then = then} step more is_at is_seen) =
+                  no_next right begun.reached_it begun.runs_on apart
+                    (settled.allowed.has_accesses n exists) step more (same_now is_at)
+                    (keeps_it is_seen)
+                    (ap (λ (memory : Buffered). memory.buffers u) begun.same_memory
+                      ∙ there.there.has_landed u)
+                    finds e is_n disturbs
+              by_place (within_a_wait bytes is_at is_load) =
+                  no_wait_load right begun.reached_it begun.runs_on apart {x = x}
+                    (settled.allowed.has_accesses n exists) {bytes = bytes} (same_now is_at) is_load
+                    e is_n disturbs
+
+    -- ## What Linux loaded to find the request
+
+    -- Other threads have changed the byte before the fence, or left it as it was.
+    IsQuiet : (address : ℕ) → Type 0
+    IsQuiet address =
+        (w kept : ℕ)
+        → ¬ (x.thread w ≡ x.thread o)
+        → Writes x w address kept
+        → Before x (write w) (fence o) ⊎ (read_by (x.does w) address ≡ some kept)
+
+    record Got (address value : ℕ) : Type 0 where
+      pub l : ℕ
+      pub is_after : o < l
+      pub is_before : l < called
+      pub is_by : IsBy host x c l (ldapr (record { start = address; bytes = [ value ] }))
+
+    abbrev IsLoaded : Patch → Type 0
+    IsLoaded = Loaded host {x = x} {first = first} c (suc o) called registers
+
+    got : {seen : Patch}
+        → IsLoaded seen
+        → (address value : ℕ) → seen address ≡ some value
+        → Got address value
+    got none_yet _ _ never = absurd (cc only never)
+    got (one_more {seen} {address = last} {value = byte} {n = l} before _ low high is_by) address
+          value is_seen =
+        elim (ℕ_discrete address last) [
+          | yes same ↦
+              let is_byte : byte ≡ value = same_some (
+                sym (at_own seen last (some byte))
+                ∙ ap (assigned seen last (some byte)) (sym same)
+                ∙ is_seen) in
+              record {
+                l = l;
+                is_after = omega low;
+                is_before = high;
+                is_by = rw (same, sym is_byte) is_by;
+              }
+          | no other ↦
+              got before address value
+                (sym (at_other seen last (some byte) address other) ∙ is_seen)
+        ]
+
+    -- Such a byte is there in the part.
+    is_left_there : (n : ℕ) {address value : ℕ}
+        → IsQuiet address
+        → Got address value
+        → IsLoading n
+        → (there n).memory.ram address ≡ value
+    unfolding IsQuiet
+    is_left_there n {address} {value} quiet it only_loads =
+        is_left enough settled address calls.after.is_by.1 (calls.after.is_by.0 ∙ sym it.is_by.0)
+          it.is_after (omega (it.is_before, calls.is_later),
+            ap (λ i. read_by i address) it.is_by.1 ∙ at_byte address value)
+          (rw it.is_by.1 refl)
+          (λ w kept own late early stores_it.
+            no_store
+              (calls.after.only_loads w late (omega (early, it.is_before))
+                (own ∙ calls.after.is_by.0))
+              stores_it.1)
+          quiet (until x o n) (until_closed x o n) (has_fence n)
+          (λ w kept is_kept own stores_it. elim (dec_lt w it.l) [
+            | yes early ↦ early
+            | no late ↦ absurd (
+                no_store
+                  (only_loads w is_kept stores_it.0 (own ∙ calls.after.is_by.0)
+                    (omega (late, it.is_after)))
+                  stores_it.1)
+          ])
+          (there n).is_end
+      where
+        no_store : {w kept : ℕ}
+            → (old : Span) × (x.does w ≡ ldapr old)
+            → ¬ (written_by (x.does w) address ≡ some kept)
+        no_store (_, is_load) never =
+            absurd (cc only (never, ap (λ i. written_by i address) is_load))
+
+    -- So two loads of it get the same.
+    agree : {address one other : ℕ}
+        → IsQuiet address
+        → Got address one
+        → Got address other
+        → one ≡ other
+    agree quiet first second =
+        sym (is_left_there o quiet first nothing) ∙ is_left_there o quiet second nothing
+      where
+        nothing : IsLoading o
+        nothing m kept _ own late = elim (is_until x o o kept) [
+          | inl same ↦ absurd (omega (same, late))
+          | inr (inl earlier) ↦
+              absurd
+                (omega (is_earlier x settled.allowed earlier (own ∙ sym calls.after.is_by.0), late))
+          | inr (inr earlier) ↦
+              absurd
+                (omega (is_earlier x settled.allowed earlier (own ∙ sym calls.after.is_by.0), late))
+        ]
+
+    AllQuiet : Patch → Type 0
+    AllQuiet seen = (address : ℕ) → is_some (seen address) ≡ true → IsQuiet address
+
+    still_some : (seen : Patch) {last byte address : ℕ}
+        → is_some (seen address) ≡ true
+        → is_some (assigned seen last (some byte) address) ≡ true
+    still_some seen {last} {byte} {address} some_there = elim (ℕ_discrete address last) [
+      | yes same ↦ rw (ap (assigned seen last (some byte)) same ∙ at_own seen last (some byte)) refl
+      | no other ↦ rw (at_other seen last (some byte) address other) some_there
+    ]
+
+    -- ## The call begins
+
+    mod _ (n : ℕ) (at_svc : (there n).at.process.tasks c ≡ ready registers) where
+      abbrev its : AtPart (until x o n) (until_closed x o n)
+      its = there n
+
+      call_begins : Begun right its.reached its.runs c calls.asks (its.at.seen c)
+      call_begins = begins_it right its.reached its.runs c calls.asks (its.there.keeps c) (
+          subst
+            (λ task. IsSameTask (its.mine.tasks c) task ⊎ IsInKernel host (its.mine.tasks c) task)
+            at_svc (its.there.same_tasks c))
+
+      is_begun : IsBegun n call_begins.later
+      is_begun = record {
+        reached_it = call_begins.reached_it;
+        runs_on = call_begins.runs_on;
+        others = call_begins.others;
+        same_memory = call_begins.same_memory;
+        no_page = call_begins.no_page;
+      }
+
+      -- It finds there what Linux loaded, byte after byte: each is in the call by those before it.
+      holds_all :
+          IsLoading n
+          → {seen : Patch} → IsLoaded seen
+          → AllQuiet seen
+          → Holds (seen_by call_begins.later.memory c) seen
+      unfolding AllQuiet
+      holds_all _ none_yet _ _ _ never = absurd (cc only never)
+      holds_all only_loads
+            (one_more {seen} {address = last} {value = byte} before may low high is_by) quiet
+            address value is_seen =
+          let quiet_before : AllQuiet seen =
+            λ address some_there. quiet address (still_some seen some_there) in
+          let held = holds_all only_loads before quiet_before in
+          elim (ℕ_discrete address last) [
+            | no other ↦
+                held address value (sym (at_other seen last (some byte) address other) ∙ is_seen)
+            | yes same ↦
+                let pins = sends_it right its.reached its.runs c calls.asks call_begins may held in
+                let nobody =
+                  nobody_new right call_begins.reached_it call_begins.runs_on
+                    (ap (is_pinned (call_begins.later.tasks c)) same ∙ pins) in
+                in_ram n is_begun nobody
+                ∙ is_left_there n (quiet address (rw is_seen refl))
+                    (got (one_more before may low high is_by) address value is_seen) only_loads
+          ]
+
+    -- ## It has begun
+
+    -- With all that Linux uses for it.
+    record InCall (n : ℕ) (later : Process (processor_of arm_chip abi)) : Type 0 where
+      pub begun : IsBegun n later
+      pub pins : (address : ℕ)
+          → kernel_reads service address || kernel_writes service address ≡ true
+          → is_pinned (later.tasks c) address ≡ true
+      pub fills : (address : ℕ)
+          → kernel_writes service address ≡ true
+          → is_being_filled (later.tasks c) address ≡ true
+
+    its_call : (n : ℕ) {phase : Phase}
+        → (there n).at.process.tasks c ≡ in_kernel registers service phase
+        → is_answered ((there n).at.process.tasks c) ≡ false
+        → InCall n (there n).mine
+    its_call n {phase} is_at no_answer = by_task ((there n).there.same_tasks c)
+      where
+        by_task :
+            IsSameTask ((there n).mine.tasks c) ((there n).at.process.tasks c)
+              ⊎ IsInKernel host ((there n).mine.tasks c) ((there n).at.process.tasks c)
+            → InCall n (there n).mine
+        by_task (inr early) = absurd (cc only (early.is_ready, is_at))
+        by_task (inl same) = record {
+          begun = record {
+            reached_it = (there n).reached;
+            runs_on = (there n).runs;
+            others = λ _ _. refl;
+            same_memory = refl;
+            no_page = λ address.
+                same_on (λ task. is_new task address) (λ _ _ _ _ _ _. refl) _ _ same
+                ∙ not_new ((there n).at.process.tasks c) no_answer address;
+          };
+          pins = λ address uses_it.
+              same_on (λ task. is_pinned task address) (λ _ _ _ _ _ _. refl) _ _ same
+              ∙ rw (no_answer, is_at) uses_it;
+          fills = λ address fills_it.
+              same_on (λ task. is_being_filled task address) (λ _ _ _ _ _ _. refl) _ _ same
+              ∙ rw (no_answer, is_at) fills_it;
+        }
+
+    -- ## Whatever Linux loaded for it is quiet
+
+    -- What it found has something in it.
+    IsSome : Type 0
+    IsSome =
+        (find : (ℕ → ℕ) → Option Transfer)
+        → host.kernel.service_at registers ≡ some (finds_transfer find)
+        → ¬ (find (filled calls.seen) ≡ none)
+
+    mod _ (has_some : IsSome) where
+      -- Two loads of a quiet byte agree, so these bytes hold after any number of them.
+      sends_there : {seen : Patch} {address : ℕ}
+          → IsLoaded seen
+          → AllQuiet seen
+          → ((address : ℕ) → is_some (seen address) ≡ true → is_some (calls.seen address) ≡ true)
+          → MayLoad host seen (ready registers) address
+          → kernel_reads service address ≡ true
+      unfolding IsSome AllQuiet
+      sends_there {seen} {address} loaded quiet within (find, is_find, sends) =
+          by_found (find (filled calls.seen)) refl
+        where
+          holds : Holds (filled calls.seen) seen
+          holds address value is_seen =
+              by_last (calls.seen address) refl (within address (rw is_seen refl))
+            where
+              by_last : (last : Option ℕ)
+                  → calls.seen address ≡ last
+                  → is_some last ≡ true
+                  → filled calls.seen address ≡ value
+              by_last (some other) is_last _ =
+                  some_bytes calls.seen address other is_last
+                  ∙ agree (quiet address (rw is_seen refl))
+                      (got calls.after.loaded address other is_last)
+                      (got loaded address value is_seen)
+              by_last none _ never = absurd (cc only never)
+
+          by_found : (found : Option Transfer)
+              → find (filled calls.seen) ≡ found
+              → kernel_reads service address ≡ true
+          by_found none never = absurd (has_some find is_find never)
+          by_found (some it) is_it =
+              let is_service : service ≡ transfers it =
+                sym (calls.is_found (filled calls.seen) (some_bytes calls.seen))
+                ∙ ap (found_in (filled calls.seen)) (same_some (sym calls.asks ∙ is_find))
+                ∙ ap (λ found. transfers (get_or found no_transfer)) is_it in
+              rw is_service (sends (filled calls.seen) it holds is_it)
+
+      quiet_too : {seen : Patch} {address : ℕ}
+          → IsLoaded seen
+          → AllQuiet seen
+          → ((address : ℕ) → is_some (seen address) ≡ true → is_some (calls.seen address) ≡ true)
+          → MayLoad host seen (ready registers) address
+          → IsQuiet address
+      unfolding IsQuiet
+      quiet_too {address = address} loaded quiet within may w kept other stores_it =
+          elim (dec_before x (write w) (fence o)) [
+            | yes early ↦ inl early
+            | no late ↦ elim (dec_same_option (read_by (x.does w) address) (some kept)) [
+              | yes reads_it ↦ inr reads_it
+              | no unread ↦ absurd (disturbs_it late unread (caller_is w))
+            ]
+          ]
+        where
+          exists : w < x.count
+          exists = stores_it.0
+
+          no_fence : ¬ (x.does w ≡ dmb_ish)
+          no_fence is_dmb = cc only (stores_it.1, ap (λ i. written_by i address) is_dmb)
+
+          disturbs_it :
+              ¬ Before x (write w) (fence o)
+              → ¬ (read_by (x.does w) address ≡ some kept)
+              → ¬ CallerIs w
+          disturbs_it late unread = by_place
+            where
+              refuses : {later : Process (processor_of arm_chip abi)}
+                  → IsBegun w later
+                  → ¬ (is_pinned (later.tasks c) address ≡ true)
+              refuses begun pins =
+                  refused w exists
+                    (is_out x settled.allowed inside calls.after.is_by.1
+                      (exists, is_write w (x.does w) stores_it.1) late refl)
+                    no_fence (λ same. other (sym same ∙ sym calls.after.is_by.0)) begun (write w)
+                    refl late (address, kept, pins, stores_it, λ reads. unread reads.1)
+
+              by_place : ¬ CallerIs w
+              by_place (before_it at_svc only_loads) = refuses (is_begun w at_svc) (
+                  sends_it right (there w).reached (there w).runs c calls.asks
+                    (call_begins w at_svc) may (holds_all w at_svc only_loads loaded quiet))
+              by_place (in_it is_at no_answer) =
+                  let has_byte : kernel_reads service address || kernel_writes service address
+                      ≡ true =
+                    rw (sends_there loaded quiet within may) refl in
+                  let in_call = its_call w is_at no_answer in
+                  refuses in_call.begun (in_call.pins address has_byte)
+
+      all_quiet : {seen : Patch}
+          → IsLoaded seen
+          → ((address : ℕ) → is_some (seen address) ≡ true → is_some (calls.seen address) ≡ true)
+          → AllQuiet seen
+      unfolding AllQuiet
+      all_quiet none_yet _ _ never = absurd (cc only never)
+      all_quiet (one_more {seen} {address = last} {value = byte} before may _ _ _) within address
+            some_there =
+          let within_before : (address : ℕ)
+              → is_some (seen address) ≡ true
+              → is_some (calls.seen address) ≡ true =
+            λ address some_before. within address (still_some seen some_before) in
+          let quiet = all_quiet before within_before in
+          elim (ℕ_discrete address last) [
+            | yes same ↦ subst IsQuiet (sym same) (quiet_too before quiet within_before may)
+            | no other ↦
+                quiet address
+                  (ap is_some (sym (at_other seen last (some byte) address other)) ∙ some_there)
+          ]
+
+      -- So wherever the caller is, the call can have begun.
+      in_call : (n : ℕ) → (later : Process (processor_of arm_chip abi)) × InCall n later
+      in_call n = by_place (caller_is n)
+        where
+          by_place : CallerIs n → (later : Process (processor_of arm_chip abi)) × InCall n later
+          by_place (in_it is_at no_answer) = ((there n).mine, its_call n is_at no_answer)
+          by_place (before_it at_svc only_loads) =
+              let it = call_begins n at_svc in
+              let holds =
+                holds_all n at_svc only_loads calls.after.loaded
+                  (all_quiet calls.after.loaded λ _ some_there. some_there) in
+              let is_it : it.later.tasks c ≡ in_kernel registers service entered =
+                it.is_it
+                ∙ ap (λ found. in_kernel registers found entered)
+                    (calls.is_found (seen_by it.later.memory c) holds) in
+              (it.later,
+                record {
+                  begun = is_begun n at_svc;
+                  pins = λ address uses_it. rw is_it uses_it;
+                  fills = λ address fills_it. rw is_it fills_it;
+                })
+
+    -- ## What another thread did with its bytes
+
+    some_used : {address : ℕ}
+        → kernel_reads service address || kernel_writes service address ≡ true
+        → IsSome
+    unfolding IsSome
+    some_used {address} uses_it find is_find is_none =
+        let is_service : service ≡ transfers no_transfer =
+          sym (calls.is_found (filled calls.seen) (some_bytes calls.seen))
+          ∙ ap (found_in (filled calls.seen)) (same_some (sym calls.asks ∙ is_find))
+          ∙ ap (λ found. transfers (get_or found no_transfer)) is_none in
+        absurd (cc only (rw is_service at uses_it))
+
+    -- An effect of another thread that comes too late for the call.
+    mod _ (e : Effect) (other : ¬ (thread_of x e ≡ c)) (exists : Exists x e)
+        (is_no_fence : is_fence e ≡ false) (late : ¬ Before x e (fence o)) where
+      disturbs_none :
+          IsSome
+          → ((later : Process (processor_of arm_chip abi))
+              → InCall (number e) later
+              → Disturbs host x (later.tasks c) e)
+          → ⊥
+      disturbs_none has_some disturbs =
+          let (later, call) = in_call has_some (number e) in
+          refused (number e) exists.0
+            (is_out x settled.allowed inside calls.after.is_by.1 exists late is_no_fence)
+            (λ is_dmb. cc only (no_kind e (rw is_dmb at exists.1), is_no_fence))
+            (λ same. other (sym same)) call.begun e refl late (disturbs later call)
+
+    comes_before : {phase : Phase} (e : Effect)
+        → ¬ (thread_of x e ≡ c)
+        → Disturbs host x (in_kernel registers service phase) e
+        → Before x e (fence o)
+    comes_before {phase} (read m) other (address, value, fills, reads) =
+        let used : kernel_writes service address ≡ true = grind_qf only fills in
+        elim (dec_before x (read m) (fence o)) [
+          | yes early ↦ early
+          | no late ↦ absurd (
+              disturbs_none (read m) other (reads.0, is_read m (x.does m) reads.1) refl late
+                (some_used {address = address} (grind_qf only used))
+                λ _ call. (address, value, call.fills address used, reads))
+        ]
+    comes_before {phase} (write m) other (address, value, pins, stores_it, unread) =
+        let used : kernel_reads service address || kernel_writes service address ≡ true =
+          grind_qf only pins in
+        elim (dec_before x (write m) (fence o)) [
+          | yes early ↦ early
+          | no late ↦ absurd (
+              disturbs_none (write m) other (stores_it.0, is_write m (x.does m) stores_it.1) refl
+                late (some_used {address = address} used)
+                λ _ call. (address, value, call.pins address used, stores_it, unread))
+        ]
+    comes_before (fence _) _ never = absurd never
+
+  -- While a call runs, what others did with its bytes comes before the `dmb ish` that its thread did ahead of it. A
+  -- process starts with one thread.
+  pub hands_over :
+      ((id : ThreadId) → ¬ (id ≡ 0) → first.tasks id ≡ absent)
+      → (id : ThreadId) (e : Effect) → ¬ (thread_of x e ≡ id)
+      → Disturbs host x (now.process.tasks id) e
+      → (n : ℕ) × n < now.called id × IsBy host x id n dmb_ish × Before x e (fence n)
+  hands_over is_only id e other disturbs =
+      by_task (now.process.tasks id) (all_since host right.start right.runs is_only run.reaches id)
+        disturbs
+    where
+      Result : Type 0
+      Result = (n : ℕ) × n < now.called id × IsBy host x id n dmb_ish × Before x e (fence n)
+
+      by_task : (task : Task (processor_of arm_chip abi))
+          → Since host id run.reaches now.process.tasks (now.seen id) (now.called id) task
+          → Disturbs host x task e
+          → Result
+      by_task (in_kernel registers service phase) (inl over) disturbs =
+          let its = in_kernel registers service phase in
+          absurd (unused host x its (λ address. rw over refl) e disturbs)
+      by_task (in_kernel registers service phase) (inr (inl (_, is_end))) disturbs =
+          let its = in_kernel registers service phase in
+          absurd (unused host x its (λ address. rw is_end grind_qf) e disturbs)
+      by_task (in_kernel registers service phase) (inr (inr (inl calls))) disturbs =
+          (calls.after.fence, calls.after.is_before, calls.after.is_by,
+            comes_before calls e other disturbs)
+      by_task (in_kernel registers service phase) (inr (inr (inr (_, mine)))) disturbs =
+          let its = in_kernel registers service phase in
+          absurd (other (mine (number e) (is_inside host x its e disturbs)))
+      by_task (ready registers) _ disturbs =
+          absurd (unused host x (ready registers) (λ _. refl) e disturbs)
+      by_task (executing registers bytes) _ disturbs =
+          absurd (unused host x (executing registers bytes) (λ _. refl) e disturbs)
+      by_task absent _ disturbs = absurd (unused host x absent (λ _. refl) e disturbs)

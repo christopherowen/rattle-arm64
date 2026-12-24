@@ -51,7 +51,7 @@ one_byte address value = patch_of (record { start = address; bytes = [ value ] }
 pub at_byte : (address value : ℕ) → one_byte address value address ≡ some value
 at_byte address value = grind
 
-is_byte : (address value other n : ℕ)
+pub is_byte : (address value other n : ℕ)
     → one_byte address value other ≡ some n
     → (other ≡ address) × (n ≡ value)
 is_byte address value other n is_it =

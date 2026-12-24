@@ -10,6 +10,7 @@ pub mod Ahead
 pub mod Alone
 pub mod Along
 pub mod Answers
+pub mod Asked
 pub mod Asking
 pub mod AtFence
 pub mod Beside
@@ -24,12 +25,14 @@ pub mod Clash
 pub mod Close
 pub mod Complete
 pub mod Covered
+pub mod Disturbed
 pub mod Elsewhere
 pub mod Enough
 pub mod Fences
 pub mod Following
 pub mod Found
 pub mod Goes
+pub mod HandsOver
 pub mod Held
 pub mod InOrder
 pub mod Inside
@@ -40,8 +43,10 @@ pub mod Meaning
 pub mod Messages
 pub mod Moves
 pub mod NeverClash
+pub mod OnArm
 pub mod OnBuffers
 pub mod Onward
+pub mod Pinned
 pub mod Places
 pub mod Refused
 pub mod Reloaded
@@ -57,6 +62,7 @@ pub mod Served
 pub mod Serves
 pub mod Settled
 pub mod Small
+pub mod Sound
 pub mod Stands
 pub mod Steered
 pub mod Story

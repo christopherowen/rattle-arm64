@@ -2,7 +2,8 @@
 
 Rattle's proofs about threads give each thread a buffer of stores, as x86-64 has (`RattleThreads.Buffers`). ARM64 allows
 more than that. This folder says what ARM64's memory may do, and proves that ordered accesses do nothing there that
-store buffers don't. That is stage 1 of "Threads: a design" in the port's README. The port's theorem doesn't use it yet.
+store buffers don't. That is stage 1 of "Threads: a design" in the port's README. `pieces_run_well_on_arm`, the port's
+theorem about whole programs, rests on it.
 
 ```bash
 antt check --no-cache src    # 755 declarations, 1 s
@@ -14,7 +15,7 @@ antt check --no-cache src    # 755 declarations, 1 s
 | File | What it has |
 |---|---|
 | `Arm.antt` | The model. This is trusted |
-| `Runs.antt` | What each instruction does on store buffers, what a run is, and which `ldr` and `str` the theorem allows. `IsEnd`, `is_plain` and `IsSettled` are trusted once the port's theorem uses its `Parallel.antt` |
+| `Runs.antt` | What each instruction does on store buffers, what a run is, and which `ldr` and `str` the theorem allows. `IsEnd`, `IsSettled`, `AreApart` and `is_plain` are trusted too, as the port's theorem speaks of them |
 | `Theorem.antt` | `is_buffered`, the theorem |
 | `Program.antt` | What a program is, which executions are its own, and when two of its threads clash |
 | `Needs.antt` | What an instruction needs of what its thread loaded before, and which stores Arm lets wait for that |
@@ -125,18 +126,18 @@ The threads still go the same way. This execution is allowed and smaller, so all
    the child does, and what a thread did before it wakes another before what that one does after its wait. The same goes
    for memory that one thread gives back and another one gets. For Linux this is an assumption.
 
-## What is still missing
+## What it leaves to the port
 
-This is a theorem about accesses to memory, and not yet about programs.
+This is a theorem about accesses to memory, and not about whole programs. The port proves the rest for its programs, in
+`overlay/build/mounts/linux/src/specs`:
 
 - **The steps of `RattleThreads.Machine`.** A run here has only what its threads do to memory. That machine also asks
-  for rights, and for what the processor does with its registers, and it has the system calls. `Parallel.antt` of the
-  port (`overlay/build/mounts/linux/src/specs`) says what a run with all of that is.
-- **That no two threads clash.** `NeverClash` here is about a `Program`, at the end of each part that has a finished run
-  (`IsEnd`). The port proves it (`Lemmas/NeverClash.antt`) for each execution (`IsRun`) of a process whose machine is
-  sound (`IsRight`) and whose threads stay apart (`StaysApart`). For a program whose MIR is safe, `pieces_never_clash`
-  gives the last of these, until the program ends. The two aren't put together yet.
-- Runs that never end.
+  for rights, and for what the processor does with its registers, and it has the system calls. `Parallel.antt` says
+  what a run with all of that is, and `Lemmas/Whole.antt` has the machine do the same.
+- **That no two threads clash.** `pieces_never_clash` has it for a program whose MIR is safe, in all states of the
+  machine until the program ends. `Lemmas/NeverClash.antt` gets `NeverClash` from that.
+
+Nothing is proved of runs that never end, here or there.
 
 ## How it was checked
 

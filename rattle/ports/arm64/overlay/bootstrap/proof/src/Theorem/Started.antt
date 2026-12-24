@@ -246,6 +246,11 @@ mod _ (source : Source) (ids : List StaticId) (hints : Hints)
     has_room = refl;
   }
 
+  pub writable_is_loaded : (address : ℕ)
+      → host.is_loaded_writable address ≡ true
+      → host.is_loaded address ≡ true
+  writable_is_loaded = writable_is_present mapped
+
   abbrev pub pages : Range
   pages = stack_above host (probe_from sp)
 
@@ -662,7 +667,7 @@ mod _ (source : Source) (ids : List StaticId) (hints : Hints)
           code_is_fixed = λ address found.
               let code = code_is_code mapped symbol address _ (is_there (code_bytes image address) found) in
               (code.is_there, code.never_changes);
-          writable_is_loaded = writable_is_present mapped;
+          writable_is_loaded = writable_is_loaded;
           requests_are_not_run = λ rights cpu. is_not_run image cpu rights;
           placement = placement;
           statics = statics;

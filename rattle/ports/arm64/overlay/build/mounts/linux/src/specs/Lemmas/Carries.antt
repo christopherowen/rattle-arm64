@@ -34,7 +34,7 @@ from std.Option use Option, none, some
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
 -- What an action uses is within its rights.
-permits_read : (rights : Rights) (action : Action)
+pub permits_read : (rights : Rights) (action : Action)
     → Permits rights action
     → IsWithin (read_by action) (lets_read rights)
 permits_read (plain _ _) _ permits = permits.0
@@ -49,7 +49,7 @@ permits_read (atomic (writes _)) (locks _ _) never = absurd never
 permits_read (atomic (updates _)) (loads _) never = absurd never
 permits_read (atomic (updates _)) (stores _) never = absurd never
 
-permits_written : (rights : Rights) (action : Action)
+pub permits_written : (rights : Rights) (action : Action)
     → Permits rights action
     → IsWithin (written_by action) (lets_write rights)
 permits_written (plain _ _) _ permits = permits.1

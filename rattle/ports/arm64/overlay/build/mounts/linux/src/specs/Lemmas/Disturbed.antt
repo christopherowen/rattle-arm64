@@ -1,0 +1,370 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- New for ARM64.
+
+-- While a call of one thread has a byte, the next step of another thread doesn't disturb it, whatever the step is.
+
+use ArmMemory.Arm as Arm
+from ArmMemory.Arm use
+    Effect, Execution, Span, casal_fails, dmb_ish, fence, is_one_access, ldapr, ldar, ldr, number,
+    patch_of, read, stlr, str, swaps, write
+from ArmMemory.Proofs.Alike use stores_small
+from ArmMemory.Proofs.Keys use swap_reads
+from ArmMemory.Runs use action_of
+from Prim.Native.Nat use ℕ, ◌<◌
+from Rattle.assembler.specs.Arm64.Processor use Registers, arm_chip
+from Rattle.assembler.specs.Running use Abi, processor_of
+from Rattle.linux.specs.Effects use Does, Flow, span_of
+from Rattle.linux.specs.Lemmas.Acts use is_byte
+from Rattle.linux.specs.Lemmas.Alone use at_span
+from Rattle.linux.specs.Lemmas.Beside use IsInKernel, IsRight, IsSameTask, Keeps
+from Rattle.linux.specs.Lemmas.Calls use same_ready
+from Rattle.linux.specs.Lemmas.Carries use Reached
+from Rattle.linux.specs.Lemmas.Pinned use
+    begins_it, no_change, no_load, no_new_page, no_read, no_store, no_wait, no_write, nobody_new,
+    sends_it
+from Rattle.linux.specs.Lemmas.Served use alike_by
+from Rattle.linux.specs.Lemmas.Stands use NobodyNew
+from Rattle.linux.specs.Parallel use
+    Disturbs, MayLoad, MayStore, State, Step, enters, is_looking, leaves, loads, resumes, runs,
+    serves, sleeps, stores
+from RattleFunction.Processor use Cpu
+from RattleIntegers.Integer use ℤ
+from RattleLanguage.Bytes use Range, in_range, range
+from RattleMemory.Memory use ThreadId
+from RattleThreads.Buffers use Buffered, IsLocked, Patch, read_by, seen_by, through, written_by
+from RattleThreads.Kernel use Service, kernel_reads, kernel_writes, waits
+from RattleThreads.Machine use
+    Host, Phase, Process, Task, abandoned, absent, answered, asking, asleep, copying, entered,
+    executing, holding, in_kernel, is_new, ready, withdrawn, working
+from RattleThreads.Runs use is_being_filled, is_pinned, is_waiting_on
+from std.Bool use Bool, cond, false, true, ◌||◌
+from std.List use []
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+swap_or_not : (i : Arm.Instruction) {address value : ℕ}
+    → Arm.written_by i address ≡ some value
+    → ((old : Span) × (new : Span) × (i ≡ swaps old new)) ⊎ (¬ IsLocked (action_of i))
+swap_or_not (swaps old new) _ = inl (old, new, refl)
+swap_or_not (str _) _ = inr λ never. never
+swap_or_not (stlr _) _ = inr λ never. never
+swap_or_not (ldr _) _ = inr λ never. never
+swap_or_not (ldapr _) _ = inr λ never. never
+swap_or_not (ldar _) _ = inr λ never. never
+swap_or_not (casal_fails _) never = absurd (cc only never)
+swap_or_not dmb_ish never = absurd (cc only never)
+
+read_too : (i : Arm.Instruction) {address value : ℕ}
+    → Arm.read_by i address ≡ some value
+    → read_by (action_of i) address ≡ some value
+read_too (ldr _) it = it
+read_too (ldapr _) it = it
+read_too (ldar _) it = it
+read_too (swaps _ _) it = it
+read_too (casal_fails _) it = it
+read_too (str _) never = absurd (cc only never)
+read_too (stlr _) never = absurd (cc only never)
+read_too dmb_ish never = absurd (cc only never)
+
+written_too : (i : Arm.Instruction) {address value : ℕ}
+    → Arm.written_by i address ≡ some value
+    → written_by (action_of i) address ≡ some value
+written_too (str _) it = it
+written_too (stlr _) it = it
+written_too (swaps _ _) it = it
+written_too (ldr _) never = absurd (cc only never)
+written_too (ldapr _) never = absurd (cc only never)
+written_too (ldar _) never = absurd (cc only never)
+written_too (casal_fails _) never = absurd (cc only never)
+written_too dmb_ish never = absurd (cc only never)
+
+-- What doesn't look at what Linux is about to copy is the same for both.
+pub same_on : {abi : Abi arm_chip} (test : Task (processor_of arm_chip abi) → Bool)
+    → ((registers : Registers) (service : Service) (own other : ℕ → ℕ) (result next : ℤ)
+        → test (in_kernel registers service (copying own result))
+          ≡ test (in_kernel registers service (copying other next)))
+    → (mine theirs : Task (processor_of arm_chip abi)) → IsSameTask mine theirs
+    → test mine ≡ test theirs
+same_on test alike (in_kernel before service phase) (in_kernel own other next)
+      (same, same_service, is_alike) =
+    alike_by (λ phase. test (in_kernel before service phase)) (alike before service) service phase
+      next is_alike
+    ∙ ap (λ registers. test (in_kernel registers service next)) same
+    ∙ ap (λ service. test (in_kernel own service next)) same_service
+same_on _ _ (in_kernel _ _ _) (ready _) never = absurd never
+same_on _ _ (in_kernel _ _ _) (executing _ _) never = absurd never
+same_on _ _ (in_kernel _ _ _) absent never = absurd never
+same_on test _ (ready _) _ same = ap test same
+same_on test _ (executing _ _) _ same = ap test same
+same_on test _ absent _ same = ap test same
+
+pub in_memory : (memory : Buffered) (id : ThreadId)
+    → memory.buffers id ≡ []
+    → (address : ℕ) → seen_by memory id address ≡ memory.ram address
+in_memory memory _ is_empty address = ap (λ buffer. through buffer memory.ram address) is_empty
+
+pub none_waits :
+    {abi : Abi arm_chip} (before : Registers) (service : Service) {address : ℕ} {own other : ℕ → ℕ}
+    {result next : ℤ}
+    → is_waiting_on {processor = processor_of arm_chip abi}
+        (in_kernel before service (copying own result))
+        address
+      ≡ is_waiting_on {processor = processor_of arm_chip abi}
+          (in_kernel before service (copying other next))
+          address
+none_waits _ (waits _ _ _) = refl
+none_waits _ _ = refl
+
+mod _ {abi : Abi arm_chip} {host : Host (processor_of arm_chip abi)}
+    {first : Process (processor_of arm_chip abi)} (right : IsRight host first)
+    {mine : Process (processor_of arm_chip abi)} (reached : Reached right mine)
+    (going : mine.ended ≡ none) {caller other : ThreadId} (apart : ¬ (caller ≡ other)) where
+  abbrev IsAs : Task (processor_of arm_chip abi) → Type 0
+  IsAs task = IsSameTask (mine.tasks other) task ⊎ IsInKernel host (mine.tasks other) task
+
+  -- By Linux, for the other thread.
+  no_linux_load : {task : Task (processor_of arm_chip abi)} {seen : Patch} {address : ℕ}
+      → is_being_filled (mine.tasks caller) address ≡ true
+      → IsAs task
+      → Keeps (mine.tasks other) mine.memory other seen
+      → ¬ MayLoad host seen task address
+  no_linux_load {task = in_kernel registers service phase} {address = address} fills (inl same) _
+        (looks, used) =
+      no_load right reached going apart fills (
+        same_on (λ task. is_pinned task address) (λ _ _ _ _ _ _. refl) (mine.tasks other)
+          (in_kernel registers service phase) same
+        ∙ by_phase phase looks used)
+    where
+      by_phase : (phase : Phase)
+          → is_looking host phase ≡ true
+          → kernel_reads service address || kernel_writes service address ≡ true
+          → is_pinned {processor = processor_of arm_chip abi}
+              (in_kernel registers service phase)
+              address
+            ≡ true
+      by_phase (answered _) never _ = absurd (cc only never)
+      by_phase entered _ used = used
+      by_phase _ _ used = used
+  no_linux_load {task = in_kernel _ _ _} _ (inr early) _ _ = absurd (cc only early.is_ready)
+  no_linux_load {task = ready registers} {address = address} fills same keeps may =
+      let its = begins_it right reached going other may.1 keeps same in
+      let still = its.others caller apart in
+      no_load right its.reached_it its.runs_on apart
+        (ap (λ task. is_being_filled task address) still ∙ fills)
+        (sends_it right reached going other may.1 its may its.holds)
+  no_linux_load {task = executing _ _} _ _ _ never = never
+  no_linux_load {task = absent} _ _ _ never = never
+
+  -- Linux stores for the other thread.
+  no_linux_store : {task : Task (processor_of arm_chip abi)} {address value : ℕ}
+      → is_pinned (mine.tasks caller) address ≡ true
+      → IsAs task
+      → ¬ MayStore host task address value
+  no_linux_store {task = in_kernel _ _ _} _ (inr early) _ = absurd (cc only early.is_ready)
+  no_linux_store {task = in_kernel registers service (answered result)} {address = address} pins
+        (inl same) (zeroes, _) =
+      no_new_page right reached going apart pins (
+        same_on (λ task. is_new task address) (λ _ _ _ _ _ _. refl) (mine.tasks other)
+          (in_kernel registers service (answered result)) same
+        ∙ zeroes)
+  no_linux_store {task = in_kernel registers service (copying wanted result)} {address = address}
+        pins (inl same) fills =
+      no_store right reached going apart pins (
+        same_on (λ task. is_being_filled task address) (λ _ _ _ _ _ _. refl) (mine.tasks other)
+          (in_kernel registers service (copying wanted result)) same
+        ∙ fills)
+  no_linux_store {task = in_kernel registers service abandoned} {address = address} pins (inl same)
+        fills =
+      no_store right reached going apart pins (
+        same_on (λ task. is_being_filled task address) (λ _ _ _ _ _ _. refl) (mine.tasks other)
+          (in_kernel registers service abandoned) same
+        ∙ fills)
+  no_linux_store {task = in_kernel registers service withdrawn} {address = address} pins (inl same)
+        fills =
+      no_store right reached going apart pins (
+        same_on (λ task. is_being_filled task address) (λ _ _ _ _ _ _. refl) (mine.tasks other)
+          (in_kernel registers service withdrawn) same
+        ∙ fills)
+  no_linux_store {task = in_kernel _ _ entered} _ _ never = never
+  no_linux_store {task = in_kernel _ _ working} _ _ never = never
+  no_linux_store {task = in_kernel _ _ (holding _)} _ _ never = never
+  no_linux_store {task = in_kernel _ _ (asking _)} _ _ never = never
+  no_linux_store {task = in_kernel _ _ (asleep _)} _ _ never = never
+  no_linux_store {task = ready _} _ _ never = never
+  no_linux_store {task = executing _ _} _ _ never = never
+  no_linux_store {task = absent} _ _ never = never
+
+  -- ## By any step
+
+  mod _ {x : Execution} {n : ℕ} (is_one : is_one_access (x.does n) ≡ true) where
+    -- A swap finds what it got, in a page that no call gives.
+    abbrev pub FindsIt : Type 0
+    FindsIt =
+        (old new : Span)
+        → x.does n ≡ swaps old new
+        → (place got : ℕ) → patch_of old place ≡ some got
+        → NobodyNew mine.tasks place
+        → seen_by mine.memory other place ≡ got
+
+    -- By an instruction of its own.
+    no_own_access : {before after : Cpu Registers} {flow : Flow} (i : Arm.Instruction)
+        → mine.tasks other ≡ ready before.registers
+        → host.kernel.service_at before.registers ≡ none
+        → Does host.image before after flow (some i)
+        → x.does n ≡ i
+        → mine.memory.buffers other ≡ []
+        → FindsIt
+        → (address value : ℕ)
+        → (is_being_filled (mine.tasks caller) address ≡ true
+            → ¬ (Arm.read_by i address ≡ some value))
+          × (is_pinned (mine.tasks caller) address ≡ true
+              → Arm.written_by i address ≡ some value
+              → Arm.read_by i address ≡ some value)
+    no_own_access i is_ready asks does is_i is_empty finds address value =
+        (λ fills reads.
+            no_read right reached going apart is_ready asks does fills (read_too i reads),
+          λ pins writes_it. elim (swap_or_not i writes_it) [
+            | inr unlocked ↦ absurd (
+                no_write right reached going apart is_ready asks does pins unlocked
+                  (written_too i writes_it))
+            | inl (old, new, is_swap) ↦
+                let one : is_one_access (swaps old new) ≡ true =
+                  subst (λ i. is_one_access i ≡ true) (is_i ∙ is_swap) is_one in
+                let writes_new : patch_of new address ≡ some value =
+                  ap (λ i. Arm.written_by i address) (sym is_swap) ∙ writes_it in
+                let (got, reads_old) = swap_reads old new one writes_new in
+                let is_there =
+                  no_change right reached going apart is_ready asks does (ap action_of is_swap)
+                    is_empty (finds old new (is_i ∙ is_swap))
+                    (λ place value stores_it. stores_small (swaps old new) one stores_it) pins
+                    writes_new in
+                let is_got =
+                  finds old new (is_i ∙ is_swap) address got reads_old
+                    (nobody_new right reached going pins) in
+                ap (λ i. Arm.read_by i address) is_swap
+                ∙ reads_old
+                ∙ ap (λ (n : ℕ). some n)
+                    (sym is_got ∙ in_memory mine.memory other is_empty address ∙ is_there)
+          ])
+
+    -- What disturbs the call, for the instruction that does it.
+    IsDisturbance : (i : Arm.Instruction) (address value : ℕ) → Type 0
+    IsDisturbance i address value =
+        ((is_being_filled (mine.tasks caller) address ≡ true)
+          × (Arm.read_by i address ≡ some value))
+        ⊎ ((is_pinned (mine.tasks caller) address ≡ true)
+            × (Arm.written_by i address ≡ some value)
+            × ¬ (Arm.read_by i address ≡ some value))
+
+    as_disturbance : {i : Arm.Instruction} (e : Effect)
+        → number e ≡ n
+        → x.does n ≡ i
+        → Disturbs host x (mine.tasks caller) e
+        → (address : ℕ) × (value : ℕ) × IsDisturbance i address value
+    unfolding IsDisturbance
+    as_disturbance (read m) is_n is_i (address, value, fills, reads) = (address, value,
+        inl (fills, ap (λ i. Arm.read_by i address) (sym (ap x.does is_n ∙ is_i)) ∙ reads.1))
+    as_disturbance (write m) is_n is_i (address, value, pins, writes, unread) =
+        let same = ap x.does is_n ∙ is_i in
+        (address, value,
+          inr (pins, ap (λ i. Arm.written_by i address) (sym same) ∙ writes.1,
+            λ reads. unread (writes.0, ap (λ i. Arm.read_by i address) same ∙ reads)))
+    as_disturbance (fence _) _ _ never = absurd never
+
+    is_at_ready : {task : Task (processor_of arm_chip abi)} {registers : Registers}
+        → IsAs task
+        → task ≡ ready registers
+        → host.kernel.service_at registers ≡ none
+        → mine.tasks other ≡ ready registers
+    is_at_ready (inl same) is_ready _ =
+        same_ready (mine.tasks other) (subst (IsSameTask (mine.tasks other)) is_ready same)
+    is_at_ready {registers = registers} (inr early) is_ready asks =
+        let same : early.registers ≡ registers = cc only (early.is_ready, is_ready) in
+        absurd (cc only (early.asks, ap host.kernel.service_at same, asks))
+
+    no_fence : ¬ ((address : ℕ) × (value : ℕ) × IsDisturbance dmb_ish address value)
+    unfolding IsDisturbance
+    no_fence (_, _, inl (_, never)) = absurd (cc only never)
+    no_fence (_, _, inr (_, never, _)) = absurd (cc only never)
+
+    -- The other thread isn't about to disturb the call.
+    pub no_next : {later : ℕ} {then next : State host} (step : Step host x n then other later next)
+        → n < later
+        → IsAs (then.process.tasks other)
+        → Keeps (mine.tasks other) mine.memory other (then.seen other)
+        → mine.memory.buffers other ≡ []
+        → FindsIt
+        → (e : Effect) → number e ≡ n
+        → ¬ Disturbs host x (mine.tasks caller) e
+    unfolding IsDisturbance
+    no_next (runs {it = none} _ _ _ _) more _ _ _ _ _ _ _ = absurd (omega more)
+    no_next (runs {it = some i} is_ready asks does shows) _ same _ is_empty finds e is_n disturbs =
+        let (address, value, how) = as_disturbance e is_n shows.0.1 disturbs in
+        let access =
+          no_own_access i (is_at_ready same is_ready asks) asks does shows.0.1 is_empty finds
+            address value in
+        elim how [
+          | inl (fills, reads) ↦ access.0 fills reads
+          | inr (pins, stores_it, unread) ↦ unread (access.1 pins stores_it)
+        ]
+    no_next (loads {address = place} {value = value} is_there may is_by) _ same keeps _ _ e is_n
+          disturbs =
+        let (address, got, how) = as_disturbance e is_n is_by.1 disturbs in
+        elim how [
+          | inl (fills, reads) ↦
+              let is_place = (is_byte place value address got reads).0 in
+              no_linux_load
+                (subst (λ address. is_being_filled (mine.tasks caller) address ≡ true) is_place
+                  fills)
+                (subst IsAs is_there same) keeps may
+          | inr (_, never, _) ↦ absurd (cc only never)
+        ]
+    no_next (stores {address = place} {value = value} is_there may is_by) _ same _ _ _ e is_n
+          disturbs =
+        let (address, got, how) = as_disturbance e is_n is_by.1 disturbs in
+        elim how [
+          | inl (_, never) ↦ absurd (cc only never)
+          | inr (pins, stores_it, _) ↦
+              let is_place = (is_byte place value address got stores_it).0 in
+              no_linux_store
+                (subst (λ address. is_pinned (mine.tasks caller) address ≡ true) is_place pins)
+                (subst IsAs is_there same) may
+        ]
+    no_next (enters _ _ _) more _ _ _ _ _ _ _ = absurd (omega more)
+    no_next (serves _ _ _ is_by) _ _ _ _ _ e is_n disturbs =
+        no_fence (as_disturbance e is_n is_by.1 disturbs)
+    no_next (sleeps _ _ _ is_by _ _) _ _ _ _ _ e is_n disturbs =
+        no_fence (as_disturbance e is_n is_by.1 disturbs)
+    no_next (resumes _ _ _) more _ _ _ _ _ _ _ = absurd (omega more)
+    no_next (leaves _) more _ _ _ _ _ _ _ = absurd (omega more)
+
+    -- Nor does the load of a word that it waits for.
+    pub no_wait_load :
+        {registers : Registers} {address expected : ℕ} {timeout : Option Range} {bytes : ℕ → ℕ}
+        → IsAs (in_kernel registers (waits address expected timeout) entered)
+        → x.does n ≡ ldapr (span_of bytes address 4)
+        → (e : Effect) → number e ≡ n
+        → ¬ Disturbs host x (mine.tasks caller) e
+    unfolding IsDisturbance
+    no_wait_load (inr early) _ _ _ _ = absurd (cc only early.is_ready)
+    no_wait_load {registers} {address = start} {expected} {timeout} {bytes} (inl same) is_load e
+          is_n disturbs =
+        let (address, got, how) = as_disturbance e is_n is_load disturbs in
+        elim how [
+          | inl (fills, reads) ↦ no_wait right reached going apart fills (
+              same_on (λ task. is_waiting_on task address)
+                (λ before service _ _ _ _. none_waits {abi = abi} before service) (mine.tasks other)
+                (in_kernel registers (waits start expected timeout) entered) same
+              ∙ by_place (in_range (range start 4) address)
+                  (sym (at_span bytes start 4 address) ∙ reads))
+          | inr (_, never, _) ↦ absurd (cc only never)
+        ]
+      where
+        by_place : (inside : Bool) {value got : ℕ}
+            → cond inside (some value) none ≡ some got
+            → inside ≡ true
+        by_place true _ = refl
+        by_place false never = absurd (cc only never)

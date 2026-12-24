@@ -1,0 +1,358 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- New for ARM64.
+
+-- What is proved of a process in `RattleThreads.Machine` holds in each of its executions on ARM64: `RunsWellOnArm`. The
+-- machine gets to where the execution ends (`Whole.antt`), as no plain accesses of its threads clash
+-- (`NeverClash.antt`).
+
+from ArmMemory.Arm use Execution
+from ArmMemory.Proofs.Kept use same_end
+from ArmMemory.Runs use IsEnd, IsSettled
+from ArmMemory.Theorem use is_buffered
+from Prim.Native.Nat use suc, zero, ℕ, ◌<◌
+from Rattle.assembler.specs.Arm64.Atomics use Atomic, casal
+from Rattle.assembler.specs.Arm64.Processor use IsNext, Registers, arm_chip
+from Rattle.assembler.specs.Running use Abi, processor_of
+from Rattle.link.specs.Loading use ProcessImage
+from Rattle.linux.specs.Claim use KeepsClaim, MayShow, snapshot, source_of
+from Rattle.linux.specs.Executable use IsFirst, IsHostOf, config_at
+from Rattle.linux.specs.Inputs use HasInputs
+from Rattle.linux.specs.Lemmas.Along use subst2
+from Rattle.linux.specs.Lemmas.Asked use outside
+from Rattle.linux.specs.Lemmas.Beside use
+    IsAlwaysSound, IsInKernel, IsRight, IsSameTask, IsThere, Shared
+from Rattle.linux.specs.Lemmas.Calls use same_ready
+from Rattle.linux.specs.Lemmas.Carries use Reached, reach
+from Rattle.linux.specs.Lemmas.Claim use keeps_to_claim, starts_safe
+from Rattle.linux.specs.Lemmas.Fences use IsFineTask, fine
+from Rattle.linux.specs.Lemmas.HandsOver use hands_over
+from Rattle.linux.specs.Lemmas.Kernel use shares_no_service
+from Rattle.linux.specs.Lemmas.NeverClash use never_clash
+from Rattle.linux.specs.Lemmas.Settled use are_settled
+from Rattle.linux.specs.Lemmas.Sound use at_rest, carried
+from Rattle.linux.specs.Lemmas.Stands use NobodyNew
+from Rattle.linux.specs.Lemmas.Tested use steers_first
+from Rattle.linux.specs.Lemmas.Turns use at_other, at_own
+from Rattle.linux.specs.Lemmas.Whole use comes, gets_to, threads_of
+from Rattle.linux.specs.Parallel use IsRun, RunsWellOnArm, State, begun, just
+from RattleBehavior.Behavior use Source, running
+from RattleBehavior.Budget use RuntimeConfig
+from RattleDenotation.Program use Program
+from RattleFunction.Processor use Processor
+from RattleGuarantees.Guarantee use Claim
+from RattleGuarantees.Verified use IsCorrectForAllInputs
+from RattleInstances.Behavior use IsSafe
+from RattleInstances.Declaring use plain_source
+from RattleLanguage.Syntax use FunctionId
+from RattleLinux.SystemCalls use linux_calls
+from RattleLinuxInputs.Inputs use Inputs, linux_loader
+from RattleMemory.Memory use ThreadId
+from RattleThreads.Apart use StaysApart
+from RattleThreads.Buffers use Buffered, Log, assigned
+from RattleThreads.Kernel use Kernel, Service
+from RattleThreads.Machine use
+    Host, Label, Process, Task, absent, begins, by_user, executing, in_kernel, is_new, ready,
+    with_task
+from RattleThreads.Runs use FollowsSource, IsSound, ProcessSteps
+from RattleThreads.Start use IsNew
+from native.Decide use ℕ_discrete
+from std.Bool use Bool, false, true
+from std.List use List, []
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+mod _ {abi : Abi arm_chip} {host : Host (processor_of arm_chip abi)}
+    {first : Process (processor_of arm_chip abi)} (right : IsRight host first)
+    (apart : StaysApart host first) {x : Execution} {now : State host}
+    (run : IsRun host x first now) where
+  settled : IsSettled x
+  settled = are_settled right.start run (never_clash right apart run)
+
+  -- The machine, where all of the execution is done.
+  record AtLast : Type 0 where
+    pub mine : Process (processor_of arm_chip abi)
+    pub reached : Reached right mine
+    pub is_done : ℕ → Bool
+    pub memory : Buffered
+    pub is_end : IsEnd x is_done memory
+    pub there : IsThere host (threads_of now) memory mine
+
+  at_last : AtLast
+  at_last =
+      let (is_done, memory, goes, end) = is_buffered x run.is_allowed settled in
+      let (mine, reached, there) = gets_to right run goes end.all_done end.all_landed in
+      record {
+        mine = mine;
+        reached = reached;
+        is_done = is_done;
+        memory = memory;
+        is_end = end;
+        there = there;
+      }
+
+  same_snapshot : snapshot at_last.mine ≡ snapshot now.process
+  same_snapshot =
+      ap
+        (λ (it : Shared). record {
+          status = elim it.ended [ none ↦ running | some status ↦ status ];
+          trace = it.trace;
+          ledger = it.ledger;
+        })
+        at_last.there.same
+
+  still_runs : now.process.ended ≡ none → at_last.mine.ended ≡ none
+  still_runs goes = ap (λ (it : Shared). it.ended) at_last.there.same ∙ goes
+
+  -- ## Each thread is sound
+
+  mod _ (goes : now.process.ended ≡ none) (id : ThreadId) {bytes : ℕ → ℕ}
+      (is_end : IsEnd x (λ _. true) (just bytes)) where
+    abbrev mine : Process (processor_of arm_chip abi)
+    mine = at_last.mine
+
+    abbrev after : Task (processor_of arm_chip abi) → Process (processor_of arm_chip abi)
+    after task = record now.process {
+      tasks = assigned now.process.tasks id task;
+      stable = assigned now.process.stable id now.process.mapped;
+      memory = just bytes;
+    }
+
+    same_ram : {tasks : ThreadId → Task (processor_of arm_chip abi)}
+        → ((address : ℕ) → NobodyNew tasks address → NobodyNew mine.tasks address)
+        → (address : ℕ) → NobodyNew tasks address
+        → mine.memory.ram address ≡ bytes address
+    same_ram still address nobody =
+        at_last.there.same_ram address (still address nobody)
+        ∙ same_end at_last.is_end is_end address
+
+    others :
+        {tasks : ThreadId → Task (processor_of arm_chip abi)}
+        (task : Task (processor_of arm_chip abi))
+        → ((other : ThreadId) → ¬ (other ≡ id) → tasks other ≡ mine.tasks other)
+        → (other : ThreadId) → ¬ (other ≡ id)
+        → IsSameTask (tasks other) ((after task).tasks other)
+          ⊎ IsInKernel host (tasks other) ((after task).tasks other)
+    others task still other beside =
+        subst2 (λ own theirs. IsSameTask own theirs ⊎ IsInKernel host own theirs)
+          (sym (still other beside)) (sym (at_other now.process.tasks id task other beside))
+          (at_last.there.same_tasks other)
+
+    as_it_is : (task : Task (processor_of arm_chip abi))
+        → now.process.tasks id ≡ task
+        → ((start : Registers) (log : Log) → ¬ (task ≡ executing start log))
+        → ((registers : Registers) → ¬ (task ≡ ready registers))
+        → IsSound host (after task) id
+    as_it_is task is_it runs_nothing not_ready =
+        let same : IsSameTask (mine.tasks id) task = elim (at_last.there.same_tasks id) [
+          | inl same ↦ subst (IsSameTask (mine.tasks id)) is_it same
+          | inr early ↦ absurd (not_ready early.registers (sym is_it ∙ early.is_ready))
+        ] in
+        carried {mine = mine} {theirs = after task}
+          (right.is_sound at_last.reached.0 mine at_last.reached.1 (still_runs goes) id)
+          at_last.there.same
+          (subst (IsSameTask (mine.tasks id)) (sym (at_own now.process.tasks id task)) same)
+          (others task λ _ _. refl)
+          (λ start log is_it.
+            absurd (runs_nothing start log (sym (at_own now.process.tasks id task) ∙ is_it)))
+          (at_last.there.has_landed id) refl (same_ram λ _ nobody. nobody)
+
+    begun_too : {registers : Registers}
+        → mine.tasks id ≡ ready registers
+        → host.kernel.service_at registers ≡ none
+        → IsSound host (after (executing registers [])) id
+    begun_too {registers} is_ready asks =
+        let begins_there : Process (processor_of arm_chip abi) =
+          record (with_task mine id (executing registers [])) {
+            stable = assigned mine.stable id mine.mapped;
+          } in
+        let its = reach right at_last.reached (still_runs goes) (by_user is_ready (begins asks)) in
+        let still = at_other mine.tasks id (executing registers []) in
+        carried {mine = begins_there} {theirs = after (executing registers [])}
+          (right.is_sound its.0 begins_there its.1 (still_runs goes) id) at_last.there.same
+          (rw (at_own mine.tasks id (executing registers []))
+            (sym (at_own now.process.tasks id (executing registers []))))
+          (others (executing registers []) still)
+          (λ _ _ _.
+            at_own mine.stable id mine.mapped
+            ∙ ap (λ (it : Shared). it.mapped) at_last.there.same
+            ∙ sym (at_own now.process.stable id now.process.mapped))
+          (at_last.there.has_landed id) refl
+          (same_ram λ address nobody other. by_place address nobody other (ℕ_discrete other id))
+      where
+        by_place : (address : ℕ)
+            → NobodyNew (assigned mine.tasks id (executing registers [])) address
+            → (other : ThreadId) → Dec (other ≡ id)
+            → is_new (mine.tasks other) address ≡ false
+        by_place address _ other (yes itself) =
+            ap (λ id. is_new (mine.tasks id) address) itself
+            ∙ ap (λ task. is_new task address) is_ready
+        by_place address nobody other (no beside) =
+            ap (λ task. is_new task address)
+              (sym (at_other mine.tasks id (executing registers []) other beside))
+            ∙ nobody other
+
+    by_service : {registers : Registers} (service : Option Service)
+        → host.kernel.service_at registers ≡ service
+        → now.process.tasks id ≡ ready registers
+        → IsSound host
+            (after (elim service [ none ↦ executing registers [] | some _ ↦ ready registers ]))
+            id
+    by_service {registers} (some _) _ _ =
+        at_rest host (after (ready registers)) id (at_own now.process.tasks id (ready registers))
+          refl
+    by_service {registers} none asks is_ready = elim (at_last.there.same_tasks id) [
+      | inl same ↦
+          begun_too (same_ready (mine.tasks id) (subst (IsSameTask (mine.tasks id)) is_ready same))
+            asks
+      | inr early ↦
+          let same : early.registers ≡ registers = cc only (early.is_ready, is_ready) in
+          absurd (cc only (early.asks, asks, same))
+    ]
+
+    by_task : (task : Task (processor_of arm_chip abi))
+        → now.process.tasks id ≡ task
+        → IsSound host (after (begun host task)) id
+    by_task (ready registers) is_it = by_service (host.kernel.service_at registers) refl is_it
+    by_task (executing start log) is_it = absurd (
+        subst (IsFineTask host) is_it
+          ((fine right.start right.runs (comes run.reaches goes)).is_fine id))
+    by_task (in_kernel registers service phase) is_it =
+        as_it_is (in_kernel registers service phase) is_it (λ _ _ other. cc only other)
+          λ _ other. cc only other
+    by_task absent is_it =
+        as_it_is absent is_it (λ _ _ other. cc only other) λ _ other. cc only other
+
+    pub sound_there : IsSound host (after (begun host (now.process.tasks id))) id
+    sound_there = by_task (now.process.tasks id) refl
+
+  -- ## Each `casal` is tested
+
+  steers : (id : ThreadId) {registers : Registers} (i : Atomic)
+      → now.process.tasks id ≡ ready registers
+      → IsNext host.image i registers
+      → i.does ≡ casal
+      → (m : ℕ) → (now.sources id).register i.rs m ≡ true
+      → (now.sources id).way m ≡ true
+  steers id {registers} i is_ready is_next =
+      steers_first host right.start.is_linux right.is_sound (outside host {x = x} right.start)
+        right.runs run.reaches at_last.reached.1 id i is_ready there is_next
+    where
+      asks_nothing : host.kernel.service_at registers ≡ none
+      asks_nothing =
+          ap (λ (kernel : Kernel (processor_of arm_chip abi)). kernel.service_at registers)
+            right.start.is_linux
+          ∙ rw (shares_no_service host.image registers i is_next) refl
+
+      there : at_last.mine.tasks id ≡ ready registers
+      there = elim (at_last.there.same_tasks id) [
+        | inl same ↦
+            same_ready (at_last.mine.tasks id)
+              (subst (IsSameTask (at_last.mine.tasks id)) is_ready same)
+        | inr early ↦
+            let same : early.registers ≡ registers = cc only (early.is_ready, is_ready) in
+            absurd (cc only (early.asks, asks_nothing, same))
+      ]
+
+-- ## As Linux starts it
+
+only_main : {processor : Processor} {first : Process processor}
+    → IsNew first
+    → (id : ThreadId) → ¬ (id ≡ 0)
+    → first.tasks id ≡ absent
+only_main _ zero other = absurd (other refl)
+only_main new (suc id) _ = new.no_others id
+
+starts_right :
+    {abi : Abi arm_chip} {host : Host (processor_of arm_chip abi)}
+    {first : Process (processor_of arm_chip abi)} {process : ProcessImage} {stack_limit : ℕ}
+    → IsHostOf process stack_limit host
+    → IsFirst process first
+    → ((address : ℕ) → process.bytes address < 256)
+    → ((address : ℕ) → host.is_loaded_writable address ≡ true → host.is_loaded address ≡ true)
+    → IsAlwaysSound host first
+    → IsRight host first
+starts_right {first = first} is_host is_first are_bytes writable_is_loaded is_sound = record {
+  start = record {
+    are = λ address. rw is_first.has_memory (are_bytes address);
+    is_linux = is_host.is_linux;
+    is_ready = λ id. by_first id;
+    is_absent =
+        λ id beyond. only_main is_first.is_new id (omega only (beyond, is_first.is_new.one_task));
+  };
+  is_empty = λ id. empties id;
+  runs = is_first.is_new.is_running;
+  writable_is_loaded = writable_is_loaded;
+  is_sound = is_sound;
+}
+  where
+    by_first : (id : ThreadId) → elim (first.tasks id) [ ready _ ↦ Unit | absent ↦ Unit | _ ↦ ⊥ ]
+    by_first zero = rw is_first.is_ready tt
+    by_first (suc id) = rw (is_first.is_new.no_others id) tt
+
+    empties : (id : ThreadId) → first.memory.buffers id ≡ []
+    empties zero = is_first.no_stores
+    empties (suc id) = is_first.is_new.no_other_stores id
+
+pub runs_well_on_arm {κ μ} :
+    {abi : Abi arm_chip} {host : Host (processor_of arm_chip abi)}
+    {first : Process (processor_of arm_chip abi)} {source : Source} {claim : Claim {κ, μ}}
+    (right : IsRight host first)
+    → ((id : ThreadId) → ¬ (id ≡ 0) → first.tasks id ≡ absent)
+    → ((labels : List Label) (now : Process (processor_of arm_chip abi))
+        → ProcessSteps host first labels now
+        → KeepsClaim claim (snapshot now))
+    → ((labels : List Label) (now : Process (processor_of arm_chip abi))
+        → ProcessSteps host first labels now
+        → now.ended ≡ none
+        → MayShow source (snapshot now))
+    → StaysApart host first
+    → RunsWellOnArm host source claim first
+runs_well_on_arm {source = source} {claim} right is_only keeps may_show apart = record {
+  is_sound = λ x now run goes id bytes is_end. sound_there right apart run goes id is_end;
+  hands_over = λ x now run. hands_over right run (never_clash right apart run) is_only;
+  steers_first = λ x now run id i. steers right apart run id i;
+  is_settled = λ x now run. settled right apart run;
+  keeps = λ x now run.
+      let last = at_last right apart run in
+      subst (KeepsClaim claim) (same_snapshot right apart run)
+        (keeps last.reached.0 last.mine last.reached.1);
+  may_show = λ x now run goes.
+      let last = at_last right apart run in
+      subst (MayShow source) (same_snapshot right apart run)
+        (may_show last.reached.0 last.mine last.reached.1 (still_runs right apart run goes));
+}
+
+-- ## A process of a correct program
+
+pub process_runs_well {κ μ} :
+    (config : RuntimeConfig) (program : Program) (main : FunctionId) {claim : Inputs → Claim {κ, μ}}
+    {locals_size stack_limit : ℕ} {process : ProcessImage} {inputs : Inputs} {abi : Abi arm_chip}
+    {host : Host (processor_of arm_chip abi)} {first : Process (processor_of arm_chip abi)}
+    → program.system_calls ≡ linux_calls
+    → IsCorrectForAllInputs linux_loader program main claim
+    → HasInputs process inputs
+    → ((address : ℕ) → process.bytes address < 256)
+    → IsHostOf process stack_limit host
+    → ((address : ℕ) → host.is_loaded_writable address ≡ true → host.is_loaded address ≡ true)
+    → IsFirst process first
+    → (IsSafe (plain_source (source_of (config_at inputs locals_size config) program main))
+        → FollowsSource host
+            (plain_source (source_of (config_at inputs locals_size config) program main))
+            first
+          × StaysApart host first)
+    → RunsWellOnArm host
+        (source_of (config_at inputs locals_size config) program main)
+        (claim inputs)
+        first
+process_runs_well config program main {locals_size = size} {abi = abi} {host} {first} on_linux
+      is_correct has_inputs are_bytes is_host writable_is_loaded is_first shows =
+    let (follows, apart) =
+      shows (starts_safe config program main on_linux is_correct size has_inputs) in
+    let (well, may_show) =
+      keeps_to_claim config program main on_linux is_correct size has_inputs
+        is_first.is_new.is_running follows in
+    let right = starts_right is_host is_first are_bytes writable_is_loaded well.is_sound in
+    runs_well_on_arm right (only_main is_first.is_new) well.keeps may_show apart

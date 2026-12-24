@@ -12,7 +12,9 @@ from Rattle.assembler.specs.Running use Abi, processor_of
 from Rattle.base.specs.Text use Bytes
 from Rattle.linux.specs.Claim use
     KeepsClaim, MayShow, MeetsClaim, RunsWell, ShowsOnly, snapshot, source_of
+from Rattle.link.specs.Loading use ProcessImage
 from Rattle.linux.specs.Executable use IsCompiledFrom, IsFirst, config_at
+from Rattle.linux.specs.Inputs use HasInputs
 from Rattle.linux.specs.Lemmas.Meaning use from_mir, is_safe, keeps_claim, must_halt, shows_only
 use RattleBehavior.Behavior as Given
 from RattleBehavior.Behavior use
@@ -26,6 +28,7 @@ from RattleGuarantees.Crates use CrateCode, link
 from RattleGuarantees.Guarantee use Claim, IsCorrect, main_call
 from RattleGuarantees.Limit use RequestsOnly
 from RattleGuarantees.Verified use IsCorrectForAllInputs, IsVerified
+from RattleInstances.Behavior use IsSafe
 from RattleInstances.Declaring use plain_source
 from RattleInstances.Proofs.ToMir use allows, was_safe
 from RattleLanguage.Limits use CompilationConfig
@@ -294,6 +297,38 @@ mod _ {κ μ} (config : RuntimeConfig) (program : Program) (main : FunctionId) {
 
 -- ## The executable
 
+-- A process of a correct program.
+mod _ {κ μ} (config : RuntimeConfig) (program : Program) (main : FunctionId)
+    {claim : Inputs → Claim {κ, μ}} (on_linux : program.system_calls ≡ linux_calls)
+    (is_correct : IsCorrectForAllInputs linux_loader program main claim) (locals_size : ℕ)
+    {process : ProcessImage} {inputs : Inputs} (has_inputs : HasInputs process inputs) where
+  abbrev given : RuntimeConfig
+  given = config_at inputs locals_size config
+
+  correct : (first : State)
+      → StartsIn (source_of given program main) first
+      → IsCorrect (as_loaded given program) main (claim inputs)
+  correct first starts =
+      is_correct.given inputs (
+        record { is_given = has_inputs.are_possible; starts = (first, starts) })
+
+  pub starts_safe : IsSafe (plain_source (source_of given program main))
+  starts_safe = was_safe (source_of given program main) (is_safe given program main correct)
+
+  pub keeps_to_claim : {processor : Processor} {host : Host processor} {first : Process processor}
+      → first.ended ≡ none
+      → FollowsSource host (plain_source (source_of given program main)) first
+      → RunsWell (claim inputs) host first
+        × ((labels : List Label) (now : Process processor)
+            → ProcessSteps host first labels now
+            → now.ended ≡ none
+            → MayShow (source_of given program main) (snapshot now))
+  keeps_to_claim is_running follows =
+      (runs_well given program main on_linux correct is_running follows,
+        λ labels now steps alive.
+          may_show given program main on_linux correct is_running follows labels now steps
+            (looks_so now none alive alive))
+
 pub correct_meets_claim {κ μ} :
     {config : RuntimeConfig} {program : Program} {main : FunctionId}
     {claim : Inputs → Claim {κ, μ}}
@@ -305,24 +340,15 @@ correct_meets_claim {config} {program} {main} {claim} is_correct bytes compiled 
   locals_size = compiled.is_executable.locals_size;
   locals_need_it = compiled.is_executable.has_locals;
   runs = λ process stack_limit inputs loaded has_inputs.
-      let given = config_at inputs compiled.is_executable.locals_size config in
-      let correct : (first : State)
-          → StartsIn (source_of given program main) first
-          → IsCorrect (as_loaded given program) main (claim inputs) =
-        λ first begins.
-          is_correct.given inputs (
-            record { is_given = has_inputs.are_possible; starts = (first, begins) }) in
+      let size = compiled.is_executable.locals_size in
+      let on_linux = compiled.is_for_linux.1 in
       let (abi, host, is_host, follows) =
         compiled.is_executable.follows process stack_limit inputs loaded has_inputs in
       (abi, host, is_host, λ first is_first.
-          let own =
-            follows first is_first
-              (was_safe (source_of given program main) (is_safe given program main correct)) in
-          let running = is_first.is_new.is_running in
-          (runs_well given program main compiled.is_for_linux.1 correct running own,
-            λ labels now steps alive.
-              may_show given program main compiled.is_for_linux.1 correct running own labels now steps
-                (looks_so now none alive alive)));
+          keeps_to_claim config program main on_linux is_correct size has_inputs
+            is_first.is_new.is_running
+            (follows first is_first
+              (starts_safe config program main on_linux is_correct size has_inputs)));
 }
 
 pub executable_meets_claim {κ μ} :

@@ -13,11 +13,11 @@
 -- for a `dmb ish`, and that is all that Linux does there. All else follows from the registers (`Story.antt`).
 
 from ArmMemory.Arm use Execution, Exists, IsAllowed, Span, dmb_ish, read, str
-from ArmMemory.Needs use HasNeeds, Uses
+from ArmMemory.Needs use HasNeeds, IsEnough, Uses
 from ArmMemory.Program use Follows, FollowsAt, NeverClash, Program, history
 from ArmMemory.Proofs.Histories use is_longer, length_grows
+from ArmMemory.Proofs.Unordered use IsReady, all_settled
 from ArmMemory.Runs use IsSettled
-from ArmMemory.Settled use is_settled
 from Prim.Native.Nat use suc, zero, ℕ, ◌<◌, ◌≤◌
 from Rattle.assembler.specs.Arm64.Processor use Registers, arm_chip, counter_in
 from Rattle.assembler.specs.Running use Abi, processor_of
@@ -718,10 +718,18 @@ mod _ {abi : Abi arm_chip} {host : Host (processor_of arm_chip abi)} {x : Execut
           needs;
   }
 
+  pub says_enough : IsEnough its_program its_uses
+  says_enough = is_enough host.image (story_of run.reaches) λ t k i. did_single x t k i run.is_allowed
+
+  pub is_ready : NeverClash its_program x → IsReady its_program its_uses x
+  is_ready never = record {
+    allowed = run.is_allowed;
+    follows = follows;
+    needs = has_needs;
+    never = never;
+    starts_small = λ address. rw (run.has_memory address) (start.are address);
+  }
+
   -- If no two of its threads clash on store buffers, its plain accesses are settled on ARM64.
   pub are_settled : NeverClash its_program x → IsSettled x
-  are_settled never =
-      is_settled x
-        (is_enough host.image (story_of run.reaches) λ t k i. did_single x t k i run.is_allowed)
-        has_needs never (λ address. rw (run.has_memory address) (start.are address)) follows
-        run.is_allowed
+  are_settled never = all_settled says_enough (is_ready never)

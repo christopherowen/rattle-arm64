@@ -1,0 +1,342 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- New for ARM64.
+
+-- While a call of one thread uses a byte, no other thread is about to store there, but for a swap that leaves the byte as
+-- it was. If Linux fills it, none is about to read it either. `RattleThreads.Machine` wouldn't be sound there. For each
+-- step that an execution can go on with.
+
+use ArmMemory.Arm as Arm
+from Prim.Native.Nat use ℕ, ◌<◌
+from Rattle.assembler.specs.Arm64.Processor use Registers, arm_chip
+from Rattle.assembler.specs.Running use Abi, processor_of
+from Rattle.linux.specs.Effects use Does, Flow
+from Rattle.linux.specs.Lemmas.Acts use no_transfer
+from Rattle.linux.specs.Lemmas.Beside use IsInKernel, IsRight, IsSameTask, Keeps
+from Rattle.linux.specs.Lemmas.Calls use same_ready
+from Rattle.linux.specs.Lemmas.Carries use Reached, permits_read, permits_written, reach
+from Rattle.linux.specs.Lemmas.Elsewhere use goes_in, last_by
+from Rattle.linux.specs.Lemmas.Stands use NobodyNew, not_new
+from Rattle.linux.specs.Lemmas.Turns use at_other, at_own
+from Rattle.linux.specs.Parallel use MayLoad
+from RattleFunction.Processor use Cpu, Rights, atomic, plain, reads, updates, writes
+from RattleLanguage.Options use is_some
+from RattleLists.Cases use same_some
+from RattleMemory.Memory use ThreadId
+from RattleThreads.Buffers use
+    Action, CanAct, Holds, IsLocked, Patch, Permits, assigned, lets_read, lets_write, loads, locks,
+    read_by, seen_by, stores, written_by
+from RattleThreads.Kernel use Service, Transfer, finds_transfer, found_in, transfers
+from RattleThreads.Machine use
+    Host, MayRetire, Process, Task, begins, by_user, entered, enters, executing, in_kernel, is_new,
+    ready, with_task
+from RattleThreads.Runs use
+    IsDelivered, IsSound, MayRead, MayWrite, is_being_filled, is_pinned, is_update, is_waiting_on
+from native.Decide use ℕ_discrete
+from std.Bool use Bool, false, true, ◌||◌
+from std.List use []
+from std.Logic use inl, inr, ◌⊎◌
+use std.Option
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+not_locked : (rights : Rights) (last : Action)
+    → Permits rights last
+    → ¬ IsLocked last
+    → is_update rights ≡ false
+not_locked (plain _ _) _ _ _ = refl
+not_locked (atomic (reads _)) _ _ _ = refl
+not_locked (atomic (writes _)) _ _ _ = refl
+not_locked (atomic (updates _)) (loads _) never _ = absurd never
+not_locked (atomic (updates _)) (stores _) never _ = absurd never
+not_locked (atomic (updates _)) (locks _ _) _ locked = absurd (locked tt)
+
+pub filled_is_pinned : {abi : Abi arm_chip} (task : Task (processor_of arm_chip abi)) (address : ℕ)
+    → is_being_filled task address ≡ true
+    → is_pinned task address ≡ true
+filled_is_pinned task address fills = grind_qf only fills
+
+pub pinned_not_new : {abi : Abi arm_chip} (task : Task (processor_of arm_chip abi)) (address : ℕ)
+    → is_pinned task address ≡ true
+    → is_new task address ≡ false
+pinned_not_new task address pins = not_new task (grind_qf only pins) address
+
+mod _ {abi : Abi arm_chip} {host : Host (processor_of arm_chip abi)}
+    {first : Process (processor_of arm_chip abi)} (right : IsRight host first)
+    {mine : Process (processor_of arm_chip abi)} (reached : Reached right mine)
+    (runs : mine.ended ≡ none) {caller other : ThreadId} (apart : ¬ (caller ≡ other)) where
+  sound : (id : ThreadId) → IsSound host mine id
+  sound = right.is_sound reached.0 mine reached.1 runs
+
+  -- ## By Linux
+
+  mod _ {address : ℕ} where
+    pub no_load :
+        is_being_filled (mine.tasks caller) address ≡ true
+        → ¬ (is_pinned (mine.tasks other) address ≡ true)
+    no_load fills pins = apart (((sound other).pins address pins).no_race caller fills)
+
+    pub no_wait :
+        is_being_filled (mine.tasks caller) address ≡ true
+        → ¬ (is_waiting_on (mine.tasks other) address ≡ true)
+    no_wait fills waits = apart (((sound other).futex address waits).no_race caller fills)
+
+    pub no_store :
+        is_pinned (mine.tasks caller) address ≡ true
+        → ¬ (is_being_filled (mine.tasks other) address ≡ true)
+    no_store pins fills = apart (((sound other).fills address fills).no_race caller pins)
+
+    pub no_new_page :
+        is_pinned (mine.tasks caller) address ≡ true → ¬ (is_new (mine.tasks other) address ≡ true)
+    no_new_page pins new =
+        apart (sym ((sound caller).uses_delivered address (rw pins refl) other new))
+
+  -- ## By an instruction
+
+  mod _ {before after : Cpu Registers} {flow : Flow} {it : Option Arm.Instruction}
+      (is_ready : mine.tasks other ≡ ready before.registers)
+      (asks : host.kernel.service_at before.registers ≡ none)
+      (does : Does host.image before after flow it) where
+    abbrev start : Registers
+    start = before.registers
+
+    abbrev last : Action
+    last = last_by it
+
+    abbrev begun : Process (processor_of arm_chip abi)
+    begun = record (with_task mine other (executing start [])) {
+      stable = assigned mine.stable other mine.mapped;
+    }
+
+    is_begun : begun.tasks other ≡ executing start []
+    is_begun = at_own mine.tasks other (executing start [])
+
+    still : (id : ThreadId) → ¬ (id ≡ other) → begun.tasks id ≡ mine.tasks id
+    still = at_other mine.tasks other (executing start [])
+
+    sound_begun : IsSound host begun other
+    sound_begun =
+        let there = reach right reached runs (by_user is_ready (begins asks)) in
+        right.is_sound there.0 begun there.1 runs other
+
+    -- With the rights that it needs.
+    pub record HasRights : Type 0 where
+      pub rights : Rights
+      pub permits : Permits rights last
+      pub may_read :
+          (address : ℕ) → lets_read rights address ≡ true → MayRead host begun other address
+      pub may_write : (address : ℕ)
+          → lets_write rights address ≡ true
+          → is_update rights ≡ false
+          → MayWrite host begun other address
+      pub is_delivered : (address : ℕ)
+          → lets_read rights address || lets_write rights address ≡ true
+          → IsDelivered host begun other address
+
+    has_rights : HasRights
+    has_rights =
+        let its = sound_begun.instruction start [] is_begun in
+        record {
+          rights = its.0;
+          permits = (goes_in does its.0 its.1 its.2.has_bytes its.2.may_run).0;
+          may_read = its.3;
+          may_write = its.4;
+          is_delivered = its.6;
+        }
+
+    mod _ {address value : ℕ} where
+      pub no_read :
+          is_being_filled (mine.tasks caller) address ≡ true → ¬ (read_by last address ≡ some value)
+      no_read fills is_it =
+          let its = has_rights in
+          let reads_it = permits_read its.rights last its.permits address (rw is_it refl) in
+          apart (
+            (its.may_read address reads_it).no_race caller
+              (ap (λ task. is_being_filled task address) (still caller apart) ∙ fills))
+
+      pub no_write :
+          is_pinned (mine.tasks caller) address ≡ true
+          → ¬ IsLocked last
+          → ¬ (written_by last address ≡ some value)
+      no_write pins unlocked is_it =
+          let its = has_rights in
+          let writes_it = permits_written its.rights last its.permits address (rw is_it refl) in
+          let no_update = not_locked its.rights last its.permits unlocked in
+          apart (
+            (its.may_write address writes_it no_update).no_race caller
+              (ap (λ task. is_pinned task address) (still caller apart) ∙ pins))
+
+      -- A swap may, if it leaves the byte as it was.
+      pub no_change : {old new : Patch}
+          → last ≡ locks old new
+          → mine.memory.buffers other ≡ []
+          → ((place n : ℕ)
+              → old place ≡ some n
+              → NobodyNew mine.tasks place
+              → seen_by mine.memory other place ≡ n)
+          → ((place n : ℕ) → new place ≡ some n → n < 256)
+          → is_pinned (mine.tasks caller) address ≡ true
+          → new address ≡ some value
+          → mine.memory.ram address ≡ value
+      no_change {old} {new} is_swap is_empty finds are_bytes pins is_it =
+          elim (sound_begun.update start after.registers [] old new is_begun can retires caller
+            address
+            (rw (is_it, ap (λ task. is_pinned task address) (still caller apart), pins) refl)) [
+              | inl same ↦ absurd (apart same)
+              | inr holds ↦ holds address value is_it
+            ]
+        where
+          nobody : (place n : ℕ) → old place ≡ some n → NobodyNew mine.tasks place
+          nobody place n is_read id = elim (ℕ_discrete id other) [
+            | yes same ↦ ap (λ task. is_new task place) (ap mine.tasks same ∙ is_ready)
+            | no beside ↦ by_test beside (is_new (mine.tasks id) place) refl
+          ]
+            where
+              by_test :
+                  ¬ (id ≡ other)
+                  → (test : Bool) → is_new (mine.tasks id) place ≡ test
+                  → is_new (mine.tasks id) place ≡ false
+              by_test _ false is_it = is_it
+              by_test beside true new =
+                  let its = has_rights in
+                  let reads_it : is_some (read_by last place) ≡ true = rw (is_swap, is_read) refl in
+                  let may = permits_read its.rights last its.permits place reads_it in
+                  absurd (beside (
+                    its.is_delivered place (rw may refl) id
+                      (ap (λ task. is_new task place) (still id beside) ∙ new)))
+
+          can : CanAct mine.memory other (locks old new)
+          can = record {
+            finds = λ place n is_read. finds place n is_read (nobody place n is_read);
+            writes_bytes = are_bytes;
+            is_drained = λ _. is_empty;
+          }
+
+          retires : MayRetire host (begun.stable other) start [] (locks old new) after.registers
+          retires =
+              subst (λ last. MayRetire host (begun.stable other) start [] last after.registers)
+                is_swap
+                λ rights bytes may.
+                  let goes = goes_in does rights bytes may.has_bytes may.may_run in
+                  (goes.0, λ (holds, _). goes.1 holds)
+
+mod _ {abi : Abi arm_chip} {host : Host (processor_of arm_chip abi)}
+    {first : Process (processor_of arm_chip abi)} (right : IsRight host first)
+    {mine : Process (processor_of arm_chip abi)} (reached : Reached right mine)
+    (runs : mine.ended ≡ none) {caller : ThreadId} {address : ℕ} where
+  -- No call has it as a new page.
+  pub nobody_new : is_pinned (mine.tasks caller) address ≡ true → NobodyNew mine.tasks address
+  nobody_new pins id = elim (ℕ_discrete caller id) [
+    | yes same ↦
+        pinned_not_new (mine.tasks id) address
+          (subst (λ id. is_pinned (mine.tasks id) address ≡ true) same pins)
+    | no apart ↦
+        by_test (is_new (mine.tasks id) address) (no_new_page right reached runs apart pins)
+  ]
+    where
+      by_test : (test : Bool) → ¬ (test ≡ true) → test ≡ false
+      by_test false _ = refl
+      by_test true never = absurd (never refl)
+
+-- ## A call begins
+
+mod _ {abi : Abi arm_chip} {host : Host (processor_of arm_chip abi)}
+    {first : Process (processor_of arm_chip abi)} (right : IsRight host first)
+    {mine : Process (processor_of arm_chip abi)} (reached : Reached right mine)
+    (runs : mine.ended ≡ none) (id : ThreadId) {registers : Registers} {asked : Service}
+    (asks : host.kernel.service_at registers ≡ some asked) where
+  -- Linux has found the request in what is in memory now.
+  pub record Begun (seen : Patch) : Type 0 where
+    pub later : Process (processor_of arm_chip abi)
+    pub reached_it : Reached right later
+    pub runs_on : later.ended ≡ none
+    pub same_memory : later.memory ≡ mine.memory
+    pub others : (other : ThreadId) → ¬ (other ≡ id) → later.tasks other ≡ mine.tasks other
+    pub no_page : (address : ℕ) → is_new (mine.tasks id) address ≡ false
+    pub is_it :
+        later.tasks id ≡ in_kernel registers (found_in (seen_by later.memory id) asked) entered
+    pub holds : Holds (seen_by later.memory id) seen
+
+  found_now : {bytes : ℕ → ℕ}
+      → mine.tasks id ≡ in_kernel registers (found_in bytes asked) entered
+      → found_in (seen_by mine.memory id) asked ≡ found_in bytes asked
+  found_now {bytes} is_it = by_service asked asks is_it
+    where
+      by_service : (asked : Service)
+          → host.kernel.service_at registers ≡ some asked
+          → mine.tasks id ≡ in_kernel registers (found_in bytes asked) entered
+          → found_in (seen_by mine.memory id) asked ≡ found_in bytes asked
+      by_service (finds_transfer find) asks is_it =
+          let it = Option.get_or (find bytes) no_transfer in
+          let sound = right.is_sound reached.0 mine reached.1 runs id in
+          ap (λ found. transfers (Option.get_or found no_transfer))
+            (sound.is_found registers it find is_it asks (seen_by mine.memory id) λ _ _. refl)
+      by_service _ _ _ = refl
+
+  -- It does so now, if it hasn't yet.
+  pub begins_it : {seen : Patch}
+      → Keeps (mine.tasks id) mine.memory id seen
+      → IsSameTask (mine.tasks id) (ready registers)
+        ⊎ IsInKernel host (mine.tasks id) (ready registers)
+      → Begun seen
+  begins_it {seen} keeps (inl same) =
+      let is_ready = same_ready (mine.tasks id) same in
+      let task = in_kernel registers (found_in (seen_by mine.memory id) asked) entered in
+      record {
+        later = with_task mine id task;
+        reached_it = reach right reached runs (by_user is_ready (enters asks));
+        runs_on = runs;
+        same_memory = refl;
+        others = at_other mine.tasks id task;
+        no_page = λ address. ap (λ task. is_new task address) is_ready;
+        is_it = at_own mine.tasks id task;
+        holds = λ address value is_seen.
+            absurd (cc only (rw is_ready at (keeps address value is_seen (rw is_ready refl)).0));
+      }
+  begins_it keeps (inr early) =
+      let same : early.registers ≡ registers = cc only early.is_ready in
+      let same_service : early.service ≡ asked =
+        same_some (sym early.asks ∙ ap host.kernel.service_at same ∙ asks) in
+      let is_it : mine.tasks id ≡ in_kernel registers (found_in early.bytes asked) entered =
+        early.is_it ∙ rw (same, same_service) refl in
+      record {
+        later = mine;
+        reached_it = reached;
+        runs_on = runs;
+        same_memory = refl;
+        others = λ _ _. refl;
+        no_page = λ address. ap (λ task. is_new task address) is_it;
+        is_it = is_it ∙ ap (λ found. in_kernel registers found entered) (sym (found_now is_it));
+        holds = λ address value is_seen. (keeps address value is_seen (rw is_it refl)).1;
+      }
+
+  mod _ {all : Patch} (it : Begun all) {find : (ℕ → ℕ) → Option Transfer}
+      (is_find : host.kernel.service_at registers ≡ some (finds_transfer find)) where
+    abbrev bytes : ℕ → ℕ
+    bytes = seen_by it.later.memory id
+
+    pub found : Transfer
+    found = Option.get_or (find bytes) no_transfer
+
+    pub is_transfer : it.later.tasks id ≡ in_kernel registers (transfers found) entered
+    unfolding found
+    is_transfer =
+        it.is_it
+        ∙ ap (λ asked. in_kernel registers (found_in (seen_by it.later.memory id) asked) entered)
+            (same_some (sym asks ∙ is_find))
+
+    pub finds_it : find bytes ≡ some found
+    finds_it =
+        let sound = right.is_sound it.reached_it.0 it.later it.reached_it.1 it.runs_on id in
+        sound.is_found registers found find is_transfer is_find bytes λ _ _. refl
+
+  -- What Linux loads to find a request is part of it.
+  pub sends_it : {seen all : Patch} {address : ℕ} (it : Begun all)
+      → MayLoad host seen (ready registers) address
+      → Holds (seen_by it.later.memory id) seen
+      → is_pinned (it.later.tasks id) address ≡ true
+  sends_it {address = address} it (find, is_find, sends) holds =
+      let is_sent =
+        sends (seen_by it.later.memory id) (found it is_find) holds (finds_it it is_find) in
+      rw (ap (λ task. is_pinned task address) (is_transfer it is_find), is_sent) refl
