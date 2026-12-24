@@ -1,0 +1,377 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- New for ARM64.
+
+-- No later than the first thing that Linux does for a thread that goes by itself, that thread does a `dmb ish`. A
+-- thread that sleeps, or hasn't begun, does one first too.
+
+use ArmMemory.Arm as Arm
+from ArmMemory.Arm use Execution, dmb_ish
+from Prim.Native.Nat use suc, ℕ, ◌<◌, ◌≤◌
+from Rattle.assembler.specs.Arm64.Machine use fetched
+from Rattle.assembler.specs.Arm64.Processor use Registers, arm_chip, code_text, counter_in
+from Rattle.assembler.specs.Running use Abi, processor_of
+from Rattle.linux.specs.Effects use Does, Flow, atomically, plainly
+from Rattle.linux.specs.Kernel use dmb_word, linux_for
+from Rattle.linux.specs.Lemmas.Between use IsDown, down_awaits, meets_first
+from Rattle.linux.specs.Lemmas.Called use Ends, trap_ends
+from Rattle.linux.specs.Lemmas.Chain use at, at_before, at_end
+from Rattle.linux.specs.Lemmas.Fences use Awaits, same_calls, shows_fence
+from Rattle.linux.specs.Lemmas.Kernel use has_fence, is_trap
+from Rattle.linux.specs.Lemmas.Parts use
+    IsFirst, as_before, as_last, beside, by_linux, for_it, further, is_longer_run, itself,
+    more_threads, step_thread
+from Rattle.linux.specs.Lemmas.Settled use grows
+from Rattle.linux.specs.Lemmas.Tasks use Changed, filled, is_same, is_started, is_woken, some_bytes
+from Rattle.linux.specs.Lemmas.Turns use IsStart, at_own
+from Rattle.linux.specs.Lemmas.Whole use comes, moves, threads_of
+from Rattle.linux.specs.Parallel use
+    MayLoad, MayStore, Reaches, Shows, State, Step, enters, goes_on, leaves, loads, resumes, runs,
+    serves, sleeps, stores
+from RattleBehavior.Behavior use Status
+from RattleFunction.Processor use Cpu
+from RattleLists.Cases use same_some
+from RattleMemory.Memory use ThreadId
+from RattleThreads.Buffers use Patch, assigned
+from RattleThreads.Kernel use Service
+from RattleThreads.Machine use Host, Process, Task, absent, entered, executing, in_kernel, ready
+from native.Decide use dec_lt, ℕ_discrete
+from std.Bool use false, true
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+mod _ {abi : Abi arm_chip} {host : Host (processor_of arm_chip abi)}
+    (is_linux : host.kernel ≡ linux_for abi host.image) where
+  -- What a thread did last is the word before where it is now.
+  pub last_is_fence : {before after : Cpu Registers} {flow : Flow} {it : Option Arm.Instruction}
+      → Does host.image before after flow it
+      → after.registers.last ≡ dmb_word
+      → it ≡ some dmb_ish
+  last_is_fence does is_last =
+      shows_fence {host = host} is_linux (ran does ∙ ap (λ (n : ℕ). some n) is_last) does
+    where
+      ran : {before after : Cpu Registers} {flow : Flow} {it : Option Arm.Instruction}
+          → Does host.image before after flow it
+          → fetched (code_text host.image) 4 (counter_in before.registers)
+            ≡ some after.registers.last
+      ran (plainly _ _ (_, _, _, _, is_last)) = is_last
+      ran (atomically _ _ _ _ (_, _, _, is_last) _) = is_last
+
+  -- It goes by itself, or comes to a trap.
+  abbrev pub IsQuiet : Task (processor_of arm_chip abi) → Type 0
+  IsQuiet (ready registers) =
+      (service : Service)
+      → host.kernel.service_at registers ≡ some service
+      → is_trap host.image (counter_in registers) ≡ true
+  IsQuiet (in_kernel _ service entered) = Ends service
+  IsQuiet _ = ⊥
+
+  is_end : {registers : Registers} {service : Service}
+      → IsQuiet (ready registers)
+      → host.kernel.service_at registers ≡ some service
+      → Ends service
+  is_end {registers} {service} quiet it =
+      trap_ends host.image registers (sym (same_calls {host = host} is_linux _) ∙ it)
+        (quiet service it)
+
+  mod _ {x : Execution} where
+    abbrev IsFenceOf : (id : ThreadId) (m : ℕ) → Type 0
+    IsFenceOf id m = (x.thread m ≡ id) × (x.does m ≡ dmb_ish)
+
+    goes : {before after : Cpu Registers} {flow : Flow} {it : Option Arm.Instruction}
+        → Does host.image before after flow it
+        → IsQuiet (ready after.registers) ⊎ (it ≡ some dmb_ish)
+    goes {after = after} {it = it} does = by_service (host.kernel.service_at after.registers) refl
+      where
+        by_service : (service : Option Service)
+            → host.kernel.service_at after.registers ≡ service
+            → IsQuiet (ready after.registers) ⊎ (it ≡ some dmb_ish)
+        by_service none nothing = inl λ _ it. absurd (cc only (nothing, it))
+        by_service (some service) it =
+            elim (has_fence host.image after.registers
+              (sym (same_calls {host = host} is_linux _) ∙ it)) [
+                | inl trapped ↦ inl λ _ _. trapped
+                | inr is_last ↦ inr (last_is_fence does is_last)
+              ]
+
+    own_step :
+        {n : ℕ} {id : ThreadId} {later : ℕ} {now next : State host}
+        (step : Step host x n now id later next)
+        → IsQuiet (now.process.tasks id)
+        → (IsQuiet (next.process.tasks id) × ((later ≡ n) ⊎ (for_it step ≡ false)))
+          ⊎ ((n < later) × IsFenceOf id n)
+    own_step {n} {id = id} {now = now}
+          (runs {after = after} {flow = flow} {it = it} is_ready _ does shows) _ =
+        by_shown it (goes does) shows
+      where
+        next : ThreadId → Task (processor_of arm_chip abi)
+        next = assigned now.process.tasks id (ready after.registers)
+
+        is_there : next id ≡ ready after.registers
+        is_there = at_own now.process.tasks id (ready after.registers)
+
+        by_shown : (it : Option Arm.Instruction)
+            → IsQuiet (ready after.registers) ⊎ (it ≡ some dmb_ish)
+            → Shows host x id n flow it (now.sources id)
+            → (IsQuiet (next id) × ((elim it [ none ↦ n | some _ ↦ suc n ] ≡ n) ⊎ (false ≡ false)))
+              ⊎ ((n < elim it [ none ↦ n | some _ ↦ suc n ]) × IsFenceOf id n)
+        by_shown _ (inl quiet) _ = inl (rw is_there quiet, inr refl)
+        by_shown none (inr never) _ = absurd (cc only never)
+        by_shown (some _) (inr is_fence) ((mine, is_it), _) =
+            inr (omega, (mine, is_it ∙ same_some is_fence))
+    own_step (loads {task = task} is_task may _) quiet =
+        absurd (by_task task may (rw is_task at quiet))
+      where
+        by_task : {seen : Patch} {address : ℕ} (task : Task (processor_of arm_chip abi))
+            → MayLoad host seen task address
+            → IsQuiet task
+            → ⊥
+        by_task (ready _) (_, finds, _) quiet = cc only (is_end quiet finds).1
+        by_task (in_kernel _ _ entered) (_, reads) (_, same) = cc only (rw same at reads)
+        by_task (in_kernel _ _ _) _ never = never
+        by_task (executing _ _) never _ = never
+        by_task absent never _ = never
+    own_step (stores {task = task} is_task may _) quiet =
+        absurd (by_task task may (rw is_task at quiet))
+      where
+        by_task : {address value : ℕ} (task : Task (processor_of arm_chip abi))
+            → MayStore host task address value
+            → IsQuiet task
+            → ⊥
+        by_task (ready _) never _ = never
+        by_task (in_kernel _ _ entered) never _ = never
+        by_task (in_kernel _ _ _) _ never = never
+        by_task (executing _ _) never _ = never
+        by_task absent never _ = never
+    own_step {id = id} {now = now} (enters {registers} {found = found} is_ready it finds) quiet =
+        let seen = now.seen id in
+        let (status, same) = is_end (rw is_ready at quiet) it in
+        inl
+          (rw (at_own now.process.tasks id (in_kernel registers found entered))
+              (status, sym (rw same at finds (filled seen) (some_bytes seen))),
+            inl refl)
+    own_step (serves _ _ _ is_fence) _ = inr (omega, is_fence)
+    own_step (sleeps _ _ _ is_fence _ _) _ = inr (omega, is_fence)
+    own_step (resumes is_there _ _) quiet = absurd (rw is_there at quiet)
+    own_step (leaves is_there) quiet = absurd (cc only (rw is_there at quiet).1)
+
+    stays_quiet :
+        {Begins : Registers → Type 0} {count next id : ℕ}
+        {before after : Task (processor_of arm_chip abi)}
+        → Changed Begins count next id before after
+        → id < count
+        → IsQuiet before
+        → IsQuiet after
+    stays_quiet is_same _ quiet = quiet
+    stays_quiet is_woken _ never = absurd never
+    stays_quiet (is_started _ is_id _) low _ = absurd (omega (is_id, low))
+
+    mod _ {first : Process (processor_of arm_chip abi)} {n : ℕ} {now : State host}
+        {part : Reaches host x first n now} where
+      -- The first fence of the thread after this part.
+      pub record HasFence (id : ThreadId) {last : ℕ} {then : State host}
+          (whole : Reaches host x first last then) : Type 0 where
+        pub at : ℕ
+        pub is_later : n ≤ at
+        pub is_inside : at < last
+        pub is_it : IsFenceOf id at
+        pub its_own_before : (m : ℕ) → n ≤ m → m < at → x.thread m ≡ id → by_linux whole m ≡ false
+
+      pub record IsStill (id : ThreadId) {last : ℕ} {then : State host}
+          (whole : Reaches host x first last then) : Type 0 where
+        pub is_there : id < then.process.task_count
+        pub is_quiet : IsQuiet (then.process.tasks id)
+        pub all_own : (m : ℕ) → n ≤ m → m < last → x.thread m ≡ id → by_linux whole m ≡ false
+
+      pub fence_or_own : {last : ℕ} {then : State host} {whole : Reaches host x first last then}
+          → IsFirst part whole
+          → (id : ThreadId) → id < now.process.task_count
+          → IsQuiet (now.process.tasks id)
+          → HasFence id whole ⊎ IsStill id whole
+      fence_or_own itself id low quiet = inr (record {
+        is_there = low;
+        is_quiet = quiet;
+        all_own = λ _ above below. absurd (omega (above, below));
+      })
+      fence_or_own
+            (further {last = last} {later = later} {then = then} {next = next} {whole = whole}
+              {own = own} {going = going} {step = step} is_first)
+            id low quiet =
+          elim (fence_or_own is_first id low quiet) [
+            | inl fence ↦ inl (record {
+              at = fence.at;
+              is_later = fence.is_later;
+              is_inside = omega (fence.is_inside, grows step);
+              is_it = fence.is_it;
+              its_own_before = λ m above below own.
+                  as_before whole going step m (omega (below, fence.is_inside))
+                  ∙ fence.its_own_before m above below own;
+            })
+            | inr still ↦
+                let passed : IsQuiet (next.process.tasks id)
+                    → id < next.process.task_count
+                    → ((m : ℕ) → last ≤ m → m < later → x.thread m ≡ id → for_it step ≡ false)
+                    → IsStill id (goes_on own whole going step) =
+                  λ quiet low its_own. record {
+                    is_there = low;
+                    is_quiet = quiet;
+                    all_own = λ m above below own. elim (dec_lt m last) [
+                      | yes early ↦
+                          as_before whole going step m early ∙ still.all_own m above early own
+                      | no late ↦
+                          as_last whole going step m (omega late) ∙ its_own m (omega late) below own
+                    ];
+                  } in
+                let low : id < next.process.task_count =
+                  omega (still.is_there, more_threads step) in
+                elim (ℕ_discrete id own) [
+                  | no other ↦ inr (
+                      passed
+                        (stays_quiet (beside step id other).changed still.is_there still.is_quiet)
+                        low
+                        λ m above below its.
+                          absurd (other (sym its ∙ step_thread step m above below)))
+                  | yes its ↦
+                      elim (own_step step
+                        (subst (λ id. IsQuiet (then.process.tasks id)) its still.is_quiet)) [
+                          | inl (quiet, how) ↦ inr (
+                              passed (subst (λ id. IsQuiet (next.process.tasks id)) (sym its) quiet)
+                                low
+                                λ m above below _. elim how [
+                                  | inl none_new ↦ absurd (omega (none_new, above, below))
+                                  | inr by_itself ↦ by_itself
+                                ])
+                          | inr (has_one, (own_too, is_fence)) ↦ inl (record {
+                            at = last;
+                            is_later = is_longer_run is_first;
+                            is_inside = has_one;
+                            is_it = (own_too ∙ sym its, is_fence);
+                            its_own_before = λ m above below own.
+                                as_before whole going step m below
+                                ∙ still.all_own m above below own;
+                          })
+                        ]
+                ]
+          ]
+
+      -- So it comes before all that Linux does for the thread.
+      pub fence_first : {last : ℕ} {then : State host} {whole : Reaches host x first last then}
+          → IsFirst part whole
+          → (id : ThreadId) → id < now.process.task_count
+          → IsQuiet (now.process.tasks id)
+          → (m : ℕ) → n ≤ m
+          → m < last
+          → x.thread m ≡ id
+          → by_linux whole m ≡ true
+          → (g : ℕ) × (n ≤ g) × (g ≤ m) × IsFenceOf id g
+      fence_first is_first id low quiet m above below own is_linux =
+          elim (fence_or_own is_first id low quiet) [
+            | inr still ↦ absurd (cc only (is_linux, still.all_own m above below own))
+            | inl fence ↦ (fence.at, fence.is_later,
+                elim (dec_lt m fence.at) [
+                  | yes early ↦ absurd (cc only (is_linux, fence.its_own_before m above early own))
+                  | no late ↦ omega late
+                ],
+                fence.is_it)
+          ]
+
+pub record FenceUpTo (x : Execution) (n : ℕ) (id : ThreadId) (e : ℕ) : Type 0 where
+  pub at : ℕ
+  pub is_later : n ≤ at
+  pub is_before : at ≤ e
+  pub own : x.thread at ≡ id
+  pub is_it : x.does at ≡ dmb_ish
+
+mod _ {abi : Abi arm_chip} {host : Host (processor_of arm_chip abi)}
+    {first : Process (processor_of arm_chip abi)} {x : Execution} {n : ℕ} {now : State host}
+    {part : Reaches host x first n now} where
+  ends_or_not : (it : Option Status) → (it ≡ none) ⊎ ((status : Status) × (it ≡ some status))
+  ends_or_not none = inl refl
+  ends_or_not (some status) = inr (status, refl)
+
+  only_a_fence_ends : {n later : ℕ} {own : ThreadId} {now next : State host} {status : Status}
+      → Step host x n now own later next
+      → now.process.ended ≡ none
+      → next.process.ended ≡ some status
+      → (later ≡ suc n) × (x.does n ≡ dmb_ish)
+  only_a_fence_ends (serves _ _ _ (_, is_it)) _ _ = (refl, is_it)
+  only_a_fence_ends (runs _ _ _ _) going never = absurd (cc only (going, never))
+  only_a_fence_ends (loads _ _ _) going never = absurd (cc only (going, never))
+  only_a_fence_ends (stores _ _ _) going never = absurd (cc only (going, never))
+  only_a_fence_ends (enters _ _ _) going never = absurd (cc only (going, never))
+  only_a_fence_ends (sleeps _ _ _ _ _ _) going never = absurd (cc only (going, never))
+  only_a_fence_ends (resumes _ _ _) going never = absurd (cc only (going, never))
+  only_a_fence_ends (leaves _) going never = absurd (cc only (going, never))
+
+  -- The chain of the whole stands where the part did, if the step after it has an instruction.
+  at_part :
+      {own : ThreadId} {going : now.process.ended ≡ none} {later : ℕ} {next : State host}
+      {step : Step host x n now own later next} {last : ℕ} {then : State host}
+      {whole : Reaches host x first last then}
+      → IsFirst (goes_on own part going step) whole
+      → n < later
+      → (runs_on : then.process.ended ≡ none) → at (comes whole runs_on) n ≡ threads_of now
+  unfolding comes
+  at_part {going = going} {step = step} itself more runs_on =
+      at_before (comes part going) (moves step runs_on) n more ∙ at_end (comes part going) n omega
+  at_part (further {whole = whole} {going = going} {step = step} is_first) more runs_on =
+      at_before (comes whole going) (moves step runs_on) n
+        (omega (more, is_longer_run is_first, grows step))
+      ∙ at_part is_first more going
+
+  mod _ (start : IsStart host first) (runs_first : first.ended ≡ none) (id : ThreadId)
+      (down : IsDown (threads_of now) id) (e : ℕ) (above : n ≤ e) (its : x.thread e ≡ id) where
+    before_end :
+        {own : ThreadId} {going : now.process.ended ≡ none} {later : ℕ} {next : State host}
+        {step : Step host x n now own later next} {last : ℕ} {then : State host}
+        {whole : Reaches host x first last then}
+        → IsFirst (goes_on own part going step) whole
+        → n < later
+        → then.process.ended ≡ none
+        → e < last
+        → FenceUpTo x n id e
+    before_end {whole = whole} is_first more runs_on below =
+        let (k, late, early, own, is_it) =
+          meets_first start runs_first (comes whole runs_on) id n e above below its (
+            subst (λ now. Awaits host now id) (sym (at_part is_first more runs_on))
+              (down_awaits {now = threads_of now} id down)) in
+        record { at = k; is_later = late; is_before = early; own = own; is_it = is_it }
+
+    at_end_of_it : {last later : ℕ}
+        → (later ≡ suc last) × (x.does last ≡ dmb_ish)
+        → last ≤ e
+        → e < later
+        → FenceUpTo x n id e
+    at_end_of_it (is_one, is_it) late below = record {
+      at = e;
+      is_later = above;
+      is_before = omega;
+      own = its;
+      is_it = ap x.does (omega (late, below, is_one)) ∙ is_it;
+    }
+
+    pub waits_for_fence :
+        {own : ThreadId} {going : now.process.ended ≡ none} {later : ℕ} {next : State host}
+        {step : Step host x n now own later next} {last : ℕ} {then : State host}
+        {whole : Reaches host x first last then}
+        → IsFirst (goes_on own part going step) whole
+        → n < later
+        → e < last
+        → FenceUpTo x n id e
+    waits_for_fence {going = going} {next = next} {step = step} itself more below =
+        elim (ends_or_not next.process.ended) [
+          | inl runs_on ↦ before_end {going = going} {step = step} itself more runs_on below
+          | inr (_, is_ended) ↦ at_end_of_it (only_a_fence_ends step going is_ended) above below
+        ]
+    waits_for_fence (further {last = last} {next = next} {going = going} {step = step} is_first)
+          more below =
+        elim (ends_or_not next.process.ended) [
+          | inl runs_on ↦
+              before_end (further {going = going} {step = step} is_first) more runs_on below
+          | inr (_, is_ended) ↦ elim (dec_lt e last) [
+            | yes early ↦ before_end is_first more going early
+            | no late ↦ at_end_of_it (only_a_fence_ends step going is_ended) (omega late) below
+          ]
+        ]

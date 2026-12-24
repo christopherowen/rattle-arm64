@@ -24,7 +24,7 @@ from Rattle.linux.specs.Lemmas.Story use Story, does_it_again, end_at, program, 
 from Rattle.linux.specs.Lemmas.Stretch use
     IsToldTo, end_there, follows_there, is_later, newest, waits_there
 from Rattle.linux.specs.Lemmas.Turn use
-    IsUntested, Own, Turn, is_fetched, is_taken, next_turn, no_trap, ordinary, own_of, sharing
+    IsUntested, Own, Turn, is_fetched, next_turn, no_trap, ordinary, own_of, sharing, turn_at
 from Rattle.linux.specs.Lemmas.Turns use at_other, at_own
 from Rattle.linux.specs.Lemmas.Waiting use
     AreOwn, IsBehind, IsTracked, Place, WaitsFor, as_own, fenced_tracked, later_behind, new_tracked,
@@ -63,29 +63,31 @@ no_service image word i register is_it no_call =
     rw (not_svc, not_udf, not_brk) refl
 
 -- Where a thread asks for a service, it does nothing more by itself.
-pub calls_stop : (image : Image) (registers : Registers) {service : Service}
+pub no_turn_there : (image : Image) (registers : Registers) {service : Service}
     → called_at image registers ≡ some service
-    → next_turn image (own_of registers) ≡ none
-calls_stop image registers asks = by_turn (next_turn image (own_of registers)) refl
+    → turn_at image (counter_in registers) ≡ none
+no_turn_there image registers asks = by_turn (turn_at image (counter_in registers)) refl
   where
     by_turn : (it : Option Turn)
-        → next_turn image (own_of registers) ≡ it
-        → next_turn image (own_of registers) ≡ none
+        → turn_at image (counter_in registers) ≡ it
+        → turn_at image (counter_in registers) ≡ none
     by_turn none is_none = is_none
-    by_turn (some (sharing i)) is_next =
-        let it =
-          is_fetched image (counter_in registers) (sharing i)
-            (is_taken image (own_of registers) (sharing i) is_next).is_there in
+    by_turn (some (sharing i)) is_there =
+        let it = is_fetched image (counter_in registers) (sharing i) is_there in
         let nothing =
           shares_no_service image registers i
             (record { fits = it.is_it.0; is_word = rw it.is_it.1 it.is_word }) in
         absurd (cc only (rw nothing at asks))
-    by_turn (some (ordinary i)) is_next =
-        let it =
-          is_fetched image (counter_in registers) (ordinary i)
-            (is_taken image (own_of registers) (ordinary i) is_next).is_there in
+    by_turn (some (ordinary i)) is_there =
+        let it = is_fetched image (counter_in registers) (ordinary i) is_there in
         let nothing = no_service image it.word i (register_in registers) it.is_it.0 it.is_it.1 in
         absurd (cc only (rw (it.is_word, nothing) at asks))
+
+pub calls_stop : (image : Image) (registers : Registers) {service : Service}
+    → called_at image registers ≡ some service
+    → next_turn image (own_of registers) ≡ none
+unfolding next_turn
+calls_stop image registers asks = rw (no_turn_there image registers asks) refl
 
 -- At a trap, that ends the process.
 abbrev pub Ends : Service → Type 0

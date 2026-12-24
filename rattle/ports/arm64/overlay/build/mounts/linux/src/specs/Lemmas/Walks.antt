@@ -1,0 +1,554 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- New for ARM64.
+
+-- What a thread does by itself in a part `y` of an execution `x`, from where it last began to, if Linux does nothing
+-- more for it in `y`. Its loads may get other bytes there than in `x`, so it goes by the walk (`Passed.antt`), not by
+-- `x`.
+
+use ArmMemory.Arm as Arm
+from ArmMemory.Arm use Execution, IsAllowed, dmb_ish
+from ArmMemory.Program use Becomes, Follows, IsPart, Request, fences, history
+from ArmMemory.Proofs.Histories use is_longer, own_step
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.assembler.specs.Arm64.Processor use Registers, arm_chip, counter_in
+from Rattle.assembler.specs.Running use Abi, processor_of
+from Rattle.linux.specs.Effects use Does, Flow, no_sources
+from Rattle.linux.specs.Kernel use called_at, dmb_word, linux_for
+from Rattle.linux.specs.Lemmas.Ahead use last_is_fence
+from Rattle.linux.specs.Lemmas.Along use subst2
+from Rattle.linux.specs.Lemmas.Called use no_turn_there
+from Rattle.linux.specs.Lemmas.Fences use same_calls
+from Rattle.linux.specs.Lemmas.Following use
+    asking_step, asks_for, ends_left, number_of, stopping_step, tired_step
+from Rattle.linux.specs.Lemmas.Inside use
+    IsAsThere, IsSame, UpTo, has_first, same_by_fence, same_until, stays_same
+from Rattle.linux.specs.Lemmas.Kernel use has_fence, is_trap
+from Rattle.linux.specs.Lemmas.Parts use
+    Began, IsDoneAt, IsFirst, as_before, as_last, by_linux, for_it, further, have_become, is_alone,
+    is_done_at, itself, starts_here, takes_history, walks_since
+from Rattle.linux.specs.Lemmas.Passed use
+    Halts, HasPassed, IsStuck, Passes, Stands, at_call, is_stuck, passes, shows, stays, works
+from Rattle.linux.specs.Lemmas.Settled use its_program, starts_of, story_of
+from Rattle.linux.specs.Lemmas.Story use end_at
+from Rattle.linux.specs.Lemmas.Taken use is_turn
+from Rattle.linux.specs.Lemmas.Turn use
+    IsTurn, Own, Turn, asked, is_taken, next_turn, own_of, turn_at
+from Rattle.linux.specs.Lemmas.Turns use IsStart
+from Rattle.linux.specs.Lemmas.Walk use End, Thread, begun, stops, tires, walk
+from Rattle.linux.specs.Parallel use
+    IsRun, Reaches, State, Step, begins, enters, goes_on, leaves, loads, resumes, runs, serves,
+    sleeps, stores
+from RattleFunction.Processor use Cpu, Image
+from RattleLists.Cases use same_some
+from RattleMemory.Memory use ThreadId
+from RattleThreads.Kernel use Service
+from RattleThreads.Machine use Host, Process, ready
+from native.Decide use dec_lt
+from native.List use drop, drop-length, drop_left, length, length-append, take-append-drop
+from std.Bool use Bool, false, true
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+mod _ (y : Execution) (id : ThreadId) where
+  -- What it does from the `j`-th instruction of `y` on.
+  abbrev pub left_from : (j : ℕ) → List Arm.Instruction
+  left_from j = drop (number_of y id j) (history y id y.count)
+
+  pub is_split : (j : ℕ) → j ≤ y.count → history y id y.count ≡ history y id j ++ left_from j
+  is_split j h =
+      sym (take-append-drop (number_of y id j) (history y id y.count))
+      ∙ ap (λ first. first ++ left_from j) (takes_history y id j y.count h)
+
+  pub left_own :
+      (j : ℕ) → j < y.count → y.thread j ≡ id → left_from j ≡ y.does j ∷ left_from (suc j)
+  left_own j h own =
+      let whole : history y id y.count ≡ history y id j ++ (y.does j ∷ left_from (suc j)) =
+        is_split (suc j) h
+        ∙ ap (λ first. first ++ left_from (suc j)) (own_step y id j own)
+        ∙ append_assoc (history y id j) [ y.does j ] (left_from (suc j)) in
+      ap (drop (number_of y id j)) whole ∙ drop_left (history y id j) (y.does j ∷ left_from (suc j))
+
+  pub left_same : (j k : ℕ)
+      → j ≤ k
+      → ((m : ℕ) → j ≤ m → m < k → ¬ (y.thread m ≡ id))
+      → left_from k ≡ left_from j
+  left_same j k h others =
+      ap (λ first. drop (length first) (history y id y.count)) (stays_same y id j k h others)
+
+  pub none_after : (j : ℕ)
+      → j ≤ y.count
+      → ((m : ℕ) → j ≤ m → m < y.count → ¬ (y.thread m ≡ id))
+      → left_from j ≡ []
+  none_after j h others = sym (left_same j y.count h others) ∙ drop-length (history y id y.count)
+
+-- An instruction that a thread does by itself.
+mod _ {abi : Abi arm_chip} {host : Host (processor_of arm_chip abi)} {x : Execution}
+    {first : Process (processor_of arm_chip abi)} where
+  pub record IsOwn (m : ℕ) {last : ℕ} {then : State host} (whole : Reaches host x first last then)
+      : Type 0 where
+    pub now : State host
+    pub part : Reaches host x first m now
+    pub is_first : IsFirst part whole
+    pub before : Cpu Registers
+    pub after : Cpu Registers
+    pub flow : Flow
+    pub is_ready : now.process.tasks (x.thread m) ≡ ready before.registers
+    pub asks_nothing : host.kernel.service_at before.registers ≡ none
+    pub does : Does host.image before after flow (some (x.does m))
+
+  pub is_own : {last : ℕ} {then : State host} (whole : Reaches host x first last then) (m : ℕ)
+      → m < last
+      → by_linux whole m ≡ false
+      → IsOwn m whole
+  is_own begins _ never _ = absurd (omega never)
+  is_own (goes_on {n = n} {now = now} own before going step) m below by_it = elim (dec_lt m n) [
+    | yes early ↦
+        let it = is_own before m early (sym (as_before before going step m early) ∙ by_it) in
+        record {
+          now = it.now;
+          part = it.part;
+          is_first = further it.is_first;
+          before = it.before;
+          after = it.after;
+          flow = it.flow;
+          is_ready = it.is_ready;
+          asks_nothing = it.asks_nothing;
+          does = it.does;
+        }
+    | no late ↦
+        by_step before going step (omega late) below
+          (sym (as_last before going step m (omega late)) ∙ by_it)
+  ]
+    where
+      by_step :
+          {n : ℕ} {now : State host} {own : ThreadId} {later : ℕ} {next : State host}
+          (before : Reaches host x first n now) (going : now.process.ended ≡ none)
+          (step : Step host x n now own later next)
+          → n ≤ m
+          → m < later
+          → for_it step ≡ false
+          → IsOwn m (goes_on own before going step)
+      by_step {n} {now = now} before going
+            (runs {before = one} {after} {flow} {it = some i} is_ready asks does shown) late below
+            _ =
+          let ((is_by, is_it), _) = shown in
+          subst (λ m. IsOwn m (goes_on _ before going (runs is_ready asks does shown)))
+            (omega (late, below))
+            (record {
+              now = _;
+              part = before;
+              is_first = further itself;
+              before = one;
+              after = after;
+              flow = flow;
+              is_ready = ap now.process.tasks is_by ∙ is_ready;
+              asks_nothing = asks;
+              does = subst (λ i. Does host.image one after flow (some i)) (sym is_it) does;
+            })
+      by_step _ _ (runs {it = none} _ _ _ _) late below _ = absurd (omega (late, below))
+      by_step _ _ (loads _ _ _) _ _ never = absurd (cc only never)
+      by_step _ _ (stores _ _ _) _ _ never = absurd (cc only never)
+      by_step _ _ (enters _ _ _) _ _ never = absurd (cc only never)
+      by_step _ _ (serves _ _ _ _) _ _ never = absurd (cc only never)
+      by_step _ _ (sleeps _ _ _ _ _ _) _ _ never = absurd (cc only never)
+      by_step _ _ (resumes _ _ _) _ _ never = absurd (cc only never)
+      by_step _ _ (leaves _) _ _ never = absurd (cc only never)
+
+-- ## Up to a call
+
+-- Where it comes to a call, but for a trap, it did a `dmb ish` right before.
+record EndsInFence (went : List Arm.Instruction) : Type 0 where
+  before : List Arm.Instruction
+  is_it : went ≡ before ++ [ dmb_ish ]
+
+mod _ {abi : Abi arm_chip} {host : Host (processor_of arm_chip abi)}
+    (is_linux : host.kernel ≡ linux_for abi host.image) where
+  ends_in_fence : {registers there : Registers} {went : List Arm.Instruction}
+      → Passes host.image registers went there
+      → there.last ≡ dmb_word
+      → ((went ≡ []) × (registers ≡ there)) ⊎ EndsInFence went
+  ends_in_fence stays _ = inl (refl, refl)
+  ends_in_fence (works _ does goes) is_last = elim (ends_in_fence goes is_last) [
+    | inr it ↦ inr it
+    | inl (_, same) ↦ absurd (
+        cc only (
+          last_is_fence {host = host} is_linux does
+            (ap (λ (it : Registers). it.last) same ∙ is_last)))
+  ]
+  ends_in_fence (shows {it = i} _ does goes) is_last = elim (ends_in_fence goes is_last) [
+    | inr it ↦ inr (record {
+      before = i ∷ it.before;
+      is_it = ap (λ (rest : List Arm.Instruction). i ∷ rest) it.is_it;
+    })
+    | inl (nothing, same) ↦
+        let is_fence : i ≡ dmb_ish = same_some (
+          last_is_fence {host = host} is_linux does
+            (ap (λ (it : Registers). it.last) same ∙ is_last)) in
+        inr (record { before = []; is_it = rw (is_fence, nothing) refl })
+  ]
+
+-- Where a walk stops, if something is next that others can see.
+stops_there :
+    {image : Image} {before after : Registers} {flow : Flow} {i : Arm.Instruction}
+    (turn : IsTurn image before after flow (some i)) (fuel : ℕ) (now then : Thread) (n at : ℕ)
+    {rest : List Arm.Instruction}
+    → now.own ≡ own_of before
+    → walk image fuel now n [] ≡ stops then at rest
+    → then.own ≡ own_of before
+stops_there {image} turn zero now then n at same it =
+    absurd (cc only (sym (tired_step image now n []) ∙ it))
+stops_there {image} {before} {i = i} turn (suc fuel) now then n at {rest} same it =
+    by_turn (next_turn image now.own) refl
+  where
+    by_turn : (next : Option Turn) → next_turn image now.own ≡ next → then.own ≡ own_of before
+    by_turn none is_none =
+        let its : ◌≡◌ {A = End} (stops now n []) (stops then at rest) =
+          sym (stopping_step {now = now} fuel n [] is_none) ∙ it in
+        cc only (same, its)
+    by_turn (some next) is_next =
+        let is_there : turn_at image (counter_in before) ≡ some next =
+          ap (λ (own : Own). turn_at image own.counter) (sym same)
+          ∙ (is_taken image now.own next is_next).is_there in
+        let its : turn.turn ≡ next = same_some (sym turn.is_next ∙ is_there) in
+        let r = asks_for (asked turn.turn (own_of before)) i turn.is_asked in
+        absurd (
+          cc only (
+            sym (
+              asking_step {now = now} {n = n} is_next {r = r.request} (
+                ap (asked next) same ∙ ap (λ turn. asked turn (own_of before)) (sym its) ∙ r.is_it))
+            ∙ it))
+
+mod _ {abi : Abi arm_chip} {host : Host (processor_of arm_chip abi)} {x : Execution}
+    {first : Process (processor_of arm_chip abi)} {last : State host} (start : IsStart host first)
+    (run : IsRun host x first last) where
+  abbrev its_end : ThreadId → List Arm.Instruction → End
+  its_end = end_at host.image (story_of run.reaches)
+
+  -- Where a thread of `x` goes by itself, the walk hasn't stopped at a call.
+  never_calls :
+      {m : ℕ} {registers : Registers} {then : Thread} {at : ℕ} {rest : List Arm.Instruction}
+      {service : Service}
+      → IsOwn m run.reaches
+      → its_end (x.thread m) (history x (x.thread m) m) ≡ stops then at rest
+      → then.own ≡ own_of registers
+      → ¬ (called_at host.image registers ≡ some service)
+  never_calls {m} {registers} {then} {at} {rest} it is_end same asks =
+      let id = x.thread m in
+      let alone = is_alone start run it.is_first id it.is_ready it.asks_nothing in
+      let fuel = (story_of run.reaches id).fuel in
+      let enough : fuel ≡ alone.count + (fuel - alone.count) = omega only alone.is_within in
+      let turn = is_turn it.does in
+      let whole =
+        λ (done : List Arm.Instruction)
+            (is_done : history x id m ≡ history x id alone.began.first ++ done).
+          sym (
+            walks_since start run alone.began (history x id alone.began.first) done refl
+              (omega (ap length is_done, length-append (history x id alone.began.first) done)))
+          ∙ ap (its_end id) (sym is_done)
+          ∙ is_end in
+      let nowhere = no_turn_there host.image registers asks in
+      elim alone.walked [
+        | inl walked ↦
+            let stopped =
+              stops_there turn (fuel - alone.count) walked.thread then (number_of x id m) at
+                walked.same_own
+                (sym (walked.walks (fuel - alone.count) [])
+                  ∙ ap
+                      (λ n.
+                        walk host.image n (begun (own_of alone.began.registers))
+                          (number_of x id alone.began.first) (walked.done ++ []))
+                      (sym enough)
+                  ∙ ap
+                      (walk host.image fuel (begun (own_of alone.began.registers))
+                        (number_of x id alone.began.first))
+                      (append-nil walked.done)
+                  ∙ whole walked.done walked.is_done) in
+            cc only (turn.is_next, nowhere, ap (λ (own : Own). own.counter) (sym same ∙ stopped))
+        | inr left ↦
+            let its : ◌≡◌ {A = End} (stops left.thread left.at left.rest) (stops then at rest) =
+              sym (ends_left left alone.is_within)
+              ∙ whole (left.before ++ left.rest) left.is_done in
+            let own : left.thread.own ≡ own_of registers = cc only (its, same) in
+            cc only (left.why.1, nowhere, ap (λ (own : Own). own.counter) own)
+      ]
+
+  -- ## In a part
+
+  mod _ {y : Execution} (part : IsPart y x) (follows : Follows (its_program start run) y)
+      (allowed : IsAllowed y) where
+    -- All that is left of the thread from the `j`-th instruction on is `went`, after which it is at `there`. Or it is
+    -- stuck there, and `more` comes in `y` all the same, as `Does` runs a `casal` that the processor doesn't.
+    pub record OnItsWay (id : ThreadId) (j : ℕ) (registers : Registers) : Type 0 where
+      pub went : List Arm.Instruction
+      pub more : List Arm.Instruction
+      pub there : Registers
+      pub is_left : left_from y id j ≡ went ++ more
+      pub passes : Passes host.image registers went there
+      pub stands : Stands host.image there [] (its_end id (history y id y.count))
+      pub is_all : (more ≡ []) ⊎ IsStuck host.image there
+      -- If it comes to a call, but for a trap, that is after a fence, and up to there it was as in `x`.
+      pub as_there : {service : Service}
+          → called_at host.image there ≡ some service
+          → (is_trap host.image (counter_in there) ≡ true)
+            ⊎ ((k : ℕ) → k < y.count → IsAsThere part id k)
+
+    -- The same way from another place on it.
+    pub still_on :
+        {id : ThreadId} {j k : ℕ} {registers later : Registers} {went more : List Arm.Instruction}
+        (it : OnItsWay id j registers)
+        → left_from y id k ≡ went ++ more
+        → Passes host.image later went it.there
+        → (more ≡ []) ⊎ IsStuck host.image it.there
+        → OnItsWay id k later
+    still_on it is_left passes is_all = record {
+      went = _;
+      more = _;
+      there = it.there;
+      is_left = is_left;
+      passes = passes;
+      stands = it.stands;
+      is_all = is_all;
+      as_there = it.as_there;
+    }
+
+    abbrev pub NoLinux : (id : ThreadId) (j : ℕ) → Type 0
+    NoLinux id j =
+        (m : ℕ)
+        → j ≤ m
+        → m < y.count
+        → y.thread m ≡ id
+        → by_linux run.reaches (part.place m) ≡ false
+
+    all_as_there :
+        {id : ThreadId} {m : ℕ} (before : List Arm.Instruction) {went : List Arm.Instruction}
+        → m ≤ y.count
+        → history y id m ≡ before ++ went
+        → EndsInFence went
+        → (k : ℕ) → k < m
+        → IsAsThere part id k
+    all_as_there {id} {m} before inside split it =
+        let split_there : history y id m ≡ (before ++ it.before) ++ dmb_ish ∷ [] =
+          split ∙ rw (it.is_it, append_assoc before it.before [ dmb_ish ]) refl in
+        let fence = is_done_at y id m (before ++ it.before) [] dmb_ish split_there in
+        same_by_fence part id fence.at m (omega (fence.is_inside, inside)) fence.own fence.is_it
+          λ k early own. elim (dec_lt fence.at k) [
+            | no low ↦ omega low
+            | yes late ↦ absurd (
+                omega (is_longer y id fence.own late, is_longer y id own early,
+                  ap length fence.came_before, ap length split_there,
+                  length-append (before ++ it.before) [ dmb_ish ]))
+          ]
+
+    -- If it did more, it was at no call before that.
+    goes_on_there :
+        {id : ThreadId} {j : ℕ} {registers there : Registers} {went after : List Arm.Instruction}
+        {i : Arm.Instruction}
+        → j ≤ y.count
+        → NoLinux id j
+        → left_from y id j ≡ went ++ i ∷ after
+        → Passes host.image registers went there
+        → called_at host.image registers ≡ none
+        → ¬ Halts host.image there (its_end id (history y id j ++ went))
+    goes_on_there {id} {j} {registers} {there} {went} {after} {i} low no_linux split passed nothing
+          halts =
+        by_halt (its_end id (history y id j ++ went)) refl halts
+      where
+        whole : history y id y.count ≡ (history y id j ++ went) ++ i ∷ after
+        whole =
+            is_split y id j low ∙ rw (split, append_assoc (history y id j) went (i ∷ after)) refl
+
+        done : IsDoneAt y id y.count (history y id j ++ went) i
+        done = is_done_at y id y.count (history y id j ++ went) after i whole
+
+        is_asked :
+            (r : Request) × (its_program start run id (history y id j ++ went) ≡ some r)
+            × Becomes r i
+        is_asked =
+            let (r, asks, becomes) = follows done.at done.is_inside in
+            (r, rw (done.own, done.came_before) at asks, rw done.is_it at becomes)
+
+        is_after : j ≤ done.at
+        is_after = elim (dec_lt done.at j) [
+          | no late ↦ omega late
+          | yes early ↦ absurd (
+              omega (is_longer y id done.own early, ap length done.came_before,
+                length-append (history y id j) went))
+        ]
+
+        no_call : {then : Thread} {at : ℕ} {rest : List Arm.Instruction} {service : Service}
+            → its_end id (history y id j ++ went) ≡ stops then at rest
+            → then.own ≡ own_of there
+            → called_at host.image there ≡ some service
+            → ((k : ℕ) → k < done.at → IsAsThere part id k)
+            → ⊥
+        no_call {then} {at} {rest} is_end same asks as_there =
+            let place = part.place done.at in
+            let its : id ≡ x.thread place =
+              sym done.own ∙ part.same_thread done.at done.is_inside in
+            never_calls
+              (is_own run.reaches place (part.is_inside done.at done.is_inside)
+                (no_linux done.at is_after done.is_inside done.own))
+              (subst (λ id. its_end id (history x id place) ≡ stops then at rest) its
+                (ap (its_end id) (
+                    sym (same_until part id done.at done.is_inside done.own as_there)
+                    ∙ done.came_before)
+                  ∙ is_end))
+              same asks
+
+        by_halt : (e : End) → its_end id (history y id j ++ went) ≡ e → Halts host.image there e → ⊥
+        by_halt (End.asks _ _ _) _ halts = elim halts [ ]
+        by_halt tires is_end Halts.is_tired =
+            let nothing : its_program start run id (history y id j ++ went) ≡ none =
+              rw is_end refl in
+            cc only (is_asked.1, nothing)
+        by_halt (stops then _ _) is_end (at_call same calls) =
+            by_trap (is_trap host.image then.own.counter) refl
+          where
+            by_trap : (trapped : Bool) → is_trap host.image then.own.counter ≡ trapped → ⊥
+            by_trap true trapped =
+                let is_fences : its_program start run id (history y id j ++ went) ≡ some fences =
+                  rw (is_end, trapped) refl in
+                let is_fence : i ≡ dmb_ish =
+                  subst (λ r. Becomes r i) (same_some (sym is_asked.1 ∙ is_fences)) is_asked.2 in
+                no_call is_end same calls (
+                  same_by_fence part id done.at done.at done.is_inside done.own
+                    (done.is_it ∙ is_fence) λ _ early _. omega early)
+            by_trap false no_trap = elim (has_fence host.image there calls) [
+              | inl trapped ↦
+                  cc only
+                    (no_trap, ap (λ (own : Own). is_trap host.image own.counter) same, trapped)
+              | inr is_last ↦ elim (ends_in_fence {host = host} start.is_linux passed is_last) [
+                | inl (_, stayed) ↦ cc only (nothing, stayed, calls)
+                | inr it ↦
+                    no_call is_end same calls
+                      (all_as_there (history y id j) (omega done.is_inside) done.came_before it)
+              ]
+            ]
+
+    -- From where a thread has just begun to go by itself, with all as in `x` until then.
+    pub goes_from :
+        {n : ℕ} {now : State host} {before : Reaches host x first n now} {id : ThreadId} {j : ℕ}
+        {registers : Registers}
+        → IsFirst before run.reaches
+        → UpTo part n j
+        → IsSame part id n j
+        → now.process.tasks id ≡ ready registers
+        → host.kernel.service_at registers ≡ none
+        → starts_of before id (number_of x id n) ≡ some (own_of registers)
+        → NoLinux id j
+        → OnItsWay id j registers
+    goes_from {n} {before = before} {id} {j} {registers} is_first up_to same is_ready nothing
+          begins_here no_linux =
+        by_halts passed.halts
+      where
+        most : ℕ
+        most = number_of y id y.count
+
+        began : Began start run id most
+        began = record {
+          first = n;
+          registers = registers;
+          sources = no_sources;
+          starts =
+              starts_here start run is_first id most is_ready nothing begins_here
+                λ m above below own few.
+                  let (k, inside, is_there) = has_first part id m below own few in
+                  let own_too = part.same_thread k inside ∙ ap x.thread is_there ∙ own in
+                  let late : j ≤ k = elim (dec_lt k j) [
+                    | yes early ↦ absurd (omega (up_to.before k early, is_there, above))
+                    | no f ↦ omega f
+                  ] in
+                  ap (by_linux run.reaches) (sym is_there) ∙ no_linux k late inside own_too;
+        }
+
+        whole : history y id y.count ≡ history y id j ++ left_from y id j
+        whole = is_split y id j up_to.is_inside
+
+        as_many : number_of y id j ≡ number_of x id n
+        as_many = ap length same
+
+        low : number_of y id j + length (left_from y id j) ≡ most
+        low = sym (length-append (history y id j) (left_from y id j)) ∙ ap length (sym whole)
+
+        fuel : ℕ
+        fuel = (story_of run.reaches id).fuel
+
+        end_after : List Arm.Instruction → End
+        end_after = walk host.image fuel (begun (own_of registers)) (number_of x id n)
+
+        passed : HasPassed host.image registers (left_from y id j) end_after
+        passed =
+            passes fuel (begun (own_of registers)) (number_of x id n) (left_from y id j) registers
+              refl
+              (have_become start run began y follows allowed.has_accesses y.count omega
+                (history y id j) (left_from y id j) whole as_many omega)
+
+        its_end_after : (done : List Arm.Instruction)
+            → number_of y id j + length done ≤ most
+            → its_end id (history y id j ++ done) ≡ end_after done
+        its_end_after done few = walks_since start run began (history y id j) done as_many few
+
+        is_end : its_end id (history y id y.count) ≡ end_after (left_from y id j)
+        is_end = ap (its_end id) whole ∙ its_end_after (left_from y id j) (omega low)
+
+        asks_nothing : called_at host.image registers ≡ none
+        asks_nothing = sym (same_calls {host = host} start.is_linux registers) ∙ nothing
+
+        with_all : (passed.rest ≡ []) → OnItsWay id j registers
+        with_all all = record {
+          went = passed.went;
+          more = passed.rest;
+          there = passed.there;
+          is_left = passed.is_all;
+          passes = passed.passes;
+          stands = subst2 (Stands host.image passed.there) all (sym is_end) passed.stands;
+          is_all = inl all;
+          as_there = λ calls. elim (has_fence host.image passed.there calls) [
+            | inl trapped ↦ inl trapped
+            | inr is_last ↦
+                elim (ends_in_fence {host = host} start.is_linux passed.passes is_last) [
+                  | inl (_, stayed) ↦ absurd (cc only (calls, asks_nothing, stayed))
+                  | inr it ↦ inr (all_as_there (history y id j) omega split it)
+                ]
+          ];
+        }
+          where
+            split : history y id y.count ≡ history y id j ++ passed.went
+            split =
+                whole
+                ∙ rw (passed.is_all, all)
+                    (ap (λ rest. history y id j ++ rest) (append-nil passed.went))
+
+        by_halts :
+            (passed.rest ≡ [])
+              ⊎ IsStuck host.image passed.there
+              ⊎ Halts host.image passed.there (end_after passed.went)
+            → OnItsWay id j registers
+        by_halts (inl all) = with_all all
+        by_halts (inr (inl stuck)) = record {
+          went = passed.went;
+          more = passed.rest;
+          there = passed.there;
+          is_left = passed.is_all;
+          passes = passed.passes;
+          stands = is_stuck stuck;
+          is_all = inr stuck;
+          as_there = λ calls. absurd (cc only (calls, stuck.asks_nothing));
+        }
+        by_halts (inr (inr halts)) = by_rest passed.rest refl
+          where
+            by_rest : (rest : List Arm.Instruction) → passed.rest ≡ rest → OnItsWay id j registers
+            by_rest [] all = with_all all
+            by_rest (i ∷ after) more =
+                let split : left_from y id j ≡ passed.went ++ i ∷ after =
+                  passed.is_all ∙ ap (λ rest. passed.went ++ rest) more in
+                let few : number_of y id j + length passed.went ≤ most =
+                  omega (low, ap length split, length-append passed.went (i ∷ after)) in
+                absurd (
+                  goes_on_there up_to.is_inside no_linux split passed.passes asks_nothing (
+                    subst (Halts host.image passed.there) (sym (its_end_after passed.went few))
+                      halts))

@@ -52,15 +52,15 @@ from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
 mod _ {abi : Abi arm_chip} {host : Host (processor_of arm_chip abi)}
     (is_linux : host.kernel ≡ linux_for abi host.image) where
-  called :
+  pub same_calls :
       (registers : Registers) → host.kernel.service_at registers ≡ called_at host.image registers
-  called registers =
+  same_calls registers =
       ap (λ (it : Kernel (processor_of arm_chip abi)). it.service_at registers) is_linux
 
   pub asks_not : {registers : Registers}
       → IsAtFence host (counter_in registers)
       → host.kernel.service_at registers ≡ none
-  asks_not {registers} is_fence = called registers ∙ rw is_fence refl
+  asks_not {registers} is_fence = same_calls registers ∙ rw is_fence refl
 
   pub shows_fence : {before after : Cpu Registers} {flow : Flow} {it : Option Arm.Instruction}
       → IsAtFence host (counter_in before.registers)
@@ -190,10 +190,10 @@ mod _ {abi : Abi arm_chip} {host : Host (processor_of arm_chip abi)}
         is_covered = subst IsCovered is_found (
             found_covered service bytes (
               is_covered host.image registers service
-                (sym (called {host = host} is_linux registers) ∙ asks)));
+                (sym (same_calls {host = host} is_linux registers) ∙ asks)));
         comes_back_to =
             elim (has_return host.image registers bytes
-              (sym (called {host = host} is_linux registers) ∙ asks)) [
+              (sym (same_calls {host = host} is_linux registers) ∙ asks)) [
                 | inl is_fence ↦ inr is_fence
                 | inr (status, ends, first) ↦ inl (status, sym is_found ∙ ends, first)
               ];

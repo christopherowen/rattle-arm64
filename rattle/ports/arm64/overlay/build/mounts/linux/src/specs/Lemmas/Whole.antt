@@ -96,7 +96,7 @@ mod _ {abi : Abi arm_chip} {host : Host (processor_of arm_chip abi)} where
       seen = assigned_same now.seen id refl k;
     }
 
-    moves : {n : ℕ} {now : State host} {id : ThreadId} {later : ℕ} {next : State host}
+    pub moves : {n : ℕ} {now : State host} {id : ThreadId} {later : ℕ} {next : State host}
         → Step host x n now id later next
         → next.process.ended ≡ none
         → Move host x n (threads_of now) id later (threads_of next)
@@ -155,7 +155,7 @@ mod _ {abi : Abi arm_chip} {host : Host (processor_of arm_chip abi)} where
             Move host x n (threads_of now) id n (record { process = next.process; seen = seen }))
           (assigned_same now.seen id refl) (by_itself is_task refl Moves.leaves)
 
-    pub comes : {first : Process (processor_of arm_chip abi)} {n : ℕ} {now : State host}
+    unfoldable pub comes : {first : Process (processor_of arm_chip abi)} {n : ℕ} {now : State host}
         → Reaches host x first n now
         → now.process.ended ≡ none
         → Comes host x first n (threads_of now)

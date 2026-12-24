@@ -6,6 +6,7 @@
 -- What a system call's registers stand for.
 pub mod Accepted
 pub mod Acts
+pub mod Ahead
 pub mod Alone
 pub mod Along
 pub mod Answers
@@ -27,6 +28,7 @@ pub mod Following
 pub mod Found
 pub mod Goes
 pub mod InOrder
+pub mod Inside
 pub mod Kernel
 pub mod Lands
 pub mod Listed
@@ -60,5 +62,6 @@ pub mod Turns
 pub mod Vectored
 pub mod Waiting
 pub mod Walk
+pub mod Walks
 pub mod Whole
 pub mod Words

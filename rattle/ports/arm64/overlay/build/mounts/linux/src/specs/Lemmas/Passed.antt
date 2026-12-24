@@ -506,14 +506,24 @@ HaveBecome image fuel now n done =
     → (turn : Turn) (r : Request) (last : Thread) → walk image fuel now n before ≡ asks turn r last
     → Becomes r it × (is_one_access it ≡ true)
 
-pub record HasPassed (image : Image) (from : Registers) (done : List Arm.Instruction) (e : End)
-    : Type 0 where
+-- What the walk says where it stopped before the end of the list.
+pub data Halts (image : Image) (now : Registers) : End → Type 0 where
+  at_call : {last : Thread} {at : ℕ} {rest : List Arm.Instruction} {service : Service}
+      → last.own ≡ own_of now
+      → called_at image now ≡ some service
+      → Halts image now (stops last at rest)
+  is_tired : Halts image now tires
+
+-- `end` is what the walk says of each list.
+pub record HasPassed (image : Image) (from : Registers) (done : List Arm.Instruction)
+    (end : List Arm.Instruction → End) : Type 0 where
   pub went : List Arm.Instruction
   pub rest : List Arm.Instruction
   pub is_all : done ≡ went ++ rest
   pub there : Registers
   pub passes : Passes image from went there
-  pub stands : Stands image there rest e
+  pub stands : Stands image there rest (end done)
+  pub halts : (rest ≡ []) ⊎ IsStuck image there ⊎ Halts image there (end went)
 
 asks_nothing_there : (image : Image) (now : Registers) {turn : Turn}
     → next_turn image (own_of now) ≡ some turn
@@ -545,16 +555,19 @@ stuck_no_fence image now stuck is_fence =
     stuck.cannot_run (plain anywhere anywhere) (λ _. 0) (_, _, goes, level)
 
 mod _ {image : Image} where
-  has_nothing_left : {now : Registers} {done : List Arm.Instruction} {e : End}
-      → Stands image now done e
-      → HasPassed image now done e
-  has_nothing_left {now} {done} stands = record {
+  has_nothing_left :
+      {now : Registers} {done : List Arm.Instruction} {end : List Arm.Instruction → End}
+      → Stands image now done (end done)
+      → (done ≡ []) ⊎ IsStuck image now ⊎ Halts image now (end [])
+      → HasPassed image now done end
+  has_nothing_left {now} {done} stands halts = record {
     went = [];
     rest = done;
     is_all = refl;
     there = now;
     passes = stays;
     stands = stands;
+    halts = halts;
   }
 
   -- Nothing is next, or it can't go on from there.
@@ -578,7 +591,7 @@ mod _ {image : Image} where
       (now : Thread) (n : ℕ) (done : List Arm.Instruction) (from : Registers)
       → now.own ≡ own_of from
       → HaveBecome image fuel now n done
-      → HasPassed image from done (walk image fuel now n done)
+      → HasPassed image from done (walk image fuel now n)
 
   mod _ {fuel : ℕ} (later : EachPasses fuel) (now : Thread) (n : ℕ) (from : Registers)
       (same : now.own ≡ own_of from) where
@@ -593,7 +606,7 @@ mod _ {image : Image} where
           → can_go turn (own_of from) ≡ true
           → asked turn (own_of from) ≡ none
           → HaveBecome image (suc fuel) now n done
-          → HasPassed image from done (walk image (suc fuel) now n done)
+          → HasPassed image from done (walk image (suc fuel) now n)
       goes_silently done can nothing became =
           let is_silent : asked turn now.own ≡ none = rw same nothing in
           let it = does_silently from turn is_there can nothing in
@@ -603,20 +616,23 @@ mod _ {image : Image} where
               λ before after other split its r last asks_it.
                 became before after other split its r last
                   (silent_step {n = n} takes before is_silent ∙ asks_it) in
-          rw (silent_step {n = n} takes done is_silent) (record {
+          let still = λ (others : List Arm.Instruction).
+            silent_step {fuel = fuel} {now = now} {n = n} takes others is_silent in
+          record {
             went = rest.went;
             rest = rest.rest;
             is_all = rest.is_all;
             there = rest.there;
             passes = works (asks_nothing_there image from is_next) it.does rest.passes;
-            stands = rest.stands;
-          })
+            stands = rw (still done) rest.stands;
+            halts = rw (still rest.went) rest.halts;
+          }
 
       goes_visibly : {r : Request} (it : Arm.Instruction) (done : List Arm.Instruction)
           → can_go turn (own_of from) ≡ true
           → asked turn (own_of from) ≡ some r
           → HaveBecome image (suc fuel) now n (it ∷ done)
-          → HasPassed image from (it ∷ done) (walk image (suc fuel) now n (it ∷ done))
+          → HasPassed image from (it ∷ done) (walk image (suc fuel) now n)
       goes_visibly {r} it done can is_asked became =
           let asks_it : asked turn now.own ≡ some r = rw same is_asked in
           let (becomes, one) =
@@ -628,56 +644,70 @@ mod _ {image : Image} where
               λ before after other split its r last asks_other.
                 became (it ∷ before) after other (ap (λ rest. it ∷ rest) split) its r last
                   (visible_step {n = n} takes it before asks_it ∙ asks_other) in
-          rw (visible_step {n = n} takes it done asks_it) (record {
+          let still = λ (others : List Arm.Instruction).
+            visible_step {fuel = fuel} {now = now} {n = n} takes it others asks_it in
+          record {
             went = it ∷ rest.went;
             rest = rest.rest;
             is_all = ap (λ rest. it ∷ rest) rest.is_all;
             there = rest.there;
             passes = shows (asks_nothing_there image from is_next) does.does rest.passes;
-            stands = rest.stands;
-          })
+            stands = rw (still done) rest.stands;
+            halts = rw (still rest.went) rest.halts;
+          }
 
       goes_on : (done : List Arm.Instruction)
           → HaveBecome image (suc fuel) now n done
-          → HasPassed image from done (walk image (suc fuel) now n done)
+          → HasPassed image from done (walk image (suc fuel) now n)
       goes_on done became =
           by_test (can_go turn (own_of from))
             (λ can. by_request done can (asked turn (own_of from)) refl became)
-            λ stuck. has_nothing_left (is_stuck (
+            λ cannot.
+              let stuck : IsStuck image from =
                 gets_stuck from (asks_nothing_there image from is_next) λ other is_other.
                   let its : turn ≡ other = same_some (sym is_next ∙ is_other) in
-                  subst (λ turn. can_go turn (own_of from) ≡ false) its stuck))
+                  subst (λ turn. can_go turn (own_of from) ≡ false) its cannot in
+              has_nothing_left (is_stuck stuck) (inr (inl stuck))
         where
           by_request : (done : List Arm.Instruction)
               → can_go turn (own_of from) ≡ true
               → (it : Option Request) → asked turn (own_of from) ≡ it
               → HaveBecome image (suc fuel) now n done
-              → HasPassed image from done (walk image (suc fuel) now n done)
+              → HasPassed image from done (walk image (suc fuel) now n)
           by_request done can none nothing became = goes_silently done can nothing became
           by_request (it ∷ done) can (some r) is_asked became =
               goes_visibly it done can is_asked became
           by_request [] can (some r) is_asked _ =
-              rw (asking_step {n = n} takes {r = r} (rw same is_asked)) (
-                has_nothing_left (
-                  is_about same is_next is_asked (asks_nothing_there image from is_next)
+              has_nothing_left
+                (rw (asking_step {fuel = fuel} {now = now} {n = n} takes {r = r} (rw same is_asked))
+                  (is_about same is_next is_asked (asks_nothing_there image from is_next)
                     λ it becomes one. does_it from turn it is_there can (rw is_asked becomes) one))
+                (inl refl)
 
     stops_there : (done : List Arm.Instruction)
         → next_turn image (own_of from) ≡ none
-        → HasPassed image from done (walk image (suc fuel) now n done)
-    stops_there done is_none =
-        rw (stopping_step {now = now} fuel n done (rw same is_none))
-          (has_nothing_left (by_service (called_at image from) refl))
+        → HasPassed image from done (walk image (suc fuel) now n)
+    stops_there done is_none = by_service (called_at image from) refl
       where
+        stops_at : (others : List Arm.Instruction)
+            → walk image (suc fuel) now n others ≡ stops now n others
+        stops_at others = stopping_step {now = now} fuel n others (rw same is_none)
+
         by_service : (it : Option Service)
             → called_at image from ≡ it
-            → Stands image from done (stops now n done)
-        by_service (some service) calls = is_calling same calls
+            → HasPassed image from done (walk image (suc fuel) now n)
+        by_service (some service) asks_it =
+            has_nothing_left (rw (stops_at done) (is_calling same asks_it))
+              (inr (inr (rw (stops_at []) (at_call same asks_it))))
         by_service none nothing =
-            is_stuck (gets_stuck from nothing λ _ is_next. absurd (cc only (is_none, is_next)))
+            let stuck : IsStuck image from =
+              gets_stuck from nothing λ _ is_next. absurd (cc only (is_none, is_next)) in
+            has_nothing_left (is_stuck stuck) (inr (inl stuck))
 
   pub passes : (fuel : ℕ) → EachPasses fuel
-  passes zero now n done from _ _ = rw (tired_step image now n done) (has_nothing_left is_tired)
+  passes zero now n done from _ _ =
+      has_nothing_left (rw (tired_step image now n done) Stands.is_tired)
+        (inr (inr (rw (tired_step image now n []) Halts.is_tired)))
   passes (suc fuel) now n done from same became =
       by_turn (next_turn image (own_of from)) refl
         λ now n done from same became. passes fuel now n done from same became
@@ -685,6 +715,6 @@ mod _ {image : Image} where
       by_turn : (it : Option Turn)
           → next_turn image (own_of from) ≡ it
           → EachPasses fuel
-          → HasPassed image from done (walk image (suc fuel) now n done)
+          → HasPassed image from done (walk image (suc fuel) now n)
       by_turn none is_none later = stops_there later now n from same done is_none
       by_turn (some turn) is_next later = goes_on later now n from same is_next done became

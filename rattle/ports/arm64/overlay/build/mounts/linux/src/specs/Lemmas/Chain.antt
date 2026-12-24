@@ -126,6 +126,18 @@ mod _ {abi : Abi arm_chip} {host : Host (processor_of arm_chip abi)}
       by_order (yes short) = absurd (omega (short, past))
       by_order (no _) = refl
 
+  pub at_before :
+      {n later : ℕ} {id : ThreadId} {now next : Threads host} (comes : Comes host x first n now)
+      (move : Move host x n now id later next) (m : ℕ)
+      → m < later
+      → at (goes_on id comes move) m ≡ at comes m
+  unfolding at
+  at_before {later = later} {next = next} comes _ m short = by_order (dec_lt m later)
+    where
+      by_order : (it : Dec (m < later)) → elim it [ yes _ ↦ at comes m | no _ ↦ next ] ≡ at comes m
+      by_order (yes _) = refl
+      by_order (no far) = absurd (far short)
+
   own_goes_up :
       {n later : ℕ} {id : ThreadId} {task next : Task (processor_of arm_chip abi)}
       {seen last : Patch}
@@ -243,12 +255,7 @@ mod _ {abi : Abi arm_chip} {host : Host (processor_of arm_chip abi)}
       after = at (goes_on id before move)
 
       stays_there : (k : ℕ) → k < later → after k ≡ at before k
-      stays_there k short = by_place (dec_lt k later)
-        where
-          by_place :
-              (it : Dec (k < later)) → elim it [ yes _ ↦ at before k | no _ ↦ next ] ≡ at before k
-          by_place (yes _) = refl
-          by_place (no far) = absurd (far short)
+      stays_there = at_before before move
 
       extends : Happens before m → Happens (goes_on id before move) m
       extends it =

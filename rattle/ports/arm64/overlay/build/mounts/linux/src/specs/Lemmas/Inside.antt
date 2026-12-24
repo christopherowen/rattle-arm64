@@ -1,0 +1,294 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- New for ARM64.
+
+-- What a part `y` of an execution `x` has of the first instructions of `x`.
+
+from ArmMemory.Arm use Execution, Instruction, Span, dmb_ish, ldapr, ldr, stlr, str
+from ArmMemory.Program use Becomes, IsAlike, IsPart, Request, history
+from ArmMemory.Proofs.Alike use fence_only
+from ArmMemory.Proofs.Histories use length_grows, other_step, own_step
+from Prim.Native.Nat use suc, zero, ℕ, ◌<◌, ◌≤◌
+from Rattle.linux.specs.Lemmas.Following use number_of
+from RattleMemory.Memory use ThreadId
+from native.Decide use dec_lt, map_dec, ℕ_discrete
+from native.List use length, length-append
+from std.Bool use true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr
+from std.Logic.Dec use and
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- ## The same instruction, but for the bytes of `ldr`, `str` and `stlr`
+
+dec_same : (these those : List ℕ) → Dec (these ≡ those)
+dec_same [] [] = yes refl
+dec_same [] (_ ∷ _) = no λ never. cc only never
+dec_same (_ ∷ _) [] = no λ never. cc only never
+dec_same (a ∷ these) (b ∷ those) =
+    map_dec {A = (a ≡ b) × (these ≡ those)} (λ (first, rest). rw (first, rest) refl)
+      (λ same. (cc only same, cc only same)) (and (ℕ_discrete a b) (dec_same these those))
+
+abbrev what : Instruction → List ℕ
+what (ldr v) = v.bytes
+what (str v) = v.bytes
+what (stlr v) = v.bytes
+what _ = []
+
+pub dec_alike : (i k : Instruction) → IsAlike i k → Dec (i ≡ k)
+dec_alike i k alike =
+    map_dec {A = what i ≡ what k} (λ same. grind_qf (alike, same)) (ap what)
+      (dec_same (what i) (what k))
+
+pub only_ldapr : (i : Instruction) {v : Span} → IsAlike i (ldapr v) → i ≡ ldapr v
+only_ldapr i alike = grind_qf only alike
+
+-- What it stores is in what was asked for.
+pub only_stlr : (r : Request) (i : Instruction) {v : Span}
+    → IsAlike i (stlr v)
+    → Becomes r i
+    → Becomes r (stlr v)
+    → i ≡ stlr v
+only_stlr r i alike one other = grind_qf only (alike, one, other)
+
+-- ## The first instructions
+
+pub stays_same : (y : Execution) (id : ThreadId) (j k : ℕ)
+    → j ≤ k
+    → ((m : ℕ) → j ≤ m → m < k → ¬ (y.thread m ≡ id))
+    → history y id k ≡ history y id j
+stays_same y id j zero h _ = let same : j ≡ 0 = omega h in rw same refl
+stays_same y id j (suc k) h none_left = elim (ℕ_discrete j (suc k)) [
+  | yes same ↦ rw same refl
+  | no differ ↦
+      let low : j ≤ k = omega (h, differ) in
+      other_step y id k (none_left k low omega)
+      ∙ stays_same y id j k low λ m late early. none_left m late (omega early)
+]
+
+mod _ {y x : Execution} (part : IsPart y x) where
+  -- The first `j` instructions of `y` are among the first `n` of `x`, and no others are.
+  pub record UpTo (n j : ℕ) : Type 0 where
+    pub is_inside : j ≤ y.count
+    pub before : (m : ℕ) → m < j → part.place m < n
+    pub after : (m : ℕ) → j ≤ m → m < y.count → n ≤ part.place m
+
+  abbrev pub Has : ℕ → Type 0
+  Has n = (m : ℕ) × (m < y.count) × (part.place m ≡ n)
+
+  pub up_first : UpTo 0 0
+  up_first = record {
+    is_inside = omega;
+    before = λ _ never. absurd (omega never);
+    after = λ _ _ _. omega;
+  }
+
+  mod _ {n j : ℕ} (up_to : UpTo n j) where
+    -- If `y` has the next instruction of `x`, then that is its next.
+    pub is_next : Has n → (j < y.count) × (part.place j ≡ n)
+    is_next (m, inside, is_it) = elim (dec_lt m j) [
+      | yes early ↦ absurd (omega (up_to.before m early, is_it))
+      | no late ↦ elim (ℕ_discrete j m) [
+        | yes same ↦ (omega (same, inside), ap part.place same ∙ is_it)
+        | no differ ↦
+            let short : j < m = omega (late, differ) in
+            absurd (
+              omega
+                (part.grows j m short inside, up_to.after j omega (omega (short, inside)), is_it))
+      ]
+    ]
+
+    pub has_next : Dec (Has n)
+    has_next = elim (and (dec_lt j y.count) (ℕ_discrete (part.place j) n)) [
+      | yes (inside, is_it) ↦ yes (j, inside, is_it)
+      | no f ↦ no λ has. f (is_next has)
+    ]
+
+    pub takes : Has n → UpTo (suc n) (suc j)
+    takes has =
+        let (inside, is_it) = is_next has in
+        record {
+          is_inside = inside;
+          before = λ m early. elim (ℕ_discrete m j) [
+            | yes same ↦ omega (ap part.place same, is_it)
+            | no differ ↦ omega (up_to.before m (omega (early, differ)))
+          ];
+          after = λ m late inside. omega (part.grows j m late inside, is_it);
+        }
+
+    pub skips : ¬ Has n → UpTo (suc n) j
+    skips has_not = record {
+      is_inside = up_to.is_inside;
+      before = λ m early. omega (up_to.before m early);
+      after = λ m late inside.
+          omega (up_to.after m late inside, λ (same : part.place m ≡ n). has_not (m, inside, same));
+    }
+
+    -- From an instruction on that it hasn't, it has none of that thread, and if it is a fence, no fence.
+    pub none_left : {id : ThreadId}
+        → ¬ Has n
+        → n < x.count
+        → x.thread n ≡ id
+        → (m : ℕ) → j ≤ m
+        → m < y.count
+        → ¬ (y.thread m ≡ id)
+    none_left has_not h own m late inside its =
+        let low = (skips has_not).after m late inside in
+        let (k, there, is_it) =
+          part.is_closed n m h inside (inl (own ∙ sym its ∙ part.same_thread m inside, low)) in
+        has_not (k, there, is_it)
+
+    pub no_fence_left :
+        ((m k : ℕ)
+          → m < k
+          → k < x.count
+          → x.does m ≡ dmb_ish
+          → x.does k ≡ dmb_ish
+          → x.kernel_orders m k ≡ true)
+        → ¬ Has n
+        → n < x.count
+        → x.does n ≡ dmb_ish
+        → (m : ℕ) → j ≤ m
+        → m < y.count
+        → ¬ (y.does m ≡ dmb_ish)
+    no_fence_left in_order has_not h is_fence m late inside fence_too =
+        let low = (skips has_not).after m late inside in
+        let there = part.is_inside m inside in
+        let is_last =
+          fence_only (y.does m) (x.does (part.place m)) (part.is_alike m inside) fence_too in
+        let (k, its, is_it) =
+          part.is_closed n m h inside
+            (inr (is_fence, is_last, in_order n (part.place m) low there is_fence is_last)) in
+        has_not (k, its, is_it)
+
+  -- ## What a thread did
+
+  mod _ (id : ThreadId) where
+    -- `y` has done the same for the thread.
+    abbrev pub IsSame : (n j : ℕ) → Type 0
+    IsSame n j = history y id j ≡ history x id n
+
+    -- If it is by the thread, `y` has it as `x` has.
+    abbrev pub IsAsThere : ℕ → Type 0
+    IsAsThere m = y.thread m ≡ id → y.does m ≡ x.does (part.place m)
+
+    mod _ {n j : ℕ} (up_to : UpTo n j) where
+      pub same_beside : ¬ (x.thread n ≡ id) → ¬ Has n → IsSame n j → IsSame (suc n) j
+      same_beside other _ same = same ∙ sym (other_step x id n other)
+
+      its_thread : (has : Has n) → y.thread j ≡ x.thread n
+      its_thread has =
+          let (inside, is_it) = is_next up_to has in part.same_thread j inside ∙ ap x.thread is_it
+
+      pub same_takes : Has n → IsAsThere j → IsSame n j → IsSame (suc n) (suc j)
+      same_takes has as_there same = elim (ℕ_discrete (x.thread n) id) [
+        | yes own ↦
+            let mine = its_thread has ∙ own in
+            own_step y id j mine
+            ∙ rw (same, as_there mine, (is_next up_to has).1) (sym (own_step x id n own))
+        | no other ↦
+            other_step y id j (λ mine. other (sym (its_thread has) ∙ mine))
+            ∙ same
+            ∙ sym (other_step x id n other)
+      ]
+
+    -- Never more than in `x`.
+    pub up_to : (n : ℕ) → (j : ℕ) × UpTo n j × number_of y id j ≤ number_of x id n
+    up_to zero = (0, up_first, low)
+      where
+        low : number_of y id 0 ≤ number_of x id 0
+        low = unfold history in omega
+    up_to (suc n) =
+        let (j, so_far, low) = up_to n in
+        elim (has_next so_far) [
+          | no has_not ↦ (j, skips so_far has_not, omega (low, length_grows x id n (suc n) omega))
+          | yes has ↦ (suc j, takes so_far has,
+              elim (ℕ_discrete (x.thread n) id) [
+                | yes own ↦ omega (low, ap length (own_step y id j (its_thread so_far has ∙ own)),
+                    length-append (history y id j) [ y.does j ], ap length (own_step x id n own),
+                    length-append (history x id n) [ x.does n ])
+                | no other ↦ omega (low,
+                    ap length
+                      (other_step y id j λ mine. other (sym (its_thread so_far has) ∙ mine)),
+                    ap length (other_step x id n other))
+              ])
+        ]
+
+    -- As many as `y` has of the thread are the first ones in `x`.
+    pub has_first :
+        (n : ℕ) → n < x.count → x.thread n ≡ id → number_of x id n < number_of y id y.count → Has n
+    has_first n h own few =
+        let (j, so_far, low) = up_to n in
+        elim (has_next so_far) [
+          | yes has ↦ has
+          | no has_not ↦ absurd (
+              omega
+                (ap length
+                    (stays_same y id j y.count so_far.is_inside (none_left so_far has_not h own)),
+                  few, low))
+        ]
+
+    -- Where all that `y` has of the thread before its `m`-th instruction is as in `x`, it did the same up to there.
+    pub same_until : (m : ℕ)
+        → m < y.count
+        → y.thread m ≡ id
+        → ((k : ℕ) → k < m → IsAsThere k)
+        → history y id m ≡ history x id (part.place m)
+    same_until m h own as_there =
+        let (j, up_to, same) = goes (part.place m) omega in
+        let is_there : j ≡ m = elim (dec_lt j m) [
+          | yes early ↦
+              absurd (omega (up_to.after j omega (omega (early, h)), part.grows j m early h))
+          | no late ↦ elim (dec_lt m j) [
+            | yes early ↦ absurd (omega (up_to.before m early))
+            | no f ↦ omega (late, f)
+          ]
+        ] in
+        ap (history y id) (sym is_there) ∙ same
+      where
+        goes : (n : ℕ) → n ≤ part.place m → (j : ℕ) × UpTo n j × IsSame n j
+        goes zero _ = (0, up_first, first)
+          where
+            first : history y id 0 ≡ history x id 0
+            first = unfold history in refl
+        goes (suc n) low =
+            let (j, up_to, same) = goes n (omega low) in
+            elim (has_next up_to) [
+              | yes has ↦
+                  let (inside, is_it) = is_next up_to has in
+                  let early : j < m = elim (dec_lt j m) [
+                    | yes early ↦ early
+                    | no late ↦ elim (ℕ_discrete m j) [
+                      | yes is_m ↦ absurd (omega (ap part.place is_m, is_it, low))
+                      | no differ ↦
+                          absurd (omega (part.grows m j (omega (late, differ)) inside, is_it, low))
+                    ]
+                  ] in
+                  (suc j, takes up_to has, same_takes up_to has (as_there j early) same)
+              | no has_not ↦
+                  let other : ¬ (x.thread n ≡ id) = λ its.
+                    let late : j ≤ m = elim (dec_lt m j) [
+                      | yes early ↦ absurd (omega (up_to.before m early, low))
+                      | no f ↦ omega f
+                    ] in
+                    none_left up_to has_not (omega (part.is_inside m h, low)) its m late h own in
+                  (j, skips up_to has_not, same_beside up_to other has_not same)
+            ]
+
+    -- Before a `dmb ish` it is.
+    pub same_by_fence : (g m : ℕ)
+        → g < y.count
+        → y.thread g ≡ id
+        → y.does g ≡ dmb_ish
+        → ((k : ℕ) → k < m → y.thread k ≡ id → k ≤ g)
+        → (k : ℕ) → k < m
+        → IsAsThere k
+    same_by_fence g m h own is_fence before k early its = elim (ℕ_discrete k g) [
+      | yes same ↦
+          let there = part.is_alike g h in
+          let is_there = fence_only (y.does g) (x.does (part.place g)) there is_fence in
+          ap y.does same ∙ is_fence ∙ sym is_there ∙ ap (λ k. x.does (part.place k)) (sym same)
+      | no differ ↦
+          part.same_before k g (omega (before k early its, differ)) h (its ∙ sym own) is_fence
+    ]
