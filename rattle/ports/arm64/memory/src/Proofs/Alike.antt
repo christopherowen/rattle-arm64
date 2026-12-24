@@ -4,9 +4,9 @@
 -- Instructions that are the same but for the bytes of plain loads and stores.
 
 from ArmMemory.Arm use
-    Effect, Instruction, Span, are_bytes, casal_fails, dmb_ish, is_acquire, is_acquire_pc, is_kind,
-    is_one_access, is_release, is_single, is_write_of_swap, keeps_order, ldapr, ldar, ldr, patch_of,
-    read_by, stlr, str, swaps, written_by
+    Effect, Instruction, Span, are_bytes, dmb_ish, is_acquire, is_acquire_pc, is_kind,
+    is_one_access, is_release, is_single, is_write_of_swap, keeps_order, ldr, patch_of, read_by,
+    stlr, str, swaps, written_by
 from ArmMemory.Needs use bytes_read
 from ArmMemory.Program use IsAlike
 from ArmMemory.Proofs.Decisions use byte_at, past_end
@@ -194,8 +194,4 @@ pub stores_small : (i : Instruction) {address value : ℕ}
 stores_small (str new) one e = small_in new one e
 stores_small (stlr new) one e = small_in new one e
 stores_small (swaps old new) one e = small_in new grind e
-stores_small (ldr _) one e = absurd grind
-stores_small (ldapr _) one e = absurd grind
-stores_small (ldar _) one e = absurd grind
-stores_small (casal_fails _) one e = absurd grind
-stores_small dmb_ish one e = absurd grind
+stores_small _ one e = absurd grind

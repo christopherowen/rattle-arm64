@@ -236,12 +236,6 @@ leaves_so : (it : Option Arm.Instruction) (before after : ℕ → ℕ)
     → IsDone before after it
     → patched (written_by (last_by it)) before ≡ after
 leaves_so none _ _ same = same
-leaves_so (some (Arm.ldr _)) _ _ (_, _, same) = same
-leaves_so (some (Arm.ldapr _)) _ _ (_, _, same) = same
-leaves_so (some (Arm.ldar _)) _ _ (_, _, same) = same
-leaves_so (some (Arm.str _)) _ _ (_, _, same) = same
-leaves_so (some (Arm.stlr _)) _ _ (_, _, same) = same
-leaves_so (some (swaps _ _)) _ _ (_, _, same) = same
 leaves_so (some (casal_fails old)) before _ (_, holds, same) =
     (λ k address. puts_back address (patch_of old address) refl k) ∙ same
   where
@@ -250,7 +244,7 @@ leaves_so (some (casal_fails old)) before _ (_, holds, same) =
         → elim it [ some n ↦ n | none ↦ before address ] ≡ before address
     puts_back _ none _ = refl
     puts_back address (some n) is_it = sym (holds address n is_it)
-leaves_so (some Arm.dmb_ish) _ _ (_, _, same) = same
+leaves_so (some _) _ _ (_, _, same) = same
 
 record Gone (near : Around) (pc : ℕ) (s : Core) (i : Instruction) (after : ℕ) (t : Core)
     : Type 0 where

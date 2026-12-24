@@ -579,11 +579,7 @@ mod _ {abi : Abi arm_chip} where
   nobody_meets x only (write _) (write w) (address, (_, ((_, (less, writes)), _))) =
       cc only (ap (λ (it : Arm.Instruction). written_by it address) (only w less), writes)
   nobody_meets _ _ (fence _) (write _) (_, never) = never
-  nobody_meets _ _ (read _) (read _) never = never
-  nobody_meets _ _ (fence _) (read _) never = never
-  nobody_meets _ _ (read _) (fence _) never = never
-  nobody_meets _ _ (write _) (fence _) never = never
-  nobody_meets _ _ (fence _) (fence _) never = never
+  nobody_meets _ _ _ _ never = never
 
   -- An instruction that has begun is its fence.
   its_fence : (task : Task (processor_of arm_chip abi)) {registers : Registers} {log : Log}

@@ -11,9 +11,8 @@ from Rattle.assembler.specs.Words use stored, wrap
 from Rattle.object.specs.Code use little_endian
 from RattleMini.Arm64.Code use emit, emit_atomic
 from Rattle.assembler.specs.Arm64.Instructions use
-    Instruction, add_imm, call, call_to, cbnz, cbz, cmp, cset, dmb, encode, fcmp, fcvt, fits, float, fmov_from,
-    fmov_to, jump, jump_if, jump_to,
-    ldapr, load, load_under, movk, movz, msub, ret, stlr, store, store_under, sub_imm, svc, three, two
+    Instruction, add_imm, call, call_to, cset, encode, fcvt, fits, float, fmov_from, fmov_to, ldapr, load,
+    load_under, movk, movz, msub, stlr, store, store_under, sub_imm, three, two
 from Rattle.assembler.specs.Arm64.Machine use
     Around, Core, byte_count, execute, fetch, fetched, in_float, may_run, next, set_register, step
 from RattleMiniProof.Arm64.Decoding use decode_encode
@@ -117,19 +116,7 @@ execute_words (float _ _ vd _ _) _ {s} words = set_words s (in_float vd) _ words
 execute_words (fcvt _ vd _) _ {s} words = set_words s (in_float vd) _ words
 execute_words (fmov_to vd _) _ {s} words = set_words s (in_float vd) _ words
 execute_words (fmov_from rd _) _ {s} words = set_words s rd _ words
-execute_words (cmp _ _) _ words = words
-execute_words (fcmp _ _ _) _ words = words
-execute_words (store _ _ _ _) _ words = words
-execute_words (store_under _ _ _) _ words = words
-execute_words (stlr _ _ _) _ words = words
-execute_words (jump _) _ words = words
-execute_words (jump_if _ _) _ words = words
-execute_words (cbz _ _) _ words = words
-execute_words (cbnz _ _) _ words = words
-execute_words (jump_to _) _ words = words
-execute_words (ret _) _ words = words
-execute_words dmb _ words = words
-execute_words svc _ words = words
+execute_words _ _ words = words
 
 pub stored_small : (count address word : ℕ) (bytes : ℕ → ℕ)
     → ((a : ℕ) → bytes a < 256)
@@ -145,36 +132,10 @@ stored_small (suc count) address word bytes small a =
 
 -- And none puts more than a byte in a place in memory.
 pub execute_bytes : (i : Instruction) (pc : ℕ) {s : Core} → AreBytes s → AreBytes (execute i pc s)
-execute_bytes (three _ _ _ _) _ bytes = bytes
-execute_bytes (two _ _ _) _ bytes = bytes
-execute_bytes (msub _ _ _ _) _ bytes = bytes
-execute_bytes (cset _ _) _ bytes = bytes
-execute_bytes (movz _ _ _) _ bytes = bytes
-execute_bytes (movk _ _ _) _ bytes = bytes
-execute_bytes (add_imm _ _ _) _ bytes = bytes
-execute_bytes (sub_imm _ _ _) _ bytes = bytes
-execute_bytes (load _ _ _ _) _ bytes = bytes
-execute_bytes (load_under _ _ _) _ bytes = bytes
-execute_bytes (ldapr _ _ _) _ bytes = bytes
-execute_bytes (call _) _ bytes = bytes
-execute_bytes (call_to _) _ bytes = bytes
-execute_bytes (cmp _ _) _ bytes = bytes
-execute_bytes (float _ _ _ _ _) _ bytes = bytes
-execute_bytes (fcmp _ _ _) _ bytes = bytes
-execute_bytes (fcvt _ _ _) _ bytes = bytes
-execute_bytes (fmov_to _ _) _ bytes = bytes
-execute_bytes (fmov_from _ _) _ bytes = bytes
 execute_bytes (store size _ _ _) _ bytes = stored_small (byte_count size) _ _ _ bytes
 execute_bytes (store_under _ _ _) _ bytes = stored_small 8 _ _ _ bytes
 execute_bytes (stlr size _ _) _ bytes = stored_small (byte_count size) _ _ _ bytes
-execute_bytes (jump _) _ bytes = bytes
-execute_bytes (jump_if _ _) _ bytes = bytes
-execute_bytes (cbz _ _) _ bytes = bytes
-execute_bytes (cbnz _ _) _ bytes = bytes
-execute_bytes (jump_to _) _ bytes = bytes
-execute_bytes (ret _) _ bytes = bytes
-execute_bytes dmb _ bytes = bytes
-execute_bytes svc _ bytes = bytes
+execute_bytes _ _ bytes = bytes
 
 pub steps_to : {around : Around} {from : ℕ} {s : Core} (i : Instruction) {to : ℕ}
     → At around.text (emit i) from

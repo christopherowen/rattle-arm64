@@ -19,8 +19,7 @@ from RattleThreads.Build use Region, setting_of
 from RattleThreads.Kernel use waits
 from RattleThreads.Machine use Host, MayBeAlone, Process, Task, entered, executing, in_kernel
 from RattleThreads.Proofs.Foresight use Tags
-from RattleThreads.Proofs.Protocol use
-    CodeMove, Sequel, Serves, Spare, atomically, clears, for_wait, offers, on_cache, plainly, takes
+from RattleThreads.Proofs.Protocol use CodeMove, Sequel, Serves, Spare, for_wait, plainly
 from RattleThreads.Proofs.SharingLaws use Local, rights_of
 from RattleThreads.Proofs.Steps.Alone use own_rights, runs_alone
 from RattleThreads.Proofs.Steps.Invariant use
@@ -150,11 +149,7 @@ mod _ {processor : Processor} (given : Premises processor) {now : Process proces
   others_wait id other _ _ _ own _ (plainly _) address found same _ may touches =
       only_one id other own address found (ap (λ it. lets_write it address) same ∙ may)
         (now.tasks other) (core.behaves other) touches
-  others_wait _ _ _ _ _ _ _ (on_cache _ _ _ _ _ _ _) _ _ _ never _ _ = absurd never
-  others_wait _ _ _ _ _ _ _ (atomically _ _ _ _) _ _ _ never _ _ = absurd never
-  others_wait _ _ _ _ _ _ _ (takes _ _ _ _ _) _ _ _ never _ _ = absurd never
-  others_wait _ _ _ _ _ _ _ (clears _ _ _ _ _) _ _ _ never _ _ = absurd never
-  others_wait _ _ _ _ _ _ _ (offers _ _ _ _ _ _ _ _ _ _) _ _ _ never _ _ = absurd never
+  others_wait _ _ _ _ _ _ _ _ _ _ _ never _ _ = absurd never
 
   is_alone_in :
       (id other : ThreadId) (address : ℕ) (task : Task processor) (mine : BehavesAs id task)

@@ -199,11 +199,7 @@ mod _ (x : Execution) (allowed : IsAllowed x) where
   at_one_place (write v) (write w) (address, (first, ((value, writes), _))) =
       (address, writes_at first.1, writes_at writes, inr (value, writes.1))
   at_one_place (fence _) (write _) (_, it) = absurd it
-  at_one_place (read _) (read _) it = absurd it
-  at_one_place (fence _) (read _) it = absurd it
-  at_one_place (read _) (fence _) it = absurd it
-  at_one_place (write _) (fence _) it = absurd it
-  at_one_place (fence _) (fence _) it = absurd it
+  at_one_place _ _ it = absurd it
 
   pub before_if_meet :
       (a b : Effect) → ¬ (thread_of x a ≡ thread_of x b) → Meets x a b → Before x a b
@@ -215,11 +211,7 @@ mod _ (x : Execution) (allowed : IsAllowed x) where
       at_once (it.0.1.0, is_write v (x.does v) it.0.1.1)
         (it.1.0.1.0, is_write w (x.does w) it.1.0.1.1) (by_memory differ (address, it))
   before_if_meet (fence _) (write _) _ (_, it) = absurd it
-  before_if_meet (read _) (read _) _ it = absurd it
-  before_if_meet (fence _) (read _) _ it = absurd it
-  before_if_meet (read _) (fence _) _ it = absurd it
-  before_if_meet (write _) (fence _) _ it = absurd it
-  before_if_meet (fence _) (fence _) _ it = absurd it
+  before_if_meet _ _ _ it = absurd it
 
   mod _ {p q : Effect} (loose : AreLoose x p q) where
     pub p_first : Before x p q

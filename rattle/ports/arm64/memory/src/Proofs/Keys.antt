@@ -10,9 +10,8 @@
 from ArmMemory.Arm use
     Before, Directly, Effect, Execution, Exists, InOrder, Instruction, IsAfter, IsAllowed, IsBefore,
     IsSwap, KernelOrders, Meets, Needs, Reads, Span, Writes, at_once, by_kernel, by_memory, by_need,
-    by_swap, by_thread, casal_fails, dmb_ish, fence, is_kind, is_one_access, keeps_order, ldapr,
-    ldar, ldr, number, patch_of, read, read_by, stlr, str, swaps, thread_of, through, write,
-    written_by
+    by_swap, by_thread, dmb_ish, fence, is_kind, is_one_access, keeps_order, ldapr, ldr, number,
+    patch_of, read, read_by, stlr, str, swaps, thread_of, through, write, written_by
 from ArmMemory.Proofs.Decisions use byte_at, clash, either, past_end
 from ArmMemory.Proofs.Order use
     lexicographic, rank, rank_differs, rank_grows, rank_is_positive, starts
@@ -177,14 +176,11 @@ reads_as : (n : ℕ) (i : Instruction) {address value : ℕ}
     → (is_kind (read n) i ≡ true)
       × ((read n ≡ main n i) ⊎ ((other : ℕ) × (written_by i address ≡ some other)))
 unfolding main
-reads_as n (ldr _) fits e = (refl, inl refl)
-reads_as n (ldapr _) fits e = (refl, inl refl)
-reads_as n (ldar _) fits e = (refl, inl refl)
-reads_as n (casal_fails _) fits e = (refl, inl refl)
 reads_as n (swaps old new) fits e = (refl, inr (swap_stores old new fits e))
 reads_as n (str _) fits e = absurd grind
 reads_as n (stlr _) fits e = absurd grind
 reads_as n dmb_ish fits e = absurd grind
+reads_as n _ fits e = (refl, inl refl)
 
 writes_as : (n : ℕ) (i : Instruction) {address value : ℕ}
     → written_by i address ≡ some value
@@ -378,13 +374,9 @@ mod _ (x : Execution) where
       where
         of_fence : (i : Instruction) → is_kind (fence 0) i ≡ true → is_plain i ≡ false
         of_fence i e = grind_qf
-    not_plain (read _) (read _) h k it = elim it [ inl f ↦ absurd f | inr f ↦ absurd f ]
-    not_plain (read _) (fence _) h k it = elim it [ inl f ↦ absurd f | inr f ↦ absurd f ]
     not_plain (read _) (write _) h k (inr f) = absurd f
-    not_plain (write _) _ h k it = elim it [ inl f ↦ absurd f | inr f ↦ absurd f ]
-    not_plain (fence _) (read _) h k it = elim it [ inl f ↦ absurd f | inr f ↦ absurd f ]
-    not_plain (fence _) (write _) h k it = elim it [ inl f ↦ absurd f | inr f ↦ absurd f ]
     not_plain (fence _) (fence _) h k (inl f) = absurd f
+    not_plain _ _ h k it = elim it [ inl f ↦ absurd f | inr f ↦ absurd f ]
 
     needed : (a b : Effect)
         → Exists x a
@@ -397,10 +389,7 @@ mod _ (x : Execution) where
     needed (read m) (write n) h k need =
         let (is_main, stores) = needs_store n (x.does n) k.1 in
         (load_is_no_store m (x.does m) h.1, is_main, stores)
-    needed (read _) (read _) h k need = absurd need
-    needed (read _) (fence _) h k need = absurd need
-    needed (write _) _ h k need = absurd need
-    needed (fence _) _ h k need = absurd need
+    needed _ _ h k need = absurd need
 
     writer : (n : ℕ) {address value : ℕ}
         → Writes x n address value

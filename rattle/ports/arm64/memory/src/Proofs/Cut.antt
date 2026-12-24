@@ -176,8 +176,7 @@ mod _ (x : Execution) (keeps : ℕ → Bool) where
 
   number_moved : (e : Effect) → number (moved old e) ≡ old (number e)
   number_moved (read _) = refl
-  number_moved (write _) = refl
-  number_moved (fence _) = refl
+  number_moved _ = refl
 
   keeps_order_moved : (a b : Effect) (i j : Instruction)
       → keeps_order (moved old a) i (moved old b) j ≡ keeps_order a i b j
@@ -282,33 +281,20 @@ mod _ (x : Execution) (keeps : ℕ → Bool) where
     meets_moved (read r) (write w) (address, it) = (address, before_moved address (read r) it)
     meets_moved (write v) (write w) (address, it) = (address, before_moved address (write v) it)
     meets_moved (fence n) (write w) (address, it) = absurd it
-    meets_moved (read _) (read _) it = absurd it
-    meets_moved (fence _) (read _) it = absurd it
-    meets_moved (read _) (fence _) it = absurd it
-    meets_moved (write _) (fence _) it = absurd it
-    meets_moved (fence _) (fence _) it = absurd it
+    meets_moved _ _ it = absurd it
 
     needs_moved : (a b : Effect) → Needs cut a b → Needs x (moved old a) (moved old b)
     needs_moved (read m) (write n) it = it
-    needs_moved (read _) (read _) it = absurd it
-    needs_moved (read _) (fence _) it = absurd it
-    needs_moved (write _) _ it = absurd it
-    needs_moved (fence _) _ it = absurd it
+    needs_moved _ _ it = absurd it
 
     swap_moved : (a b : Effect) → IsSwap cut a b → IsSwap x (moved old a) (moved old b)
     swap_moved (read m) (write n) it = ap old it
-    swap_moved (read _) (read _) it = absurd it
-    swap_moved (read _) (fence _) it = absurd it
-    swap_moved (write _) _ it = absurd it
-    swap_moved (fence _) _ it = absurd it
+    swap_moved _ _ it = absurd it
 
     kernel_moved :
         (a b : Effect) → KernelOrders cut a b → KernelOrders x (moved old a) (moved old b)
     kernel_moved (fence m) (fence n) it = it
-    kernel_moved (fence _) (read _) it = absurd it
-    kernel_moved (fence _) (write _) it = absurd it
-    kernel_moved (read _) _ it = absurd it
-    kernel_moved (write _) _ it = absurd it
+    kernel_moved _ _ it = absurd it
 
     order_moved : (a b : Effect)
         → number b < new x.count

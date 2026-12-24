@@ -17,9 +17,7 @@ from RattleThreads.Buffers use
     Action, Buffered, Holds, IsLocked, Patch, Store, after_action, assigned, loads, locks, patched,
     seen_by, stores, through, written_by
 from RattleThreads.Kernel use Service, found_in, waits
-from RattleThreads.Machine use
-    Host, Task, abandoned, answered, asking, asleep, copying, entered, executing, holding,
-    in_kernel, is_new, ready, withdrawn, working
+from RattleThreads.Machine use Host, Task, answered, asleep, entered, in_kernel, is_new, ready
 from RattleThreads.Runs use is_answered, is_buffered, is_pinned
 from native.Decide use ℕ_discrete
 from std.Bool use Bool, false, true, ◌||◌
@@ -100,16 +98,7 @@ mod _ {abi : Abi arm_chip} where
       (task : Task (processor_of arm_chip abi)) → is_answered task ≡ true → is_resting task ≡ true
   answered_rests (in_kernel _ _ (answered _)) _ = refl
   answered_rests (in_kernel _ _ (asleep _)) _ = refl
-  answered_rests (in_kernel _ _ entered) never = never
-  answered_rests (in_kernel _ _ working) never = never
-  answered_rests (in_kernel _ _ (holding _)) never = never
-  answered_rests (in_kernel _ _ (asking _)) never = never
-  answered_rests (in_kernel _ _ (copying _ _)) never = never
-  answered_rests (in_kernel _ _ abandoned) never = never
-  answered_rests (in_kernel _ _ withdrawn) never = never
-  answered_rests (ready _) never = never
-  answered_rests (executing _ _) never = never
-  answered_rests RattleThreads.Machine.absent never = never
+  answered_rests _ never = never
 
   -- `theirs` is a run's memory, and the tasks are the machine's.
   pub record HasMemory (tasks : Tasks abi) (mine theirs : Buffered) : Type 0 where
@@ -255,18 +244,8 @@ mod _ {abi : Abi arm_chip} where
   pub not_new : (task : Task (processor_of arm_chip abi))
       → is_answered task ≡ false
       → (address : ℕ) → is_new task address ≡ false
-  not_new (ready _) _ _ = refl
-  not_new (executing _ _) _ _ = refl
-  not_new RattleThreads.Machine.absent _ _ = refl
   not_new (in_kernel _ _ (answered _)) never _ = absurd (cc only never)
-  not_new (in_kernel _ _ entered) _ _ = refl
-  not_new (in_kernel _ _ working) _ _ = refl
-  not_new (in_kernel _ _ (asleep _)) _ _ = refl
-  not_new (in_kernel _ _ (holding _)) _ _ = refl
-  not_new (in_kernel _ _ (asking _)) _ _ = refl
-  not_new (in_kernel _ _ (copying _ _)) _ _ = refl
-  not_new (in_kernel _ _ abandoned) _ _ = refl
-  not_new (in_kernel _ _ withdrawn) _ _ = refl
+  not_new _ _ _ = refl
 
   -- ## An action
 

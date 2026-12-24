@@ -97,9 +97,7 @@ same_asleep (in_kernel _ service phase) (in_kernel _ _ next) (same_registers, sa
               let is_it : next ≡ asleep it.may_retry = cc only it.is_it in inr (ap is_copying is_it)
         ])
         alike)
-same_asleep (in_kernel _ _ _) (ready _) never _ = absurd never
-same_asleep (in_kernel _ _ _) (executing _ _) never _ = absurd never
-same_asleep (in_kernel _ _ _) RattleThreads.Machine.absent never _ = absurd never
+same_asleep (in_kernel _ _ _) _ never _ = absurd never
 
 -- A thread that sleeps in the machine sleeps in the execution, or is within its wait.
 pub asleep_too :
@@ -153,10 +151,8 @@ same_down {abi = abi} {own = own} {task} (is_same same) down = elim down [
 ]
   where
     same_absent : (own : Task (processor_of arm_chip abi)) → IsSameTask own absent → own ≡ absent
-    same_absent (ready _) same = same
-    same_absent (executing _ _) same = same
-    same_absent RattleThreads.Machine.absent same = same
     same_absent (in_kernel _ _ _) never = absurd never
+    same_absent _ same = same
 same_down (has_entered _ _ _ _ _) down =
     absurd (elim down [ inl never ↦ cc only never | inr never ↦ cc only never.is_it ])
 same_down (has_looked _) down =

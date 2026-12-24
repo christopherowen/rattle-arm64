@@ -135,12 +135,8 @@ mod _ {abi : Abi arm_chip} (words : List ℕ) where
     where
       are_code : (words : List ℕ) (i : ℕ)
           → elim (get_elem? (code_bytes words) i) [ some n ↦ n | none ↦ 0 ] < 256
-      are_code [] _ = omega
-      are_code (_ ∷ _) zero = omega
-      are_code (_ ∷ _) (suc zero) = omega
-      are_code (_ ∷ _) (suc (suc zero)) = omega
-      are_code (_ ∷ _) (suc (suc (suc zero))) = omega
       are_code (_ ∷ words) (suc (suc (suc (suc i)))) = are_code words i
+      are_code _ _ = omega
 
       are_bytes : (inside : Bool) (i : ℕ)
           → elim (cond inside (get_elem? (code_bytes words) i) none) [ some n ↦ n | none ↦ 0 ] < 256

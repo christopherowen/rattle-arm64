@@ -129,16 +129,12 @@ mod _ (start : (address : ℕ) → ℕ) (count : ℕ) (thread : (n : ℕ) → Th
   is_after _ (write v) w (_, (_, less)) = let is_less : v < w = less in omega only is_less
   is_after _ (fence _) _ never = absurd never
 
+  within : (e : Effect) → (2 * number e ≤ time e) × (time e ≤ 2 * number e + 1)
+  within (read _) = omega
+  within _ = omega
+
   by_number : (a b : Effect) → number a < number b → time a < time b
-  by_number (read _) (read _) less = omega only less
-  by_number (read _) (write _) less = omega only less
-  by_number (read _) (fence _) less = omega only less
-  by_number (write _) (read _) less = omega only less
-  by_number (write _) (write _) less = omega only less
-  by_number (write _) (fence _) less = omega only less
-  by_number (fence _) (read _) less = omega only less
-  by_number (fence _) (write _) less = omega only less
-  by_number (fence _) (fence _) less = omega only less
+  by_number a b less = omega only (within a, within b, less)
 
   rises : (a b : Effect) → Directly in_order a b → time a < time b
   rises a b (by_thread (_, less) _) = by_number a b less
@@ -151,20 +147,10 @@ mod _ (start : (address : ℕ) → ℕ) (count : ℕ) (thread : (n : ℕ) → Th
       omega only ((is_last does start r address w found).0)
   rises (fence m) (fence n) (by_kernel order) =
       let is_less : ltb m n ≡ true = order in grind_qf only is_less
-  rises (read _) (read _) (by_swap never) = absurd never
-  rises (read _) (fence _) (by_swap never) = absurd never
-  rises (write _) _ (by_swap never) = absurd never
-  rises (fence _) _ (by_swap never) = absurd never
-  rises (read _) (read _) (by_memory _ never) = absurd never
-  rises (read _) (fence _) (by_memory _ never) = absurd never
-  rises (write _) (fence _) (by_memory _ never) = absurd never
-  rises (fence _) (read _) (by_memory _ never) = absurd never
+  rises _ _ (by_swap never) = absurd never
   rises (fence _) (write _) (by_memory _ (_, never)) = absurd never
-  rises (fence _) (fence _) (by_memory _ never) = absurd never
-  rises (read _) _ (by_kernel never) = absurd never
-  rises (write _) _ (by_kernel never) = absurd never
-  rises (fence _) (read _) (by_kernel never) = absurd never
-  rises (fence _) (write _) (by_kernel never) = absurd never
+  rises _ _ (by_memory _ never) = absurd never
+  rises _ _ (by_kernel never) = absurd never
 
   climbs : {a b : Effect} → Before in_order a b → time a < time b
   climbs (at_once {a} {b} _ _ step) = rises a b step

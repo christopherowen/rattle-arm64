@@ -293,13 +293,7 @@ mod _ {abi : Abi arm_chip} {host : Host (processor_of arm_chip abi)}
       → next.process.ended ≡ some status
       → (later ≡ suc n) × (x.does n ≡ dmb_ish)
   only_a_fence_ends (serves _ _ _ (_, is_it)) _ _ = (refl, is_it)
-  only_a_fence_ends (runs _ _ _ _) going never = absurd (cc only (going, never))
-  only_a_fence_ends (loads _ _ _) going never = absurd (cc only (going, never))
-  only_a_fence_ends (stores _ _ _) going never = absurd (cc only (going, never))
-  only_a_fence_ends (enters _ _ _) going never = absurd (cc only (going, never))
-  only_a_fence_ends (sleeps _ _ _ _ _ _) going never = absurd (cc only (going, never))
-  only_a_fence_ends (resumes _ _ _) going never = absurd (cc only (going, never))
-  only_a_fence_ends (leaves _) going never = absurd (cc only (going, never))
+  only_a_fence_ends _ going never = absurd (cc only (going, never))
 
   -- The chain of the whole stands where the part did, if the step after it has an instruction.
   at_part :

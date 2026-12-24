@@ -44,8 +44,8 @@ from RattleMemory.Memory use ThreadId
 from RattleThreads.Buffers use Patch, assigned
 from RattleThreads.Kernel use Kernel, Service, ends_process
 from RattleThreads.Machine use
-    Host, Phase, Process, Task, abandoned, absent, answered, asking, asleep, copying, entered,
-    executing, holding, in_kernel, ready, withdrawn, working
+    Host, Phase, Process, Task, abandoned, absent, answered, copying, executing, in_kernel, ready,
+    withdrawn
 from native.Decide use dec_lt, ℕ_discrete
 from std.Bool use false, true
 from std.Logic use inl, inr, ◌⊎◌
@@ -61,9 +61,7 @@ mod _ {abi : Abi arm_chip} where
 
   pub not_started : (task : Task (processor_of arm_chip abi)) → started task task ≡ none
   not_started (ready _) = refl
-  not_started (executing _ _) = refl
-  not_started (in_kernel _ _ _) = refl
-  not_started absent = refl
+  not_started _ = refl
 
 abbrev pub from_there : Option Own → (at : ℕ) (starts : (k : ℕ) → Option Own) (k : ℕ) → Option Own
 from_there none _ starts = starts
@@ -81,14 +79,7 @@ pub grows :
     → Step host x n now own later next
     → n ≤ later
 grows (runs {it = none} _ _ _ _) = omega
-grows (runs {it = some _} _ _ _ _) = omega
-grows (loads _ _ _) = omega
-grows (stores _ _ _) = omega
-grows (enters _ _ _) = omega
-grows (serves _ _ _ _) = omega
-grows (sleeps _ _ _ _ _ _) = omega
-grows (resumes _ _ _) = omega
-grows (leaves _) = omega
+grows _ = omega
 
 mod _ {abi : Abi arm_chip} {host : Host (processor_of arm_chip abi)} {x : Execution}
     {first : Process (processor_of arm_chip abi)} where
@@ -305,23 +296,12 @@ mod _ {abi : Abi arm_chip} (host : Host (processor_of arm_chip abi))
   is_storing _ (copying _ _) _ = refl
   is_storing _ abandoned _ = refl
   is_storing _ withdrawn _ = refl
-  is_storing _ entered never = absurd never
-  is_storing _ working never = absurd never
-  is_storing _ (asleep _) never = absurd never
-  is_storing _ (holding _) never = absurd never
-  is_storing _ (asking _) never = absurd never
+  is_storing _ _ never = absurd never
 
   ends_storing : (registers : Registers) {address value : ℕ} (phase : Phase) (status : Status)
       → ¬ MayStore host (in_kernel registers (ends_process status) phase) address value
   ends_storing _ (answered _) _ (never, _) = cc only never
-  ends_storing _ (copying _ _) _ never = cc only never
-  ends_storing _ abandoned _ never = cc only never
-  ends_storing _ withdrawn _ never = cc only never
-  ends_storing _ entered _ never = never
-  ends_storing _ working _ never = never
-  ends_storing _ (asleep _) _ never = never
-  ends_storing _ (holding _) _ never = never
-  ends_storing _ (asking _) _ never = never
+  ends_storing _ _ _ never = grind only never
 
   -- What it stores for a call comes after a fence.
   stores_for :
@@ -342,9 +322,7 @@ mod _ {abi : Abi arm_chip} (host : Host (processor_of arm_chip abi))
         still = λ it fence. (it, ends, λ _. fence);
       },
         fence (is_storing registers phase may))
-  stores_for (ready _) never _ = absurd never
-  stores_for (executing _ _) never _ = absurd never
-  stores_for absent never _ = absurd never
+  stores_for _ never _ = absurd never
 
   mod _ {first : Process (processor_of arm_chip abi)} where
     pub record Holds {n : ℕ} {now : State host} (reached : Reaches host x first n now)

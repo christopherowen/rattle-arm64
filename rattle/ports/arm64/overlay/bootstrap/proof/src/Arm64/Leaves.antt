@@ -90,9 +90,7 @@ read_small (suc count) start bytes =
 
 pub same_count : (w : Width) → byte_count (size_for w) ≡ Mini.byte_count w
 same_count Bits8 = refl
-same_count Bits16 = refl
-same_count Bits32 = refl
-same_count Bits64 = refl
+same_count _ = refl
 
 pub read_word : (w : Width) (start : ℕ) (bytes : ℕ → ℕ)
     → wrap (read (Mini.byte_count w) start bytes) ≡ read (Mini.byte_count w) start bytes

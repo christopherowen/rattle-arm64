@@ -770,21 +770,15 @@ mod _ {abi : Abi arm_chip} (host : Host (processor_of arm_chip abi)) where
               → now.tasks id ≡ in_kernel registers service phase
               → in_ranges (parts_at service phase) address ≡ true
               → AddsOne (Has now bytes (there phase bytes new) seen id) address
-          by_phase (copying _ _) asks inside done =
-              stores_one runs are_new address done asks
-                (sym (are_written service address covered) ∙ inside)
-          by_phase abandoned asks inside done =
-              stores_one runs are_new address done asks
-                (sym (are_written service address covered) ∙ inside)
-          by_phase withdrawn asks inside done =
-              stores_one runs are_new address done asks
-                (sym (are_written service address covered) ∙ inside)
           by_phase (asleep _) _ never _ = absurd (cc only never)
           by_phase (answered _) _ never _ = absurd (cc only never)
           by_phase entered asks inside done = looks_at entered asks refl inside done
           by_phase working asks inside done = looks_at working asks refl inside done
           by_phase (holding sent) asks inside done = looks_at (holding sent) asks refl inside done
           by_phase (asking sent) asks inside done = looks_at (asking sent) asks refl inside done
+          by_phase _ asks inside done =
+              stores_one runs are_new address done asks
+                (sym (are_written service address covered) ∙ inside)
 
       abbrev goes_to : Process (processor_of arm_chip abi)
       goes_to =

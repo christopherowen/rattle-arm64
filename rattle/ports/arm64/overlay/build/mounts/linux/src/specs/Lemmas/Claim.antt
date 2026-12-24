@@ -38,7 +38,7 @@ from RattleMemory.Memory use ThreadId
 from RattleThreads.Kernel use Service
 from RattleThreads.Machine use
     Host, KernelStep, Label, Phase, Process, ProcessStep, Task, UserStep, by_kernel, by_user, flushes,
-    flushes_early, ends, reserves_pages, grants_pages, refuses_pages, removes_pages, keeps_pages, moves_pages, refuses_move, takes_advice, has_advised, starts_discard, has_discarded, grants_thread, refuses_thread, set_up, has_set_up, tells_size, has_told, grants_stack, refuses_stack, sleeps, retries, settles, skips_sleep, stops_sleeping, has_yielded, wakes_some, gathers, uses_stack, sends, replies, copies, has_copied, abandons, clobbers, withdraws, clobbers_early, begins, acts, retires, enters, resumes, leaves
+    flushes_early, ends, begins
 from RattleThreads.Proofs.Endless.Extend use goes_on
 from RattleThreads.Runs use FollowsSource, HasStatus, LooksLike, ProcessSteps, stays, then_steps
 from std.Bool use true
@@ -63,53 +63,14 @@ mod _ {processor : Processor} (host : Host processor) where
         → now.ended ≡ none
         → StillOrSame next
     after_kernel ends _ = inr refl
-    after_kernel reserves_pages alive = inl alive
-    after_kernel (grants_pages _ _ _ _ _) alive = inl alive
-    after_kernel (refuses_pages _) alive = inl alive
-    after_kernel (removes_pages _ _) alive = inl alive
-    after_kernel (keeps_pages _ _) alive = inl alive
-    after_kernel (moves_pages _ _ _ _ _) alive = inl alive
-    after_kernel (refuses_move _) alive = inl alive
-    after_kernel takes_advice alive = inl alive
-    after_kernel (has_advised _) alive = inl alive
-    after_kernel (starts_discard _) alive = inl alive
-    after_kernel (has_discarded _) alive = inl alive
-    after_kernel (grants_thread _ _ _ _) alive = inl alive
-    after_kernel (refuses_thread _) alive = inl alive
-    after_kernel set_up alive = inl alive
-    after_kernel (has_set_up _) alive = inl alive
-    after_kernel (tells_size _ _) alive = inl alive
-    after_kernel (has_told _) alive = inl alive
-    after_kernel (grants_stack _ _) alive = inl alive
-    after_kernel refuses_stack alive = inl alive
-    after_kernel (sleeps _ _) alive = inl alive
-    after_kernel retries alive = inl alive
-    after_kernel settles alive = inl alive
-    after_kernel (skips_sleep _) alive = inl alive
-    after_kernel (stops_sleeping _) alive = inl alive
-    after_kernel (has_yielded _) alive = inl alive
-    after_kernel (wakes_some _ _ _ _ _) alive = inl alive
-    after_kernel gathers alive = inl alive
-    after_kernel (uses_stack _ _ _) alive = inl alive
-    after_kernel sends alive = inl alive
-    after_kernel (replies _ _ _ _ _ _ _ _ _) alive = inl alive
-    after_kernel (copies _ _ _) alive = inl alive
-    after_kernel (has_copied _) alive = inl alive
-    after_kernel abandons alive = inl alive
-    after_kernel (clobbers _ _ _) alive = inl alive
-    after_kernel withdraws alive = inl alive
-    after_kernel (clobbers_early _ _ _) alive = inl alive
+    after_kernel _ alive = inl alive
 
     after_user : {task : Task processor} {label : Label} {next : Process processor}
         → UserStep host now id task label next
         → now.ended ≡ none
         → StillOrSame next
     after_user (begins _) alive = inl alive
-    after_user (acts _ _ _) alive = inl alive
-    after_user (retires _ _ _ _) alive = inl alive
-    after_user (enters _) alive = inl alive
-    after_user (resumes _) alive = inl alive
-    after_user leaves alive = inl alive
+    after_user _ alive = inl alive
 
     ends_quietly : {label : Label} {next : Process processor}
         → ProcessStep host now id label next
@@ -181,10 +142,7 @@ mod _ {processor : Processor} (now : Process processor) where
   shown_as none same = inl (looks_so none same same)
   shown_as (some Status.running) same = inr (inl (ap status_from same))
   shown_as (some Status.deadlocked) same = inr (inr (ap status_from same))
-  shown_as (some Status.panicked) same = inl (looks_so _ same same)
-  shown_as (some Status.overflowed) same = inl (looks_so _ same same)
-  shown_as (some (Status.exited code)) same = inl (looks_so _ same same)
-  shown_as (some Status.crashed) same = inl (looks_so _ same same)
+  shown_as _ same = inl (looks_so _ same same)
 
 -- ## What it keeps
 

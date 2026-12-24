@@ -68,11 +68,7 @@ mod _ (x : Execution) where
   same_or_swap (write m) (write n) i h k same how = inl (ap write same)
   same_or_swap (fence m) (fence n) i h k same how = inl (ap fence same)
   same_or_swap (read m) (write n) i h k same how = inr same
-  same_or_swap (write m) (read n) i h k same how = absurd grind_qf
-  same_or_swap (read m) (fence n) i h k same how = absurd grind_qf
-  same_or_swap (fence m) (read n) i h k same how = absurd grind_qf
-  same_or_swap (write m) (fence n) i h k same how = absurd grind_qf
-  same_or_swap (fence m) (write n) i h k same how = absurd grind_qf
+  same_or_swap _ _ i h k same how = absurd grind_qf
 
   keeps : (a b : Effect) (i j : Instruction)
       → is_giving b j || is_taking a i ≡ true

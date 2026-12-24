@@ -93,10 +93,7 @@ mod _ (count : ℕ) (is_part : count ≤ 5) where
           → patch_of (record { start = 8; bytes = [ 1 ] }) address ≡ some value
           → (address ≡ 8) × (value ≡ 1)
       at_eight address e = (grind, grind)
-  reads_there zero e = absurd grind
-  reads_there (suc zero) e = absurd grind
-  reads_there (suc (suc zero)) e = absurd grind
-  reads_there (suc (suc (suc (suc n)))) e = absurd grind
+  reads_there _ e = absurd grind
 
   writes_there : (n : ℕ) {address value : ℕ}
       → n < 5
@@ -137,14 +134,8 @@ mod _ (count : ℕ) (is_part : count ≤ 5) where
     where
       by_number : (m : ℕ) → is_kind (read m) (does m) ≡ true → is_kind (write m) (does m) ≡ true → ⊥
       by_number zero e f = grind
-      by_number (suc zero) e f = grind
-      by_number (suc (suc zero)) e f = grind
-      by_number (suc (suc (suc zero))) e f = grind
-      by_number (suc (suc (suc (suc m)))) e f = grind
-  no_swap (read _) (read _) h k it = it
-  no_swap (read _) (fence _) h k it = it
-  no_swap (write _) _ h k it = it
-  no_swap (fence _) _ h k it = it
+      by_number _ e f = grind
+  no_swap _ _ _ _ it = it
 
   meets_later : (a b : Effect)
       → ¬ (thread_of (example count) a ≡ thread_of (example count) b)
@@ -162,19 +153,12 @@ mod _ (count : ℕ) (is_part : count ≤ 5) where
       ]
   meets_later (write v) (write w) differ (address, it) = it.1.1
   meets_later (fence _) (write _) _ (_, it) = absurd it
-  meets_later (read _) (read _) _ it = absurd it
-  meets_later (fence _) (read _) _ it = absurd it
-  meets_later (read _) (fence _) _ it = absurd it
-  meets_later (write _) (fence _) _ it = absurd it
-  meets_later (fence _) (fence _) _ it = absurd it
+  meets_later _ _ _ it = absurd it
 
   kernel_later : (a b : Effect) → KernelOrders (example count) a b → number a < number b
   unfolding example
   kernel_later (fence m) (fence n) it = grind
-  kernel_later (fence _) (read _) it = absurd it
-  kernel_later (fence _) (write _) it = absurd it
-  kernel_later (read _) _ it = absurd it
-  kernel_later (write _) _ it = absurd it
+  kernel_later _ _ it = absurd it
 
   -- Each step of Arm's order goes to a later number.
   one_step : (a b : Effect)
@@ -206,10 +190,7 @@ mod _ (count : ℕ) (is_part : count ≤ 5) where
     where
       at_eight : address ≡ 8 → eqb address 8 ≡ true
       at_eight e = grind
-  given zero address value (_, e) = absurd grind
-  given (suc zero) address value (_, e) = absurd grind
-  given (suc (suc zero)) address value (_, e) = absurd grind
-  given (suc (suc (suc (suc n)))) address value (_, e) = absurd grind
+  given _ address value (_, e) = absurd grind
 
   one_access : (n : ℕ) → is_one_access (does n) ≡ true
   unfolding does place
@@ -406,11 +387,7 @@ ask_same (suc zero) [ a, b ] [ c, d ] p q _ _ = at_store refl (loaded p refl) (l
 ask_same (suc zero) (_ ∷ _ ∷ _ ∷ _) _ _ _ _ e = absurd grind
 ask_same zero (_ ∷ _ ∷ _) _ _ _ _ e = absurd grind
 ask_same (suc (suc t)) _ _ _ _ _ e = absurd grind
-ask_same t [] (_ ∷ _) _ _ e _ = absurd omega
-ask_same t (_ ∷ _) [] _ _ e _ = absurd omega
-ask_same t [ _ ] (_ ∷ _ ∷ _) _ _ e _ = absurd omega
-ask_same t (_ ∷ _ ∷ _) [ _ ] _ _ e _ = absurd omega
-ask_same t [ _, _ ] (_ ∷ _ ∷ _ ∷ _) _ _ e _ = absurd omega
+ask_same t _ _ _ _ e _ = absurd omega
 
 is_enough : IsEnough program uses
 unfolding program uses place

@@ -297,11 +297,7 @@ mod _ {abi : Abi arm_chip} (host : Host (processor_of arm_chip abi))
       → UserStep host now own task label next
       → next.ended ≡ now.ended
   no_user_ends (Machine.begins _) = refl
-  no_user_ends (Machine.acts _ _ _) = refl
-  no_user_ends (Machine.retires _ _ _ _) = refl
-  no_user_ends (Machine.enters _) = refl
-  no_user_ends (Machine.resumes _) = refl
-  no_user_ends Machine.leaves = refl
+  no_user_ends _ = refl
 
   before_it :
       {own id : ThreadId} {label : Label} {now next : Process (processor_of arm_chip abi)}

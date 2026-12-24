@@ -7,8 +7,7 @@
 -- all.
 
 from Prim.Native.Nat use ℕ
-from Rattle.assembler.specs.Arm64.Atomics use
-    Sharing, casal, encode_atomic, fits_atomic, ldaddal, ldar, swpal
+from Rattle.assembler.specs.Arm64.Atomics use Sharing, casal, encode_atomic, fits_atomic, ldar
 from Rattle.assembler.specs.Arm64.Decoding use decode
 from Rattle.assembler.specs.Arm64.Instructions use
     Instruction, Size, bits8, cbz, dmb, load, movz, stlr, store
@@ -58,9 +57,7 @@ none_is_1 i _ = by_does i.size i.does
     by_does : (size : Size) (does : Sharing)
         → ¬ (encode_atomic (record i { size = size; does = does }) ≡ 1)
     by_does _ ldar same = omega only same
-    by_does _ casal same = omega only same
-    by_does _ swpal same = omega only same
-    by_does _ ldaddal same = omega only same
+    by_does _ _ same = omega only same
 
 -- ## It traps after a `write` has returned
 
@@ -123,14 +120,8 @@ none_is_load i = by_does i.size i.does
     by_does : (size : Size) (does : Sharing)
         → let own = record i { size = size; does = does } in
           fits_atomic own ≡ true → ¬ (encode_atomic own ≡ 0x3940_0043)
-    by_does bits8 ldar fits same = grind only (fits, same)
-    by_does bits8 casal fits same = grind only (fits, same)
-    by_does bits8 swpal fits same = grind only (fits, same)
-    by_does bits8 ldaddal fits same = grind only (fits, same)
-    by_does _ ldar _ same = omega only same
-    by_does _ casal _ same = omega only same
-    by_does _ swpal _ same = omega only same
-    by_does _ ldaddal _ same = omega only same
+    by_does bits8 _ fits same = grind only (fits, same)
+    by_does _ _ _ same = omega only same
 
 needs_its_byte : (near : Around) (s : Core) (i : Instruction)
     → decode 0x3940_0043 ≡ some i

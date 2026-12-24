@@ -7,7 +7,7 @@
 use ArmMemory.Arm as Arm
 from ArmMemory.Arm use
     Execution, Instruction, IsAfter, IsAllowed, Reads, Writes, casal_fails, dmb_ish, is_one_access,
-    ldapr, ldar, ldr, read, stlr, str, swaps, write
+    ldr, read, stlr, str, swaps, write
 from ArmMemory.Proofs.Alike use small_in
 from ArmMemory.Proofs.Decisions use dec_below, either
 from ArmMemory.Proofs.Keys use Keyed, is_quick_load, is_store
@@ -38,45 +38,25 @@ after_store : (now : Buffered) (id : ℕ) (i : Instruction)
 unfolding store_of
 after_store now id (str _) e = refl
 after_store now id (stlr _) e = refl
-after_store now id (ldr _) e = absurd grind
-after_store now id (ldapr _) e = absurd grind
-after_store now id (ldar _) e = absurd grind
-after_store now id (swaps _ _) e = absurd grind
-after_store now id (casal_fails _) e = absurd grind
-after_store now id dmb_ish e = absurd grind
+after_store now id _ e = absurd grind
 
 after_other : (now : Buffered) (id : ℕ) (i : Instruction)
     → is_store i ≡ false
     → after_action now id (action_of i)
       ≡ record { ram = patched (written_by (action_of i)) now.ram; buffers = now.buffers }
-after_other now id (ldr _) e = refl
-after_other now id (ldapr _) e = refl
-after_other now id (ldar _) e = refl
-after_other now id (swaps _ _) e = refl
-after_other now id (casal_fails _) e = refl
-after_other now id dmb_ish e = refl
 after_other now id (str _) e = absurd grind
 after_other now id (stlr _) e = absurd grind
+after_other now id _ e = refl
 
 same_read : (i : Instruction) → read_by (action_of i) ≡ Arm.read_by i
 same_read (ldr _) = refl
-same_read (ldapr _) = refl
-same_read (ldar _) = refl
-same_read (swaps _ _) = refl
-same_read (casal_fails _) = refl
-same_read dmb_ish = refl
-same_read (str _) = refl
-same_read (stlr _) = refl
+same_read _ = refl
 
 no_lock : (i : Instruction) → is_store i ≡ true → ¬ IsLocked (action_of i)
-no_lock (str _) e it = it
-no_lock (stlr _) e it = it
-no_lock (ldr _) e it = it
-no_lock (ldapr _) e it = it
-no_lock (ldar _) e it = it
 no_lock (swaps _ _) e it = absurd grind
 no_lock (casal_fails _) e it = absurd grind
 no_lock dmb_ish e it = absurd grind
+no_lock _ e it = it
 
 store_reads_none : (i : Instruction) {address value : ℕ}
     → is_store i ≡ true
@@ -91,10 +71,7 @@ writes_bytes (str new) e f = small_in new e f
 writes_bytes (stlr new) e f = small_in new e f
 writes_bytes (swaps old new) e f = small_in new grind_qf f
 writes_bytes (casal_fails old) e f = small_in old e f
-writes_bytes (ldr _) e f = absurd grind
-writes_bytes (ldapr _) e f = absurd grind
-writes_bytes (ldar _) e f = absurd grind
-writes_bytes dmb_ish e f = absurd grind
+writes_bytes _ e f = absurd grind
 
 no_quick_store : (i : Instruction) → is_store i ≡ true → ¬ (is_quick_load i ≡ true)
 no_quick_store i e f = grind_qf
@@ -103,11 +80,7 @@ locked_is_slow : (i : Instruction) → IsLocked (action_of i) → is_quick_load 
 locked_is_slow (swaps _ _) it = refl
 locked_is_slow (casal_fails _) it = refl
 locked_is_slow dmb_ish it = refl
-locked_is_slow (ldr _) it = absurd it
-locked_is_slow (ldapr _) it = absurd it
-locked_is_slow (ldar _) it = absurd it
-locked_is_slow (str _) it = absurd it
-locked_is_slow (stlr _) it = absurd it
+locked_is_slow _ it = absurd it
 
 pub same_write : (i : Instruction) {address value : ℕ}
     → Arm.written_by i address ≡ some value
@@ -120,13 +93,7 @@ no_other_write : (i : Instruction) {address value : ℕ}
     → written_by (action_of i) address ≡ some value
     → Arm.read_by i address ≡ some value × IsLocked (action_of i)
 no_other_write (casal_fails old) e f = (f, _)
-no_other_write (ldr _) e f = absurd grind
-no_other_write (ldapr _) e f = absurd grind
-no_other_write (ldar _) e f = absurd grind
-no_other_write dmb_ish e f = absurd grind
-no_other_write (swaps _ _) e f = absurd grind
-no_other_write (str _) e f = absurd grind
-no_other_write (stlr _) e f = absurd grind
+no_other_write _ e f = absurd grind
 
 mod _ (x : Execution) (key : ℕ → ℕ) (allowed : IsAllowed x) (keyed : Keyed x key) where
   -- Whether the store of `n` is in the buffer of thread `id`.

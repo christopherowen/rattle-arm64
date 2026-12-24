@@ -6,8 +6,8 @@
 from ArmMemory.Arm use
     Directly, Effect, Execution, Exists, InOrder, Instruction, IsAfter, IsBefore, IsSwap,
     KernelOrders, Meets, Needs, Span, by_kernel, by_memory, by_need, by_swap, by_thread,
-    casal_fails, dmb_ish, fence, is_kind, keeps_order, ldapr, ldar, ldr, number, patch_of, read,
-    read_by, stlr, str, swaps, thread_of, write, written_by
+    casal_fails, fence, is_kind, keeps_order, ldapr, ldar, ldr, number, patch_of, read, read_by,
+    stlr, str, swaps, thread_of, write, written_by
 from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌
 from native.Decide use dec_lt, map_dec, ℕ_discrete
 from native.List use get_elem?, length
@@ -107,9 +107,7 @@ is_read_below (ldapr old) = in_span old
 is_read_below (ldar old) = in_span old
 is_read_below (swaps old _) = in_span old
 is_read_below (casal_fails old) = in_span old
-is_read_below (str _) = λ address value e. absurd grind
-is_read_below (stlr _) = λ address value e. absurd grind
-is_read_below dmb_ish = λ address value e. absurd grind
+is_read_below _ = λ address value e. absurd grind
 
 pub end_of_write : Instruction → ℕ
 end_of_write (str new) = end_of_span new
@@ -124,11 +122,7 @@ unfolding end_of_write
 is_written_below (str new) = in_span new
 is_written_below (stlr new) = in_span new
 is_written_below (swaps _ new) = in_span new
-is_written_below (ldr _) = λ address value e. absurd grind
-is_written_below (ldapr _) = λ address value e. absurd grind
-is_written_below (ldar _) = λ address value e. absurd grind
-is_written_below (casal_fails _) = λ address value e. absurd grind
-is_written_below dmb_ish = λ address value e. absurd grind
+is_written_below _ = λ address value e. absurd grind
 
 mod _ (x : Execution) where
   dec_after : (address : ℕ) (source : Option ℕ) (w : ℕ) → Dec (IsAfter x address source w)
@@ -168,32 +162,19 @@ mod _ (x : Execution) where
   dec_meets (read r) (write w) = dec_overwritten (read r) w
   dec_meets (write v) (write w) = dec_overwritten (write v) w
   dec_meets (fence n) (write w) = dec_overwritten (fence n) w
-  dec_meets (read _) (read _) = no λ it. it
-  dec_meets (fence _) (read _) = no λ it. it
-  dec_meets (read _) (fence _) = no λ it. it
-  dec_meets (write _) (fence _) = no λ it. it
-  dec_meets (fence _) (fence _) = no λ it. it
+  dec_meets _ _ = no λ it. it
 
   dec_needs : (a b : Effect) → Dec (Needs x a b)
   dec_needs (read m) (write n) = dec_true (x.needs n m)
-  dec_needs (read _) (read _) = no λ it. it
-  dec_needs (read _) (fence _) = no λ it. it
-  dec_needs (write _) _ = no λ it. it
-  dec_needs (fence _) _ = no λ it. it
+  dec_needs _ _ = no λ it. it
 
   dec_swap : (a b : Effect) → Dec (IsSwap x a b)
   dec_swap (read m) (write n) = ℕ_discrete m n
-  dec_swap (read _) (read _) = no λ it. it
-  dec_swap (read _) (fence _) = no λ it. it
-  dec_swap (write _) _ = no λ it. it
-  dec_swap (fence _) _ = no λ it. it
+  dec_swap _ _ = no λ it. it
 
   dec_kernel : (a b : Effect) → Dec (KernelOrders x a b)
   dec_kernel (fence m) (fence n) = dec_true (x.kernel_orders m n)
-  dec_kernel (fence _) (read _) = no λ it. it
-  dec_kernel (fence _) (write _) = no λ it. it
-  dec_kernel (read _) _ = no λ it. it
-  dec_kernel (write _) _ = no λ it. it
+  dec_kernel _ _ = no λ it. it
 
   dec_directly : (a b : Effect) → Dec (Directly x a b)
   dec_directly a b = map_dec to from (

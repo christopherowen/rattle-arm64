@@ -37,9 +37,7 @@ from Rattle.linux.specs.Lemmas.Turn use
     IsTurn, Own, Turn, asked, is_taken, next_turn, own_of, turn_at
 from Rattle.linux.specs.Lemmas.Turns use IsStart
 from Rattle.linux.specs.Lemmas.Walk use End, Thread, begun, stops, tires, walk
-from Rattle.linux.specs.Parallel use
-    IsRun, Reaches, State, Step, begins, enters, goes_on, leaves, loads, resumes, runs, serves,
-    sleeps, stores
+from Rattle.linux.specs.Parallel use IsRun, Reaches, State, Step, begins, goes_on, runs
 from RattleFunction.Processor use Cpu, Image
 from RattleLists.Cases use same_some
 from RattleMemory.Memory use ThreadId
@@ -150,13 +148,7 @@ mod _ {abi : Abi arm_chip} {host : Host (processor_of arm_chip abi)} {x : Execut
               does = subst (λ i. Does host.image one after flow (some i)) (sym is_it) does;
             })
       by_step _ _ (runs {it = none} _ _ _ _) late below _ = absurd (omega (late, below))
-      by_step _ _ (loads _ _ _) _ _ never = absurd (cc only never)
-      by_step _ _ (stores _ _ _) _ _ never = absurd (cc only never)
-      by_step _ _ (enters _ _ _) _ _ never = absurd (cc only never)
-      by_step _ _ (serves _ _ _ _) _ _ never = absurd (cc only never)
-      by_step _ _ (sleeps _ _ _ _ _ _) _ _ never = absurd (cc only never)
-      by_step _ _ (resumes _ _ _) _ _ never = absurd (cc only never)
-      by_step _ _ (leaves _) _ _ never = absurd (cc only never)
+      by_step _ _ _ _ _ never = absurd (cc only never)
 
 -- ## Up to a call
 

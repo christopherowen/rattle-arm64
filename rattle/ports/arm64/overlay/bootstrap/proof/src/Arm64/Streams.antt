@@ -73,9 +73,7 @@ IsWhole w address = address % byte_count w ≡ 0
 
 pub both_whole : (w : Width) (a b : ℕ) → IsWhole w a → IsWhole w b → IsWhole w (a + b)
 both_whole Bits8 _ _ _ _ = omega
-both_whole Bits16 _ _ one other = omega only (one, other)
-both_whole Bits32 _ _ one other = omega only (one, other)
-both_whole Bits64 _ _ one other = omega only (one, other)
+both_whole _ _ _ one other = omega only (one, other)
 
 next_whole : (w : Width) (a : ℕ) → IsWhole w a → IsWhole w (a + byte_count w)
 next_whole Bits8 _ _ = omega

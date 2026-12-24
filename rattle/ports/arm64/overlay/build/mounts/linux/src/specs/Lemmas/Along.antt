@@ -38,8 +38,8 @@ from RattleThreads.Buffers use
     Buffered, CanAct, Holds, Patch, Store, after_action, assigned, patched, seen_by
 from RattleThreads.Kernel use Service
 from RattleThreads.Machine use
-    Host, KernelStep, Phase, Process, Task, abandoned, absent, answered, asking, asleep, copying,
-    entered, holding, in_kernel, sleeps_at, with_task, withdrawn, working
+    Host, KernelStep, Phase, Process, Task, absent, answered, asleep, in_kernel, sleeps_at,
+    with_task
 from RattleThreads.Runs use is_answered, is_pinned
 from native.Bool use eqb
 from native.Decide use dec_lt, ℕ_discrete
@@ -88,15 +88,8 @@ mod _ {abi : Abi arm_chip} where
       → KernelStep host now id registers service phase into after
       → is_answered {processor = processor_of arm_chip abi} (in_kernel registers service phase)
         ≡ false
-  not_answered entered _ = refl
-  not_answered working _ = refl
-  not_answered (asleep _) _ = refl
-  not_answered (holding _) _ = refl
-  not_answered (asking _) _ = refl
-  not_answered (copying _ _) _ = refl
-  not_answered abandoned _ = refl
-  not_answered withdrawn _ = refl
   not_answered (answered _) step = elim step [ ]
+  not_answered _ _ = refl
 
 mod _ {abi : Abi arm_chip} {host : Host (processor_of arm_chip abi)}
     {first : Process (processor_of arm_chip abi)} (right : IsRight host first) {x : Execution}

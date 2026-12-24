@@ -8,8 +8,8 @@
 use ArmMemory.Arm as Arm
 from ArmMemory.Arm use
     Before, Execution, Exists, IsAllowed, ReadsFrom, Span, Writes, at_once, by_need, by_thread,
-    casal_fails, dmb_ish, fence, ldapr, ldar, ldr, patch_of, read, read_by, stlr, str, swaps,
-    through, write, written_by
+    casal_fails, dmb_ish, fence, ldapr, ldar, ldr, patch_of, read, read_by, swaps, through, write,
+    written_by
 from ArmMemory.Needs use
     NeedsRead, ReadsOwn, Use, Uses, UsesAt, by_memory, directly, for_value, for_way
 from ArmMemory.Program use history
@@ -113,14 +113,11 @@ mod _ (table : ℕ → Loads) (k : ℕ) where
   brings_place (ldar old) = in_span old
   brings_place (swaps old _) = in_span old
   brings_place (casal_fails old) = in_span old
-  brings_place (str _) = λ never _. absurd (cc only never)
-  brings_place (stlr _) = λ never _. absurd (cc only never)
-  brings_place dmb_ish = λ never _. absurd (cc only never)
+  brings_place _ = λ never _. absurd (cc only never)
 
 pub no_loads : (at : Place) (m : ℕ) → ¬ (sources_of no_sources at m ≡ true)
 no_loads (register _) m it = cc only it
-no_loads (memory _) m it = cc only it
-no_loads way m it = cc only it
+no_loads _ m it = cc only it
 
 mod _ (x : Execution) (allowed : IsAllowed x) (uses : Uses) (id : ThreadId) where
   -- A fence is between them. So `n` comes after `m` anyway.

@@ -64,12 +64,10 @@ mod _ {abi : Abi arm_chip} {host : Host (processor_of arm_chip abi)} {x : Execut
       → (m : ℕ) → n ≤ m
       → m < later
       → x.thread m ≡ own
-  step_thread (runs {it = none} _ _ _ _) _ above below = absurd (omega (above, below))
   step_thread (runs {it = some _} _ _ _ ((is_by, _), _)) _ above below =
       ap x.thread (omega (above, below)) ∙ is_by
   step_thread (loads _ _ (is_by, _)) _ above below = ap x.thread (omega (above, below)) ∙ is_by
   step_thread (stores _ _ (is_by, _)) _ above below = ap x.thread (omega (above, below)) ∙ is_by
-  step_thread (enters _ _ _) _ above below = absurd (omega (above, below))
   step_thread (serves _ _ _ (is_by, _)) _ above below = ap x.thread (omega (above, below)) ∙ is_by
   step_thread {n} {own} (sleeps _ _ _ (one, _) (two, _) (three, _)) m above below =
       by_number (ℕ_discrete m n) (ℕ_discrete m (suc n))
@@ -78,8 +76,7 @@ mod _ {abi : Abi arm_chip} {host : Host (processor_of arm_chip abi)} {x : Execut
       by_number (yes is_it) _ = ap x.thread is_it ∙ one
       by_number _ (yes is_it) = ap x.thread is_it ∙ two
       by_number (no other) (no another) = ap x.thread (omega (above, below, other, another)) ∙ three
-  step_thread (resumes _ _ _) _ above below = absurd (omega (above, below))
-  step_thread (leaves _) _ above below = absurd (omega (above, below))
+  step_thread _ _ above below = absurd (omega (above, below))
 
   -- Another thread can only wake it, or begin it.
   pub record IsBeside (id : ThreadId) (count next_count : ℕ)
@@ -301,13 +298,7 @@ mod _ {abi : Abi arm_chip} {host : Host (processor_of arm_chip abi)} {x : Execut
   more_threads {own = own} {now = now} (serves _ steps _ _) =
       let (_, _, _, step) = steps (filled (now.seen own)) (some_bytes (now.seen own)) in
       count_grows step
-  more_threads (runs _ _ _ _) = omega
-  more_threads (loads _ _ _) = omega
-  more_threads (stores _ _ _) = omega
-  more_threads (enters _ _ _) = omega
-  more_threads (sleeps _ _ _ _ _ _) = omega
-  more_threads (resumes _ _ _) = omega
-  more_threads (leaves _) = omega
+  more_threads _ = omega
 
   -- ## From a part to the whole
 

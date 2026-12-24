@@ -79,23 +79,16 @@ pub does_it_again : (i : Arm.Instruction) → is_one_access i ≡ true → Becom
 does_it_again (ldr old) _ = (old.bytes, refl, refl)
 does_it_again (Arm.ldapr old) _ = (old.bytes, refl, refl)
 does_it_again (Arm.ldar old) _ = (old.bytes, refl, refl)
-does_it_again (str _) _ = refl
-does_it_again (Arm.stlr _) _ = refl
 does_it_again (swaps old new) single =
     let same : new.start ≡ old.start = grind_qf only single in (old.bytes, refl, rw (← same) refl)
 does_it_again (casal_fails old) single =
     inr (old.bytes, sym (as_many old.bytes), are_others old.bytes single, inl refl)
-does_it_again dmb_ish _ = refl
+does_it_again _ _ = refl
 
 request_bytes : (i : Arm.Instruction) → is_one_access i ≡ true → HasBytes (request_of i)
 request_bytes (str _) single = grind_qf only single
 request_bytes (Arm.stlr _) single = grind_qf only single
-request_bytes (ldr _) _ = tt
-request_bytes (Arm.ldapr _) _ = tt
-request_bytes (Arm.ldar _) _ = tt
-request_bytes (swaps _ _) _ = tt
-request_bytes (casal_fails _) _ = tt
-request_bytes dmb_ish _ = tt
+request_bytes _ _ = tt
 
 -- ## A thread
 

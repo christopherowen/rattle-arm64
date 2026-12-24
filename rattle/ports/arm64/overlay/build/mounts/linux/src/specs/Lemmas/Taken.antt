@@ -221,13 +221,11 @@ mod _ (i : Atomic) (own : Own) (bytes : ℕ → ℕ) where
       bytes_are : (does : Sharing) (t : Core) (it : Arm.Instruction)
           → IsDoneBy (record i { does = does }) (core_of own bytes) t it
           → bytes_read it ≡ old
-      bytes_are ldar t it is_done = ap bytes_read is_done
-      bytes_are swpal t it is_done = ap bytes_read is_done
-      bytes_are ldaddal t it is_done = ap bytes_read is_done
       bytes_are casal t it is_done = elim is_done [
         | inl it ↦ ap bytes_read it
         | inr it ↦ ap bytes_read it.1
       ]
+      bytes_are _ t it is_done = ap bytes_read is_done
 
   has_old : length old ≡ count
   has_old = length_of_bytes_in bytes start count

@@ -15,7 +15,7 @@ from Rattle.assembler.specs.Arm64.Atomics use
 from Rattle.assembler.specs.Arm64.Instructions use
     Instruction, Three, adc, adcs, add_imm, adds, call, call_to, cbnz, cbz, cmp, cset, dmb, fcmp,
     fcvt, fits, float, fmov_from, fmov_to, jump, jump_if, jump_to, ldapr, load, load_under, movk,
-    movz, msub, ret, sbc, sbcs, stlr, store, store_under, sub_imm, subs, svc, three, two
+    movz, msub, ret, sbc, sbcs, stlr, store, store_under, sub_imm, subs, three, two
 from Rattle.assembler.specs.Arm64.Machine use Flags, byte_count, flags_after, in_float, result_of
 from Rattle.assembler.specs.Words use wrap
 from Rattle.linux.specs.Effects use Loads, all_of, flags, flow_of, gives_flags, takes_carry
@@ -67,9 +67,7 @@ are_general i = by_sharing i.does
         → let own = record i { does = does } in
           fits_atomic own ≡ true → ¬ (gets_old own ≡ flags) × ¬ (i.rn ≡ flags)
     by_sharing ldar right = grind_qf only right
-    by_sharing swpal right = grind_qf only right
-    by_sharing ldaddal right = grind_qf only right
-    by_sharing casal right = grind_qf only right
+    by_sharing _ right = grind_qf only right
 
 mod _ (Same : (m : ℕ) → Type 0) where
   -- All of these loads gave the same.
@@ -397,16 +395,7 @@ mod _ (Same : (m : ℕ) → Type 0) where
         let (is_d, is_n) = both_true (ltb rd 31) _ right in
         gives_one rd _ _ _ _ _ _ (is_general rd is_d) next_one λ all.
           let (same, _) = is_taken [ in_float vn ] brings (is_float vn is_n, tt) all in rw same refl
-    instruction_close (store _ _ _ _) right steers brings bytes other_bytes same_bytes =
-        gives_none _ _ _ next_one
-    instruction_close (store_under _ _ _) right steers brings bytes other_bytes same_bytes =
-        gives_none _ _ _ next_one
-    instruction_close (stlr _ _ _) right steers brings bytes other_bytes same_bytes =
-        gives_none _ _ _ next_one
-    instruction_close dmb right steers brings bytes other_bytes same_bytes =
-        gives_none _ _ _ next_one
-    instruction_close svc right steers brings bytes other_bytes same_bytes =
-        gives_none _ _ _ next_one
+    instruction_close _ right steers brings bytes other_bytes same_bytes = gives_none _ _ _ next_one
 
     atomic_close : (i : Atomic)
         → fits_atomic i ≡ true

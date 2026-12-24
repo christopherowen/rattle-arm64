@@ -42,12 +42,7 @@ permits_read (atomic (reads _)) (loads _) covers = λ address is_it. sym (covers
 permits_read (atomic (writes _)) (stores _) _ = λ _ never. absurd (cc only never)
 permits_read (atomic (updates _)) (locks _ _) (covers, _) =
     λ address is_it. sym (covers address) ∙ is_it
-permits_read (atomic (reads _)) (stores _) never = absurd never
-permits_read (atomic (reads _)) (locks _ _) never = absurd never
-permits_read (atomic (writes _)) (loads _) never = absurd never
-permits_read (atomic (writes _)) (locks _ _) never = absurd never
-permits_read (atomic (updates _)) (loads _) never = absurd never
-permits_read (atomic (updates _)) (stores _) never = absurd never
+permits_read _ _ never = absurd never
 
 pub permits_written : (rights : Rights) (action : Action)
     → Permits rights action
@@ -58,12 +53,7 @@ permits_written (atomic (writes _)) (stores _) (covers, _) =
     λ address is_it. sym (covers address) ∙ is_it
 permits_written (atomic (updates _)) (locks _ _) (_, covers) =
     λ address is_it. sym (covers address) ∙ is_it
-permits_written (atomic (reads _)) (stores _) never = absurd never
-permits_written (atomic (reads _)) (locks _ _) never = absurd never
-permits_written (atomic (writes _)) (loads _) never = absurd never
-permits_written (atomic (writes _)) (locks _ _) never = absurd never
-permits_written (atomic (updates _)) (loads _) never = absurd never
-permits_written (atomic (updates _)) (stores _) never = absurd never
+permits_written _ _ never = absurd never
 
 assigned_twice : {A : Type 0} (table : ThreadId → A) (id : ThreadId) (one two : A)
     → assigned (assigned table id one) id two ≡ assigned table id two

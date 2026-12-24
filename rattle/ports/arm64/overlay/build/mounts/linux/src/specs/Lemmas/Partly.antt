@@ -276,13 +276,6 @@ mod _ {abi : Abi arm_chip} {host : Host (processor_of arm_chip abi)} {x y : Exec
       → next.process.ended ≡ some status
       → Within lies n there
       → Ends
-  ends_with_it {going = going} (runs _ _ _ _) _ _ never _ = absurd (cc only (going, never))
-  ends_with_it {going = going} (loads _ _ _) _ _ never _ = absurd (cc only (going, never))
-  ends_with_it {going = going} (stores _ _ _) _ _ never _ = absurd (cc only (going, never))
-  ends_with_it {going = going} (enters _ _ _) _ _ never _ = absurd (cc only (going, never))
-  ends_with_it {going = going} (sleeps _ _ _ _ _ _) _ _ never _ = absurd (cc only (going, never))
-  ends_with_it {going = going} (resumes _ _ _) _ _ never _ = absurd (cc only (going, never))
-  ends_with_it {going = going} (leaves _) _ _ never _ = absurd (cc only (going, never))
   ends_with_it {n} {there} {before} {own} {going}
         (serves {registers} {service} {phase} {after = after} is_task steps awake is_by) is_first
         is_all _ within =
@@ -375,6 +368,7 @@ mod _ {abi : Abi arm_chip} {host : Host (processor_of arm_chip abi)} {x y : Exec
                 (stays_same y id within.j y.count within.up_to.is_inside (none_here id other)
                   ∙ same)
                 (others_done id other))
+  ends_with_it {going = going} _ _ _ never _ = absurd (cc only (going, never))
 
   ends_there : {n : ℕ} {there : State host} (whole : Reaches host x first n there)
       → IsFirst whole run.reaches

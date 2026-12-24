@@ -28,8 +28,7 @@ from Rattle.linux.specs.Lemmas.Pinned use
 from Rattle.linux.specs.Lemmas.Served use alike_by
 from Rattle.linux.specs.Lemmas.Stands use NobodyNew
 from Rattle.linux.specs.Parallel use
-    Disturbs, MayLoad, MayStore, State, Step, enters, is_looking, leaves, loads, resumes, runs,
-    serves, sleeps, stores
+    Disturbs, MayLoad, MayStore, State, Step, is_looking, loads, runs, serves, sleeps, stores
 from RattleFunction.Processor use Cpu
 from RattleIntegers.Integer use ℤ
 from RattleLanguage.Bytes use Range, in_range, range
@@ -37,8 +36,8 @@ from RattleMemory.Memory use ThreadId
 from RattleThreads.Buffers use Buffered, IsLocked, Patch, read_by, seen_by, through
 from RattleThreads.Kernel use Service, kernel_reads, kernel_writes, waits
 from RattleThreads.Machine use
-    Host, Phase, Process, Task, abandoned, absent, answered, asking, asleep, copying, entered,
-    executing, holding, in_kernel, is_new, ready, withdrawn, working
+    Host, Phase, Process, Task, abandoned, absent, answered, copying, entered, executing, in_kernel,
+    is_new, ready, withdrawn
 from RattleThreads.Runs use is_being_filled, is_pinned, is_waiting_on
 from std.Bool use Bool, cond, false, true, ◌||◌
 from std.List use []
@@ -61,14 +60,10 @@ swap_or_not dmb_ish never = absurd (cc only never)
 read_too : (i : Arm.Instruction) {address value : ℕ}
     → Arm.read_by i address ≡ some value
     → read_by (action_of i) address ≡ some value
-read_too (ldr _) it = it
-read_too (ldapr _) it = it
-read_too (ldar _) it = it
-read_too (swaps _ _) it = it
-read_too (casal_fails _) it = it
 read_too (str _) never = absurd (cc only never)
 read_too (stlr _) never = absurd (cc only never)
 read_too dmb_ish never = absurd (cc only never)
+read_too _ it = it
 
 -- What doesn't look at what Linux is about to copy is the same for both.
 pub same_on : {abi : Abi arm_chip} (test : Task (processor_of arm_chip abi) → Bool)
@@ -83,12 +78,8 @@ same_on test alike (in_kernel before service phase) (in_kernel own other next)
       next is_alike
     ∙ ap (λ registers. test (in_kernel registers service next)) same
     ∙ ap (λ service. test (in_kernel own service next)) same_service
-same_on _ _ (in_kernel _ _ _) (ready _) never = absurd never
-same_on _ _ (in_kernel _ _ _) (executing _ _) never = absurd never
-same_on _ _ (in_kernel _ _ _) absent never = absurd never
-same_on test _ (ready _) _ same = ap test same
-same_on test _ (executing _ _) _ same = ap test same
-same_on test _ absent _ same = ap test same
+same_on _ _ (in_kernel _ _ _) _ never = absurd never
+same_on test _ _ _ same = ap test same
 
 pub in_memory : (memory : Buffered) (id : ThreadId)
     → memory.buffers id ≡ []
@@ -177,14 +168,7 @@ mod _ {abi : Abi arm_chip} {host : Host (processor_of arm_chip abi)}
         same_on (λ task. is_being_filled task address) (λ _ _ _ _ _ _. refl) (mine.tasks other)
           (in_kernel registers service withdrawn) same
         ∙ fills)
-  no_linux_store {task = in_kernel _ _ entered} _ _ never = never
-  no_linux_store {task = in_kernel _ _ working} _ _ never = never
-  no_linux_store {task = in_kernel _ _ (holding _)} _ _ never = never
-  no_linux_store {task = in_kernel _ _ (asking _)} _ _ never = never
-  no_linux_store {task = in_kernel _ _ (asleep _)} _ _ never = never
-  no_linux_store {task = ready _} _ _ never = never
-  no_linux_store {task = executing _ _} _ _ never = never
-  no_linux_store {task = absent} _ _ never = never
+  no_linux_store _ _ never = never
 
   -- ## By any step
 
@@ -289,7 +273,6 @@ mod _ {abi : Abi arm_chip} {host : Host (processor_of arm_chip abi)}
         → (e : Effect) → number e ≡ n
         → ¬ Disturbs host x (mine.tasks caller) e
     unfolding IsDisturbance
-    no_next (runs {it = none} _ _ _ _) more _ _ _ _ _ _ _ = absurd (omega more)
     no_next (runs {it = some i} is_ready asks does shows) _ same _ is_empty finds e is_n disturbs =
         let (address, value, how) = as_disturbance e is_n shows.0.1 disturbs in
         let access =
@@ -322,13 +305,11 @@ mod _ {abi : Abi arm_chip} {host : Host (processor_of arm_chip abi)}
                 (subst (λ address. is_pinned (mine.tasks caller) address ≡ true) is_place pins)
                 (subst IsAs is_there same) may
         ]
-    no_next (enters _ _ _) more _ _ _ _ _ _ _ = absurd (omega more)
     no_next (serves _ _ _ is_by) _ _ _ _ _ e is_n disturbs =
         no_fence (as_disturbance e is_n is_by.1 disturbs)
     no_next (sleeps _ _ _ is_by _ _) _ _ _ _ _ e is_n disturbs =
         no_fence (as_disturbance e is_n is_by.1 disturbs)
-    no_next (resumes _ _ _) more _ _ _ _ _ _ _ = absurd (omega more)
-    no_next (leaves _) more _ _ _ _ _ _ _ = absurd (omega more)
+    no_next _ more _ _ _ _ _ _ _ = absurd (omega more)
 
     -- Nor does the load of a word that it waits for.
     pub no_wait_load :

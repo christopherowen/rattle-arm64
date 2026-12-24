@@ -7,7 +7,7 @@
 
 from Prim.Native.Nat use ℕ, ◌%◌, ◌/◌
 from Rattle.assembler.specs.Arm64.Atomics use
-    Atomic, Sharing, casal, encode_atomic, fits_atomic, ldaddal, ldar, sharing_top, swpal
+    Atomic, Sharing, encode_atomic, fits_atomic, ldar, sharing_top
 from Rattle.assembler.specs.Arm64.Decoding use
     by_top, checked, condition_with, decode, float_with, from_fields, guess, mapped, or_else, other_float,
     pick, size_with, three_with, two_with
@@ -111,12 +111,7 @@ tops : (it : Sharing)
     → ¬ (sharing_top it ≡ 0) × ¬ (sharing_top it ≡ 0xA0) × ¬ (sharing_top it ≡ 0xA1)
 tops ldar = (λ same. absurd (omega only same), λ same. absurd (omega only same),
     λ same. absurd (omega only same))
-tops swpal = (λ same. absurd (omega only same), λ same. absurd (omega only same),
-    λ same. absurd (omega only same))
-tops ldaddal = (λ same. absurd (omega only same), λ same. absurd (omega only same),
-    λ same. absurd (omega only same))
-tops casal = (λ same. absurd (omega only same), λ same. absurd (omega only same),
-    λ same. absurd (omega only same))
+tops _ = (λ same. absurd (omega only same), λ same. absurd (omega only same), λ same. absurd (omega only same))
 
 -- It is no word that asks for a service.
 is_no_call : (i : Atomic)

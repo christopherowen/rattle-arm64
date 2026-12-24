@@ -23,7 +23,7 @@ from Rattle.linux.specs.Lemmas.Served use alike_again
 from Rattle.linux.specs.Lemmas.Stands use AreSmall, HasMemory, IsBeside, is_same, not_new
 from RattleMemory.Memory use ThreadId
 from RattleThreads.Buffers use Buffered, Patch, no_patch
-from RattleThreads.Machine use Host, Process, Task, absent, executing, in_kernel, ready
+from RattleThreads.Machine use Host, Process, Task, absent, in_kernel, ready
 from RattleThreads.Runs use is_answered, stays
 from native.Decide use dec_lt
 from std.Bool use Bool, false, true
@@ -34,10 +34,8 @@ from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
 pub same_again :
     {abi : Abi arm_chip} (task : Task (processor_of arm_chip abi)) → IsSameTask task task
-same_again (ready _) = refl
-same_again (executing _ _) = refl
-same_again RattleThreads.Machine.absent = refl
 same_again (in_kernel _ service phase) = (refl, refl, alike_again service phase)
+same_again _ = refl
 
 mod _ {abi : Abi arm_chip} {host : Host (processor_of arm_chip abi)}
     {first : Process (processor_of arm_chip abi)} (right : IsRight host first) {x : Execution}
@@ -151,10 +149,8 @@ mod _ {abi : Abi arm_chip} {host : Host (processor_of arm_chip abi)}
       by_task : (task : Task (processor_of arm_chip abi))
           → elim task [ ready _ ↦ Unit | absent ↦ Unit | _ ↦ ⊥ ]
           → is_answered task ≡ false
-      by_task (ready _) _ = refl
-      by_task RattleThreads.Machine.absent _ = refl
-      by_task (executing _ _) _ = refl
       by_task (in_kernel _ _ _) never = absurd never
+      by_task _ _ = refl
 
   -- ## From its place to its next instruction
 

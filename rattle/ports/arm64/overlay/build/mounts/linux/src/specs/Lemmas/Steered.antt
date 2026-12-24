@@ -8,7 +8,7 @@
 
 use ArmMemory.Arm as Arm
 from Prim.Native.Nat use ℕ, ◌%◌, ◌/◌, ◌<◌
-from Rattle.assembler.specs.Arm64.Atomics use Sharing, casal, ldaddal, ldar, swpal
+from Rattle.assembler.specs.Arm64.Atomics use Sharing, casal
 from Rattle.assembler.specs.Arm64.Decoding use checked, decode, from_fields, guess, pick
 from Rattle.assembler.specs.Arm64.Instructions use cbz, encode, fits
 from Rattle.assembler.specs.Lemmas.Atomics use is_no_atomic
@@ -101,9 +101,7 @@ steered_for {last} (sharing i) was right ready steered m it = by_sharing i.does 
           → was.way m ≡ true
     by_sharing casal right ready it =
         steered i.rs (grind_qf only right) ((eqb-eq-true_iff _ _).0 ready) m (grind_qf only it)
-    by_sharing ldar _ _ never = absurd (cc only never)
-    by_sharing swpal _ _ never = absurd (cc only never)
-    by_sharing ldaddal _ _ never = absurd (cc only never)
+    by_sharing _ _ _ never = absurd (cc only never)
 
 -- A thread starts with nothing that comes from a load.
 pub starts_steered : (last : ℕ) → IsSteered last no_sources

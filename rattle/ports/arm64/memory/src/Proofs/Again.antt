@@ -411,11 +411,7 @@ mod _ (x : Execution) (allowed : IsAllowed x) where
                 (more.0, is_write w (x.does w) more.1)
                 (by_memory differ (address, (first, second)))))
       step_by_memory (fence _) (write _) _ _ _ (_, it) = absurd it
-      step_by_memory (read _) (read _) _ _ _ it = absurd it
-      step_by_memory (fence _) (read _) _ _ _ it = absurd it
-      step_by_memory (read _) (fence _) _ _ _ it = absurd it
-      step_by_memory (write _) (fence _) _ _ _ it = absurd it
-      step_by_memory (fence _) (fence _) _ _ _ it = absurd it
+      step_by_memory _ _ _ _ _ it = absurd it
 
       one_step : (a b : Effect)
           → Exists changed a
@@ -432,10 +428,7 @@ mod _ (x : Execution) (allowed : IsAllowed x) where
             ∙ keeps_it)
       one_step (read m) (write n) h k e f (by_need order _) =
           step_by_need m n (same_exists (read m) e h) (same_exists (write n) f k) order
-      one_step (read _) (read _) _ _ _ _ (by_need _ it) = absurd it
-      one_step (read _) (fence _) _ _ _ _ (by_need _ it) = absurd it
-      one_step (write _) _ _ _ _ _ (by_need _ it) = absurd it
-      one_step (fence _) _ _ _ _ _ (by_need _ it) = absurd it
+      one_step _ _ _ _ _ _ (by_need _ it) = absurd it
       one_step (read m) (write n) h k e f (by_swap same) =
           let first = same_exists (read m) e h in
           let second = same_exists (write n) f k in
@@ -443,19 +436,13 @@ mod _ (x : Execution) (allowed : IsAllowed x) where
             (stores_slowly m (x.does m)
               (subst (λ n. is_kind (write n) (x.does n) ≡ true) (sym same) second.1))
             refl (goes_before (at_once first second (by_swap same)))
-      one_step (read _) (read _) _ _ _ _ (by_swap it) = absurd it
-      one_step (read _) (fence _) _ _ _ _ (by_swap it) = absurd it
-      one_step (write _) _ _ _ _ _ (by_swap it) = absurd it
-      one_step (fence _) _ _ _ _ _ (by_swap it) = absurd it
+      one_step _ _ _ _ _ _ (by_swap it) = absurd it
       one_step a b _ _ e f (by_memory differ it) = step_by_memory a b e f differ it
       one_step (fence m) (fence n) h k e f (by_kernel it) =
           by_ranks {a = fence m} {b = fence n} refl refl (
             goes_before
               (at_once (same_exists (fence m) e h) (same_exists (fence n) f k) (by_kernel it)))
-      one_step (fence _) (read _) _ _ _ _ (by_kernel it) = absurd it
-      one_step (fence _) (write _) _ _ _ _ (by_kernel it) = absurd it
-      one_step (read _) _ _ _ _ _ (by_kernel it) = absurd it
-      one_step (write _) _ _ _ _ _ (by_kernel it) = absurd it
+      one_step _ _ _ _ _ _ (by_kernel it) = absurd it
 
       -- If the bytes are right, all that stays is allowed.
       pub again_is_allowed :

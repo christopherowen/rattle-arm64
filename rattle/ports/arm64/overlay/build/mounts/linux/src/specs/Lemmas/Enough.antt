@@ -11,7 +11,7 @@ from ArmMemory.Needs use IsSameWay, bytes_read, for_value, for_way, read_at
 from ArmMemory.Program use Request, fences, stores, stores_release
 from ArmMemory.Proofs.Needed use way_refl
 from Prim.Native.Nat use suc, zero, ℕ, ◌+◌
-from Rattle.assembler.specs.Arm64.Atomics use Sharing, casal, ldaddal, ldar, swpal
+from Rattle.assembler.specs.Arm64.Atomics use Sharing, ldar
 from Rattle.assembler.specs.Arm64.Instructions use
     dmb, ldapr, load, load_under, stlr, store, store_under
 from Rattle.assembler.specs.Arm64.Machine use byte_count
@@ -86,9 +86,7 @@ turn_bytes turn own r is_asked =
       where
         by_sharing : (does : Sharing) → HasBytes (asked_by (record i { does = does }) own)
         by_sharing ldar = tt
-        by_sharing swpal = tt
-        by_sharing ldaddal = tt
-        by_sharing casal = tt
+        by_sharing _ = tt
 
 -- ## The walk
 
@@ -375,8 +373,5 @@ asks_same image one other told (stops now _ _) (stops now' _ _) {r} (close, _, _
   same_way = way_refl r;
   same_value = λ _. refl;
 }
-asks_same image one other told (asks _ _ _) (stops _ _ _) never _ = absurd never
-asks_same image one other told (asks _ _ _) tires never _ = absurd never
-asks_same image one other told (stops _ _ _) (asks _ _ _) never _ = absurd never
-asks_same image one other told (stops _ _ _) tires never _ = absurd never
 asks_same image one other told tires _ _ never = absurd (cc only never)
+asks_same image one other told _ _ never _ = absurd never

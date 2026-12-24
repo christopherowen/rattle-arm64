@@ -278,8 +278,7 @@ mod _ {image : Image} {x : Execution} {id : ThreadId} {first : ℕ} {start : Reg
       → sources_of no_sources at (number_of x id m) ≡ true
       → sources_of sources at m ≡ true
   nothing_below (register _) m never = absurd (cc only never)
-  nothing_below (memory _) m never = absurd (cc only never)
-  nothing_below way m never = absurd (cc only never)
+  nothing_below _ m never = absurd (cc only never)
 
   -- It stands at a `casal` without its `cbz`.
   pub untested :

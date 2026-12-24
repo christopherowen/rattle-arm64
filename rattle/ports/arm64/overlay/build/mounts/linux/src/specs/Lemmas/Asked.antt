@@ -9,8 +9,7 @@
 use ArmMemory.Arm as Arm
 from ArmMemory.Arm use Execution, Span, dmb_ish, ldapr
 from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌/◌, ◌<◌, ◌≤◌
-from Rattle.assembler.specs.Arm64.Atomics use
-    Sharing, casal, encode_atomic, ldaddal, ldar, sharing_top, swpal
+from Rattle.assembler.specs.Arm64.Atomics use Sharing, encode_atomic, ldar, sharing_top
 from Rattle.assembler.specs.Arm64.Instructions use dmb
 from Rattle.assembler.specs.Arm64.Processor use Registers, arm_chip, around, core_in, counter_in
 from Rattle.assembler.specs.Lemmas.Atomics use has_top
@@ -70,9 +69,7 @@ fences_only (atomically i _ is_next _ (j, too, _, is_last) _) is_fence =
   where
     by_top : (does : Sharing) → ¬ (sharing_top does ≡ dmb_word / 0x200000 % 512)
     by_top ldar never = omega never
-    by_top casal never = omega never
-    by_top swpal never = omega never
-    by_top ldaddal never = omega never
+    by_top _ never = omega never
 
 -- It is in no call, or that has its answer.
 abbrev pub IsOut : {abi : Abi arm_chip} → Task (processor_of arm_chip abi) → Type 0
@@ -232,11 +229,7 @@ mod _ {abi : Abi arm_chip} (host : Host (processor_of arm_chip abi)) {x : Execut
       by_step (resumes is_there _ _) _ =
           by_task λ same _. rw (ap now.process.tasks same ∙ is_there) tt
       by_step (leaves _) _ = by_task λ _ never. absurd never
-      by_step (runs {it = some _} _ _ _ _) low = absurd (omega low)
-      by_step (loads _ _ _) low = absurd (omega low)
-      by_step (stores _ _ _) low = absurd (omega low)
-      by_step (serves _ _ _ _) low = absurd (omega low)
-      by_step (sleeps _ _ _ _ _ _) low = absurd (omega low)
+      by_step _ low = absurd (omega low)
 
   was_out :
       {m : ℕ} {then : State host} {before : Reaches host x first m then} {n : ℕ} {now : State host}

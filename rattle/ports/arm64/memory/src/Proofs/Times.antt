@@ -7,7 +7,7 @@
 from ArmMemory.Arm use
     Before, Directly, Effect, Execution, Exists, Instruction, IsAllowed, at_once, by_swap,
     by_thread, casal_fails, dmb_ish, fence, is_kind, is_write_of_swap, keeps_order, ldapr, ldar,
-    ldr, number, read, stlr, str, swaps, thread_of, write
+    number, read, stlr, str, swaps, thread_of, write
 from ArmMemory.Proofs.Keys use is_largest, largest, largest_under
 from ArmMemory.Proofs.Order use rank, rank_differs, rank_grows, rank_is_positive
 from ArmMemory.Proofs.Past use is_taking
@@ -159,11 +159,7 @@ mod _ (x : Execution) where
     turn_of_store n (str _) _ = inl refl
     turn_of_store n (stlr _) _ = inl refl
     turn_of_store n (swaps _ _) _ = inr refl
-    turn_of_store n (ldr _) e = absurd grind
-    turn_of_store n (ldapr _) e = absurd grind
-    turn_of_store n (ldar _) e = absurd grind
-    turn_of_store n (casal_fails _) e = absurd grind
-    turn_of_store n dmb_ish e = absurd grind
+    turn_of_store n _ e = absurd grind
 
     pub time_of_store : {n : ℕ} → Exists x (write n) → time n ≤ rank x (write n)
     unfolding turn

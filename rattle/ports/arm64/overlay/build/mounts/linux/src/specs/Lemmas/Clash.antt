@@ -27,9 +27,8 @@ from RattleThreads.Apart use StaysApart, may_touch
 from RattleThreads.Buffers use Buffered, Holds, IsPlain, Patch, assigned, seen_by
 from RattleThreads.Kernel use Transfer, finds_transfer, found_in, in_ranges, kernel_writes, waits
 from RattleThreads.Machine use
-    Host, Phase, Process, Task, UserStep, abandoned, absent, answered, asking, asleep, begins,
-    by_user, copying, entered, executing, holding, in_kernel, is_new, ready, with_task, withdrawn,
-    working
+    Host, Phase, Process, Task, UserStep, abandoned, absent, answered, begins, by_user, copying,
+    entered, executing, in_kernel, is_new, ready, with_task, withdrawn
 from RattleThreads.Runs use is_answered, is_pinned, is_update, is_waiting_on
 from std.Bool use false, true
 from std.List use [], ◌∷◌
@@ -265,11 +264,7 @@ mod _ {abi : Abi arm_chip} (host : Host (processor_of arm_chip abi)) where
               writes_it own (copying wanted result) alike refl writes
           by_phase own abandoned alike writes = writes_it own abandoned alike refl writes
           by_phase own withdrawn alike writes = writes_it own withdrawn alike refl writes
-          by_phase _ entered _ never = absurd never
-          by_phase _ working _ never = absurd never
-          by_phase _ (asleep _) _ never = absurd never
-          by_phase _ (holding _) _ never = absurd never
-          by_phase _ (asking _) _ never = absurd never
+          by_phase _ _ _ never = absurd never
       stores_there (ready _) _ never = absurd never
       stores_there (executing _ _) _ never = absurd never
       stores_there absent _ never = absurd never

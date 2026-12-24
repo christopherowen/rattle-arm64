@@ -133,13 +133,10 @@ pub last_ends : (ram : ℕ → ℕ) (texts : List (List ℕ)) (start index : ℕ
     → all is_string texts ≡ true
     → HoldsEach 1 ram (terminated texts) start
     → EndsAt ram (get_or (addresses_from start texts) index 0) (start + length (terminated texts))
-last_ends _ [] _ _ never _ _ = absurd (omega only never)
 last_ends ram (only ∷ []) start zero _ passes holds =
     let same : start + length only + 1 ≡ start + length (only ++ 0 ∷ []) =
       omega only (length_append only (0 ∷ [])) in
     subst (EndsAt ram start) same (string_ends ram only [] start (grind_qf only passes) holds)
-last_ends _ (_ ∷ _ ∷ _) _ zero never _ _ = absurd (omega only never)
-last_ends _ (_ ∷ []) _ (suc _) never _ _ = absurd (omega only never)
 last_ends ram (first ∷ second ∷ rest) start (suc index) has_count passes holds =
     let later = second ∷ rest in
     let (_, others) = parts_hold 1 ram first (0 ∷ terminated later) start holds in
@@ -150,6 +147,7 @@ last_ends ram (first ∷ second ∷ rest) start (suc index) has_count passes hol
     subst (EndsAt ram (get_or (addresses_from (start + length first + 1) later) index 0)) same
       (last_ends ram later (start + length first + 1) index (omega only has_count)
         (grind_qf only passes) (subst (HoldsEach 1 ram (terminated later)) place others.1))
+last_ends _ _ _ _ never _ _ = absurd (omega only never)
 
 -- ## The program's
 

@@ -19,7 +19,7 @@ from Rattle.linux.specs.Lemmas.Elsewhere use goes_in, last_by
 from Rattle.linux.specs.Lemmas.Stands use NobodyNew, not_new
 from Rattle.linux.specs.Lemmas.Turns use at_other, at_own, no_transfer
 from Rattle.linux.specs.Parallel use MayLoad
-from RattleFunction.Processor use Cpu, Rights, atomic, plain, reads, updates, writes
+from RattleFunction.Processor use Cpu, Rights, atomic, updates
 from RattleLanguage.Options use is_some
 from RattleLists.Cases use same_some, unless_true
 from RattleMemory.Memory use ThreadId
@@ -44,12 +44,10 @@ not_locked : (rights : Rights) (last : Action)
     → Permits rights last
     → ¬ IsLocked last
     → is_update rights ≡ false
-not_locked (plain _ _) _ _ _ = refl
-not_locked (atomic (reads _)) _ _ _ = refl
-not_locked (atomic (writes _)) _ _ _ = refl
 not_locked (atomic (updates _)) (loads _) never _ = absurd never
 not_locked (atomic (updates _)) (stores _) never _ = absurd never
 not_locked (atomic (updates _)) (locks _ _) _ locked = absurd (locked tt)
+not_locked _ _ _ _ = refl
 
 pub filled_is_pinned : {abi : Abi arm_chip} (task : Task (processor_of arm_chip abi)) (address : ℕ)
     → is_being_filled task address ≡ true

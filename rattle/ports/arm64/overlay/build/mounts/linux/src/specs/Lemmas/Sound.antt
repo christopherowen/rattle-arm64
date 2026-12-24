@@ -54,21 +54,15 @@ mod _ {abi : Abi arm_chip} where
       → IsSameTask own task
       → service_of own ≡ service_of task
   same_service (in_kernel _ _ _) (in_kernel _ _ _) (_, same, _) = same
-  same_service (in_kernel _ _ _) (ready _) never = absurd never
-  same_service (in_kernel _ _ _) (executing _ _) never = absurd never
-  same_service (in_kernel _ _ _) absent never = absurd never
-  same_service (ready _) _ same = ap service_of same
-  same_service (executing _ _) _ same = ap service_of same
-  same_service absent _ same = ap service_of same
+  same_service (in_kernel _ _ _) _ never = absurd never
+  same_service _ _ same = ap service_of same
 
   same_absent : (own : Task (processor_of arm_chip abi)) {task : Task (processor_of arm_chip abi)}
       → own ≡ absent
       → IsSameTask own task
       → absent ≡ task
   same_absent absent _ same = same
-  same_absent (ready _) never _ = absurd (cc only never)
-  same_absent (executing _ _) never _ = absurd (cc only never)
-  same_absent (in_kernel _ _ _) never _ = absurd (cc only never)
+  same_absent _ never _ = absurd (cc only never)
 
   same_leaving : (own task : Task (processor_of arm_chip abi))
       → IsSameTask own task

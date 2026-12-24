@@ -9,8 +9,7 @@
 -- starts one, and the machine to be sound in each state that it reaches (`IsRight`). Memory is the same, but for new pages
 -- whose call hasn't returned yet.
 
-from ArmMemory.Arm use
-    Execution, Instruction, casal_fails, dmb_ish, ldapr, ldar, ldr, stlr, str, swaps
+from ArmMemory.Arm use Execution, Instruction, dmb_ish
 from ArmMemory.Runs use Run, acts, begins, lands
 from Prim.Native.Nat use suc, zero, ℕ, ◌<◌, ◌≤◌
 from Rattle.assembler.specs.Arm64.Processor use arm_chip
@@ -46,13 +45,7 @@ mod _ {abi : Abi arm_chip} {host : Host (processor_of arm_chip abi)}
     {last : Threads host} (comes : Comes host x first x.count last) where
   is_fence_or : (it : Instruction) → (it ≡ dmb_ish) ⊎ ¬ (it ≡ dmb_ish)
   is_fence_or dmb_ish = inl refl
-  is_fence_or (ldr _) = inr λ never. cc only never
-  is_fence_or (ldapr _) = inr λ never. cc only never
-  is_fence_or (ldar _) = inr λ never. cc only never
-  is_fence_or (str _) = inr λ never. cc only never
-  is_fence_or (stlr _) = inr λ never. cc only never
-  is_fence_or (swaps _ _) = inr λ never. cc only never
-  is_fence_or (casal_fails _) = inr λ never. cc only never
+  is_fence_or _ = inr λ never. cc only never
 
   follows : {is_done : ℕ → Bool} {memory : Buffered}
       → Fits host first x

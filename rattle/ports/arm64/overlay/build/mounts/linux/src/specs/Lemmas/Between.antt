@@ -19,8 +19,8 @@ from Rattle.linux.specs.Lemmas.Fences use
     Awaits, AwaitsFence, IsFine, IsFineTask, fence_next, fine, holds_seen, is_sleeping, meets_fence,
     served_fine, silent_awaits, stays_fine, was_woken
 from Rattle.linux.specs.Lemmas.Moves use
-    Comes, IsAtFence, Move, Own, Threads, by_itself, computes, enters, is_lost, leaves, loads,
-    nearly_sleeps, pauses, resumes, serves, shows, sleeps, stores
+    Comes, IsAtFence, Move, Own, Threads, by_itself, is_lost, loads, nearly_sleeps, pauses, serves,
+    shows, sleeps, stores
 from Rattle.linux.specs.Lemmas.Served use
     Affects, affects, begins_one, is_asleep, nobody, wakes_them
 from Rattle.linux.specs.Lemmas.Turns use IsStart, at_other, at_own
@@ -29,8 +29,7 @@ from RattleMemory.Memory use ThreadId
 from RattleThreads.Buffers use Patch, assigned, patched
 from RattleThreads.Kernel use Kernel, Service
 from RattleThreads.Machine use
-    Host, Process, Task, abandoned, absent, answered, asking, asleep, copying, entered, executing,
-    holding, in_kernel, ready, sleeps_at, with_task, withdrawn, woken_up, working
+    Host, Process, Task, absent, asleep, in_kernel, ready, sleeps_at, with_task, woken_up, working
 from native.Decide use dec_lt, ℕ_discrete
 from std.Bool use Bool, cond, false, true
 from std.Logic use inl, inr, ◌⊎◌
@@ -85,17 +84,7 @@ up_or_down {abi = abi} now id =
       may_retry = may_retry;
       is_it = is_it;
     }))
-    by_place (yes there) (ready _) is_it = inl (there, ap is_awake is_it)
-    by_place (yes there) (executing _ _) is_it = inl (there, ap is_awake is_it)
-    by_place (yes there) RattleThreads.Machine.absent is_it = inl (there, ap is_awake is_it)
-    by_place (yes there) (in_kernel _ _ entered) is_it = inl (there, ap is_awake is_it)
-    by_place (yes there) (in_kernel _ _ working) is_it = inl (there, ap is_awake is_it)
-    by_place (yes there) (in_kernel _ _ (holding _)) is_it = inl (there, ap is_awake is_it)
-    by_place (yes there) (in_kernel _ _ (asking _)) is_it = inl (there, ap is_awake is_it)
-    by_place (yes there) (in_kernel _ _ (copying _ _)) is_it = inl (there, ap is_awake is_it)
-    by_place (yes there) (in_kernel _ _ abandoned) is_it = inl (there, ap is_awake is_it)
-    by_place (yes there) (in_kernel _ _ withdrawn) is_it = inl (there, ap is_awake is_it)
-    by_place (yes there) (in_kernel _ _ (answered _)) is_it = inl (there, ap is_awake is_it)
+    by_place (yes there) _ is_it = inl (there, ap is_awake is_it)
 
 pub not_both :
     {abi : Abi arm_chip} {host : Host (processor_of arm_chip abi)} {now : Threads host}
@@ -118,10 +107,6 @@ mod _ {abi : Abi arm_chip} {host : Host (processor_of arm_chip abi)}
       → (k : ℕ) → n ≤ k
       → k < later
       → x.thread k ≡ id
-  own_thread (computes _ _) _ above below = absurd (omega (above, below))
-  own_thread (enters _ _) _ above below = absurd (omega (above, below))
-  own_thread (resumes _ _) _ above below = absurd (omega (above, below))
-  own_thread leaves _ above below = absurd (omega (above, below))
   own_thread (shows _ _ is_it) k above below = ap x.thread (omega (above, below)) ∙ is_it.0
   own_thread (is_lost _ _ is_by) k above below = ap x.thread (omega (above, below)) ∙ is_by
   own_thread (loads _ is_it) k above below = ap x.thread (omega (above, below)) ∙ is_it.0
@@ -140,46 +125,25 @@ mod _ {abi : Abi arm_chip} {host : Host (processor_of arm_chip abi)}
       by_place : Dec (k ≡ n) → x.thread k ≡ id
       by_place (yes is_it) = ap x.thread is_it ∙ one.0
       by_place (no other) = ap x.thread (omega (above, below, other)) ∙ two.0
+  own_thread _ _ above below = absurd (omega (above, below))
 
   silent_awake : {task next : Task (processor_of arm_chip abi)} {seen last : Patch}
       → Silent host task seen next last
       → (is_awake task ≡ true) × (is_awake next ≡ true)
   silent_awake (Silent.computes _ _) = (refl, refl)
-  silent_awake (Silent.enters _ _) = (refl, refl)
-  silent_awake (Silent.resumes _ _) = (refl, refl)
-  silent_awake Silent.leaves = (refl, refl)
+  silent_awake _ = (refl, refl)
 
   pub loads_awake : {seen : Patch} {address : ℕ} (task : Task (processor_of arm_chip abi))
       → MayLoad host seen task address
       → is_awake task ≡ true
-  loads_awake (ready _) _ = refl
-  loads_awake (executing _ _) _ = refl
-  loads_awake RattleThreads.Machine.absent _ = refl
   loads_awake (in_kernel _ _ (asleep _)) (never, _) = never
-  loads_awake (in_kernel _ _ entered) _ = refl
-  loads_awake (in_kernel _ _ working) _ = refl
-  loads_awake (in_kernel _ _ (holding _)) _ = refl
-  loads_awake (in_kernel _ _ (asking _)) _ = refl
-  loads_awake (in_kernel _ _ (copying _ _)) _ = refl
-  loads_awake (in_kernel _ _ abandoned) _ = refl
-  loads_awake (in_kernel _ _ withdrawn) _ = refl
-  loads_awake (in_kernel _ _ (answered _)) _ = refl
+  loads_awake _ _ = refl
 
   pub stores_awake : {address value : ℕ} (task : Task (processor_of arm_chip abi))
       → MayStore host task address value
       → is_awake task ≡ true
-  stores_awake (ready _) _ = refl
-  stores_awake (executing _ _) _ = refl
-  stores_awake RattleThreads.Machine.absent _ = refl
   stores_awake (in_kernel _ _ (asleep _)) never = absurd never
-  stores_awake (in_kernel _ _ entered) _ = refl
-  stores_awake (in_kernel _ _ working) _ = refl
-  stores_awake (in_kernel _ _ (holding _)) _ = refl
-  stores_awake (in_kernel _ _ (asking _)) _ = refl
-  stores_awake (in_kernel _ _ (copying _ _)) _ = refl
-  stores_awake (in_kernel _ _ abandoned) _ = refl
-  stores_awake (in_kernel _ _ withdrawn) _ = refl
-  stores_awake (in_kernel _ _ (answered _)) _ = refl
+  stores_awake _ _ = refl
 
   -- Only a fence puts it to sleep. The last wait may be cut off, but then no fence comes later.
   own_awake :
@@ -191,12 +155,6 @@ mod _ {abi : Abi arm_chip} {host : Host (processor_of arm_chip abi)}
       → g < x.count
       → x.does g ≡ dmb_ish
       → is_awake next ≡ true
-  own_awake (computes _ _) _ _ _ _ _ = refl
-  own_awake (enters _ _) _ _ _ _ _ = refl
-  own_awake (resumes _ _) _ _ _ _ _ = refl
-  own_awake leaves _ _ _ _ _ = refl
-  own_awake (shows _ _ _) _ _ _ _ _ = refl
-  own_awake (is_lost _ _ _) _ _ _ _ _ = refl
   own_awake (loads {task = task} may _) _ _ _ _ _ = loads_awake task may
   own_awake (stores {task = task} may _) _ _ _ _ _ = stores_awake task may
   own_awake {n} (pauses is_it) no_fence _ _ _ _ = absurd (no_fence n omega refl is_it.1)
@@ -204,6 +162,7 @@ mod _ {abi : Abi arm_chip} {host : Host (processor_of arm_chip abi)}
       absurd (no_fence (suc (suc n)) omega refl is_it.1)
   own_awake (nearly_sleeps _ _ _ _ no_more) _ g above below is_fence =
       absurd ((no_more g (omega above) below).1 is_fence)
+  own_awake _ _ _ _ _ _ = refl
 
   -- Where the last wait is cut off: right after a fence, and none comes later.
   abbrev pub Sleeps : (id : ThreadId) (k : ℕ) → Type 0
@@ -221,12 +180,6 @@ mod _ {abi : Abi arm_chip} {host : Host (processor_of arm_chip abi)}
       → ¬ (x.does k ≡ dmb_ish)
       → is_awake next ≡ false
       → Sleeps id k
-  own_asleep (computes _ _) _ _ _ never = absurd (cc only never)
-  own_asleep (enters _ _) _ _ _ never = absurd (cc only never)
-  own_asleep (resumes _ _) _ _ _ never = absurd (cc only never)
-  own_asleep leaves _ _ _ never = absurd (cc only never)
-  own_asleep (shows _ _ _) _ _ _ never = absurd (cc only never)
-  own_asleep (is_lost _ _ _) _ _ _ never = absurd (cc only never)
   own_asleep (loads {task = task} may _) _ _ _ never =
       absurd (cc only (never, loads_awake task may))
   own_asleep (stores {task = task} may _) _ _ _ never =
@@ -237,6 +190,7 @@ mod _ {abi : Abi arm_chip} {host : Host (processor_of arm_chip abi)}
       absurd (no_fence (ap x.does (omega is_last) ∙ is_it.1))
   own_asleep {n} (nearly_sleeps _ _ is_it _ no_more) k is_last _ _ = (n, omega is_last, is_it.0,
       is_it.1, λ g above below. (no_more g (omega (is_last, above)) below).1)
+  own_asleep _ _ _ _ never = absurd (cc only never)
 
   -- Within a wait it isn't asleep yet.
   within_awake :
@@ -247,15 +201,7 @@ mod _ {abi : Abi arm_chip} {host : Host (processor_of arm_chip abi)}
       → is_awake task ≡ true
   within_awake (sleeps _ _ _ _ _) _ = refl
   within_awake (nearly_sleeps _ _ _ _ _) _ = refl
-  within_awake (computes _ _) never = absurd (omega never)
-  within_awake (enters _ _) never = absurd (omega never)
-  within_awake (resumes _ _) never = absurd (omega never)
-  within_awake leaves never = absurd (omega never)
-  within_awake (shows _ _ _) never = absurd (omega never)
-  within_awake (is_lost _ _ _) never = absurd (omega never)
-  within_awake (loads _ _) never = absurd (omega never)
-  within_awake (stores _ _) never = absurd (omega never)
-  within_awake (pauses _) never = absurd (omega never)
+  within_awake _ never = absurd (omega never)
 
   -- Only a wait has a third instruction.
   its_third :
@@ -265,16 +211,7 @@ mod _ {abi : Abi arm_chip} {host : Host (processor_of arm_chip abi)}
       → suc (suc n) < later
       → (x.does n ≡ dmb_ish) × (x.does (suc (suc n)) ≡ dmb_ish)
   its_third (sleeps _ _ one _ three) _ = (one.1, three.1)
-  its_third (nearly_sleeps _ _ _ _ _) never = absurd (omega never)
-  its_third (computes _ _) never = absurd (omega never)
-  its_third (enters _ _) never = absurd (omega never)
-  its_third (resumes _ _) never = absurd (omega never)
-  its_third leaves never = absurd (omega never)
-  its_third (shows _ _ _) never = absurd (omega never)
-  its_third (is_lost _ _ _) never = absurd (omega never)
-  its_third (loads _ _) never = absurd (omega never)
-  its_third (stores _ _) never = absurd (omega never)
-  its_third (pauses _) never = absurd (omega never)
+  its_third _ never = absurd (omega never)
 
   -- ## Steps of any thread
 
@@ -780,11 +717,7 @@ mod _ {abi : Abi arm_chip} {host : Host (processor_of arm_chip abi)} where
       → ¬ (task ≡ absent) × ¬ IsAsleep task × ¬ IsAsleep next
   silent_not_down (Silent.computes _ _) =
       (λ never. cc only never, λ never. cc only never.is_it, λ never. cc only never.is_it)
-  silent_not_down (Silent.enters _ _) =
-      (λ never. cc only never, λ never. cc only never.is_it, λ never. cc only never.is_it)
-  silent_not_down (Silent.resumes _ _) =
-      (λ never. cc only never, λ never. cc only never.is_it, λ never. cc only never.is_it)
-  silent_not_down Silent.leaves =
+  silent_not_down _ =
       (λ never. cc only never, λ never. cc only never.is_it, λ never. cc only never.is_it)
 
   -- A thread that is down does nothing by itself.

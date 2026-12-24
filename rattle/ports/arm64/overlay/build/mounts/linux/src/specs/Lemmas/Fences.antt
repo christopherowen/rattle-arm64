@@ -36,9 +36,7 @@ from RattleLists.Cases use same_some
 from RattleMemory.Memory use ThreadId
 from RattleThreads.Buffers use Holds, Patch, no_patch, patched
 from RattleThreads.Kernel use
-    Kernel, Service, Transfer, advises, claims_stack, discards, ends_process, ends_thread,
-    finds_transfer, found_in, maps, reads_size, remaps, sets_up, starts_thread, transfers, unmaps,
-    waits, wakes, yields
+    Kernel, Service, Transfer, ends_process, finds_transfer, found_in, maps, transfers
 from RattleThreads.Machine use
     Host, KernelStep, Phase, Process, Task, absent, answered, asleep, entered, executing, in_kernel,
     pages_from, ready, sleeps_at, woken_up
@@ -161,21 +159,7 @@ mod _ {abi : Abi arm_chip} {host : Host (processor_of arm_chip abi)}
               })))
       by_found none _ = refl
       by_found (some it) is_it = covered bytes it is_it
-  found_covered (maps _) _ covered = covered
-  found_covered (unmaps _) _ covered = covered
-  found_covered (remaps _ _) _ covered = covered
-  found_covered (advises _) _ covered = covered
-  found_covered (discards _) _ covered = covered
-  found_covered starts_thread _ covered = covered
-  found_covered ends_thread _ covered = covered
-  found_covered (ends_process _) _ covered = covered
-  found_covered (waits _ _ _) _ covered = covered
-  found_covered (wakes _ _) _ covered = covered
-  found_covered yields _ covered = covered
-  found_covered (transfers _) _ covered = covered
-  found_covered (sets_up _) _ covered = covered
-  found_covered (reads_size _ _) _ covered = covered
-  found_covered (claims_stack _) _ covered = covered
+  found_covered _ _ covered = covered
 
   enters_fine : {registers : Registers} {service found : Service} {seen : Patch}
       → host.kernel.service_at registers ≡ some service
@@ -223,9 +207,6 @@ mod _ {abi : Abi arm_chip} {host : Host (processor_of arm_chip abi)}
       → Own host x n id task seen later next last
       → IsFineTask host task
       → IsFineTask host next × ¬ (task ≡ absent)
-  stays_fine (computes _ _) _ = (tt, λ never. cc only never)
-  stays_fine (shows _ _ _) _ = (tt, λ never. cc only never)
-  stays_fine (is_lost _ _ _) _ = (tt, λ never. cc only never)
   stays_fine (loads {seen = seen} {address = address} may _) fine =
       (fine, λ never. subst (λ task. MayLoad host seen task address) never may)
   stays_fine (stores {address = address} {value = value} may _) fine =
@@ -240,8 +221,7 @@ mod _ {abi : Abi arm_chip} {host : Host (processor_of arm_chip abi)}
           (λ _ never. absurd (cc only never)) fine,
         λ never. cc only never)
   stays_fine (pauses _) fine = (fine, λ never. cc only never)
-  stays_fine (resumes _ _) _ = (tt, λ never. cc only never)
-  stays_fine leaves _ = (tt, λ never. cc only never)
+  stays_fine _ _ = (tt, λ never. cc only never)
 
   ends_only :
       {now : Process (processor_of arm_chip abi)} {id : ThreadId} {registers : Registers}

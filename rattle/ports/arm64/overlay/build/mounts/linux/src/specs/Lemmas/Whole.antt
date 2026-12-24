@@ -259,13 +259,6 @@ mod _ {abi : Abi arm_chip} {host : Host (processor_of arm_chip abi)} where
             → later ≡ x.count
             → next.process.ended ≡ some status
             → IsReached (threads_of next)
-        by_step _ runs_yet (runs _ _ _ _) _ never = absurd (cc only (runs_yet, never))
-        by_step _ runs_yet (loads _ _ _) _ never = absurd (cc only (runs_yet, never))
-        by_step _ runs_yet (stores _ _ _) _ never = absurd (cc only (runs_yet, never))
-        by_step _ runs_yet (enters _ _ _) _ never = absurd (cc only (runs_yet, never))
-        by_step _ runs_yet (sleeps _ _ _ _ _ _) _ never = absurd (cc only (runs_yet, never))
-        by_step _ runs_yet (resumes _ _ _) _ never = absurd (cc only (runs_yet, never))
-        by_step _ runs_yet (leaves _) _ never = absurd (cc only (runs_yet, never))
         by_step {id} {now = now} before runs_yet
               (serves {service = service} {next = next} is_task steps _ is_by) is_all is_ended =
             let seen = now.seen id in
@@ -284,6 +277,7 @@ mod _ {abi : Abi arm_chip} {host : Host (processor_of arm_chip abi)} where
                     (ap (λ (it : Process (processor_of arm_chip abi)). shared_of it) it.is_after)
                     (reached stops)
             ]
+        by_step _ runs_yet _ _ never = absurd (cc only (runs_yet, never))
 
         by_end : {n : ℕ} {now : State host}
             → Reaches host x first n now

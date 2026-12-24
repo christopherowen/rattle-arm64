@@ -32,21 +32,14 @@ code_is_executable : (contents : Contents)
     → is_code contents ≡ true
     → (rights_of contents ≡ executable) × (may_change contents ≡ false) × (is_per_thread contents ≡ false)
 code_is_executable (Kinds.Code _) _ = (refl, refl, refl)
-code_is_executable (Kinds.Constant _) never = absurd (cc only never)
-code_is_executable (Kinds.Variable _) never = absurd (cc only never)
-code_is_executable (Kinds.Zeroed _ _) never = absurd (cc only never)
-code_is_executable (Kinds.ThreadLocal _ _) never = absurd (cc only never)
-code_is_executable (Kinds.Cache _ _) never = absurd (cc only never)
+code_is_executable _ never = absurd (cc only never)
 
 change_is_writable : (contents : Contents)
     → may_change contents ≡ true
     → rights_of contents ≡ writable
 change_is_writable (Kinds.Code _) never = absurd (cc only never)
 change_is_writable (Kinds.Constant _) never = absurd (cc only never)
-change_is_writable (Kinds.Variable _) _ = refl
-change_is_writable (Kinds.Zeroed _ _) _ = refl
-change_is_writable (Kinds.ThreadLocal _ _) _ = refl
-change_is_writable (Kinds.Cache _ _) _ = refl
+change_is_writable _ _ = refl
 
 mod _ (mapped : Mapped) where
   local_has : (address : ℕ)

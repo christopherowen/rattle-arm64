@@ -21,18 +21,17 @@ from RattleLemmas.Proofs.Tests use or_of_left
 from RattleMemory.Memory use ThreadId
 from RattleThreads.Buffers use Buffered, assigned, seen_by
 from RattleThreads.Kernel use
-    IsEnough, Service, advises, claims_stack, discards, ends_process, ends_thread, filled_with,
-    finds_transfer, kernel_fills, maps, reads_size, remaps, request_for, sent_from, sets_up,
-    starts_thread, transfers, unmaps, waits, wakes, whole_pages, yields
+    IsEnough, Service, advises, filled_with, kernel_fills, maps, reads_size, remaps, request_for,
+    sent_from, starts_thread, unmaps, waits, whole_pages
 from RattleThreads.Machine use
-    Host, IsAnswer, KernelStep, Label, Phase, Process, Task, abandoned, abandons, answered, asking,
-    asleep, by_kernel, charged, clobbers, clobbers_early, copies, copying, count_below, ends,
-    entered, executing, gathers, grants_pages, grants_stack, grants_thread, has_advised, has_copied,
-    has_discarded, has_set_up, has_told, has_yielded, holding, in_kernel, is_new, keeps_pages,
-    moves_pages, other_step, ready, refuses_move, refuses_pages, refuses_stack, refuses_thread,
-    removes_pages, replies, reserves_pages, retries, sends, set_up, settles, skips_sleep, sleeps,
-    sleeps_at, stack_above, starts_discard, stops_sleeping, takes_advice, tells_size, uses_stack,
-    wakes_some, with_task, withdrawn, withdraws, woken_up, working
+    Host, IsAnswer, KernelStep, Label, Phase, Process, Task, abandons, answered, asking, asleep,
+    by_kernel, charged, clobbers, clobbers_early, copies, copying, count_below, ends, entered,
+    gathers, grants_pages, grants_stack, grants_thread, has_advised, has_copied, has_discarded,
+    has_set_up, has_told, has_yielded, holding, in_kernel, is_new, keeps_pages, moves_pages,
+    other_step, ready, refuses_move, refuses_pages, refuses_stack, refuses_thread, removes_pages,
+    replies, reserves_pages, retries, sends, set_up, settles, skips_sleep, sleeps, sleeps_at,
+    stack_above, starts_discard, stops_sleeping, takes_advice, tells_size, uses_stack, wakes_some,
+    with_task, withdraws, woken_up, working
 from RattleThreads.Runs use ProcessSteps, stays, then_steps
 from native.Bool use eqb, ltb
 from native.Decide use ℕ_discrete
@@ -64,32 +63,7 @@ is_asleep _ (in_kernel registers (waits start expected timeout) (asleep may_retr
   may_retry = may_retry;
   is_it = refl;
 }
-is_asleep _ (in_kernel _ (waits _ _ _) entered) never = absurd (cc only never)
-is_asleep _ (in_kernel _ (waits _ _ _) working) never = absurd (cc only never)
-is_asleep _ (in_kernel _ (waits _ _ _) (holding _)) never = absurd (cc only never)
-is_asleep _ (in_kernel _ (waits _ _ _) (asking _)) never = absurd (cc only never)
-is_asleep _ (in_kernel _ (waits _ _ _) (copying _ _)) never = absurd (cc only never)
-is_asleep _ (in_kernel _ (waits _ _ _) abandoned) never = absurd (cc only never)
-is_asleep _ (in_kernel _ (waits _ _ _) withdrawn) never = absurd (cc only never)
-is_asleep _ (in_kernel _ (waits _ _ _) (answered _)) never = absurd (cc only never)
-is_asleep _ (in_kernel _ (maps _) _) never = absurd (cc only never)
-is_asleep _ (in_kernel _ (unmaps _) _) never = absurd (cc only never)
-is_asleep _ (in_kernel _ (remaps _ _) _) never = absurd (cc only never)
-is_asleep _ (in_kernel _ (advises _) _) never = absurd (cc only never)
-is_asleep _ (in_kernel _ (discards _) _) never = absurd (cc only never)
-is_asleep _ (in_kernel _ starts_thread _) never = absurd (cc only never)
-is_asleep _ (in_kernel _ ends_thread _) never = absurd (cc only never)
-is_asleep _ (in_kernel _ (ends_process _) _) never = absurd (cc only never)
-is_asleep _ (in_kernel _ (wakes _ _) _) never = absurd (cc only never)
-is_asleep _ (in_kernel _ yields _) never = absurd (cc only never)
-is_asleep _ (in_kernel _ (transfers _) _) never = absurd (cc only never)
-is_asleep _ (in_kernel _ (finds_transfer _) _) never = absurd (cc only never)
-is_asleep _ (in_kernel _ (sets_up _) _) never = absurd (cc only never)
-is_asleep _ (in_kernel _ (reads_size _ _) _) never = absurd (cc only never)
-is_asleep _ (in_kernel _ (claims_stack _) _) never = absurd (cc only never)
-is_asleep _ (ready _) never = absurd (cc only never)
-is_asleep _ (executing _ _) never = absurd (cc only never)
-is_asleep _ RattleThreads.Machine.absent never = absurd (cc only never)
+is_asleep _ _ never = absurd (cc only never)
 
 -- What a step does to the other threads.
 pub data Affects {abi : Abi arm_chip} (host : Host (processor_of arm_chip abi))
@@ -276,24 +250,10 @@ pub same_phase : (service : Service) (phase next : Phase)
     → is_copying phase ≡ false ⊎ is_copying next ≡ false
     → IsAlike service phase next
     → phase ≡ next
-same_phase _ entered _ _ same = same
-same_phase _ working _ _ same = same
-same_phase _ (asleep _) _ _ same = same
-same_phase _ (holding _) _ _ same = same
-same_phase _ (asking _) _ _ same = same
-same_phase _ abandoned _ _ same = same
-same_phase _ withdrawn _ _ same = same
-same_phase _ (answered _) _ _ same = same
 same_phase _ (copying _ _) (copying _ _) (inl never) _ = absurd (cc only never)
 same_phase _ (copying _ _) (copying _ _) (inr never) _ = absurd (cc only never)
-same_phase _ (copying _ _) entered _ never = absurd never
-same_phase _ (copying _ _) working _ never = absurd never
-same_phase _ (copying _ _) (asleep _) _ never = absurd never
-same_phase _ (copying _ _) (holding _) _ never = absurd never
-same_phase _ (copying _ _) (asking _) _ never = absurd never
-same_phase _ (copying _ _) abandoned _ never = absurd never
-same_phase _ (copying _ _) withdrawn _ never = absurd never
-same_phase _ (copying _ _) (answered _) _ never = absurd never
+same_phase _ (copying _ _) _ _ never = absurd never
+same_phase _ _ _ _ same = same
 
 -- Of an answer that isn't stored yet.
 pub record Copies (service : Service) (phase : Phase) (wanted : ℕ → ℕ) (result : ℤ) : Type 0 where
@@ -309,56 +269,21 @@ copies_too _ (copying own _) _ _ (same, is_it) = record {
   is_it = ap (copying own) is_it;
   same = same;
 }
-copies_too _ entered _ _ never = absurd (cc only never)
-copies_too _ working _ _ never = absurd (cc only never)
-copies_too _ (asleep _) _ _ never = absurd (cc only never)
-copies_too _ (holding _) _ _ never = absurd (cc only never)
-copies_too _ (asking _) _ _ never = absurd (cc only never)
-copies_too _ abandoned _ _ never = absurd (cc only never)
-copies_too _ withdrawn _ _ never = absurd (cc only never)
-copies_too _ (answered _) _ _ never = absurd (cc only never)
+copies_too _ _ _ _ never = absurd (cc only never)
 
 pub alike_again : (service : Service) (phase : Phase) → IsAlike service phase phase
-alike_again _ entered = refl
-alike_again _ working = refl
-alike_again _ (asleep _) = refl
-alike_again _ (holding _) = refl
-alike_again _ (asking _) = refl
-alike_again _ abandoned = refl
-alike_again _ withdrawn = refl
-alike_again _ (answered _) = refl
 alike_again _ (copying _ _) = (λ _ _. refl, refl)
+alike_again _ _ = refl
 
 pub alike_then : (service : Service) (one two three : Phase)
     → IsAlike service one two
     → IsAlike service two three
     → IsAlike service one three
-alike_then service entered _ three same = subst (λ one. IsAlike service one three) (sym same)
-alike_then service working _ three same = subst (λ one. IsAlike service one three) (sym same)
-alike_then service (asleep _) _ three same = subst (λ one. IsAlike service one three) (sym same)
-alike_then service (holding _) _ three same = subst (λ one. IsAlike service one three) (sym same)
-alike_then service (asking _) _ three same = subst (λ one. IsAlike service one three) (sym same)
-alike_then service abandoned _ three same = subst (λ one. IsAlike service one three) (sym same)
-alike_then service withdrawn _ three same = subst (λ one. IsAlike service one three) (sym same)
-alike_then service (answered _) _ three same = subst (λ one. IsAlike service one three) (sym same)
 alike_then _ (copying _ _) (copying _ _) (copying _ _) (same, is_it) = λ (same_too, is_it_too).
     (λ address fills. same address fills ∙ same_too address fills, is_it ∙ is_it_too)
-alike_then _ (copying _ _) (copying _ _) entered _ = λ never. absurd never
-alike_then _ (copying _ _) (copying _ _) working _ = λ never. absurd never
-alike_then _ (copying _ _) (copying _ _) (asleep _) _ = λ never. absurd never
-alike_then _ (copying _ _) (copying _ _) (holding _) _ = λ never. absurd never
-alike_then _ (copying _ _) (copying _ _) (asking _) _ = λ never. absurd never
-alike_then _ (copying _ _) (copying _ _) abandoned _ = λ never. absurd never
-alike_then _ (copying _ _) (copying _ _) withdrawn _ = λ never. absurd never
-alike_then _ (copying _ _) (copying _ _) (answered _) _ = λ never. absurd never
-alike_then _ (copying _ _) entered _ never = absurd never
-alike_then _ (copying _ _) working _ never = absurd never
-alike_then _ (copying _ _) (asleep _) _ never = absurd never
-alike_then _ (copying _ _) (holding _) _ never = absurd never
-alike_then _ (copying _ _) (asking _) _ never = absurd never
-alike_then _ (copying _ _) abandoned _ never = absurd never
-alike_then _ (copying _ _) withdrawn _ never = absurd never
-alike_then _ (copying _ _) (answered _) _ never = absurd never
+alike_then _ (copying _ _) (copying _ _) _ _ = λ never. absurd never
+alike_then _ (copying _ _) _ _ never = absurd never
+alike_then service _ _ three same = subst (λ one. IsAlike service one three) (sym same)
 
 -- ## New pages
 
@@ -374,23 +299,9 @@ pub alike_by : (f : Phase → Bool)
     → ((own other : ℕ → ℕ) (result next : ℤ) → f (copying own result) ≡ f (copying other next))
     → (service : Service) (one two : Phase) → IsAlike service one two
     → f one ≡ f two
-alike_by f _ _ entered _ same = ap f same
-alike_by f _ _ working _ same = ap f same
-alike_by f _ _ (asleep _) _ same = ap f same
-alike_by f _ _ (holding _) _ same = ap f same
-alike_by f _ _ (asking _) _ same = ap f same
-alike_by f _ _ abandoned _ same = ap f same
-alike_by f _ _ withdrawn _ same = ap f same
-alike_by f _ _ (answered _) _ same = ap f same
 alike_by _ alike _ (copying _ _) (copying _ _) _ = alike _ _ _ _
-alike_by _ _ _ (copying _ _) entered never = absurd never
-alike_by _ _ _ (copying _ _) working never = absurd never
-alike_by _ _ _ (copying _ _) (asleep _) never = absurd never
-alike_by _ _ _ (copying _ _) (holding _) never = absurd never
-alike_by _ _ _ (copying _ _) (asking _) never = absurd never
-alike_by _ _ _ (copying _ _) abandoned never = absurd never
-alike_by _ _ _ (copying _ _) withdrawn never = absurd never
-alike_by _ _ _ (copying _ _) (answered _) never = absurd never
+alike_by _ _ _ (copying _ _) _ never = absurd never
+alike_by f _ _ _ _ same = ap f same
 
 mod _ {abi : Abi arm_chip} {host : Host (processor_of arm_chip abi)}
     {now : Process (processor_of arm_chip abi)} {id : ThreadId} {registers : Registers} where
@@ -401,15 +312,7 @@ mod _ {abi : Abi arm_chip} {host : Host (processor_of arm_chip abi)}
   still_granting reserves_pages _ = refl
   still_granting (grants_pages _ _ _ _ _) _ = refl
   still_granting (refuses_pages _) _ = refl
-  still_granting retries never = absurd (cc only never)
-  still_granting settles never = absurd (cc only never)
-  still_granting (stops_sleeping _) never = absurd (cc only never)
-  still_granting (copies _ _ _) never = absurd (cc only never)
-  still_granting (has_copied _) never = absurd (cc only never)
-  still_granting abandons never = absurd (cc only never)
-  still_granting (clobbers _ _ _) never = absurd (cc only never)
-  still_granting withdraws never = absurd (cc only never)
-  still_granting (clobbers_early _ _ _) never = absurd (cc only never)
+  still_granting _ never = absurd (cc only never)
 
   gives : {size : ℕ} {phase : Phase} {start : ℕ} {after : Process (processor_of arm_chip abi)}
       → KernelStep host now id registers (maps size) phase (answered (pos start)) after
@@ -437,32 +340,12 @@ mod _ {abi : Abi arm_chip} {host : Host (processor_of arm_chip abi)}
       → is_new {processor = processor_of arm_chip abi} (in_kernel registers service into) address
         ≡ true
       → (after.memory.ram address ≡ 0) × (host.is_loaded address || now.mapped address ≡ false)
+  gives_zeros _ entered _ _ _ _ never = absurd (cc only never)
   gives_zeros (maps size) (answered (pos _)) step _ grants address new =
       gives step (grants size refl) address new
   gives_zeros (maps _) (answered (negsuc _)) _ _ _ _ never = absurd (cc only never)
   gives_zeros (remaps _ _) (answered _) _ never _ _ _ = absurd never
-  gives_zeros (unmaps _) (answered _) _ _ _ _ never = absurd (cc only never)
-  gives_zeros (advises _) (answered _) _ _ _ _ never = absurd (cc only never)
-  gives_zeros (discards _) (answered _) _ _ _ _ never = absurd (cc only never)
-  gives_zeros starts_thread (answered _) _ _ _ _ never = absurd (cc only never)
-  gives_zeros ends_thread (answered _) _ _ _ _ never = absurd (cc only never)
-  gives_zeros (ends_process _) (answered _) _ _ _ _ never = absurd (cc only never)
-  gives_zeros (waits _ _ _) (answered _) _ _ _ _ never = absurd (cc only never)
-  gives_zeros (wakes _ _) (answered _) _ _ _ _ never = absurd (cc only never)
-  gives_zeros yields (answered _) _ _ _ _ never = absurd (cc only never)
-  gives_zeros (transfers _) (answered _) _ _ _ _ never = absurd (cc only never)
-  gives_zeros (finds_transfer _) (answered _) _ _ _ _ never = absurd (cc only never)
-  gives_zeros (sets_up _) (answered _) _ _ _ _ never = absurd (cc only never)
-  gives_zeros (reads_size _ _) (answered _) _ _ _ _ never = absurd (cc only never)
-  gives_zeros (claims_stack _) (answered _) _ _ _ _ never = absurd (cc only never)
-  gives_zeros _ entered _ _ _ _ never = absurd (cc only never)
-  gives_zeros _ working _ _ _ _ never = absurd (cc only never)
-  gives_zeros _ (asleep _) _ _ _ _ never = absurd (cc only never)
-  gives_zeros _ (holding _) _ _ _ _ never = absurd (cc only never)
-  gives_zeros _ (asking _) _ _ _ _ never = absurd (cc only never)
-  gives_zeros _ (copying _ _) _ _ _ _ never = absurd (cc only never)
-  gives_zeros _ abandoned _ _ _ _ never = absurd (cc only never)
-  gives_zeros _ withdrawn _ _ _ _ never = absurd (cc only never)
+  gives_zeros _ _ _ _ _ _ never = absurd (cc only never)
 
 mod _ {abi : Abi arm_chip} {host : Host (processor_of arm_chip abi)}
     {theirs : Process (processor_of arm_chip abi)} (mine : Process (processor_of arm_chip abi))
@@ -616,14 +499,7 @@ mod _ {abi : Abi arm_chip} {host : Host (processor_of arm_chip abi)}
               ≡ true
             → ⊥
         by_phase (answered result) is_at _ _ = waits_now service result is_at
-        by_phase entered _ _ never = cc only never
-        by_phase working _ _ never = cc only never
-        by_phase (asleep _) _ _ never = cc only never
-        by_phase (holding _) _ _ never = cc only never
-        by_phase (asking _) _ _ never = cc only never
-        by_phase (copying _ _) _ _ never = cc only never
-        by_phase abandoned _ _ never = cc only never
-        by_phase withdrawn _ _ never = cc only never
+        by_phase _ _ _ never = cc only never
 
     same_sleep : (address : ℕ) (other : ThreadId)
         → sleeps_at address (theirs.tasks other) ≡ sleeps_at address (mine.tasks other)
@@ -853,7 +729,6 @@ mod _ {abi : Abi arm_chip} {host : Host (processor_of arm_chip abi)}
     serves_here is_at alike _ (gathers {it}) _ _ =
         simply (from_there entered refl is_at alike) gathers
           (ap (λ bytes. holding (sent_from bytes it)) same_bytes) same refl refl refl
-    serves_here is_at alike _ (uses_stack _ _ _) _ _ = not_at_all is_at alike refl refl
     serves_here is_at alike _ (sends {it} {sent}) _ _ =
         simply (from_there (holding sent) refl is_at alike) sends refl
           (after_both
@@ -869,7 +744,6 @@ mod _ {abi : Abi arm_chip} {host : Host (processor_of arm_chip abi)}
           (λ address _. ap (λ bytes. filled_with it.filled received bytes address) same_bytes, refl)
           (after_both λ all. record all { trace = all.trace ++ [ replied id event ] }) refl refl
           refl
-    serves_here is_at alike _ (copies _ _ _) _ _ = not_at_all is_at alike refl refl
     serves_here {now = now} is_at alike _ (has_copied {service} {wanted} {result} copied) _ _ =
         let it = copies_too service now wanted result alike in
         simply (is_at ∙ ap (in_kernel registers service) it.is_it)
@@ -880,7 +754,6 @@ mod _ {abi : Abi arm_chip} {host : Host (processor_of arm_chip abi)}
           refl same refl refl refl
     serves_here is_at alike _ (abandons {sent = sent}) _ _ =
         simply (from_there (asking sent) refl is_at alike) abandons refl same refl refl refl
-    serves_here is_at alike _ (clobbers _ _ _) _ _ = not_at_all is_at alike refl refl
     serves_here is_at alike _ (withdraws {sent = sent}) _ _ =
         simply (from_there (holding sent) refl is_at alike) withdraws refl same refl refl refl
-    serves_here is_at alike _ (clobbers_early _ _ _) _ _ = not_at_all is_at alike refl refl
+    serves_here is_at alike _ _ _ _ = not_at_all is_at alike refl refl
