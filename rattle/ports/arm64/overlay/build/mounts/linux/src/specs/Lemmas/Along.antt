@@ -82,7 +82,7 @@ mod _ {abi : Abi arm_chip} where
       by_test false _ is_it = inr (sleeps_there task is_it)
 
   -- Linux has nothing more to do where it has answered.
-  not_answered :
+  pub not_answered :
       {host : Host (processor_of arm_chip abi)} {now after : Process (processor_of arm_chip abi)}
       {id : ThreadId} {registers : Registers} {service : Service} (phase : Phase) {into : Phase}
       → KernelStep host now id registers service phase into after

@@ -1,0 +1,205 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- New for ARM64.
+
+-- A step of one thread, by itself, and what it leaves as it is for the others.
+
+use ArmMemory.Arm as Arm
+from ArmMemory.Arm use Execution
+from Prim.Native.Nat use suc, ℕ, ◌<◌, ◌≤◌
+from Rattle.assembler.specs.Arm64.Processor use Registers, arm_chip
+from Rattle.assembler.specs.Running use Abi, processor_of
+from Rattle.linux.specs.Kernel use linux_for
+from Rattle.linux.specs.Lemmas.Between use IsUp, is_awake
+from Rattle.linux.specs.Lemmas.Fences use same_calls
+use Rattle.linux.specs.Lemmas.Moves as Moves
+from Rattle.linux.specs.Lemmas.Moves use Comes, Threads, by_itself, computes, is_lost
+from Rattle.linux.specs.Lemmas.Passed use IsStuck, Passes, shows, stays, stuck_no_fence, works
+from Rattle.linux.specs.Lemmas.Served use IsAwake, is_asleep
+from Rattle.linux.specs.Lemmas.Settled use started
+from Rattle.linux.specs.Lemmas.Tasks use Changed, is_same, is_started, is_woken
+from Rattle.linux.specs.Lemmas.Turn use own_of
+from Rattle.linux.specs.Lemmas.Turns use at_other, at_own
+from Rattle.linux.specs.Parallel use IsBy, just
+from RattleMemory.Memory use ThreadId
+from RattleThreads.Buffers use Patch, assigned
+from RattleThreads.Machine use
+    Host, Process, Task, absent, executing, in_kernel, ready, sleeps_at, with_task
+from std.Bool use Bool, false, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+
+mod _ {abi : Abi arm_chip} where
+  -- All but its tasks and its memory.
+  abbrev pub rest_of : Process (processor_of arm_chip abi) → Process (processor_of arm_chip abi)
+  rest_of process = record process { tasks = λ _. absent; memory = just λ _. 0 }
+
+  pub same_count : (one other : Process (processor_of arm_chip abi))
+      → rest_of one ≡ rest_of other
+      → one.task_count ≡ other.task_count
+  same_count _ _ same = ap (λ (it : Process (processor_of arm_chip abi)). it.task_count) same
+
+mod _ {abi : Abi arm_chip} {host : Host (processor_of arm_chip abi)} where
+  -- What only one thread did.
+  pub record IsOnlyBy (id : ThreadId) (now next : Threads host) : Type 0 where
+    pub same_rest : rest_of next.process ≡ rest_of now.process
+    pub same_task :
+        (other : ThreadId) → ¬ (other ≡ id) → next.process.tasks other ≡ now.process.tasks other
+    pub same_seen : (other : ThreadId) → ¬ (other ≡ id) → next.seen other ≡ now.seen other
+
+  pub by_nobody : {now : Threads host} (id : ThreadId) → IsOnlyBy id now now
+  by_nobody _ = record { same_rest = refl; same_task = λ _ _. refl; same_seen = λ _ _. refl }
+
+  pub only_by :
+      (now : Threads host) (id : ThreadId) (task : Task (processor_of arm_chip abi)) (last : Patch)
+      → IsOnlyBy id now
+          (record { process = with_task now.process id task; seen = assigned now.seen id last })
+  only_by now id task last = record {
+    same_rest = refl;
+    same_task = λ other apart. at_other now.process.tasks id task other apart;
+    same_seen = λ other apart. at_other now.seen id last other apart;
+  }
+
+  pub and_then : {id : ThreadId} {now next later : Threads host}
+      → IsOnlyBy id now next
+      → IsOnlyBy id next later
+      → IsOnlyBy id now later
+  and_then one two = record {
+    same_rest = two.same_rest ∙ one.same_rest;
+    same_task = λ other apart. two.same_task other apart ∙ one.same_task other apart;
+    same_seen = λ other apart. two.same_seen other apart ∙ one.same_seen other apart;
+  }
+
+  pub still_up : {id other : ThreadId} {now next : Threads host}
+      → IsOnlyBy id now next
+      → ¬ (other ≡ id)
+      → IsUp now other
+      → IsUp next other
+  still_up {other = other} {now = now} {next = next} only apart (low, awake) =
+      (omega (low, same_count next.process now.process only.same_rest),
+        ap is_awake (only.same_task other apart) ∙ awake)
+
+  mod _ (is_linux : host.kernel ≡ linux_for abi host.image) {y : Execution}
+      {first : Process (processor_of arm_chip abi)} {id : ThreadId} where
+    -- It has done one more, and `done` is left of its way to `there`.
+    pub record Goes (j : ℕ) (now : Threads host) (done : List Arm.Instruction) (there : Registers)
+        : Type 0 where
+      pub next : Threads host
+      pub comes : Comes host y first (suc j) next
+      pub only : IsOnlyBy id now next
+      pub registers : Registers
+      pub is_ready : next.process.tasks id ≡ ready registers
+      pub passes : Passes host.image registers done there
+
+    pub goes_one :
+        {j : ℕ} {registers there : Registers} {i : Arm.Instruction} {done : List Arm.Instruction}
+        {now : Threads host}
+        → Comes host y first j now
+        → now.process.tasks id ≡ ready registers
+        → Passes host.image registers (i ∷ done) there
+        → IsBy host y id j i
+        → Goes j now done there
+    goes_one {now = now} comes is_ready (works {after = after} nothing does goes) is_it =
+        let one = Moves.goes_on id comes (
+          by_itself is_ready refl
+            (computes (same_calls {host = host} is_linux _ ∙ nothing) does)) in
+        let it = goes_one one (at_own now.process.tasks id (ready after.registers)) goes is_it in
+        record {
+          next = it.next;
+          comes = it.comes;
+          only = and_then (only_by now id (ready after.registers) (now.seen id)) it.only;
+          registers = it.registers;
+          is_ready = it.is_ready;
+          passes = it.passes;
+        }
+    goes_one {now = now} comes is_ready (shows {after = after} nothing does goes) is_it = record {
+      next = _;
+      comes = Moves.goes_on id comes (
+          by_itself is_ready refl
+            (Moves.shows (same_calls {host = host} is_linux _ ∙ nothing) does is_it));
+      only = only_by now id (ready after.registers) (now.seen id);
+      registers = after.registers;
+      is_ready = at_own now.process.tasks id (ready after.registers);
+      passes = goes;
+    }
+
+    -- Where it is stuck, no more is said of it.
+    pub stays_one : {j : ℕ} {registers there : Registers} {now : Threads host}
+        → Comes host y first j now
+        → now.process.tasks id ≡ ready registers
+        → Passes host.image registers [] there
+        → IsStuck host.image there
+        → y.thread j ≡ id
+        → Goes j now [] there
+    stays_one {now = now} comes is_ready (works {after = after} nothing does goes) stuck own =
+        let one = Moves.goes_on id comes (
+          by_itself is_ready refl
+            (computes (same_calls {host = host} is_linux _ ∙ nothing) does)) in
+        let it =
+          stays_one one (at_own now.process.tasks id (ready after.registers)) goes stuck own in
+        record {
+          next = it.next;
+          comes = it.comes;
+          only = and_then (only_by now id (ready after.registers) (now.seen id)) it.only;
+          registers = it.registers;
+          is_ready = it.is_ready;
+          passes = it.passes;
+        }
+    stays_one {there = there} {now = now} comes is_ready stays stuck own = record {
+      next = _;
+      comes = Moves.goes_on id comes (
+          by_itself is_ready refl (
+            is_lost
+              (record {
+                asks_nothing = same_calls {host = host} is_linux _ ∙ stuck.asks_nothing;
+                cannot_run = stuck.cannot_run;
+              })
+              (stuck_no_fence host.image there stuck) own));
+      only = only_by now id (ready there) (now.seen id);
+      registers = there;
+      is_ready = at_own now.process.tasks id (ready there);
+      passes = stays;
+    }
+
+pub is_not_true : (b : Bool) → ¬ (b ≡ true) → b ≡ false
+is_not_true true never = absurd (never refl)
+is_not_true false _ = refl
+
+mod _ {abi : Abi arm_chip} where
+  pub awake_at_none :
+      (task : Task (processor_of arm_chip abi)) → is_awake task ≡ true → IsAwake task
+  awake_at_none task awake address =
+      is_not_true (sleeps_at address task)
+        λ sleeps. cc only (ap is_awake (is_asleep address task sleeps).is_it, awake)
+
+  pub started_new : (task : Task (processor_of arm_chip abi)) (child : Registers)
+      → ((registers : Registers) → ¬ (task ≡ ready registers))
+      → started task (ready child) ≡ some (own_of child)
+  started_new (ready registers) _ never = absurd (never registers refl)
+  started_new (executing _ _) _ _ = refl
+  started_new (in_kernel _ _ _) _ _ = refl
+  started_new absent _ _ = refl
+
+-- What a step does to another thread.
+mod _ {abi : Abi arm_chip} {Begins : Registers → Type 0} {count next id : ℕ} where
+  pub stays_put : {task after : Task (processor_of arm_chip abi)}
+      → Changed Begins count next id task after
+      → id < count
+      → is_awake task ≡ true
+      → after ≡ task
+  stays_put is_same _ _ = refl
+  stays_put is_woken _ never = absurd (cc only never)
+  stays_put (is_started _ is_id _) low _ = absurd (omega (is_id, low))
+
+  -- It is as it was, or in a call, or new.
+  pub how_changed : {task after : Task (processor_of arm_chip abi)}
+      → Changed Begins count next id task after
+      → (after ≡ task)
+        ⊎ ((registers : Registers) → ¬ (after ≡ ready registers))
+        ⊎ (count ≤ id × ((child : Registers) × (after ≡ ready child)))
+  how_changed is_same = inl refl
+  how_changed is_woken = inr (inl λ _ never. cc only never)
+  how_changed (is_started {child = child} _ is_id _) = inr (inr (omega is_id, (child, refl)))

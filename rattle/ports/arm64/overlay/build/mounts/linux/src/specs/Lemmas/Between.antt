@@ -149,7 +149,7 @@ mod _ {abi : Abi arm_chip} {host : Host (processor_of arm_chip abi)}
   silent_awake (Silent.resumes _ _) = (refl, refl)
   silent_awake Silent.leaves = (refl, refl)
 
-  loads_awake : {seen : Patch} {address : ℕ} (task : Task (processor_of arm_chip abi))
+  pub loads_awake : {seen : Patch} {address : ℕ} (task : Task (processor_of arm_chip abi))
       → MayLoad host seen task address
       → is_awake task ≡ true
   loads_awake (ready _) _ = refl
@@ -165,7 +165,7 @@ mod _ {abi : Abi arm_chip} {host : Host (processor_of arm_chip abi)}
   loads_awake (in_kernel _ _ withdrawn) _ = refl
   loads_awake (in_kernel _ _ (answered _)) _ = refl
 
-  stores_awake : {address value : ℕ} (task : Task (processor_of arm_chip abi))
+  pub stores_awake : {address value : ℕ} (task : Task (processor_of arm_chip abi))
       → MayStore host task address value
       → is_awake task ≡ true
   stores_awake (ready _) _ = refl

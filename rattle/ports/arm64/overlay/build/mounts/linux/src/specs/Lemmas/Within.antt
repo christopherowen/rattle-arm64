@@ -1,0 +1,171 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- New for ARM64.
+
+-- Where each thread is when a part `y` of an execution `x` has gone on for as long as `x`.
+
+from ArmMemory.Arm use Execution, IsAllowed, dmb_ish, ldapr
+from ArmMemory.Program use Follows, IsPart, history
+from Prim.Native.Nat use suc, ℕ, ◌<◌, ◌≤◌
+from Rattle.assembler.specs.Arm64.Processor use Registers, arm_chip
+from Rattle.assembler.specs.Running use Abi, processor_of
+from Rattle.linux.specs.Effects use span_of
+from Rattle.linux.specs.Lemmas.Ahead use FenceUpTo
+from Rattle.linux.specs.Lemmas.Between use IsDown, IsUp, NoFence, NoneOf
+from Rattle.linux.specs.Lemmas.Inside use IsAsThere, IsSame, UpTo
+from Rattle.linux.specs.Lemmas.Moves use Comes, Threads
+from Rattle.linux.specs.Lemmas.Onward use rest_of
+from Rattle.linux.specs.Lemmas.Parts use IsFirst, by_linux
+from Rattle.linux.specs.Lemmas.Settled use its_program
+from Rattle.linux.specs.Lemmas.Turns use IsStart
+from Rattle.linux.specs.Lemmas.Walks use NoLinux, OnItsWay
+from Rattle.linux.specs.Lemmas.Whole use threads_of
+from Rattle.linux.specs.Parallel use IsBy, IsRun, Reaches, State, Step, goes_on
+from RattleLanguage.Bytes use Range
+from RattleMemory.Memory use ThreadId
+from RattleThreads.Buffers use Patch
+from RattleThreads.Kernel use Service, waits
+from RattleThreads.Machine use Host, Phase, Process, Task, asleep, entered, in_kernel, ready
+from RattleThreads.Runs use is_answered
+from std.Bool use false, true
+from std.Logic use ◌⊎◌
+from std.Option use Option, none
+from std.Path use ◌≡◌
+
+-- `y` is a part of an execution `x` of a process, follows the program too, and is allowed. The process starts as Linux
+-- starts one, and hasn't ended then.
+pub record LiesIn {abi : Abi arm_chip} (host : Host (processor_of arm_chip abi)) (x : Execution)
+    (first : Process (processor_of arm_chip abi)) (last : State host) (y : Execution) : Type 1 where
+  pub start : IsStart host first
+  pub runs_first : first.ended ≡ none
+  pub run : IsRun host x first last
+  pub part : IsPart y x
+  pub follows : Follows (its_program start run) y
+  pub allowed : IsAllowed y
+
+mod _ {abi : Abi arm_chip} {host : Host (processor_of arm_chip abi)} {x y : Execution}
+    {first : Process (processor_of arm_chip abi)} {last : State host}
+    (lies : LiesIn host x first last y) where
+  open lies use start, run, part, follows, allowed
+
+  -- Why it does nothing more in `y`.
+  pub data Stopped (id : ThreadId) {count : ℕ} {then : State host}
+      (before : Reaches host x first count then) : Type 0 where
+    is_done : NoneOf x id count x.count → Stopped id before
+    is_left_out :
+        {later : ℕ} {next : State host} {going : then.process.ended ≡ none}
+        {step : Step host x count then id later next}
+        → IsFirst (goes_on id before going step) run.reaches
+        → count < later
+        → Stopped id before
+    -- It sleeps, or hasn't begun. If it does anything more in `x`, that begins with a fence.
+    is_down :
+        IsDown (threads_of then) id
+        → ((e : ℕ) → count ≤ e → e < x.count → x.thread e ≡ id → FenceUpTo x count id e)
+        → Stopped id before
+
+  -- `y` has only the first instruction of a wait, and Linux loads the word next.
+  pub record IsReading (id : ThreadId) (n : ℕ) (task : Task (processor_of arm_chip abi))
+      : Type 0 where
+    pub registers : Registers
+    pub address : ℕ
+    pub expected : ℕ
+    pub timeout : Option Range
+    pub bytes : ℕ → ℕ
+    pub is_it : task ≡ in_kernel registers (waits address expected timeout) entered
+    pub is_inside : n < x.count
+    pub is_next : IsBy host x id n (ldapr (span_of bytes address 4))
+
+  -- Where a thread is that has done all that it does in `y`.
+  pub data AtEnd (id : ThreadId) (task : Task (processor_of arm_chip abi)) (seen : Patch)
+      : Type 0 where
+    stands_there : {count : ℕ} {then : State host} {before : Reaches host x first count then}
+        → IsFirst before run.reaches
+        → task ≡ then.process.tasks id
+        → seen ≡ then.seen id
+        → history y id y.count ≡ history x id count
+        → Stopped id before
+        → AtEnd id task seen
+    -- The thread is in a call, and has only the fence that comes first there. With that `x` is over too, or Linux loads
+    -- a word next. Not said here: that the `count`-th instruction is that fence, and if the process ends with it.
+    is_paused :
+        {count : ℕ} {then : State host} {before : Reaches host x first count then}
+        {registers : Registers} {service : Service} {phase : Phase}
+        → IsFirst before run.reaches
+        → task ≡ then.process.tasks id
+        → task ≡ in_kernel registers service phase
+        → is_answered task ≡ false
+        → seen ≡ then.seen id
+        → history y id y.count ≡ history x id (suc count)
+        → (suc count ≡ x.count) ⊎ IsReading id (suc count) task
+        → AtEnd id task seen
+    -- It sleeps, and only the fence after that is missing. Not said here: what it has seen.
+    is_nearly_asleep :
+        {count : ℕ} {then : State host} {before : Reaches host x first count then}
+        {address expected : ℕ} {registers : Registers} {timeout : Option Range} {bytes : ℕ → ℕ}
+        → IsFirst before run.reaches
+        → then.process.tasks id ≡ in_kernel registers (waits address expected timeout) entered
+        → task ≡ in_kernel registers (waits address expected timeout) (asleep true)
+        → history y id y.count ≡ history x id (suc (suc count))
+        → suc (suc count) < x.count
+        → IsBy host x id (suc count) (ldapr (span_of bytes address 4))
+        → IsBy host x id (suc (suc count)) dmb_ish
+        → AtEnd id task seen
+
+  pub record IsOther (id : ThreadId) : Type 0 where
+    pub at : ℕ
+    pub is_inside : at < y.count
+    pub own : y.thread at ≡ id
+    pub is_other : ¬ (y.does at ≡ x.does (part.place at))
+
+  -- It goes by itself, and not as in `x`. Or it has done all that it does in `y`, and then it may be where `x` has it.
+  pub data Apart (id : ThreadId) (j : ℕ) (task : Task (processor_of arm_chip abi)) (seen : Patch)
+      : Type 0 where
+    walks : {registers : Registers}
+        → task ≡ ready registers
+        → OnItsWay start run part follows allowed id j registers
+        → NoLinux start run part follows allowed id j
+        → IsOther id
+        → Apart id j task seen
+    is_over : NoneOf y id j y.count → AtEnd id task seen → Apart id j task seen
+
+  -- By itself it does the same until its next call, which it gets to in `y`, or until its end there.
+  abbrev pub Sure : (id : ThreadId) (j : ℕ) → Type 0
+  Sure id j =
+      ((m : ℕ) → j ≤ m → m < y.count → IsAsThere part id m)
+      ⊎ (m : ℕ) × (j ≤ m)
+        × (m < y.count)
+        × (y.thread m ≡ id)
+        × (by_linux run.reaches (part.place m) ≡ true)
+
+  -- As long as `y` has a fence left, it is awake, so nothing that Linux does for others changes it.
+  abbrev pub AreUp : (j : ℕ) (there : State host) (now : Threads host) (id : ThreadId) → Type 0
+  AreUp j there now id = (IsUp (threads_of there) id × IsUp now id) ⊎ NoFence y j y.count
+
+  pub data Stands (n j : ℕ) (there : State host) (now : Threads host) (id : ThreadId) : Type 0 where
+    as_there :
+        now.process.tasks id ≡ there.process.tasks id
+        → now.seen id ≡ there.seen id
+        → IsSame part id n j
+        → ((registers : Registers)
+            → there.process.tasks id ≡ ready registers
+            → host.kernel.service_at registers ≡ none
+            → Sure id j)
+        → Stands n j there now id
+    is_apart :
+        Apart id j (now.process.tasks id) (now.seen id)
+        → AreUp j there now id
+        → Stands n j there now id
+
+  abbrev pub Shares : (j : ℕ) (there : State host) (now : Threads host) → Type 0
+  Shares j there now = (rest_of now.process ≡ rest_of there.process) ⊎ NoFence y j y.count
+
+  -- `y` has gone on for as long as `x`.
+  pub record Within (n : ℕ) (there : State host) : Type 0 where
+    pub j : ℕ
+    pub now : Threads host
+    pub comes : Comes host y first j now
+    pub up_to : UpTo part n j
+    pub shares : Shares j there now
+    pub stands : (id : ThreadId) → Stands n j there now id

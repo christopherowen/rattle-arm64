@@ -1,0 +1,264 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- New for ARM64.
+
+-- A step of `x` with one instruction or none, and what its part `y` has of that: all, or nothing.
+
+use ArmMemory.Arm as Arm
+from ArmMemory.Arm use Execution
+from Prim.Native.Nat use suc, ℕ, ◌<◌
+from Rattle.assembler.specs.Arm64.Processor use Registers, arm_chip
+from Rattle.assembler.specs.Running use Abi, processor_of
+from Rattle.linux.specs.Lemmas.Between use IsUp, NoFence, NoneOf, is_awake
+from Rattle.linux.specs.Lemmas.Inside use
+    Has, IsSame, UpTo, is_next, none_left, same_takes, stays_same, takes
+use Rattle.linux.specs.Lemmas.Moves as Moves
+from Rattle.linux.specs.Lemmas.Moves use Comes, Own, Threads, by_itself
+from Rattle.linux.specs.Lemmas.Onward use
+    Goes, IsOnlyBy, by_nobody, goes_one, only_by, same_count, stays_one
+from Rattle.linux.specs.Lemmas.Others use own_goes, sure_later, up_later
+from Rattle.linux.specs.Lemmas.Parts use
+    IsFirst, before_it, by_linux, for_it, is_longer_run, linux_in_step, step_thread
+from Rattle.linux.specs.Lemmas.Passed use IsStuck, Passes
+from Rattle.linux.specs.Lemmas.Turns use at_own
+from Rattle.linux.specs.Lemmas.Walks use left_from, left_own, still_on
+from Rattle.linux.specs.Lemmas.Whole use threads_of
+from Rattle.linux.specs.Lemmas.Within use
+    LiesIn, Shares, Stands, Sure, Within, as_there, is_apart, is_left_out, is_over, stands_there,
+    walks
+from Rattle.linux.specs.Parallel use IsBy, Reaches, State, Step, goes_on
+from RattleMemory.Memory use ThreadId
+from RattleThreads.Machine use Host, Process, Task, ready
+from std.Bool use false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use none
+from std.Path use ap, subst, sym, ◌∙◌, ◌≡◌
+
+mod _ {abi : Abi arm_chip} {host : Host (processor_of arm_chip abi)} {x y : Execution}
+    {first : Process (processor_of arm_chip abi)} {last : State host}
+    (lies : LiesIn host x first last y) where
+  open lies use start, run, part, follows, allowed
+
+  mod _ {n : ℕ} {there next : State host} {own : ThreadId} (within : Within lies n there)
+      (in_x : IsOnlyBy own (threads_of there) (threads_of next)) where
+    -- One without an instruction.
+    pub quietly : {task : Task (processor_of arm_chip abi)}
+        → there.process.tasks own ≡ task
+        → ((j : ℕ)
+            → Own host y j own task (there.seen own) j (next.process.tasks own) (next.seen own))
+        → (IsUp (threads_of there) own → IsUp (threads_of next) own)
+        → ((now : Threads host)
+            → now.process.tasks own ≡ next.process.tasks own
+            → now.seen own ≡ next.seen own
+            → IsSame part own n within.j
+            → Shares lies within.j next now
+            → ((registers : Registers)
+                → there.process.tasks own ≡ ready registers
+                → host.kernel.service_at registers ≡ none
+                → Sure lies own within.j)
+            → Stands lies n within.j next now own)
+        → Within lies n next
+    quietly {task} is_task move still_there then_stands = by_place (within.stands own)
+      where
+        by_place : Stands lies n within.j there within.now own → Within lies n next
+        by_place (as_there is_mine is_seen same sure) =
+            let now = within.now in
+            let then = next.process.tasks own in
+            let in_y = only_by now own then (next.seen own) in
+            own_goes lies within in_x in_y omega (λ _ late early. absurd (omega (late, early)))
+              omega
+              (Moves.goes_on own within.comes
+                (by_itself (is_mine ∙ is_task) is_seen (move within.j)))
+              within.up_to
+              (then_stands _ (at_own now.process.tasks own then)
+                (at_own now.seen own (next.seen own)) same
+                (elim within.shares [
+                  | inl shared ↦ inl (shared ∙ sym in_x.same_rest)
+                  | inr no_fence ↦ inr no_fence
+                ])
+                sure)
+        by_place (is_apart it are_up) =
+            own_goes lies within in_x (by_nobody own) omega
+              (λ _ late early. absurd (omega (late, early))) omega within.comes within.up_to
+              (is_apart it (elim are_up [
+                | inl (one, two) ↦ inl (still_there one, two)
+                | inr no_fence ↦ inr no_fence
+              ]))
+
+  mod _ {n : ℕ} {there : State host} {before : Reaches host x first n there} {own : ThreadId}
+      {going : there.process.ended ≡ none} {later : ℕ} {next : State host}
+      {step : Step host x n there own later next}
+      (is_first : IsFirst (goes_on own before going step) run.reaches) (more : n < later)
+      (within : Within lies n there) where
+    abbrev j : ℕ
+    j = within.j
+
+    own_n : x.thread n ≡ own
+    own_n = step_thread step n omega more
+
+    is_inside : n < x.count
+    is_inside = omega (more, is_longer_run is_first)
+
+    mod _ (in_x : IsOnlyBy own (threads_of there) (threads_of next)) where
+      -- One that `y` doesn't have, so it has nothing more of the thread.
+      pub skips_it :
+          ¬ Has part n
+          → (IsUp (threads_of there) own × IsUp (threads_of next) own) ⊎ NoFence y j y.count
+          → Within lies later next
+      skips_it has_not are_up =
+          own_goes lies within in_x (by_nobody own) omega (step_thread step) omega within.comes
+            up_to (by_place (within.stands own))
+        where
+          none_there : NoneOf y own j y.count
+          none_there = none_left part within.up_to has_not is_inside own_n
+
+          up_to : UpTo part later j
+          up_to = up_later lies within.up_to omega (step_thread step) none_there
+
+          by_place : Stands lies n j there within.now own → Stands lies later j next within.now own
+          by_place (as_there is_task is_seen same _) =
+              is_apart
+                (is_over none_there (
+                  stands_there (before_it is_first) is_task is_seen
+                    (stays_same y own j y.count within.up_to.is_inside none_there ∙ same)
+                    (is_left_out is_first more)))
+                (elim are_up [
+                  | inr no_fence ↦ inr no_fence
+                  | inl (one, two) ↦ elim within.shares [
+                    | inr no_fence ↦ inr no_fence
+                    | inl shared ↦ inl (two,
+                        (omega (one.0, same_count within.now.process there.process shared),
+                        ap is_awake is_task ∙ one.1))
+                  ]
+                ])
+          by_place (is_apart it up_there) = is_apart it (elim are_up [
+            | inr no_fence ↦ inr no_fence
+            | inl (_, two) ↦ elim up_there [
+              | inr no_fence ↦ inr no_fence
+              | inl (_, mine) ↦ inl (two, mine)
+            ]
+          ])
+
+      -- One that it has.
+      pub takes_it : {task : Task (processor_of arm_chip abi)}
+          → later ≡ suc n
+          → Has part n
+          → there.process.tasks own ≡ task
+          → (y.thread j ≡ own
+              → IsSame part own n j
+              → ((registers : Registers)
+                  → there.process.tasks own ≡ ready registers
+                  → host.kernel.service_at registers ≡ none
+                  → Sure lies own j)
+              → y.does j ≡ x.does n)
+          → (IsBy host y own j (x.does n)
+              → Own host y j own task
+                  (there.seen own)
+                  (suc j)
+                  (next.process.tasks own)
+                  (next.seen own))
+          → (for_it step ≡ true
+              × ((registers : Registers)
+                  → next.process.tasks own ≡ ready registers
+                  → ¬ (host.kernel.service_at registers ≡ none)))
+            ⊎ (for_it step ≡ false
+                × (IsUp (threads_of next) own)
+                × ((registers : Registers) × (there.process.tasks own ≡ ready registers)
+                    × (host.kernel.service_at registers ≡ none)))
+          → Within lies later next
+      takes_it {task} is_one has is_task does_same move by_whom = by_place (within.stands own)
+        where
+          h : j < y.count
+          h = (is_next part within.up_to has).0
+
+          is_n : part.place j ≡ n
+          is_n = (is_next part within.up_to has).1
+
+          own_j : y.thread j ≡ own
+          own_j = part.same_thread j h ∙ ap x.thread is_n ∙ own_n
+
+          linux_here : by_linux run.reaches (part.place j) ≡ for_it step
+          linux_here = ap (by_linux run.reaches) is_n ∙ linux_in_step is_first n omega more
+
+          ends_with : (then : Threads host)
+              → IsOnlyBy own within.now then
+              → Comes host y first (suc j) then
+              → Stands lies (suc n) (suc j) next then own
+              → Within lies later next
+          ends_with then in_y comes stands =
+              own_goes lies within in_x in_y omega (step_thread step) omega comes
+                (subst (λ later. UpTo part later (suc j)) (sym is_one)
+                  (takes part within.up_to has))
+                (subst (λ later. Stands lies later (suc j) next then own) (sym is_one) stands)
+
+          by_place : Stands lies n j there within.now own → Within lies later next
+          by_place (as_there is_mine is_seen same sure) =
+              let now = within.now in
+              let then = next.process.tasks own in
+              let same_it = does_same own_j same sure in
+              ends_with _ (only_by now own then (next.seen own))
+                (Moves.goes_on own within.comes
+                  (by_itself (is_mine ∙ is_task) is_seen (move (own_j, same_it))))
+                (as_there (at_own now.process.tasks own then) (at_own now.seen own (next.seen own))
+                  (same_takes part own within.up_to has (λ _. same_it ∙ ap x.does (sym is_n)) same)
+                  (elim by_whom [
+                    | inl (_, asks) ↦
+                        λ registers is_ready nothing. absurd (asks registers is_ready nothing)
+                    | inr (by_it, _, (registers, is_ready, nothing)) ↦ λ _ _ _.
+                        sure_later lies omega
+                          (λ m late early _.
+                            ap (λ m. by_linux run.reaches (part.place m)) (omega (late, early))
+                            ∙ linux_here
+                            ∙ by_it)
+                          (sure registers is_ready nothing)
+                  ]))
+          by_place (is_apart (is_over none_there _) _) = absurd (none_there j omega h own_j)
+          by_place (is_apart (walks {registers} is_ready it no_linux other) are_up) = elim by_whom [
+            | inl (by_linux, _) ↦ absurd (cc only (no_linux j omega h own_j, linux_here, by_linux))
+            | inr (_, up, _) ↦ goes_with up it.went it.more it.is_left it.passes it.is_all
+          ]
+            where
+              left_too : left_from y own j ≡ y.does j ∷ left_from y own (suc j)
+              left_too = left_own y own j h own_j
+
+              walks_on : {went more : List Arm.Instruction}
+                  → IsUp (threads_of next) own
+                  → left_from y own (suc j) ≡ went ++ more
+                  → (more ≡ []) ⊎ IsStuck host.image it.there
+                  → Goes start.is_linux {y = y} {first = first} {id = own} j within.now went
+                      it.there
+                  → Within lies later next
+              walks_on {went} {more} up is_left is_all goes =
+                  ends_with goes.next goes.only goes.comes (
+                    is_apart
+                      (walks goes.is_ready
+                        (still_on start run part follows allowed it is_left goes.passes is_all)
+                        (λ m late. no_linux m (omega late)) other)
+                      (elim are_up [
+                        | inr no_fence ↦ inr λ m late. no_fence m (omega late)
+                        | inl (_, mine) ↦ inl (up,
+                            (omega (mine.0,
+                              same_count goes.next.process within.now.process goes.only.same_rest),
+                            ap is_awake goes.is_ready))
+                      ]))
+
+              goes_with :
+                  IsUp (threads_of next) own
+                  → (went more : List Arm.Instruction) → left_from y own j ≡ went ++ more
+                  → Passes host.image registers went it.there
+                  → (more ≡ []) ⊎ IsStuck host.image it.there
+                  → Within lies later next
+              goes_with up (i ∷ went) more is_left passes is_all =
+                  let (is_it, rest) : (y.does j ≡ i) × (left_from y own (suc j) ≡ went ++ more) =
+                    let whole = sym left_too ∙ is_left in (cc only whole, cc only whole) in
+                  walks_on up rest is_all
+                    (goes_one start.is_linux within.comes is_ready passes (own_j, is_it))
+              goes_with _ [] [] is_left _ _ = absurd (cc only (left_too, is_left))
+              goes_with _ [] (i ∷ more) is_left passes (inl never) = absurd (cc only never)
+              goes_with up [] (i ∷ more) is_left passes (inr stuck) =
+                  let rest : left_from y own (suc j) ≡ [] ++ more =
+                    let whole = sym left_too ∙ is_left in cc only whole in
+                  walks_on up rest (inr stuck)
+                    (stays_one start.is_linux within.comes is_ready passes stuck own_j)

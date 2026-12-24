@@ -34,11 +34,15 @@ from RattleThreads.Machine use
     wakes_some, with_task, withdrawn, withdraws, woken_up, working
 from RattleThreads.Runs use ProcessSteps, stays, then_steps
 from native.Bool use eqb, ltb
+from native.Decide use ℕ_discrete
 from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
 from std.List use List, [], ◌++◌, ◌∷◌
 from std.Logic use inl, inr, ◌⊎◌
 from std.Option use Option, none, some
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev pub IsAwake : {abi : Abi arm_chip} → Task (processor_of arm_chip abi) → Type 0
+IsAwake task = (address : ℕ) → sleeps_at address task ≡ false
 
 pub record Sleeps {abi : Abi arm_chip} (task : Task (processor_of arm_chip abi)) : Type 0 where
   pub registers : Registers
@@ -112,6 +116,142 @@ pub affects :
 affects (wakes_some {address} is_woken _ _ sleep _) = wakes_them address is_woken sleep refl refl
 affects (grants_thread child _ _ forks) = begins_one child forks refl refl
 affects _ = nobody refl refl
+
+mod _ {abi : Abi arm_chip} {host : Host (processor_of arm_chip abi)}
+    {now : Process (processor_of arm_chip abi)} {id : ThreadId} {registers : Registers} where
+  abbrev Tasks : Type 0
+  Tasks = ThreadId → Task (processor_of arm_chip abi)
+
+  -- The thread is awake, wherever it is.
+  abbrev pub IsApart : (tasks : ThreadId → Task (processor_of arm_chip abi)) → ThreadId → Type 0
+  IsApart tasks other =
+      ¬ (other ≡ now.task_count) × IsAwake (now.tasks other) × IsAwake (tasks other)
+
+  -- Other threads that are awake can be at any other tasks.
+  pub record Retasked (service : Service) (phase next : Phase) (tasks : Tasks)
+      (after : Process (processor_of arm_chip abi)) : Type 0 where
+    pub after_tasks : Tasks
+    pub step :
+        KernelStep host
+          (record now { tasks = tasks })
+          id registers service phase next
+          (record after { tasks = after_tasks })
+    pub same :
+        (other : ThreadId) → tasks other ≡ now.tasks other → after_tasks other ≡ after.tasks other
+    pub apart : (other : ThreadId)
+        → IsApart tasks other
+        → (after_tasks other ≡ tasks other) × (after.tasks other ≡ now.tasks other)
+
+  changes_none :
+      {service : Service} {phase next : Phase} {after : Process (processor_of arm_chip abi)}
+      {tasks : Tasks}
+      → after.tasks ≡ now.tasks
+      → KernelStep host
+          (record now { tasks = tasks })
+          id registers service phase next
+          (record after { tasks = tasks })
+      → Retasked service phase next tasks after
+  changes_none {tasks = tasks} same_tasks step = record {
+    after_tasks = tasks;
+    step = step;
+    same = λ other is_it. is_it ∙ ap (λ (tasks : Tasks). tasks other) (sym same_tasks);
+    apart = λ other _. (refl, ap (λ (tasks : Tasks). tasks other) same_tasks);
+  }
+
+  pub retasks :
+      {service : Service} {phase next : Phase} {after : Process (processor_of arm_chip abi)}
+      (tasks : Tasks)
+      → ((other : ThreadId) → (tasks other ≡ now.tasks other) ⊎ IsApart tasks other)
+      → KernelStep host now id registers service phase next after
+      → Retasked service phase next tasks after
+  retasks tasks each (wakes_some {address} is_woken result drained sleep enough) = record {
+    after_tasks = λ own. cond (is_woken own) (woken_up (tasks own)) (tasks own);
+    step =
+        wakes_some is_woken result drained
+          (λ own woken. elim (each own) [
+            | inl same ↦ ap (sleeps_at address) same ∙ sleep own woken
+            | inr (_, was, _) ↦ absurd (cc only (was address, sleep own woken))
+          ])
+          (elim enough [
+            | inl few ↦ inl few
+            | inr all ↦ inr λ own. elim (each own) [
+              | inl same ↦ all own ∙ ap (sleeps_at address) (sym same)
+              | inr (_, was, is) ↦ all own ∙ was address ∙ sym (is address)
+            ]
+          ]);
+    same = λ own is_it.
+        ap (λ (task : Task (processor_of arm_chip abi)). cond (is_woken own) (woken_up task) task)
+          is_it;
+    apart = λ own (_, was, _).
+        let stays = not_woken (is_woken own) (sleep own) (was address) in
+        (rw stays refl, rw stays refl);
+  }
+    where
+      not_woken : {task : Task (processor_of arm_chip abi)} (test : Bool)
+          → (test ≡ true → sleeps_at address task ≡ true)
+          → sleeps_at address task ≡ false
+          → test ≡ false
+      not_woken false _ _ = refl
+      not_woken true sleeps_now was = absurd (cc only (sleeps_now refl, was))
+  retasks tasks each (grants_thread child number drained forks) = record {
+    after_tasks = assigned tasks now.task_count (ready child);
+    step = grants_thread child number drained forks;
+    same = λ own is_it. elim (ℕ_discrete own now.task_count) [
+      | yes is_new ↦
+          subst
+            (λ own.
+              assigned tasks now.task_count (ready child) own
+              ≡ assigned now.tasks now.task_count (ready child) own)
+            (sym is_new)
+            (at_own tasks now.task_count (ready child)
+              ∙ sym (at_own now.tasks now.task_count (ready child)))
+      | no old ↦
+          at_other tasks now.task_count (ready child) own old
+          ∙ is_it
+          ∙ sym (at_other now.tasks now.task_count (ready child) own old)
+    ];
+    apart = λ own (old, _, _). (at_other tasks now.task_count (ready child) own old,
+        at_other now.tasks now.task_count (ready child) own old);
+  }
+  retasks _ _ reserves_pages = changes_none refl reserves_pages
+  retasks _ _ (grants_pages start whole low fits free) =
+      changes_none refl (grants_pages start whole low fits free)
+  retasks _ _ (refuses_pages error) = changes_none refl (refuses_pages error)
+  retasks _ _ (removes_pages result drained) = changes_none refl (removes_pages result drained)
+  retasks _ _ (keeps_pages result drained) = changes_none refl (keeps_pages result drained)
+  retasks _ _ (moves_pages start whole low fits free) =
+      changes_none refl (moves_pages start whole low fits free)
+  retasks _ _ (refuses_move error) = changes_none refl (refuses_move error)
+  retasks _ _ takes_advice = changes_none refl takes_advice
+  retasks _ _ (has_advised result) = changes_none refl (has_advised result)
+  retasks _ _ (starts_discard drained) = changes_none refl (starts_discard drained)
+  retasks _ _ (has_discarded result) = changes_none refl (has_discarded result)
+  retasks _ _ (refuses_thread error) = changes_none refl (refuses_thread error)
+  retasks _ _ set_up = changes_none refl set_up
+  retasks _ _ (has_set_up drained) = changes_none refl (has_set_up drained)
+  retasks _ _ (tells_size wanted answers) = changes_none refl (tells_size wanted answers)
+  retasks _ _ (has_told answers) = changes_none refl (has_told answers)
+  retasks _ _ (grants_stack bytes is_there) = changes_none refl (grants_stack bytes is_there)
+  retasks _ _ refuses_stack = changes_none refl refuses_stack
+  retasks _ _ ends = changes_none refl ends
+  retasks _ _ (sleeps drained is_word) = changes_none refl (sleeps drained is_word)
+  retasks _ _ retries = changes_none refl retries
+  retasks _ _ settles = changes_none refl settles
+  retasks _ _ (skips_sleep result) = changes_none refl (skips_sleep result)
+  retasks _ _ (stops_sleeping result) = changes_none refl (stops_sleeping result)
+  retasks _ _ (has_yielded result) = changes_none refl (has_yielded result)
+  retasks _ _ gathers = changes_none refl gathers
+  retasks _ _ (uses_stack piece can inside) = changes_none refl (uses_stack piece can inside)
+  retasks _ _ sends = changes_none refl sends
+  retasks _ _ (replies row received result event is_it has_row allows fits fills) =
+      changes_none refl (replies row received result event is_it has_row allows fits fills)
+  retasks _ _ (copies piece can inside) = changes_none refl (copies piece can inside)
+  retasks _ _ (has_copied copied) = changes_none refl (has_copied copied)
+  retasks _ _ abandons = changes_none refl abandons
+  retasks _ _ (clobbers piece can inside) = changes_none refl (clobbers piece can inside)
+  retasks _ _ withdraws = changes_none refl withdraws
+  retasks _ _ (clobbers_early piece can inside) =
+      changes_none refl (clobbers_early piece can inside)
 
 -- ## In the machine
 
