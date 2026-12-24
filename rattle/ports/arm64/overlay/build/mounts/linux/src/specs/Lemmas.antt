@@ -10,6 +10,7 @@ pub mod Ahead
 pub mod Alone
 pub mod Along
 pub mod Answers
+pub mod Asking
 pub mod AtFence
 pub mod Beside
 pub mod Between
@@ -19,6 +20,7 @@ pub mod Calls
 pub mod Carries
 pub mod Chain
 pub mod Claim
+pub mod Clash
 pub mod Close
 pub mod Complete
 pub mod Covered
@@ -28,6 +30,7 @@ pub mod Fences
 pub mod Following
 pub mod Found
 pub mod Goes
+pub mod Held
 pub mod InOrder
 pub mod Inside
 pub mod Kernel
@@ -36,6 +39,7 @@ pub mod Listed
 pub mod Meaning
 pub mod Messages
 pub mod Moves
+pub mod NeverClash
 pub mod OnBuffers
 pub mod Onward
 pub mod Places
@@ -45,6 +49,7 @@ pub mod Reports
 pub mod Operands
 pub mod OneStep
 pub mod Others
+pub mod Owned
 pub mod Partly
 pub mod Parts
 pub mod Passed

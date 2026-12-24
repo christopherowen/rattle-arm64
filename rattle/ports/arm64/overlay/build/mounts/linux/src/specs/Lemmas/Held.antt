@@ -1,0 +1,543 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- New for ARM64.
+
+-- A thread that is at a call or in one, or that isn't there. If it does nothing more in an execution, and its program
+-- asks for anything next, that is a fence: a trap has one, and one is where a call returns to and where a new thread
+-- begins.
+
+use ArmMemory.Arm as Arm
+from ArmMemory.Arm use Execution
+from ArmMemory.Program use Request, fences, history
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.assembler.specs.Arm64.Instructions use dmb
+from Rattle.assembler.specs.Arm64.Machine use fetched
+from Rattle.assembler.specs.Arm64.Processor use Registers, arm_chip, code_text, counter_in
+from Rattle.assembler.specs.Running use Abi, processor_of
+from Rattle.linux.specs.Effects use Does, Flow, Sources
+from Rattle.linux.specs.Kernel use Forked, dmb_word
+from Rattle.linux.specs.Lemmas.Along use subst2
+from Rattle.linux.specs.Lemmas.Between use NoneOf
+from Rattle.linux.specs.Lemmas.Enough use request_at
+from Rattle.linux.specs.Lemmas.Fences use
+    AwaitsFence, Called, IsFineTask, asks_not, fine, meets_fence, resumed_awaits, same_calls,
+    shows_fence
+from Rattle.linux.specs.Lemmas.Following use ends_left, number_of
+from Rattle.linux.specs.Lemmas.Inside use stays_same
+from Rattle.linux.specs.Lemmas.Kernel use decodes_dmb, is_trap
+from Rattle.linux.specs.Lemmas.Parts use
+    IsAtCall, IsFirst, beside, further, is_alone, is_called, is_longer_run, itself, step_thread,
+    walks_since
+from Rattle.linux.specs.Lemmas.Passed use
+    Passes, Stands, is_about, is_calling, is_stuck, is_tired, passes, shows, stays, stuck_no_fence,
+    works
+from Rattle.linux.specs.Lemmas.Settled use grows, its_program, not_started, starts_of, story_of
+from Rattle.linux.specs.Lemmas.Story use end_at, start_of, told_at
+from Rattle.linux.specs.Lemmas.Taken use ordinary_next
+from Rattle.linux.specs.Lemmas.Tasks use
+    Changed, IsAtFence, IsChild, changes, filled, is_same, is_started, is_woken, some_bytes
+from Rattle.linux.specs.Lemmas.Turn use Own, is_taken, no_trap, ordinary, own_of, turn_at
+from Rattle.linux.specs.Lemmas.Turns use IsStart, at_other, at_own
+from Rattle.linux.specs.Lemmas.Walk use End, Thread, begun, stops, walk
+from Rattle.linux.specs.Lemmas.Whole use comes
+from Rattle.linux.specs.Parallel use
+    IsRun, MayLoad, MayStore, Reaches, Shows, State, Step, begins, enters, goes_on, leaves, loads,
+    resumes, runs, serves, sleeps, stores
+from RattleFunction.Processor use Cpu, Image
+from RattleLists.Cases use same_some
+from RattleMemory.Memory use ThreadId
+from RattleThreads.Kernel use Kernel, Service, ends_thread, waits
+from RattleThreads.Machine use
+    Host, Phase, Process, Task, absent, answered, asleep, entered, in_kernel, ready
+from RattleThreads.Runs use is_answered
+from native.Decide use dec_lt, ℕ_discrete
+from native.List use get_elem?-eq-none, length, length-append
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], append-eq-nil_iff, append-nil, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+mod _ {abi : Abi arm_chip} {host : Host (processor_of arm_chip abi)} {x : Execution}
+    {first : Process (processor_of arm_chip abi)} where
+  -- ## A thread that is gone
+
+  -- It left, and has done nothing since.
+  record HasLeft {last : ℕ} {then : State host} (whole : Reaches host x first last then)
+      (id : ThreadId) : Type 0 where
+    count : ℕ
+    now : State host
+    before : Reaches host x first count now
+    is_first : IsFirst before whole
+    registers : Registers
+    was_there : now.process.tasks id ≡ in_kernel registers ends_thread entered
+    none_since : NoneOf x id count last
+    same_starts : (k : ℕ) → k ≤ number_of x id count → starts_of whole id k ≡ starts_of before id k
+
+  abbrev IsNowhere :
+      {last : ℕ} {then : State host} (whole : Reaches host x first last then) (id : ThreadId)
+      → Type 0
+  IsNowhere whole id = ((k : ℕ) → starts_of whole id k ≡ none) ⊎ HasLeft whole id
+
+  mod _ {n : ℕ} {now : State host} {before : Reaches host x first n now} {own : ThreadId}
+      {going : now.process.ended ≡ none} {later : ℕ} {next : State host}
+      {step : Step host x n now own later next} {id : ThreadId} where
+    -- Where the step does nothing to it.
+    still_nowhere :
+        next.process.tasks id ≡ now.process.tasks id
+        → ((m : ℕ) → n ≤ m → m < later → ¬ (x.thread m ≡ id))
+        → IsNowhere before id
+        → IsNowhere (goes_on own before going step) id
+    unfolding starts_of
+    still_nowhere same _ (inl never) = inl (rw (same, not_started (now.process.tasks id)) never)
+    still_nowhere same none_here (inr it) = inr (record {
+      count = it.count;
+      now = it.now;
+      before = it.before;
+      is_first = further it.is_first;
+      registers = it.registers;
+      was_there = it.was_there;
+      none_since = λ m late early. elim (dec_lt m n) [
+        | yes sooner ↦ it.none_since m late sooner
+        | no f ↦ none_here m (omega f) early
+      ];
+      same_starts = rw (same, not_started (now.process.tasks id)) it.same_starts;
+    })
+
+    -- It leaves.
+    leaves_now : {registers : Registers}
+        → now.process.tasks id ≡ in_kernel registers ends_thread entered
+        → next.process.tasks id ≡ absent
+        → later ≡ n
+        → HasLeft (goes_on own before going step) id
+    unfolding starts_of
+    leaves_now {registers} was is_gone none_new = record {
+      count = n;
+      now = now;
+      before = before;
+      is_first = further itself;
+      registers = registers;
+      was_there = was;
+      none_since = λ m late early. absurd (omega (none_new, late, early));
+      same_starts = λ _ _. rw (was, is_gone) refl;
+    }
+
+  -- An absent thread hasn't begun, or has left.
+  is_nowhere :
+      {last : ℕ} {then : State host} (whole : Reaches host x first last then) (id : ThreadId)
+      → then.process.tasks id ≡ absent
+      → IsNowhere whole id
+  unfolding starts_of
+  is_nowhere begins id is_absent = inl (rw is_absent λ _. refl)
+  is_nowhere (goes_on {n = n} {later = later} {now = now} {next = next} own before going step) id
+        is_absent =
+      elim (ℕ_discrete id own) [
+        | yes its ↦ by_own step (sym its) (sym (ap next.process.tasks its) ∙ is_absent)
+        | no other ↦ by_other (beside step id other).changed refl refl other (is_nowhere before id)
+      ]
+    where
+      by_other :
+          {Begins : Registers → Type 0} {count : ℕ} {was is : Task (processor_of arm_chip abi)}
+          → Changed Begins now.process.task_count count id was is
+          → now.process.tasks id ≡ was
+          → next.process.tasks id ≡ is
+          → ¬ (id ≡ own)
+          → (now.process.tasks id ≡ absent → IsNowhere before id)
+          → IsNowhere (goes_on own before going step) id
+      by_other is_same was is other early =
+          let same = is ∙ sym was in
+          still_nowhere same (λ m late early its. other (sym its ∙ step_thread step m late early))
+            (early (sym same ∙ is_absent))
+      by_other is_woken _ is _ _ = absurd (cc only (is, is_absent))
+      by_other (is_started _ _ _) _ is _ _ = absurd (cc only (is, is_absent))
+
+      by_own : {later : ℕ} {next : State host} (step : Step host x n now own later next)
+          → own ≡ id
+          → next.process.tasks own ≡ absent
+          → IsNowhere (goes_on own before going step) id
+      by_own (runs {after = after} _ _ _ _) _ is_gone =
+          absurd (cc only (at_own now.process.tasks own (ready after.registers), is_gone))
+      by_own (loads is_task may _) _ is_gone =
+          absurd (subst (λ task. MayLoad host (now.seen own) task _) (sym is_task ∙ is_gone) may)
+      by_own (stores is_task may _) _ is_gone =
+          absurd (subst (λ task. MayStore host task _ _) (sym is_task ∙ is_gone) may)
+      by_own (enters {registers} {found = found} _ _ _) _ is_gone =
+          absurd
+            (cc only (at_own now.process.tasks own (in_kernel registers found entered), is_gone))
+      by_own (serves {registers} {service} {next = next} {after = after} _ _ _ _) _ is_gone =
+          absurd (cc only (at_own after.tasks own (in_kernel registers service next), is_gone))
+      by_own (sleeps {registers} {address} {expected} {timeout} _ _ _ _ _ _) _ is_gone = absurd (
+          cc only
+            (at_own now.process.tasks own
+                (in_kernel registers (waits address expected timeout) (asleep true)),
+              is_gone))
+      by_own (resumes {after = after} _ _ _) _ is_gone =
+          absurd (cc only (at_own now.process.tasks own (ready after), is_gone))
+      by_own (leaves is_there) its is_gone =
+          subst (IsNowhere _) its (inr (leaves_now {step = leaves is_there} is_there is_gone refl))
+
+-- ## What its program asks for
+
+-- At a trap it is a fence. Else it is what the execution has next, and there is none.
+pub only_fences :
+    (image : Image) (now : Thread) (at : ℕ) (rest : List Arm.Instruction) {r : Request}
+    → request_at image none (stops now at rest) ≡ some r
+    → r ≡ fences
+only_fences image now _ _ {r} it = by_test (is_trap image now.own.counter) it
+  where
+    by_test : (test : Bool) → cond test (some fences) none ≡ some r → r ≡ fences
+    by_test true is_fence = sym (same_some is_fence)
+    by_test false never = absurd (cc only never)
+
+-- Where it begins nowhere, it does nothing.
+never_starts : (starts : (k : ℕ) → Option Own) (k : ℕ)
+    → ((k : ℕ) → starts k ≡ none)
+    → (start_of starts k).own ≡ none
+unfolding start_of
+never_starts starts zero never = never 0
+never_starts starts (suc k) never = rw (never (suc k)) (never_starts starts k never)
+
+mod _ {abi : Abi arm_chip} {host : Host (processor_of arm_chip abi)} {x : Execution}
+    {first : Process (processor_of arm_chip abi)} {last : State host} (start : IsStart host first)
+    (run : IsRun host x first last) (id : ThreadId) where
+  pub nothing_told : (n : ℕ)
+      → n ≤ x.count
+      → NoneOf x id n x.count
+      → told_at (story_of run.reaches id) (number_of x id n) ≡ none
+  nothing_told n low none_later =
+      rw (stays_same x id n x.count low none_later,
+          get_elem?-eq-none (history x id n) {n = number_of x id n} omega)
+        refl
+
+  mod _ {n : ℕ} {then : State host} {part : Reaches host x first n then}
+      (is_first : IsFirst part run.reaches) (none_later : NoneOf x id n x.count) {r : Request}
+      (asks : its_program start run id (history x id n) ≡ some r) where
+    told_nothing : told_at (story_of run.reaches id) (number_of x id n) ≡ none
+    told_nothing = nothing_told n (is_longer_run is_first) none_later
+
+    at_call_only : {registers : Registers}
+        → IsAtCall start run registers (then.process.tasks id)
+        → ((k : ℕ) → k ≤ number_of x id n → starts_of run.reaches id k ≡ starts_of part id k)
+        → r ≡ fences
+    at_call_only at_call same =
+        let it = is_called start run is_first id (number_of x id n) at_call same in
+        let its_first = history x id it.began.first in
+        let done = it.left.before ++ it.left.rest in
+        let is_end : end_at host.image (story_of run.reaches) id (history x id n)
+            ≡ stops it.left.thread it.left.at it.left.rest =
+          ap (end_at host.image (story_of run.reaches) id) it.left.is_done
+          ∙ walks_since start run it.began its_first done refl
+              (omega (ap length it.left.is_done, length-append its_first done))
+          ∙ ends_left it.left it.is_within in
+        only_fences host.image it.left.thread it.left.at it.left.rest
+          (rw (told_nothing, is_end) at asks)
+
+    -- By itself, without anything that others see.
+    pub record GoesOn (registers : Registers) : Type 0 where
+      pub there : Registers
+      pub passes : Passes host.image registers [] there
+      pub stands :
+          Stands host.image there [] (end_at host.image (story_of run.reaches) id (history x id n))
+
+    pub goes_silently : {registers : Registers}
+        → then.process.tasks id ≡ ready registers
+        → host.kernel.service_at registers ≡ none
+        → GoesOn registers
+    goes_silently {registers} is_ready nothing =
+        let alone = is_alone start run is_first id is_ready nothing in
+        let its_first = history x id alone.began.first in
+        let goes = begun (own_of alone.began.registers) in
+        let from = number_of x id alone.began.first in
+        let left = (story_of run.reaches id).fuel - alone.count in
+        let is_end = λ (done : List Arm.Instruction) (is_done : history x id n ≡ its_first ++ done).
+          ap (end_at host.image (story_of run.reaches) id) is_done
+          ∙ walks_since start run alone.began its_first done refl
+              (omega (ap length is_done, length-append its_first done)) in
+        elim alone.walked [
+          | inl walked ↦
+              let passed =
+                passes left walked.thread (number_of x id n) [] registers walked.same_own
+                  λ before after it split.
+                    absurd (omega (ap length split, length-append before (it ∷ after))) in
+              let ends : end_at host.image (story_of run.reaches) id (history x id n)
+                  ≡ walk host.image left walked.thread (number_of x id n) [] =
+                is_end walked.done walked.is_done
+                ∙ ap (λ fuel. walk host.image fuel goes from walked.done)
+                    (omega only alone.is_within)
+                ∙ ap (walk host.image (alone.count + left) goes from) (sym (append-nil walked.done))
+                ∙ walked.walks left [] in
+              let (no_went, no_rest) = append-eq-nil_iff.0 (sym passed.is_all) in
+              record {
+                there = passed.there;
+                passes =
+                    subst (λ went. Passes host.image registers went passed.there) no_went
+                      passed.passes;
+                stands = subst2 (Stands host.image passed.there) no_rest (sym ends) passed.stands;
+              }
+          | inr untested ↦
+              let (_, is_there, _) = untested.why in
+              let ends = is_end _ untested.is_done ∙ ends_left untested alone.is_within in
+              absurd (
+                cc only (
+                  rw (told_nothing, ends, no_trap host.image untested.thread.own.counter _ is_there)
+                    at asks))
+        ]
+
+    at_fence_only : {registers : Registers}
+        → then.process.tasks id ≡ ready registers
+        → host.kernel.service_at registers ≡ none
+        → IsAtFence host.image (counter_in registers)
+        → r ≡ fences
+    at_fence_only {registers} is_ready nothing is_fence =
+        let goes = goes_silently is_ready nothing in by_way goes.passes goes.stands refl refl
+      where
+        whole : counter_in registers % 4 ≡ 0
+        whole = omega
+
+        is_there : turn_at host.image (counter_in registers) ≡ some (ordinary dmb)
+        is_there =
+            ordinary_next host.image (counter_in registers) dmb_word dmb whole is_fence decodes_dmb
+              refl
+
+        by_end : {e : End}
+            → Stands host.image registers [] e
+            → end_at host.image (story_of run.reaches) id (history x id n) ≡ e
+            → r ≡ fences
+        by_end (is_about {turn = turn} _ is_next is_asked _ _) is_end =
+            let its : turn ≡ ordinary dmb =
+              same_some
+                (sym (is_taken host.image (own_of registers) turn is_next).is_there ∙ is_there) in
+            cc only (rw is_end at asks, rw its at is_asked)
+        by_end (is_calling _ calls) _ =
+            absurd (cc only (calls, same_calls {host = host} start.is_linux registers, nothing))
+        by_end (is_stuck stuck) _ = absurd (stuck_no_fence host.image registers stuck is_fence)
+        by_end is_tired is_end = absurd (cc only (rw is_end at asks))
+
+        by_way : {done : List Arm.Instruction} {there : Registers} {e : End}
+            → Passes host.image registers done there
+            → Stands host.image there [] e
+            → done ≡ []
+            → end_at host.image (story_of run.reaches) id (history x id n) ≡ e
+            → r ≡ fences
+        by_way stays stands _ is_end = by_end stands is_end
+        by_way (works _ does _) _ _ _ =
+            absurd (cc only (shows_fence {host = host} start.is_linux is_fence does))
+        by_way (shows _ _ _) _ never _ = absurd (cc only never)
+
+-- ## If it does nothing more
+
+mod _ {abi : Abi arm_chip} (host : Host (processor_of arm_chip abi)) where
+  -- A call returns no sooner than after `low` instructions, and a thread that is there begins at a fence.
+  pub data IsHeld (low n : ℕ) (task : Task (processor_of arm_chip abi)) : Type 0 where
+    is_in_call : {registers : Registers} {service : Service} {phase : Phase}
+        → task ≡ in_kernel registers service phase
+        → (is_answered task ≡ true → low ≤ n)
+        → IsHeld low n task
+    comes_to_call : {registers : Registers} {service : Service}
+        → task ≡ ready registers
+        → host.kernel.service_at registers ≡ some service
+        → IsHeld low n task
+    comes_to_fence : {registers : Registers}
+        → task ≡ ready registers
+        → host.kernel.service_at registers ≡ none
+        → IsAtFence host.image (counter_in registers)
+        → low ≤ n
+        → IsHeld low n task
+    is_nowhere_now : task ≡ absent → IsHeld low n task
+
+mod _ {abi : Abi arm_chip} {host : Host (processor_of arm_chip abi)} where
+  held_later : {low n later : ℕ} {task : Task (processor_of arm_chip abi)}
+      → n ≤ later
+      → IsHeld host low n task
+      → IsHeld host low later task
+  held_later longer (is_in_call is_there soon) = is_in_call is_there λ it. omega (soon it, longer)
+  held_later _ (comes_to_call is_ready asks) = comes_to_call is_ready asks
+  held_later longer (comes_to_fence is_ready nothing is_fence low) =
+      comes_to_fence is_ready nothing is_fence (omega (low, longer))
+  held_later _ (is_nowhere_now is_absent) = is_nowhere_now is_absent
+
+mod _ {abi : Abi arm_chip} {host : Host (processor_of arm_chip abi)} {x : Execution}
+    {first : Process (processor_of arm_chip abi)} (start : IsStart host first)
+    (runs_first : first.ended ≡ none) where
+  passes_no_fence :
+      {low n : ℕ} {own : ThreadId} {before after : Cpu Registers} {flow : Flow}
+      {it : Option Arm.Instruction} {was : Sources}
+      → low ≤ n
+      → IsAtFence host.image (counter_in before.registers)
+      → Does host.image before after flow it
+      → Shows host x own n flow it was
+      → ¬ NoneOf x own low (elim it [ none ↦ n | some _ ↦ suc n ])
+  passes_no_fence {it = none} _ is_fence does _ _ =
+      cc only (shows_fence {host = host} start.is_linux is_fence does)
+  passes_no_fence {n = n} {it = some _} low _ _ ((mine, _), _) none_here =
+      none_here n low omega mine
+
+  at_its_fence : {registers : Registers}
+      → AwaitsFence host (ready registers)
+      → IsAtFence host.image (counter_in registers)
+  at_its_fence (meets_fence is_fence) = is_fence
+
+  mod _ {low n : ℕ} {now : State host} {own : ThreadId} (before : Reaches host x first n now)
+      (going : now.process.ended ≡ none) (soon : low ≤ suc n) where
+    own_held : {later : ℕ} {next : State host}
+        → Step host x n now own later next
+        → NoneOf x own low later
+        → IsHeld host low n (now.process.tasks own)
+        → IsHeld host low later (next.process.tasks own)
+    own_held (runs {before = one} is_ready nothing does shown) none_later held =
+        absurd (by_held held)
+      where
+        by_held : IsHeld host low n (now.process.tasks own) → ⊥
+        by_held (is_in_call is_there _) = cc only (is_ready, is_there)
+        by_held (comes_to_call is_there asks) = cc only (is_ready, is_there, nothing, asks)
+        by_held (comes_to_fence {registers} is_there _ is_fence soon_there) =
+            let same : registers ≡ one.registers = cc only (is_ready, is_there) in
+            passes_no_fence soon_there (rw same at is_fence) does shown none_later
+        by_held (is_nowhere_now is_absent) = cc only (is_ready, is_absent)
+    own_held (loads _ _ _) _ held = held_later omega held
+    own_held (stores _ _ _) _ held = held_later omega held
+    own_held (enters {registers} {found = found} _ _ _) _ _ =
+        let is_there = at_own now.process.tasks own (in_kernel registers found entered) in
+        is_in_call is_there λ never. absurd (cc only (rw is_there at never))
+    own_held (serves {registers} {service} {next = next} {after = after} _ _ _ _) _ _ =
+        is_in_call (at_own after.tasks own (in_kernel registers service next)) λ _. soon
+    own_held (sleeps {registers} {address} {expected} {timeout} _ _ _ _ _ _) _ _ =
+        is_in_call
+          (at_own now.process.tasks own
+            (in_kernel registers (waits address expected timeout) (asleep true)))
+          λ _. omega soon
+    own_held
+          (resumes {before = from} {after = after} {service = service} {result = result} is_there
+            goes _)
+          _ held =
+        let called : Called host from service (answered result) =
+          subst (IsFineTask host) is_there
+            ((fine start runs_first (comes before going)).is_fine own) in
+        let is_fence = at_its_fence (resumed_awaits start.is_linux called goes) in
+        comes_to_fence (at_own now.process.tasks own (ready after))
+          (asks_not {host = host} start.is_linux is_fence) is_fence (by_held held)
+      where
+        by_held : IsHeld host low n (now.process.tasks own) → low ≤ n
+        by_held (is_in_call _ is_answered) = is_answered (rw is_there refl)
+        by_held (comes_to_call is_ready _) = absurd (cc only (is_there, is_ready))
+        by_held (comes_to_fence is_ready _ _ _) = absurd (cc only (is_there, is_ready))
+        by_held (is_nowhere_now is_absent) = absurd (cc only (is_there, is_absent))
+    own_held (leaves _) _ _ = is_nowhere_now (at_own now.process.tasks own absent)
+
+    -- What another thread does can wake it, or begin it.
+    other_held : {later : ℕ} {next : State host} {id : ThreadId}
+        → Step host x n now own later next
+        → n ≤ later
+        → ¬ (id ≡ own)
+        → IsHeld host low n (now.process.tasks id)
+        → IsHeld host low later (next.process.tasks id)
+    other_held {id = id} (runs {after = after} _ _ _ _) longer other held =
+        rw (at_other now.process.tasks own (ready after.registers) id other)
+          (held_later longer held)
+    other_held (loads _ _ _) longer _ held = held_later longer held
+    other_held (stores _ _ _) longer _ held = held_later longer held
+    other_held {id = id} (enters {registers} {found = found} _ _ _) _ other held =
+        rw (at_other now.process.tasks own (in_kernel registers found entered) id other) held
+    other_held {id = id} (sleeps {registers} {address} {expected} {timeout} _ _ _ _ _ _) longer
+          other held =
+        rw
+          (at_other now.process.tasks own
+            (in_kernel registers (waits address expected timeout) (asleep true)) id other)
+          (held_later longer held)
+    other_held {id = id} (resumes {after = after} _ _ _) _ other held =
+        rw (at_other now.process.tasks own (ready after) id other) held
+    other_held {id = id} (leaves _) _ other held =
+        rw (at_other now.process.tasks own absent id other) held
+    other_held {id = id}
+          (serves {registers} {service} {phase} {next = next} {after = after} is_there steps _ _) _
+          other held =
+        let (_, _, _, goes) = steps (filled (now.seen own)) (some_bytes (now.seen own)) in
+        rw (at_other after.tasks own (in_kernel registers service next) id other)
+          (by_change (changes goes id) held)
+      where
+        called : Called host registers service phase
+        called =
+            subst (IsFineTask host) is_there
+              ((fine start runs_first (comes before going)).is_fine own)
+
+        by_change : {count : ℕ} {was then : Task (processor_of arm_chip abi)}
+            → Changed (IsChild host registers service) now.process.task_count count id was then
+            → IsHeld host low n was
+            → IsHeld host low (suc n) then
+        by_change is_same held = held_later omega held
+        by_change is_woken _ = is_in_call refl λ _. soon
+        by_change (is_started {child = child} (is_start, forks) _ _) _ =
+            let forked : Forked registers child =
+              subst (λ (kernel : Kernel (processor_of arm_chip abi)). kernel.Forks registers child)
+                start.is_linux forks in
+            let is_fence : IsAtFence host.image (counter_in child) = elim called.comes_back_to [
+              | inl (_, is_end, _) ↦ absurd (cc only (is_start, is_end))
+              | inr back ↦ ap (fetched (code_text host.image) 4) forked.is_next ∙ back
+            ] in
+            comes_to_fence refl (asks_not {host = host} start.is_linux is_fence) is_fence soon
+
+  -- It stays so for as long as it does nothing more after `low` instructions.
+  still_held :
+      {low n : ℕ} {now : State host} {part : Reaches host x first n now} {last : ℕ}
+      {then : State host} {whole : Reaches host x first last then} (id : ThreadId)
+      → IsFirst part whole
+      → low ≤ suc n
+      → NoneOf x id low last
+      → IsHeld host low n (now.process.tasks id)
+      → IsHeld host low last (then.process.tasks id)
+  still_held _ itself _ _ held = held
+  still_held {low} id
+        (further {last = last} {later = later} {then = then} {next = next} {whole = whole}
+          {own = own} {going = going} {step = step} is_first)
+        soon none_later held =
+      let before =
+        still_held id is_first soon (λ m late early. none_later m late (omega (early, grows step)))
+          held in
+      let still_soon : low ≤ suc last = omega (soon, is_longer_run is_first) in
+      elim (ℕ_discrete id own) [
+        | yes its ↦
+            subst (λ id. IsHeld host low later (next.process.tasks id)) (sym its)
+              (own_held whole going still_soon step
+                (subst (λ id. NoneOf x id low later) its none_later)
+                (subst (λ id. IsHeld host low last (then.process.tasks id)) its before))
+        | no other ↦ other_held whole going still_soon step (grows step) other before
+      ]
+
+  -- So its program asks for nothing but a fence.
+  pub waits_only :
+      {last : State host} (run : IsRun host x first last) {low n : ℕ} {now : State host}
+      {part : Reaches host x first n now} (id : ThreadId) {r : Request}
+      → IsFirst part run.reaches
+      → low ≤ suc n
+      → NoneOf x id low x.count
+      → IsHeld host low n (now.process.tasks id)
+      → its_program start run id (history x id x.count) ≡ some r
+      → r ≡ fences
+  waits_only {last} run {low} id {r} is_first soon none_later held asks =
+      by_held (still_held id is_first soon none_later held)
+    where
+      none_left : NoneOf x id x.count x.count
+      none_left m late early = absurd (omega (late, early))
+
+      gone : IsNowhere run.reaches id → r ≡ fences
+      gone (inl never) = absurd (
+          cc only
+            (rw (never_starts (starts_of run.reaches id) (number_of x id x.count) never) at asks))
+      gone (inr it) =
+          at_call_only start run id it.is_first it.none_since
+            (ap (its_program start run id)
+                (sym (stays_same x id it.count x.count (is_longer_run it.is_first) it.none_since))
+              ∙ asks)
+            {registers = it.registers} (rw it.was_there refl) it.same_starts
+
+      by_held : IsHeld host low x.count (last.process.tasks id) → r ≡ fences
+      by_held (is_in_call {registers} is_there _) =
+          at_call_only start run id itself none_left asks {registers = registers} (rw is_there refl)
+            λ _ _. refl
+      by_held (comes_to_call {registers} is_ready calls) =
+          at_call_only start run id itself none_left asks {registers = registers}
+            (rw is_ready (refl, _, calls)) λ _ _. refl
+      by_held (comes_to_fence is_ready nothing is_fence _) =
+          at_fence_only start run id itself none_left asks is_ready nothing is_fence
+      by_held (is_nowhere_now is_absent) = gone (is_nowhere run.reaches id is_absent)

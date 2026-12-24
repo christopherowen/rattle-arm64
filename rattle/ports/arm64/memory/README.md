@@ -132,9 +132,10 @@ This is a theorem about accesses to memory, and not yet about programs.
 - **The steps of `RattleThreads.Machine`.** A run here has only what its threads do to memory. That machine also asks
   for rights, and for what the processor does with its registers, and it has the system calls. `Parallel.antt` of the
   port (`overlay/build/mounts/linux/src/specs`) says what a run with all of that is.
-- **That no two threads clash.** The port proves it for a program whose MIR is safe, in all states of its machine until
-  the program ends (`pieces_never_clash`). `NeverClash` here is about a `Program`, so it still has to be shown from
-  that.
+- **That no two threads clash.** `NeverClash` here is about a `Program`, at the end of each part that has a finished run
+  (`IsEnd`). The port proves it (`Lemmas/NeverClash.antt`) for each execution (`IsRun`) of a process whose machine is
+  sound (`IsRight`) and whose threads stay apart (`StaysApart`). For a program whose MIR is safe, `pieces_never_clash`
+  gives the last of these, until the program ends. The two aren't put together yet.
 - Runs that never end.
 
 ## How it was checked

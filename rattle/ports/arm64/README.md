@@ -48,10 +48,10 @@ look at it for another thread's wait. ARM64's memory will need that ("Threads").
 | The start code: from the first instruction to `main`, with its stack claimed, and the arguments and environment where `std::env` reads them | `overlay/bootstrap/proof/src/{Starting,Data/Given.antt,Theorem/Started.antt}` |
 | The theorem about whole programs, with ARM64's pages | Rattle's own `compiler/backend/refinement/threads` |
 
-The seven libraries that `merge.sh` changes have 362 files with 6,020 declarations, and Rattle's library
+The seven libraries that `merge.sh` changes have 377 files with 6,232 declarations, and Rattle's library
 about whole programs has 131 files with 2,575. Many of them are Rattle's own, which `merge.sh` and
 `shared.py` change only in their numbers, target or imports, in a few lines about where a function's frame
-has its locals, and for `pieces_never_clash`; 220 files are in `overlay/`. All of them were checked from nothing,
+has its locals, and for `pieces_never_clash`; 235 files are in `overlay/`. All of them were checked from nothing,
 without AnTT's cache.
 
 The system calls are those of Rattle's standard library that mean the same on both processors:
@@ -342,9 +342,13 @@ about each function keeps them out of storage that MIR hasn't written since then
   that;
 - the step from there to `RattleThreads.Machine`. For it, `ldr` and `str` have to be kept from what other threads use in
   each execution that ARM64 allows, and not only on store buffers. `is_settled` in that folder is a part of this: each
-  execution has a run there, if no two threads clash on store buffers and Arm orders what each store needs. The first
-  isn't shown yet for Rattle's programs. The second is, from `Effects.antt`, for all executions of a process that starts
-  as Linux starts one (`IsStart`), across its system calls and with the threads that it starts (`Lemmas/Settled.antt`).
+  execution has a run there, if no two threads clash on store buffers and Arm orders what each store needs. The first is
+  `never_clash` in `Lemmas/NeverClash.antt`, for each execution (`IsRun`) of a process whose machine is sound in each
+  state that it reaches (`IsRight`) and whose threads stay apart (`StaysApart`, which `pieces_never_clash` gives). Take
+  a part of it that Arm allows, that follows the program, and that has a finished run there (`IsEnd`): at its end, no
+  two threads ask for what clashes. That isn't put together yet for Rattle's programs. The second is shown too, from
+  `Effects.antt`, for all executions of a process that starts as Linux starts one (`IsStart`), across its system calls
+  and with the threads that it starts (`Lemmas/Settled.antt`).
   Between two calls a thread does what its registers say, and in a call what Linux did for it in the execution. At a
   trap, that is only a `dmb ish`. The one that ends a call puts all that the thread loaded before it ahead of its later
   stores (`Lemmas/Called.antt`). A `casal` without its `cbz` ends the walk through the thread's instructions, as a call

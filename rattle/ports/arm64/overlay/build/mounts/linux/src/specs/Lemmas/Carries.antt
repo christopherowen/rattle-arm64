@@ -65,10 +65,6 @@ permits_written (atomic (writes _)) (locks _ _) never = absurd never
 permits_written (atomic (updates _)) (loads _) never = absurd never
 permits_written (atomic (updates _)) (stores _) never = absurd never
 
-or_true : (one : Bool) {other : Bool} → other ≡ true → one || other ≡ true
-or_true true _ = refl
-or_true false is_it = is_it
-
 assigned_twice : {A : Type 0} (table : ThreadId → A) (id : ThreadId) (one two : A)
     → assigned (assigned table id one) id two ≡ assigned table id two
 assigned_twice table id one two = λ k other. by_place other (eqb other id) k
@@ -181,9 +177,8 @@ mod _ {abi : Abi arm_chip} {host : Host (processor_of arm_chip abi)}
         let written_alone : (address : ℕ)
             → is_some (written_by last address) ≡ true
             → NobodyNew mine.tasks address =
-          λ address is_it. nobody address (
-            or_true (lets_read rights address)
-              (permits_written rights last permits address is_it)) in
+          λ address is_it.
+            nobody address (grind_qf only (permits_written rights last permits address is_it)) in
         record {
           later = later;
           reached =

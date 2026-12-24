@@ -1,0 +1,85 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- New for ARM64.
+
+-- `NeverClash`, for a process that is right (`IsRight`) and whose threads stay apart (`StaysApart`), and each of its
+-- executions (`IsRun`). It is about the end of a part that is allowed, follows the program, and has a finished run on
+-- store buffers: no two threads ask there for what clashes. Else the machine of the proofs gets to where they are
+-- (`Partly.antt`, `Asking.antt`), and there they race (`Clash.antt`).
+--
+-- `its_program` follows a thread for a limited number of steps. If the thread does nothing more in the execution, it
+-- may ask for nothing, though an access would come later. All that is done in the execution is asked for
+-- (`Settled.follows`).
+
+from ArmMemory.Arm use Execution
+from ArmMemory.Program use IsPart, NeverClash, is_plain_one
+from ArmMemory.Proofs.Alike use fence_only
+from Prim.Native.Nat use ◌<◌
+from Rattle.assembler.specs.Arm64.Processor use arm_chip
+from Rattle.assembler.specs.Running use Abi, processor_of
+from Rattle.linux.specs.Lemmas.Along use subst2
+from Rattle.linux.specs.Lemmas.Asking use about_to
+from Rattle.linux.specs.Lemmas.Beside use Fits, IsRight, Shared
+from Rattle.linux.specs.Lemmas.Clash use IsAbout, never_meet
+from Rattle.linux.specs.Lemmas.Fences use fine
+from Rattle.linux.specs.Lemmas.OnBuffers use gets_there
+from Rattle.linux.specs.Lemmas.Partly use ends
+from Rattle.linux.specs.Lemmas.Settled use its_program
+from Rattle.linux.specs.Lemmas.Within use Apart, LiesIn
+from Rattle.linux.specs.Parallel use IsRun, State
+from RattleLists.Cases use either_true
+from RattleThreads.Apart use StaysApart
+from RattleThreads.Machine use Host, Process
+from std.Logic use inl, inr
+from std.Option use none
+from std.Path use ap, sym, ◌∙◌, ◌≡◌
+
+mod _ {abi : Abi arm_chip} {host : Host (processor_of arm_chip abi)} {x : Execution}
+    {first : Process (processor_of arm_chip abi)} {last : State host} where
+  fits_too : {y : Execution} → IsRun host x first last → IsPart y x → Fits host first y
+  fits_too {y} run part = record {
+    has_memory = λ address. part.same_start address ∙ run.has_memory address;
+    in_order = λ m n less inside one two.
+        let early : m < y.count = omega (less, inside) in
+        part.same_orders m n early inside
+        ∙ run.in_order (part.place m) (part.place n) (part.grows m n less inside)
+            (part.is_inside n inside)
+            (fence_only (y.does m) (x.does (part.place m)) (part.is_alike m early) one)
+            (fence_only (y.does n) (x.does (part.place n)) (part.is_alike n inside) two);
+  }
+
+  pub never_clash : (right : IsRight host first)
+      → StaysApart host first
+      → (run : IsRun host x first last) → NeverClash (its_program right.start run) x
+  never_clash right apart run y is_done memory part follows allowed run_y is_end t u r s differ
+        asks_r asks_s ((address, at_r, at_s), is_plain, _) =
+      let differs : ¬ (u ≡ t) = λ same. differ (sym same) in
+      let lies : LiesIn host x first last y = record {
+        start = right.start;
+        runs_first = right.runs;
+        run = run;
+        part = part;
+        follows = follows;
+        allowed = allowed;
+      } in
+      let its = ends lies in
+      let one = about_to lies t asks_r its.comes (its.stands t) in
+      let two = about_to lies u asks_s one.comes (
+        subst2 (Apart lies u y.count) (sym (one.only.same_task u differs))
+          (sym (one.only.same_seen u differs)) (its.stands u)) in
+      let still =
+        subst2 (λ task seen. IsAbout host task seen r) (sym (two.only.same_task t differ))
+          (sym (two.only.same_seen t differ)) one.is_about_to in
+      let (labels, mine, steps, there) =
+        gets_there right two.comes (fits_too run part) run_y is_end.all_done is_end.all_landed in
+      let runs : mine.ended ≡ none =
+        ap (λ (it : Shared). it.ended) there.same ∙ (fine right.start right.runs two.comes).runs in
+      elim (either_true (is_plain_one r) (is_plain_one s) is_plain) [
+        | inl is_r ↦
+            never_meet host right apart (labels, steps) runs there differs still two.is_about_to
+              at_r at_s is_r
+        | inr is_s ↦
+            never_meet host right apart (labels, steps) runs there differ two.is_about_to still at_s
+              at_r is_s
+      ]

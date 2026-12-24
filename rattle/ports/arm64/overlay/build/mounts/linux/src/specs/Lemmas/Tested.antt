@@ -51,7 +51,7 @@ from std.Logic use inl, inr, ◌⊎◌
 from std.Option use Option, none, some
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
-steps_by : (own : Around) (pc : ℕ) (s : Core) (after : ℕ) (t : Core)
+pub steps_by : (own : Around) (pc : ℕ) (s : Core) (after : ℕ) (t : Core)
     → step own pc s ≡ some (after, t)
     → (i : Instruction) × IsStep own pc s i after t
 unfolding step

@@ -502,9 +502,8 @@ mod _ {abi : Abi arm_chip} {host : Host (processor_of arm_chip abi)}
             inside_word address k short in
           ap (λ buffer. through buffer mine.memory.ram (address + k)) (sym is_empty)
           ∙ same_view has id waits_now (address + k) (
-              nobody_new waits_now (address + k) (
-                or_so (is_pinned (mine.tasks id) (address + k))
-                  (ap (λ task. is_waiting_on task (address + k)) is_own ∙ inside)))
+              nobody_new waits_now (address + k)
+                (grind_qf only (ap (λ task. is_waiting_on task (address + k)) is_own ∙ inside)))
           ∙ finds (address + k) (bytes (address + k))
               (at_span bytes address 4 (address + k) ∙ rw inside refl) in
       let same_word : word_at mine.memory.ram address ≡ word_at bytes address =
@@ -525,7 +524,3 @@ mod _ {abi : Abi arm_chip} {host : Host (processor_of arm_chip abi)}
           may_retry = true;
           is_it = at_own mine.tasks id next;
         })
-    where
-      or_so : (one : Bool) {other : Bool} → other ≡ true → one || other ≡ true
-      or_so true _ = refl
-      or_so false is_it = is_it
