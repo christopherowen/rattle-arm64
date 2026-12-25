@@ -1,0 +1,140 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Each operation on floats that the backend has, in both formats. `tests/run_programs.sh` runs it.
+
+from Build.Small use plain, with_main
+from Prim.Native.Nat use suc, ℕ, ◌+◌
+from RattleIeee.Float use Format, binary32, binary64
+from RattleLanguage.Syntax use
+    BinaryOp, Body, Mode, Rvalue, Ty, UnaryOp, abs, add, any_nan, assign, binary, bit_cast, bool,
+    cond, constant, copy, div, eq, float, ge, gt, int, le, lt, maybe_nan, mul, ne, neg, operand,
+    return, rounding_cast, skip, strict, sub, u32, u64, u8, unary, ◌⨾◌
+from RattleLanguage.Value use bits_type
+from RattleMini.Source use Source
+from native.Bool use eqb
+from std.Bool use Bool, cond as choose, false, not, true, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Option use none, some
+
+-- Every number is a pattern.
+pub data Step : Type 0 where
+  gives : (Mode → BinaryOp) → Format → (a b result : ℕ) → Step
+  gives_nan : (Mode → BinaryOp) → Format → (a b : ℕ) → Step
+  changes : UnaryOp → Format → (a result : ℕ) → Step
+  -- All six comparisons. With a NaN none of the three is so.
+  compares : Format → (a b : ℕ) (is_less is_equal is_greater : Bool) → Step
+  rounds : (from to : Format) (a result : ℕ) → Step
+  rounds_nan : (from to : Format) (a : ℕ) → Step
+
+abbrev pub steps : List Step
+steps = [
+  -- 0.1 and 0.7
+  gives add binary32 0x3dcc_cccd 0x3f33_3333 0x3f4c_cccd,
+  gives sub binary32 0x3dcc_cccd 0x3f33_3333 0xbf19_9999,
+  gives mul binary32 0x3dcc_cccd 0x3f33_3333 0x3d8f_5c29,
+  gives div binary32 0x3dcc_cccd 0x3f33_3333 0x3e12_4925,
+  gives add binary64 0x3fb9_9999_9999_999a 0x3fe6_6666_6666_6666 0x3fe9_9999_9999_9999,
+  gives sub binary64 0x3fb9_9999_9999_999a 0x3fe6_6666_6666_6666 0xbfe3_3333_3333_3333,
+  gives mul binary64 0x3fb9_9999_9999_999a 0x3fe6_6666_6666_6666 0x3fb1_eb85_1eb8_51eb,
+  gives div binary64 0x3fb9_9999_9999_999a 0x3fe6_6666_6666_6666 0x3fc2_4924_9249_2493,
+  -- 0 / 0, and infinity less itself
+  gives_nan div binary32 0 0,
+  gives_nan sub binary64 0x7ff0_0000_0000_0000 0x7ff0_0000_0000_0000,
+  changes neg binary32 0x3f33_3333 0xbf33_3333,
+  changes neg binary64 0 0x8000_0000_0000_0000,
+  changes (abs strict) binary32 0xbf33_3333 0x3f33_3333,
+  changes (abs strict) binary64 0x8000_0000_0000_0000 0,
+  -- 0.1 with 0.7, 0.1 with -0.7, both zeros, and a NaN
+  compares binary32 0x3dcc_cccd 0x3f33_3333 true false false,
+  compares binary32 0x3dcc_cccd 0xbf33_3333 false false true,
+  compares binary32 0 0x8000_0000 false true false,
+  compares binary32 0x3dcc_cccd 0x7fc0_0000 false false false,
+  compares binary64 0x3fb9_9999_9999_999a 0x3fe6_6666_6666_6666 true false false,
+  compares binary64 0x3fb9_9999_9999_999a 0xbfe6_6666_6666_6666 false false true,
+  compares binary64 0 0x8000_0000_0000_0000 false true false,
+  compares binary64 0xfff8_0000_0000_0000 0 false false false,
+  -- 0.1, two that are halfway between values of `f32`, and one above them all
+  rounds binary32 binary64 0x3dcc_cccd 0x3fb9_9999_a000_0000,
+  rounds binary64 binary32 0x3fb9_9999_9999_999a 0x3dcc_cccd,
+  rounds binary64 binary32 0x3ff0_0000_1000_0000 0x3f80_0000,
+  rounds binary64 binary32 0x3ff0_0000_3000_0000 0x3f80_0002,
+  rounds binary64 binary32 0x47f0_0000_0000_0000 0x7f80_0000,
+  rounds binary32 binary32 0x3dcc_cccd 0x3dcc_cccd,
+  rounds binary64 binary64 0x3fb9_9999_9999_999a 0x3fb9_9999_9999_999a,
+  rounds_nan binary32 binary64 0x7f80_0001,
+  rounds_nan binary64 binary32 0x7ff0_0000_0000_0001,
+  rounds_nan binary32 binary32 0xffc0_0000,
+  rounds_nan binary64 binary64 0xfff8_0000_0000_0000,
+]
+
+-- Each format has three locals, from this one on: a `float`, a `maybe_nan` and an integer.
+abbrev pub own : Format → ℕ
+own binary32 = 1
+own binary64 = 4
+
+abbrev pub ends_with : (status : ℕ) → Body
+ends_with status = return (constant (int u8) status) ⨾ skip
+
+abbrev pub tells : (number : ℕ) → Rvalue → (wanted : Bool) → Body → Body
+tells number test wanted rest =
+    let ends = ends_with number in
+    assign 0 test ⨾ cond (copy 0) (choose wanted skip ends) (choose wanted ends skip) ⨾ rest
+
+-- The `float` has this pattern.
+abbrev pub holds : (number : ℕ) → Format → (result : ℕ) → Body → Body
+holds number f result rest =
+    let bits = int (bits_type f) in
+    assign (own f + 2) (bit_cast (float f) bits (copy (own f)))
+    ⨾ tells number (binary eq bits (copy (own f + 2)) (constant bits result)) true rest
+
+abbrev pub is_nan : (number : ℕ) → Ty → (local : ℕ) → Body → Body
+is_nan number ty local = tells number (binary ne ty (copy local) (copy local)) true
+
+-- The status is the number of the first step that went wrong, counted from 1, or 0.
+abbrev pub takes : (number : ℕ) → List Step → Body
+takes _ [] = ends_with 0
+takes number (gives op f a b result ∷ rest) =
+    let x = own f in
+    assign x (binary (op strict) (float f) (constant (float f) a) (constant (float f) b))
+    ⨾ holds number f result (
+        assign x (operand (constant (float f) a))
+        ⨾ assign (x + 1) (rounding_cast strict (float f) (maybe_nan f) (copy x))
+        ⨾ assign x (binary (op any_nan) (maybe_nan f) (copy (x + 1)) (constant (float f) b))
+        ⨾ holds number f result (takes (suc number) rest))
+takes number (gives_nan op f a b ∷ rest) =
+    let x = own f in
+    assign (x + 1)
+      (binary (op strict) (maybe_nan f) (constant (maybe_nan f) a) (constant (maybe_nan f) b))
+    ⨾ assign x (binary (op any_nan) (float f) (constant (float f) a) (constant (float f) b))
+    ⨾ is_nan number (maybe_nan f) (x + 1) (is_nan number (float f) x (takes (suc number) rest))
+takes number (changes op f a result ∷ rest) =
+    assign (own f) (unary op (float f) (constant (float f) a))
+    ⨾ holds number f result (takes (suc number) rest)
+takes number (compares f a b is_less is_equal is_greater ∷ rest) =
+    let test : BinaryOp → Bool → Body → Body =
+      λ op. tells number (binary op (float f) (constant (float f) a) (constant (float f) b)) in
+    test lt is_less (
+      test eq is_equal (
+        test gt is_greater (
+          test le (is_less || is_equal)
+            (test ge (is_greater || is_equal) (test ne (not is_equal) (takes (suc number) rest))))))
+takes number (rounds from to a result ∷ rest) =
+    assign (own to) (rounding_cast strict (float from) (float to) (constant (float from) a))
+    ⨾ holds number to result (takes (suc number) rest)
+takes number (rounds_nan from to a ∷ rest) =
+    let x = own to + 1 in
+    assign x (operand (constant (maybe_nan to) 0))
+    ⨾ assign x (rounding_cast strict (maybe_nan from) (maybe_nan to) (constant (maybe_nan from) a))
+    ⨾ is_nan number (maybe_nan to) x (takes (suc number) rest)
+
+abbrev pub floats : Source
+floats = record (with_main skip) {
+  functions = λ id. elim (eqb id 0) [
+    | true ↦ some (
+        plain [] [ bool, float binary32, maybe_nan binary32, int u32, float binary64,
+            maybe_nan binary64, int u64 ]
+          (int u8) (takes 1 steps))
+    | false ↦ none
+  ];
+}

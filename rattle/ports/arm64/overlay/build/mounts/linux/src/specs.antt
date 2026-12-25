@@ -5,7 +5,9 @@
 
 -- What Linux does for a program on ARM64.
 pub mod Claim
+pub mod Effects
 pub mod Executable
 pub mod Inputs
 pub mod Kernel
 pub mod Lemmas
+pub mod Parallel

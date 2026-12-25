@@ -1,0 +1,333 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- New for ARM64.
+
+-- What `Effects.antt` says of an instruction is a turn: the thread asks for one thing, and goes on by what it finds.
+
+use ArmMemory.Arm as Arm
+from ArmMemory.Arm use Span, are_bytes, casal_fails, is_one_access, is_single, str, swaps
+from ArmMemory.Needs use bytes_read
+from ArmMemory.Program use Becomes, compares
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌^◌
+from Rattle.assembler.specs.Arm64.Atomics use
+    Atomic, Sharing, casal, encode_atomic, fits_atomic, ldaddal, ldar, performed, swpal
+from Rattle.assembler.specs.Arm64.Decoding use decode
+from Rattle.assembler.specs.Arm64.Instructions use
+    Instruction, dmb, encode, ldapr, load, load_under, stlr, store, store_under
+from Rattle.assembler.specs.Arm64.Machine use
+    Around, Core, at_under, at_units, byte_count, execute, fetch, fetched, is_call, may_run, next,
+    step
+from Rattle.assembler.specs.Arm64.Processor use
+    Is, Registers, around, code_text, core_in, counter_in
+from Rattle.assembler.specs.Lemmas.Atomics use decoded, decodes, is_no_atomic, same_atomic
+from Rattle.assembler.specs.Words use load as number_at, stored
+from Rattle.linux.specs.Effects use
+    Does, Flow, IsDoneBy, anywhere, atomically, done_by, plainly, span_of
+from Rattle.linux.specs.Lemmas.Bytes use
+    are_its_bytes, finds_stored, is_its_number, loads_found, puts_back, word_bytes, word_length
+from Rattle.linux.specs.Lemmas.Turn use
+    IsAsked, IsTurn, Own, asked, asked_by, core_of, is_encoded, ordinary, own_of, sharing, turn_at,
+    turn_of, went_with, word_at
+from Rattle.linux.specs.Lemmas.Words use length_of_bytes_in
+from RattleFunction.Processor use Cpu, Image
+from RattleLemmas.Proofs.Tests use false_of_not
+from RattleLists.Cases use both_true, same_some
+from RattleThreads.Kernel use bytes_in
+from native.Bool use eqb, eqb-eq-true_iff
+from native.List use length
+from std.Bool use Bool, cond, false, not, true, ◌&&◌
+from std.List use List
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## Which turn it is
+
+pub record IsStep (around : Around) (pc : ℕ) (s : Core) (i : Instruction) (after : ℕ) (t : Core)
+    : Type 0 where
+  pub word : ℕ
+  pub is_word : fetched around.text 4 pc ≡ some word
+  pub is_it : decode word ≡ some i
+  pub may : may_run around i s ≡ true
+  pub no_call : is_call i ≡ false
+  pub goes_to : next i pc s ≡ after
+  pub becomes : execute i pc s ≡ t
+
+pub is_step : (around : Around) (pc : ℕ) (s : Core) (i : Instruction) (after : ℕ) (t : Core)
+    → fetch around pc ≡ some i
+    → step around pc s ≡ some (after, t)
+    → IsStep around pc s i after t
+unfolding step fetch
+is_step around pc s i after t is_it goes = by_place (eqb (pc % 4) 0) is_it
+  where
+    by_right : (word : ℕ)
+        → fetched around.text 4 pc ≡ some word
+        → decode word ≡ some i
+        → (test : Bool) → may_run around i s ≡ test
+        → let gone : ℕ × Core = (next i pc s, execute i pc s) in
+          elim test [ true ↦ some gone | false ↦ none ] ≡ some (after, t)
+          → IsStep around pc s i after t
+    by_right word is_word is_i false _ never = absurd (cc only never)
+    by_right word is_word is_i true may goes = record {
+      word = word;
+      is_word = is_word;
+      is_it = is_i;
+      may = may;
+      no_call = false_of_not (is_call i) (both_true (not (is_call i)) _ may).0;
+      goes_to = ap (λ (it : ℕ × Core). it.0) (same_some {A = ℕ × Core} goes);
+      becomes = ap (λ (it : ℕ × Core). it.1) (same_some {A = ℕ × Core} goes);
+    }
+
+    by_word : (word : Option ℕ)
+        → fetched around.text 4 pc ≡ word
+        → elim word [ none ↦ none | some it ↦ decode it ] ≡ some i
+        → IsStep around pc s i after t
+    by_word none _ never = absurd (cc only never)
+    by_word (some word) is_word is_i =
+        by_right word is_word is_i (may_run around i s) refl (rw is_it at goes)
+
+    by_place : (whole : Bool)
+        → elim whole [
+          | false ↦ none
+          | true ↦ elim (fetched around.text 4 pc) [ none ↦ none | some it ↦ decode it ]
+        ]
+          ≡ some i
+        → IsStep around pc s i after t
+    by_place true it = by_word (fetched around.text 4 pc) refl it
+    by_place false never = absurd (cc only never)
+
+pub ordinary_next : (image : Image) (counter word : ℕ) (i : Instruction)
+    → counter % 4 ≡ 0
+    → fetched (code_text image) 4 counter ≡ some word
+    → decode word ≡ some i
+    → is_call i ≡ false
+    → turn_at image counter ≡ some (ordinary i)
+unfolding turn_at turn_of
+ordinary_next image counter word i whole is_word is_it no_call =
+    let level : eqb (counter % 4) 0 ≡ true = rw whole refl in
+    rw (level, is_word)
+      (by_test (fits_atomic (decoded word) && eqb (encode_atomic (decoded word)) word) refl)
+  where
+    by_test : (test : Bool)
+        → fits_atomic (decoded word) && eqb (encode_atomic (decoded word)) word ≡ test
+        → cond test (some (sharing (decoded word))) (elim (decode word) [
+          | none ↦ none
+          | some i ↦ cond (is_call i) none (some (ordinary i))
+        ])
+          ≡ some (ordinary i)
+    by_test true both =
+        let (right, same) = both_true (fits_atomic (decoded word)) _ both in
+        let (right_too, same_too) = is_encoded word i is_it in
+        absurd (
+          is_no_atomic i (decoded word) right_too right
+            ((eqb-eq-true_iff _ _).0 same ∙ sym same_too))
+    by_test false _ = rw (is_it, no_call) refl
+
+pub sharing_next : (image : Image) (counter : ℕ) (i : Atomic)
+    → counter % 4 ≡ 0
+    → fits_atomic i ≡ true
+    → fetched (code_text image) 4 counter ≡ some (encode_atomic i)
+    → turn_at image counter ≡ some (sharing i)
+unfolding turn_at turn_of
+sharing_next image counter i whole right is_word =
+    let level : eqb (counter % 4) 0 ≡ true = rw whole refl in
+    let itself : eqb (encode_atomic i) (encode_atomic i) ≡ true = (eqb-eq-true_iff _ _).1 refl in
+    rw (level, is_word, decodes i right, right, itself) refl
+
+came_to : {after : Cpu Registers} {pc pc' word : ℕ} {t t' : Core}
+    → Is after pc t
+    → t ≡ t'
+    → pc ≡ pc'
+    → after.registers.last ≡ word
+    → own_of after.registers
+      ≡ record { register = t'.register; flags = t'.flags; counter = pc'; last = word }
+came_to is_after same same_place is_last =
+    rw (is_after.register, is_after.flags, is_after.is_at, same, same_place, is_last) refl
+
+-- ## An ordinary instruction
+
+mod _ (own : Own) (bytes : ℕ → ℕ) where
+  -- It goes on by the bytes that it read, and by nothing else in memory.
+  ordinary_went : (i : Instruction) (t : Core)
+      → let s = core_of own bytes in
+        let after = execute i own.counter s in
+        record {
+          register = after.register;
+          flags = after.flags;
+          counter = next i own.counter s;
+          last = encode i;
+        }
+        ≡ went_with (ordinary i) own (done_by i s t)
+  ordinary_went (load size rt rn units) t =
+      rw (loads_found (byte_count size) (at_units size rn units (core_of own bytes)) bytes) refl
+  ordinary_went (load_under rt rn under) t =
+      rw (loads_found 8 (at_under rn under (core_of own bytes)) bytes) refl
+  ordinary_went (ldapr size rt rn) t =
+      rw (loads_found (byte_count size) (own.register rn) bytes) refl
+  ordinary_went _ _ = refl
+
+  pub is_stored : (start count word : ℕ) (after : ℕ → ℕ)
+      → after ≡ stored count start word bytes
+      → span_of after start count ≡ word_at start count word
+  is_stored start count word after same = rw (same, finds_stored count start word bytes) refl
+
+  ordinary_asked : (i : Instruction) (t : Core)
+      → t.bytes ≡ (execute i own.counter (core_of own bytes)).bytes
+      → IsAsked (asked (ordinary i) own) (done_by i (core_of own bytes) t)
+  ordinary_asked (load size rt rn units) t _ = λ _. (_,
+      length_of_bytes_in bytes (at_units size rn units (core_of own bytes)) (byte_count size), refl)
+  ordinary_asked (load_under rt rn under) t _ =
+      λ _. (_, length_of_bytes_in bytes (at_under rn under (core_of own bytes)) 8, refl)
+  ordinary_asked (ldapr size rt rn) t _ =
+      λ _. (_, length_of_bytes_in bytes (own.register rn) (byte_count size), refl)
+  ordinary_asked (store size rt rn units) t same =
+      λ _. ap str (is_stored _ (byte_count size) (own.register rt) t.bytes same)
+  ordinary_asked (store_under rt rn under) t same =
+      λ _. ap str (is_stored _ 8 (own.register rt) t.bytes same)
+  ordinary_asked (stlr size rt rn) t same =
+      λ _. ap Arm.stlr (is_stored _ (byte_count size) (own.register rt) t.bytes same)
+  ordinary_asked dmb _ _ = λ _. refl
+  ordinary_asked _ _ _ = tt
+
+-- ## An atomic one
+
+bytes_of : (it : Span) → is_single it ≡ true → are_bytes it.bytes ≡ true
+bytes_of it single = grind_qf only single
+
+mod _ (i : Atomic) (own : Own) (bytes : ℕ → ℕ) where
+  abbrev start : ℕ
+  start = own.register i.rn
+
+  abbrev count : ℕ
+  count = byte_count i.size
+
+  -- What was there.
+  abbrev old : List ℕ
+  old = bytes_in bytes start count
+
+  sharing_went : (t : Core) (it : Arm.Instruction)
+      → IsDoneBy i (core_of own bytes) t it
+      → let after = performed i (core_of own bytes) in
+        record {
+          register = after.register;
+          flags = after.flags;
+          counter = own.counter + 4;
+          last = encode_atomic i;
+        }
+        ≡ went_with (sharing i) own (some it)
+  sharing_went t it is_done = rw (bytes_are i.does t it is_done, loads_found count start bytes) refl
+    where
+      bytes_are : (does : Sharing) (t : Core) (it : Arm.Instruction)
+          → IsDoneBy (record i { does = does }) (core_of own bytes) t it
+          → bytes_read it ≡ old
+      bytes_are casal t it is_done = elim is_done [
+        | inl it ↦ ap bytes_read it
+        | inr it ↦ ap bytes_read it.1
+      ]
+      bytes_are _ t it is_done = ap bytes_read is_done
+
+  has_old : length old ≡ count
+  has_old = length_of_bytes_in bytes start count
+
+  old_bytes : {new : Span}
+      → is_one_access (swaps (span_of bytes start count) new) ≡ true
+      → are_bytes old ≡ true
+  old_bytes one = bytes_of (span_of bytes start count) (grind_qf only one)
+
+  other_than : (expected : ℕ)
+      → eqb (number_at count start bytes) (expected % 256 ^ count) ≡ false
+      → ¬ (old ≡ word_bytes count expected)
+  other_than expected differ same =
+      let equal = (eqb-eq-true_iff _ _).1 (is_its_number count start bytes expected same) in
+      absurd (grind_qf only (equal, differ))
+
+  -- A `casal` stores the new word if it found what it expected. If not, it can only put back what is there.
+  casal_asked : (it : Arm.Instruction) (after : ℕ → ℕ) (expected new : ℕ)
+      → is_one_access it ≡ true
+      → (test : Bool) → eqb (number_at count start bytes) (expected % 256 ^ count) ≡ test
+      → after ≡ stored count start (cond test new (number_at count start bytes)) bytes
+      → (it ≡ swaps (span_of bytes start count) (span_of after start count))
+        ⊎ ((not test ≡ true) × (it ≡ casal_fails (span_of bytes start count)))
+      → Becomes (compares (word_at start count expected) (word_at start count new)) it
+  casal_asked it after expected new one true is_test same (inl is_swap) =
+      let are : are_bytes old ≡ true =
+        old_bytes {new = span_of after start count} (rw is_swap at one) in
+      let found_it : old ≡ word_bytes count expected =
+        are_its_bytes count start bytes are expected ((eqb-eq-true_iff _ _).0 is_test) in
+      inl (is_swap ∙ rw (found_it, is_stored own bytes start count new after same) refl)
+  casal_asked it after expected new one false is_test same (inl is_swap) =
+      let are : are_bytes old ≡ true =
+        old_bytes {new = span_of after start count} (rw is_swap at one) in
+      let put_back : span_of after start count ≡ span_of bytes start count =
+        is_stored own bytes start count (number_at count start bytes) after same
+        ∙ rw (puts_back count start bytes are) refl in
+      inr (old, has_old ∙ sym (word_length count expected), other_than expected is_test,
+        inr (is_swap ∙ ap (swaps (span_of bytes start count)) put_back))
+  casal_asked it after expected new one true _ _ (inr (never, _)) = absurd (cc only never)
+  casal_asked it after expected new one false is_test _ (inr (_, is_failed)) =
+      inr (old, has_old ∙ sym (word_length count expected), other_than expected is_test,
+        inl is_failed)
+
+  sharing_asked : (does : Sharing) (t : Core) (it : Arm.Instruction)
+      → let i = record i { does = does } in
+        t.bytes ≡ (performed i (core_of own bytes)).bytes
+        → IsDoneBy i (core_of own bytes) t it
+        → is_one_access it ≡ true
+        → Becomes (asked_by i own) it
+  sharing_asked ldar t it same is_done one = (old, has_old, is_done)
+  sharing_asked swpal t it same is_done one = (old, has_old,
+      is_done
+        ∙ ap (swaps (span_of bytes start count))
+            (is_stored own bytes start count (own.register i.rs) t.bytes same))
+  sharing_asked ldaddal t it same is_done one = (old, has_old,
+      is_done
+        ∙ ap (swaps (span_of bytes start count)) (
+            is_stored own bytes start count (number_at count start bytes + own.register i.rs)
+              t.bytes same
+            ∙ rw (loads_found count start bytes) refl))
+  sharing_asked casal t it same is_done one =
+      casal_asked it t.bytes (own.register i.rs) (own.register i.rt) one
+        (eqb (number_at count start bytes) (own.register i.rs % 256 ^ count)) refl same is_done
+
+pub is_turn :
+    {image : Image} {before after : Cpu Registers} {flow : Flow} {it : Option Arm.Instruction}
+    → Does image before after flow it
+    → IsTurn image before.registers after.registers flow it
+is_turn {image} {before} {after} (plainly i is_it (after_it, t, goes, is_after, is_last)) =
+    let pc = counter_in before.registers in
+    let own = own_of before.registers in
+    let step =
+      is_step (around image anywhere anywhere) pc (core_in before) i after_it t is_it goes in
+    let whole : pc % 4 ≡ 0 = omega in
+    record {
+      turn = ordinary i;
+      is_next = ordinary_next image pc step.word i whole step.is_word step.is_it step.no_call;
+      has_flow = refl;
+      is_asked =
+          ordinary_asked own before.bytes i (core_in after)
+            (is_after.bytes ∙ ap (λ (t : Core). t.bytes) (sym step.becomes));
+      is_after =
+          came_to is_after (sym step.becomes) (sym step.goes_to)
+            (same_some (sym is_last ∙ step.is_word) ∙ sym (is_encoded step.word i step.is_it).1)
+          ∙ ordinary_went own before.bytes i (core_in after);
+    }
+is_turn {image} {before} {after}
+      (atomically i it is_next whole (j, is_next_too, is_after, is_last) is_done) =
+    let pc = counter_in before.registers in
+    let own = own_of before.registers in
+    let same : j ≡ i =
+      same_atomic j i is_next_too.fits is_next.fits
+        (same_some (sym is_next_too.is_word ∙ is_next.is_word)) in
+    let is_after : Is after (pc + 4) (performed i (core_in before)) =
+      subst (λ i. Is after (pc + 4) (performed i (core_in before))) same is_after in
+    let level : pc % 4 ≡ 0 = omega in
+    record {
+      turn = sharing i;
+      is_next = sharing_next image pc i level is_next.fits is_next.is_word;
+      has_flow = refl;
+      is_asked = sharing_asked i own before.bytes i.does (core_in after) it is_after.bytes is_done;
+      is_after =
+          came_to is_after refl refl (same_some (sym is_last ∙ is_next.is_word))
+          ∙ sharing_went i own before.bytes (core_in after) it is_done;
+    }

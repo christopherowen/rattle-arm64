@@ -1,0 +1,58 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- New for ARM64, and in part follows Rattle's code and proofs for x86-64.
+
+-- What the float instructions compute, from the low bits of their registers.
+--
+-- Trusted, with `Machine.antt`: it says what the Arm manual does while `FPCR` is 0. Linux starts a
+-- program so, and no instruction here changes it. Then results are rounded to the nearest value, or
+-- of two to the even one, nothing is flushed to zero, and a NaN isn't replaced by the default one.
+-- The processor needs FEAT_FP, which Linux can do without. The instructions also note exceptions in
+-- `FPSR`, which the model leaves out, because none of them reads it.
+
+from Prim.Native.Nat use ℕ, ◌*◌, ◌/◌
+from Rattle.assembler.specs.Arm64.Instructions use Arithmetic, fadd, fdiv, fmul, fsub
+from Rattle.assembler.specs.Instructions use Precision
+from Rattle.assembler.specs.Words use float_in, format_of, other_precision
+use RattleIeee.Arithmetic as Ieee
+from RattleIeee.Bits use quiet, to_bits
+from RattleIeee.Convert use rounded
+from RattleIeee.Float use Float, Format, is_nan, nan
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+
+-- Without a NaN in, a NaN comes out where there is no result, as from 0 / 0. That is the manual's
+-- `FPDefaultNaN`, and also the one that `RattleIeee` gives. x86-64's has the other sign.
+abbrev pub exact : Arithmetic → Format → (x y : Float) → Float
+exact fadd = Ieee.add
+exact fsub = Ieee.sub
+exact fmul = Ieee.mul
+exact fdiv = Ieee.div
+
+abbrev pub is_signaling : Float → Bool
+is_signaling (nan _ is_quiet _) = not is_quiet
+is_signaling _ = false
+
+abbrev pub quieted : Float → Float
+quieted (nan sign _ payload) = nan sign true payload
+quieted x = x
+
+-- The manual's `FPProcessNaNs`: the first signaling NaN, or else the first NaN, made quiet.
+abbrev pub nan_of : (x y : Float) → Float
+nan_of x y = quieted (cond (is_signaling x || (is_nan x && not (is_signaling y))) x y)
+
+abbrev pub calculated : Arithmetic → Precision → (x y : ℕ) → ℕ
+calculated op p x y =
+    let (left, right) : Float × Float = (float_in p x, float_in p y) in
+    to_bits (format_of p)
+      (cond (is_nan left || is_nan right) (nan_of left right) (exact op (format_of p) left right))
+
+-- The manual's `FPConvertNaN`: a NaN keeps its sign and the highest digits of its payload.
+abbrev pub resized : (old new : Format) → Float → Float
+resized old new (nan sign _ payload) = nan sign true (payload * quiet new / quiet old)
+resized _ new x = rounded new x
+
+abbrev pub converted : (to : Precision) (x : ℕ) → ℕ
+converted to x =
+    let from = other_precision to in
+    to_bits (format_of to) (resized (format_of from) (format_of to) (float_in from x))

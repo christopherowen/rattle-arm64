@@ -1,0 +1,29 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- If no two threads of a program clash on store buffers, the plain accesses of its executions are settled on ARM64.
+
+from ArmMemory.Arm use Execution, IsAllowed
+from ArmMemory.Needs use HasNeeds, IsEnough, Uses
+from ArmMemory.Program use Follows, NeverClash, Program
+from ArmMemory.Proofs.Unordered use all_settled
+from ArmMemory.Runs use IsSettled
+from Prim.Native.Nat use ℕ, ◌<◌
+
+-- Each store has to wait for what it needs, and what the way of a thread needs has to be all of it: also what a `casal`
+-- compares with. A branch on that, right before the `casal`, makes later stores wait.
+pub is_settled : {program : Program} {uses : Uses} (x : Execution)
+    → IsEnough program uses
+    → HasNeeds uses x
+    → NeverClash program x
+    → ((address : ℕ) → x.start address < 256)
+    → Follows program x
+    → IsAllowed x
+    → IsSettled x
+is_settled x enough needs never starts_small follows allowed = all_settled enough (record {
+  allowed = allowed;
+  follows = follows;
+  needs = needs;
+  never = never;
+  starts_small = starts_small;
+})

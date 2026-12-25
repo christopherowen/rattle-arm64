@@ -1,0 +1,450 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- New for ARM64.
+
+-- Small processes for `Refused.antt` and `Accepted.antt`: a few words of code, one page, and one thread at its first
+-- instruction.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌
+from Rattle.assembler.specs.Arm64.Atomics use Atomic, encode_atomic, fits_atomic
+from Rattle.assembler.specs.Arm64.Decoding use
+    by_top, checked, condition_with, decode, float_with, from_fields, guess, mapped, or_else,
+    other_float, pick, size_with, three_with, two_with
+from Rattle.assembler.specs.Arm64.Instructions use Instruction, dmb
+from Rattle.assembler.specs.Arm64.Machine use
+    Around, Core, execute, fetch, fetched, may_run, next, step
+from Rattle.assembler.specs.Arm64.Processor use
+    Is, IsWord, MayRun, Registers, arm_chip, around, core_in, counter_in
+from Rattle.assembler.specs.Running use Abi, processor_of
+from Rattle.linux.specs.Effects use Does, anywhere, done_by, flow_of, plainly
+from Rattle.linux.specs.Kernel use dmb_word, linux_for, may_change, own_service, transfer_in
+from Rattle.linux.specs.Lemmas.Turns use
+    IsBetween, IsLinux, IsStart, Turns, after_store, at_own, begins, by_instruction, by_kernel,
+    by_user, is_sound_then, then_
+from Rattle.linux.specs.Parallel use RunsWellOnArm, begun, just
+from RattleBehavior.Behavior use Source
+from RattleDenotation.Platform use Event, SystemCall
+from RattleFunction.Processor use Cpu, Image, Rights, atomic, plain
+from RattleGuarantees.Guarantee use Claim
+from RattleInstances.Program use no_instances
+from RattleIntegers.Integer use ℤ
+from RattleLanguage.Bytes use in_range, range
+from RattleLanguage.Syntax use i64
+from RattleLanguage.Value use fits
+from RattleLinux.SystemCalls use linux_calls
+from RattleLists.Cases use same_some
+from RattleMemory.Memory use ThreadId
+from RattleThreads.Buffers use
+    CanAct, IsWithin, Store, lets_read, lets_write, patched, seen_by, stores
+from RattleThreads.Kernel use
+    Service, Transfer, filled_with, fits_buffers, found_in, in_ranges, kernel_writes, request_for,
+    sent_from, transfers
+from RattleThreads.Machine use
+    Host, KernelStep, Phase, Process, Task, absent, answered, copies, entered, enters, gathers,
+    has_copied, in_kernel, ready, replies, resumes, sends, with_task
+from native.Bool use eqb, leb
+from native.List use get_elem?, get_or, length
+from std.Bool use Bool, cond, false, true, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- `unfolding decoding` evaluates `decode`.
+unfoldable pub decoding : Unit {0}
+unfolding decode checked guess from_fields by_top pick mapped or_else condition_with size_with
+    two_with three_with float_with other_float
+decoding = tt
+
+-- ## The process
+
+abbrev code_bytes : (words : List ℕ) → List ℕ
+code_bytes [] = []
+code_bytes (word ∷ words) =
+    word % 256 ∷ word / 256 % 256 ∷ word / 65536 % 256 ∷ word / 16777216 % 256 ∷ code_bytes words
+
+-- Its code is at 65,536.
+unfoldable pub image_of : (words : List ℕ) → Image
+image_of words = record {
+  bytes = λ address. cond (leb 65536 address) (get_elem? (code_bytes words) (address - 65536)) none;
+  code = range 65536 (4 * length words);
+  entry = λ _. none;
+  static_address = λ _. 0;
+  thread_local_offset = λ _ _ _. none;
+  cache_words = range 0 0;
+  table_space = range 0 0;
+  instance = no_instances;
+}
+
+-- `x0` to `x8`
+unfoldable pub these : List ℕ → (r : ℕ) → ℕ
+these registers r = get_or registers r 0
+
+-- A thread at its `n`-th instruction.
+unfoldable pub at : (n last : ℕ) (general : (r : ℕ) → ℕ) → Registers
+at n last general = record {
+  general = general;
+  flags = record { negative = false; zero = false; carry = false; overflow = false };
+  place = 16384 + n;
+  last = last;
+}
+
+-- The one that is mapped.
+abbrev pub page : (address : ℕ) → Bool
+page = in_range (range 131072 4096)
+
+mod _ {abi : Abi arm_chip} (words : List ℕ) where
+  unfoldable pub host : Host (processor_of arm_chip abi)
+  host = record {
+    kernel = linux_for abi (image_of words);
+    image = image_of words;
+    system_calls = linux_calls;
+    is_loaded = in_range (range 65536 (4 * length words));
+    is_loaded_writable = λ _. false;
+    stack_limit = 0;
+    stack_room = range 0 0;
+  }
+
+  unfoldable pub first : (registers : List ℕ) → Process (processor_of arm_chip abi)
+  first registers = record {
+    tasks = λ id. cond (eqb id 0) (ready (at 0 0 (these registers))) absent;
+    task_count = 1;
+    memory = record {
+      ram = λ address. elim ((image_of words).bytes address) [ some n ↦ n | none ↦ 0 ];
+      buffers = λ _. [];
+    };
+    mapped = page;
+    leaving = λ _. false;
+    stable = λ _ _. false;
+    trace = [];
+    ledger = record { asked = λ _. 0; refused_maps = λ _. 0; refused_threads = 0 };
+    is_set_up = true;
+    has_stack = true;
+    main_stack = range 0 0;
+    ended = none;
+  }
+
+  pub is_start : (registers : List ℕ) → IsStart host (first registers)
+  unfolding host first image_of
+  is_start registers = record {
+    are = λ address. are_bytes (leb 65536 address) (address - 65536);
+    is_linux = refl;
+    is_ready = λ id. is_ready (eqb id 0);
+    is_absent = λ id late. let other : eqb id 0 ≡ false = grind only late in rw other refl;
+  }
+    where
+      are_code : (words : List ℕ) (i : ℕ)
+          → elim (get_elem? (code_bytes words) i) [ some n ↦ n | none ↦ 0 ] < 256
+      are_code (_ ∷ words) (suc (suc (suc (suc i)))) = are_code words i
+      are_code _ _ = omega
+
+      are_bytes : (inside : Bool) (i : ℕ)
+          → elim (cond inside (get_elem? (code_bytes words) i) none) [ some n ↦ n | none ↦ 0 ] < 256
+      are_bytes true i = are_code words i
+      are_bytes false _ = omega
+
+      is_ready :
+          (is_first : Bool)
+          → elim (cond {A = Task (processor_of arm_chip abi)} is_first
+              (ready (at 0 0 (these registers)))
+              absent) [ ready _ ↦ Unit | absent ↦ Unit | _ ↦ ⊥ ]
+      is_ready true = tt
+      is_ready false = tt
+
+-- ## Its instructions
+
+unfoldable pub nowhere : (address : ℕ) → Bool
+nowhere _ = false
+
+-- It runs, if it is fetched and may.
+pub is_step : (near : Around) (place : ℕ) (s : Core) (i : Instruction) (word : ℕ)
+    → fetched near.text 4 (4 * place) ≡ some word
+    → decode word ≡ some i
+    → may_run near i s ≡ true
+    → step near (4 * place) s ≡ some (next i (4 * place) s, execute i (4 * place) s)
+unfolding step fetch
+is_step near place s i word is_word is_it may =
+    let whole : eqb (4 * place % 4) 0 ≡ true = grind in rw (whole, is_word, is_it, may) refl
+
+-- The same step for `Parallel.antt`.
+pub shows_it : {image : Image} {before after : Cpu Registers} (i : Instruction) (word : ℕ)
+    → IsWord image word before.registers
+    → decode word ≡ some i
+    → may_run (around image anywhere anywhere) i (core_in before) ≡ true
+    → after.registers.last ≡ word
+    → (let pc = counter_in before.registers in
+        Is after (next i pc (core_in before)) (execute i pc (core_in before)))
+    → Does image before after (flow_of i) (done_by i (core_in before) (core_in after))
+unfolding fetch
+shows_it {image} {before} i word is_word is_it may is_last is_after =
+    let whole : eqb (4 * before.registers.place % 4) 0 ≡ true = grind in
+    plainly i (rw (whole, is_word) is_it) (_, _,
+      is_step (around image anywhere anywhere) before.registers.place (core_in before) i word
+        is_word is_it may,
+      is_after, is_word ∙ ap some (sym is_last))
+
+-- ## Those that trap
+
+abbrev pub IsNoAtomic : (word : ℕ) → Type 0
+IsNoAtomic word = (i : Atomic) → fits_atomic i ≡ true → ¬ (encode_atomic i ≡ word)
+
+-- What a thread needs for such a word.
+pub runs_plainly : (image : Image) (rights : Rights) (cpu : Cpu Registers) (word : ℕ)
+    → IsWord image word cpu.registers
+    → IsNoAtomic word
+    → MayRun image rights cpu
+    → (i : Instruction) × (decode word ≡ some i)
+      × (may_run (around image (lets_read rights) (lets_write rights)) i (core_in cpu) ≡ true)
+unfolding step fetch
+runs_plainly image (plain readable writable) cpu word is_word _ (_, _, goes, _) =
+    let whole : eqb (4 * cpu.registers.place % 4) 0 ≡ true = grind in
+    by_word (decode word) (sym (is_it whole) ∙ goes)
+  where
+    near : Around
+    near = around image readable writable
+
+    s : Core
+    s = core_in cpu
+
+    goes_by : Option Instruction → Option (ℕ × Core)
+    goes_by found = elim found [
+      | none ↦ none
+      | some i ↦ elim (may_run near i s) [
+        | true ↦ some (next i (counter_in cpu.registers) s, execute i (counter_in cpu.registers) s)
+        | false ↦ none
+      ]
+    ]
+
+    is_it :
+        eqb (4 * cpu.registers.place % 4) 0 ≡ true
+        → step near (counter_in cpu.registers) s ≡ goes_by (decode word)
+    is_it whole = rw (whole, is_word) refl
+
+    by_word : (found : Option Instruction) {goal : ℕ × Core}
+        → goes_by found ≡ some goal
+        → (i : Instruction) × (found ≡ some i) × (may_run near i s ≡ true)
+    by_word none never = absurd (cc only never)
+    by_word (some i) goes = (i, refl, by_test (may_run near i s) goes)
+      where
+        by_test : (test : Bool) {goal done : ℕ × Core}
+            → elim test [ true ↦ some done | false ↦ none ] ≡ some goal
+            → test ≡ true
+        by_test true _ = refl
+        by_test false never = absurd (cc only never)
+runs_plainly image (atomic access) cpu word is_word none_is (i, is_next, _, _, _) =
+    absurd (none_is i is_next.fits (same_some (sym is_next.is_word ∙ is_word)))
+
+-- ## Turns of a small process
+
+mod _ {abi : Abi arm_chip} {host : Host (processor_of arm_chip abi)}
+    {first : Process (processor_of arm_chip abi)} {id : ThreadId} where
+  -- It can get there in turns.
+  pub record Gets (task : Task (processor_of arm_chip abi)) (bytes : ℕ → ℕ) (mapped : ℕ → Bool)
+      : Type 0 where
+    pub now : Process (processor_of arm_chip abi)
+    pub turns : Turns host first now bytes
+    pub is_there : now.tasks id ≡ task
+    pub is_mapped : now.mapped ≡ mapped
+    pub runs : now.ended ≡ none
+
+  unfoldable pub does :
+      {before after : Registers} {bytes : ℕ → ℕ} {mapped : ℕ → Bool} (i : Instruction) (word : ℕ)
+      (readable writable : ℕ → Bool)
+      → let cpu : Cpu Registers = record { registers = before; bytes = bytes } in
+        let s = core_in cpu in
+        let pc = counter_in before in
+        Gets (ready before) bytes mapped
+        → host.kernel.service_at before ≡ none
+        → IsWord host.image word before
+        → decode word ≡ some i
+        → may_run (around host.image readable writable) i s ≡ true
+        → next i pc s % 4 ≡ 0
+        → after.last ≡ word
+        → Is (record { registers = after; bytes = bytes }) (next i pc s) (execute i pc s)
+        → Gets (ready after) bytes mapped
+  does {before} {after} {bytes} i word readable writable it none_asked is_word is_it may whole
+        is_last is_after =
+      let goes =
+        is_step (around host.image readable writable) before.place _ i word is_word is_it may in
+      record {
+        now = _;
+        turns = then_ id it.turns it.runs (
+            by_instruction {after = record { registers = after; bytes = bytes }}
+              (plain readable writable) it.is_there none_asked (_, _, goes, whole)
+              (_, _, goes, is_after, is_word ∙ ap some (sym is_last)));
+        is_there = at_own it.now.tasks id _;
+        is_mapped = it.is_mapped;
+        runs = it.runs;
+      }
+
+  -- `dmb ish`
+  unfoldable pub fences :
+      (n : ℕ) (registers : (r : ℕ) → ℕ) {last : ℕ} {bytes : ℕ → ℕ} {mapped : ℕ → Bool}
+      → Gets (ready (at n last registers)) bytes mapped
+      → host.kernel.service_at (at n last registers) ≡ none
+      → IsWord host.image dmb_word (at n last registers)
+      → Gets (ready (at (suc n) dmb_word registers)) bytes mapped
+  unfolding at decoding
+  fences n registers it none_asked is_word =
+      does dmb dmb_word nowhere nowhere it none_asked is_word refl refl grind refl
+        (record { is_at = grind; register = refl; flags = refl; bytes = refl })
+
+  unfoldable pub calls :
+      {registers : Registers} {service found : Service} {bytes : ℕ → ℕ} {mapped : ℕ → Bool}
+      → Gets (ready registers) bytes mapped
+      → host.kernel.service_at registers ≡ some service
+      → found_in bytes service ≡ found
+      → Gets (in_kernel registers found entered) bytes mapped
+  calls {registers} it asks is_found = record {
+    now = _;
+    turns = then_ id it.turns it.runs (
+        by_user it.is_there tt (enters asks) (subst IsBetween (sym (at_own it.now.tasks id _)) tt));
+    is_there =
+        at_own it.now.tasks id _
+        ∙ ap (λ (service : Service). in_kernel registers service entered) is_found;
+    is_mapped = it.is_mapped;
+    runs = it.runs;
+  }
+
+  unfoldable pub returns :
+      {before after : Registers} {service : Service} {result : ℤ} {bytes : ℕ → ℕ}
+      {mapped : ℕ → Bool}
+      → Gets (in_kernel before service (answered result)) bytes mapped
+      → host.kernel.Resumes before result after
+      → Gets (ready after) bytes mapped
+  returns it back = record {
+    now = _;
+    turns = then_ id it.turns it.runs (
+        by_user it.is_there tt (resumes back)
+          (subst IsBetween (sym (at_own it.now.tasks id _)) tt));
+    is_there = at_own it.now.tasks id _;
+    is_mapped = it.is_mapped;
+    runs = it.runs;
+  }
+
+  unfoldable pub serves :
+      {registers : Registers} {service : Service} {phase next : Phase} {bytes left : ℕ → ℕ}
+      {mapped later : ℕ → Bool} {after : Process (processor_of arm_chip abi)}
+      (it : Gets (in_kernel registers service phase) bytes mapped)
+      → KernelStep host
+          (record it.now { memory = just bytes })
+          id registers service phase next after
+      → seen_by after.memory id ≡ left
+      → IsLinux service next bytes left
+      → after.mapped ≡ later
+      → after.ended ≡ none
+      → Gets (in_kernel registers service next) left later
+  serves {registers} {service} {next} {bytes} {after} it step same is_linux is_mapped runs =
+      let own = subst (λ (left : ℕ → ℕ). IsLinux service next bytes left) (sym same) is_linux in
+      let later_one : Process (processor_of arm_chip abi) =
+        with_task (record after { memory = it.now.memory }) id (in_kernel registers service next) in
+      record {
+        now = later_one;
+        turns =
+            subst (λ (left : ℕ → ℕ). Turns host first later_one left) same
+              (then_ id it.turns it.runs (by_kernel it.is_there step own));
+        is_there = at_own after.tasks id _;
+        is_mapped = is_mapped;
+        runs = runs;
+      }
+
+  -- What Linux does for a call that shows in the trace.
+  unfoldable pub answers :
+      {registers : Registers} {it : Transfer} {row : SystemCall} {bytes : ℕ → ℕ} {mapped : ℕ → Bool}
+      (received : List (List ℕ)) (result : ℤ) (piece : Store)
+      → Gets (in_kernel registers (transfers it) entered) bytes mapped
+      → host.system_calls it.name ≡ some row
+      → ((trace : List Event)
+          → row.allows trace (record {
+            request = request_for it (sent_from bytes it);
+            received = received;
+            result = result;
+          })
+            ≡ true)
+      → fits i64 result ≡ true
+      → fits_buffers it.filled received ≡ true
+      → CanAct (just bytes) id (stores piece)
+      → IsWithin piece.patch (kernel_writes (transfers it))
+      → ((address : ℕ)
+          → in_ranges it.filled address ≡ true
+          → patched piece.patch bytes address ≡ filled_with it.filled received bytes address)
+      → Gets
+          (in_kernel registers (transfers it) (answered result))
+          (patched piece.patch bytes)
+          mapped
+  answers {it} {row} {bytes} received result piece start has_row allows is_long fits can within
+        is_filled =
+      let has_gathered = serves start gathers refl tt start.is_mapped start.runs in
+      let has_sent = serves has_gathered sends refl tt has_gathered.is_mapped has_gathered.runs in
+      let has_replied =
+        serves has_sent (replies row received result _ refl has_row (allows _) is_long fits) refl tt
+          has_sent.is_mapped has_sent.runs in
+      let has_stored =
+        serves has_replied (copies piece can within)
+          (λ k address.
+            after_store host {now = has_replied.now} {bytes = bytes} {id = id} piece address k)
+          tt has_replied.is_mapped has_replied.runs in
+      serves has_stored (has_copied is_filled) refl tt has_stored.is_mapped has_stored.runs
+
+  -- What the statement asks of the thread then.
+  mod _ {κ μ} {source : Source} {claim : Claim {κ, μ}} (start : IsStart host first)
+      (well : RunsWellOnArm host source claim first) where
+    pub must_run : {registers : Registers} {bytes : ℕ → ℕ} {mapped : ℕ → Bool}
+        → Gets (ready registers) bytes mapped
+        → host.kernel.service_at registers ≡ none
+        → (rights : Rights) × (own : ℕ → ℕ) × MayRun host.image rights
+            (record { registers = registers; bytes = own })
+          × ((address : ℕ)
+              → lets_read rights address ≡ true
+              → host.is_loaded address || mapped address ≡ true)
+    must_run {registers} it none_asked =
+        let (rights, own, alone, may_read, _, _, _) =
+          (is_sound_then host first start well it.turns it.runs id).instruction registers []
+            (at_own it.now.tasks id _ ∙ ap (begun host) it.is_there ∙ rw none_asked refl) in
+        (rights, own, alone.may_run,
+          λ address reads.
+            ap (λ (mapped : ℕ → Bool). host.is_loaded address || mapped address) (sym it.is_mapped)
+            ∙ (may_read address reads).is_mapped)
+
+-- After an instruction that gives one register.
+pub sets_one : (before : List ℕ) (new old : ℕ) (rest : List ℕ) (r : ℕ)
+    → these (before ++ new ∷ rest) r % 2 ^ 64
+      ≡ cond (eqb r (length before)) (new % 2 ^ 64) (these (before ++ old ∷ rest) r % 2 ^ 64)
+unfolding these
+sets_one [] _ _ _ zero = refl
+sets_one [] _ _ _ (suc _) = grind
+sets_one (_ ∷ _) _ _ _ zero = grind
+sets_one (_ ∷ before) new old rest (suc r) = sets_one before new old rest r ∙ grind
+
+-- A call's answer is in `x0`.
+pub keeps_rest : (after before : ℕ) (rest : List ℕ) (r : ℕ)
+    → may_change r ≡ false
+    → these (after ∷ rest) r % 2 ^ 64 ≡ these (before ∷ rest) r % 2 ^ 64
+unfolding these
+keeps_rest _ _ _ zero never = absurd (cc only never)
+keeps_rest _ _ _ (suc _) _ = refl
+
+-- `unfolding small` evaluates such a process, and what it asks Linux for.
+unfoldable pub small : Unit {0}
+unfolding own_service transfer_in or_else pick fetched image_of these at host first
+small = tt
+
+mod _ {abi : Abi arm_chip} (words registers : List ℕ) (id : ThreadId) where
+  abbrev pub After :
+      (task : Task (processor_of arm_chip abi)) (bytes : ℕ → ℕ) (mapped : ℕ → Bool) → Type 0
+  After = Gets {host = host words} {first = first words registers} {id = id}
+
+mod _ {abi : Abi arm_chip} (words registers : List ℕ) where
+  unfoldable pub has_begun :
+      After {abi = abi} words registers 0
+        (ready (at 0 0 (these registers)))
+        (first {abi = abi} words registers).memory.ram
+        page
+  unfolding host first
+  has_begun = record {
+    now = first words registers;
+    turns = begins;
+    is_there = refl;
+    is_mapped = refl;
+    runs = refl;
+  }

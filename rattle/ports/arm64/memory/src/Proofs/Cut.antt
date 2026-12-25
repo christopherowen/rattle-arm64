@@ -1,0 +1,548 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- An execution without some of its instructions. What stays gets new numbers, in the same order.
+
+from ArmMemory.Arm use
+    Before, Directly, Effect, Execution, Exists, InOrder, Instruction, IsAfter, IsAllowed, IsBefore,
+    IsSwap, KernelOrders, Meets, Needs, Reads, ReadsFrom, Writes, at_once, by_kernel, by_memory,
+    by_need, by_swap, by_thread, dmb_ish, fence, is_one_access, keeps_order, number, read, through,
+    write
+from ArmMemory.Program use Follows, FollowsAt, IsAlike, IsPart, Program, history
+from ArmMemory.Proofs.Alike use alike_join, fence_only, fence_too
+from ArmMemory.Proofs.Decisions use either
+from ArmMemory.Proofs.Order use starts
+from ArmMemory.Runs use MustFollow
+from Prim.Native.Nat use suc, zero, ℕ, ◌<◌, ◌≤◌
+from RattleMemory.Memory use ThreadId
+from native.Bool use eqb
+from native.Decide use dec_lt, ℕ_discrete
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], append-nil, ◌++◌, ◌∷◌
+from std.Logic use inl, inr
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+mod _ (keeps : ℕ → Bool) where
+  -- How many stay of the first `n`. For one that stays, this is its new number.
+  pub below : (n : ℕ) → ℕ
+  below zero = 0
+  below (suc n) = cond (keeps n) (suc (below n)) (below n)
+
+  -- Its old number.
+  pub at : (limit i : ℕ) → ℕ
+  at zero i = 0
+  at (suc n) i = cond (keeps n && eqb (below n) i) n (at n i)
+
+  below_all : (n : ℕ) → below n ≤ n
+  unfolding below
+  below_all zero = omega
+  below_all (suc n) = grind_qf (below_all n)
+
+  below_grows : {m : ℕ} (n : ℕ) → m ≤ n → below m ≤ below n
+  unfolding below
+  below_grows {m} zero h = let same : m ≡ 0 = omega h in omega (ap below same)
+  below_grows {m} (suc n) h = elim (ℕ_discrete m (suc n)) [
+    | yes same ↦ omega (ap below same)
+    | no f ↦ grind_qf (below_grows {m = m} n (omega (h, f)))
+  ]
+
+  below_less : {m : ℕ} (n : ℕ) → keeps m ≡ true → m < n → below m < below n
+  below_less {m} n e h = omega (counts, below_grows n h)
+    where
+      counts : below m < below (suc m)
+      counts = unfold below in grind_qf
+
+  -- Something is left out, so fewer stay.
+  pub is_fewer : {m n : ℕ} → keeps m ≡ false → m < n → below n < n
+  unfolding below
+  is_fewer {m} {n = zero} e h = absurd omega
+  is_fewer {m} {n = suc n} e h = elim (ℕ_discrete m n) [
+    | yes same ↦ grind_qf (below_all n, subst (λ it. keeps it ≡ false) same e)
+    | no f ↦ grind_qf (is_fewer {m = m} {n = n} e (omega (h, f)))
+  ]
+
+  below_differs : {m n : ℕ} → keeps m ≡ true → keeps n ≡ true → below m ≡ below n → m ≡ n
+  below_differs {m} {n} e f same = elim (dec_lt m n) [
+    | yes less ↦ absurd (omega (below_less n e less, same))
+    | no not_less ↦ elim (dec_lt n m) [
+      | yes more ↦ absurd (omega (below_less m f more, same))
+      | no not_more ↦ omega (not_less, not_more)
+    ]
+  ]
+
+  pub at_is : (limit : ℕ) {i : ℕ}
+      → i < below limit
+      → (at limit i < limit) × (keeps (at limit i) ≡ true) × (below (at limit i) ≡ i)
+  unfolding below at
+  at_is zero h = absurd omega
+  at_is (suc n) {i} h = elim (either (keeps n && eqb (below n) i)) [
+    | inl e ↦ rw e (omega, grind, grind)
+    | inr e ↦ let (less, stays, is_it) = at_is n {i = i} grind in rw e (omega less, stays, is_it)
+  ]
+
+  pub at_below : {limit n : ℕ} → n < limit → keeps n ≡ true → at limit (below n) ≡ n
+  at_below {limit} {n} h e =
+      let (_, stays, same) = at_is limit (below_less limit e h) in below_differs stays e same
+
+  pub is_new_number : {limit n : ℕ} → n < limit → keeps n ≡ true → below n < below limit
+  is_new_number {limit} h e = below_less limit e h
+
+  pub at_grows : {limit i j : ℕ} → i < j → j < below limit → at limit i < at limit j
+  at_grows {limit} {i} {j} h k = elim (dec_lt (at limit i) (at limit j)) [
+    | yes less ↦ less
+    | no f ↦ absurd (
+        omega (below_grows {m = at limit j} (at limit i) omega, (at_is limit k).2,
+          (at_is limit {i = i} (omega (h, k))).2, h))
+  ]
+
+abbrev pub renumbered : (ℕ → ℕ) → Option ℕ → Option ℕ
+renumbered number none = none
+renumbered number (some w) = some (number w)
+
+abbrev moved : (ℕ → ℕ) → Effect → Effect
+moved place (read n) = read (place n)
+moved place (write n) = write (place n)
+moved place (fence n) = fence (place n)
+
+mod _ (x : Execution) (keeps : ℕ → Bool) where
+  abbrev pub old : ℕ → ℕ
+  old = at keeps x.count
+
+  abbrev pub new : ℕ → ℕ
+  new = below keeps
+
+  abbrev pub cut : Execution
+  cut = record {
+    start = x.start;
+    count = new x.count;
+    thread = λ n. x.thread (old n);
+    does = λ n. x.does (old n);
+    source = λ n address. renumbered new (x.source (old n) address);
+    place = λ address n. x.place address (old n);
+    needs = λ n m. x.needs (old n) (old m);
+    kernel_orders = λ m n. x.kernel_orders (old m) (old n);
+  }
+
+  -- What Arm asks of an execution, but only of what stays. `time` grows along Arm's order.
+  pub record IsAllowedIn (time : Effect → ℕ) : Type 0 where
+    pub has_accesses : (n : ℕ) → n < x.count → keeps n ≡ true → is_one_access (x.does n) ≡ true
+    pub gives :
+        (n address value : ℕ)
+        → Reads x n address value
+        → keeps n ≡ true
+        → elim (x.source n address) [
+          | none ↦ x.start address ≡ value
+          | some w ↦ (Writes x w address value) × (keeps w ≡ true)
+        ]
+    pub one_by_one : (address m n v w : ℕ)
+        → Writes x m address v
+        → Writes x n address w
+        → keeps m ≡ true
+        → keeps n ≡ true
+        → x.place address m ≡ x.place address n
+        → m ≡ n
+    pub grows : (a b : Effect)
+        → Exists x a
+        → Exists x b
+        → keeps (number a) ≡ true
+        → keeps (number b) ≡ true
+        → Directly x a b
+        → time a < time b
+    pub coRW : (address w r : ℕ)
+        → keeps r ≡ true
+        → ReadsFrom x address w r
+        → x.thread w ≡ x.thread r
+        → w < r
+    pub coWM : (address w : ℕ) (e : Effect)
+        → keeps w ≡ true
+        → keeps (number e) ≡ true
+        → InOrder x (write w) e
+        → ¬ IsBefore x address e w
+    pub atomic : (address n w : ℕ)
+        → keeps n ≡ true
+        → keeps w ≡ true
+        → IsBefore x address (read n) w
+        → ¬ IsBefore x address (write w) n
+
+  pub is_old : {n : ℕ} → n < new x.count → old n < x.count
+  is_old h = (at_is keeps x.count h).0
+
+  pub stays : {n : ℕ} → n < new x.count → keeps (old n) ≡ true
+  stays h = (at_is keeps x.count h).1
+
+  pub is_new : {n : ℕ} → n < new x.count → new (old n) ≡ n
+  is_new h = (at_is keeps x.count h).2
+
+  number_moved : (e : Effect) → number (moved old e) ≡ old (number e)
+  number_moved (read _) = refl
+  number_moved _ = refl
+
+  keeps_order_moved : (a b : Effect) (i j : Instruction)
+      → keeps_order (moved old a) i (moved old b) j ≡ keeps_order a i b j
+  keeps_order_moved a b i j = grind_qf
+
+  exists_moved : (e : Effect) → Exists cut e → Exists x (moved old e)
+  exists_moved (read _) h = (is_old h.0, h.1)
+  exists_moved (write _) h = (is_old h.0, h.1)
+  exists_moved (fence _) h = (is_old h.0, h.1)
+
+  old_of_new : {n : ℕ} → n < x.count → keeps n ≡ true → old (new n) ≡ n
+  old_of_new h e = at_below keeps h e
+
+  mod _ {time : Effect → ℕ} (allowed : IsAllowedIn time) where
+    -- Where a load that stays has its bytes from stays too.
+    Stays : Option ℕ → Type 0
+    Stays none = Unit
+    Stays (some w) = w < x.count × (keeps w ≡ true)
+
+    source_stays :
+        {n address value : ℕ} → Reads cut n address value → Stays (x.source (old n) address)
+    unfolding Stays
+    source_stays {n} {address} {value} it =
+        go (x.source (old n) address)
+          (allowed.gives (old n) address value (is_old it.0, it.1) (stays it.0))
+      where
+        go : (source : Option ℕ)
+            → elim source [
+              | none ↦ x.start address ≡ value
+              | some w ↦ (Writes x w address value) × (keeps w ≡ true)
+            ]
+            → Stays source
+        go none _ = tt
+        go (some w) h = (h.0.0, h.1)
+
+    source_moved : (source : Option ℕ) {w : ℕ}
+        → Stays source
+        → renumbered new source ≡ some w
+        → source ≡ some (old w)
+    unfolding Stays
+    source_moved none _ e = absurd grind
+    source_moved (some v) {w} it e =
+        let same : new v ≡ w = grind in ap some (sym (old_of_new it.0 it.1) ∙ ap old same)
+
+    pub reads_from_moved :
+        {address w r : ℕ} → ReadsFrom cut address w r → ReadsFrom x address (old w) (old r)
+    reads_from_moved {address} {w} {r} ((value, reads), e) = ((value, (is_old reads.0, reads.1)),
+        source_moved (x.source (old r) address) (source_stays reads) e)
+
+    -- A load from a store of its own thread comes later than that.
+    reads_later :
+        {address w r : ℕ} → ReadsFrom cut address w r → x.thread (old w) ≡ x.thread (old r) → w < r
+    unfolding Stays
+    reads_later {address} {w} {r} it same = go (x.source (old r) address) (source_stays it.0.1) it.1
+      where
+        less : old w < old r
+        less = allowed.coRW address (old w) (old r) (stays it.0.1.0) (reads_from_moved it) same
+
+        go : (source : Option ℕ) → Stays source → renumbered new source ≡ some w → w < r
+        go none _ e = absurd grind
+        go (some v) (h, k) e = elim (dec_lt w r) [
+          | yes it ↦ it
+          | no f ↦ elim (ℕ_discrete w r) [
+            | yes same ↦ absurd (omega (ap old same, less))
+            | no g ↦
+                let is_it : new v ≡ w = grind in
+                absurd (
+                  omega
+                    (at_grows keeps {limit = x.count} {i = r} {j = w} (omega (f, g))
+                        (subst (λ n. n < new x.count) is_it (is_new_number keeps h k)),
+                      less))
+          ]
+        ]
+
+    after_moved : (address : ℕ) (source : Option ℕ) {w : ℕ}
+        → Stays source
+        → IsAfter cut address (renumbered new source) w
+        → IsAfter x address source (old w)
+    unfolding Stays
+    after_moved address none _ ((value, writes), _) = ((value, (is_old writes.0, writes.1)), tt)
+    after_moved address (some v) {w} it ((value, writes), less) = ((value, (is_old writes.0,
+          writes.1)),
+        subst (λ v. x.place address v < x.place address (old w)) (old_of_new it.0 it.1) less)
+
+    before_moved : (address : ℕ) (a : Effect) {w : ℕ}
+        → IsBefore cut address a w
+        → IsBefore x address (moved old a) (old w)
+    before_moved address (read r) ((value, reads), after) = ((value, (is_old reads.0, reads.1)),
+        after_moved address (x.source (old r) address) (source_stays reads) after)
+    before_moved address (write v) ((value, writes), (stored, less)) =
+        ((value, (is_old writes.0, writes.1)), ((stored.0, (is_old stored.1.0, stored.1.1)), less))
+    before_moved address (fence _) it = absurd it
+
+    is_there :
+        (address : ℕ) (a : Effect) {w : ℕ} → IsBefore cut address a w → number a < new x.count
+    is_there address (read r) it = it.0.1.0
+    is_there address (write v) it = it.0.1.0
+    is_there address (fence _) it = absurd it
+
+    meets_moved : (a b : Effect) → Meets cut a b → Meets x (moved old a) (moved old b)
+    meets_moved (write w) (read r) (address, it) = (address, reads_from_moved it)
+    meets_moved (read r) (write w) (address, it) = (address, before_moved address (read r) it)
+    meets_moved (write v) (write w) (address, it) = (address, before_moved address (write v) it)
+    meets_moved (fence n) (write w) (address, it) = absurd it
+    meets_moved _ _ it = absurd it
+
+    needs_moved : (a b : Effect) → Needs cut a b → Needs x (moved old a) (moved old b)
+    needs_moved (read m) (write n) it = it
+    needs_moved _ _ it = absurd it
+
+    swap_moved : (a b : Effect) → IsSwap cut a b → IsSwap x (moved old a) (moved old b)
+    swap_moved (read m) (write n) it = ap old it
+    swap_moved _ _ it = absurd it
+
+    kernel_moved :
+        (a b : Effect) → KernelOrders cut a b → KernelOrders x (moved old a) (moved old b)
+    kernel_moved (fence m) (fence n) it = it
+    kernel_moved _ _ it = absurd it
+
+    order_moved : (a b : Effect)
+        → number b < new x.count
+        → InOrder cut a b
+        → InOrder x (moved old a) (moved old b)
+    order_moved a b h (same, less) =
+        rw (number_moved a, number_moved b) (same, at_grows keeps less h)
+
+    directly_moved :
+        (a b : Effect) → Exists cut b → Directly cut a b → Directly x (moved old a) (moved old b)
+    directly_moved a b k (by_thread it e) = by_thread (order_moved a b k.0 it) (
+        rw (number_moved a, number_moved b)
+          (keeps_order_moved a b (x.does (old (number a))) (x.does (old (number b))) ∙ e))
+    directly_moved a b k (by_need it e) = by_need (order_moved a b k.0 it) (needs_moved a b e)
+    directly_moved a b _ (by_swap it) = by_swap (swap_moved a b it)
+    directly_moved a b _ (by_memory differ it) =
+        by_memory (rw (number_moved a, number_moved b) differ) (meets_moved a b it)
+    directly_moved a b _ (by_kernel it) = by_kernel (kernel_moved a b it)
+
+    one_step : {a b : Effect}
+        → Exists cut a
+        → Exists cut b
+        → Directly cut a b
+        → time (moved old a) < time (moved old b)
+    one_step {a} {b} h k it =
+        allowed.grows (moved old a) (moved old b) (exists_moved a h) (exists_moved b k)
+          (rw (number_moved a) (stays h.0)) (rw (number_moved b) (stays k.0))
+          (directly_moved a b k it)
+
+    time_grows : {a b : Effect} → Before cut a b → time (moved old a) < time (moved old b)
+    time_grows {a} {b} (at_once h k it) = one_step h k it
+    time_grows {a} (through h it more) = omega (one_step h (starts cut more) it, time_grows more)
+
+    pub cut_is_allowed : IsAllowed cut
+    cut_is_allowed = record {
+      has_accesses = λ n h. allowed.has_accesses (old n) (is_old h) (stays h);
+      gives = λ n address value it.
+          given address value (x.source (old n) address)
+            (allowed.gives (old n) address value (is_old it.0, it.1) (stays it.0));
+      one_by_one = λ address m n v w first second same.
+          let olds =
+            allowed.one_by_one address (old m) (old n) v w (is_old first.0, first.1)
+              (is_old second.0, second.1) (stays first.0) (stays second.0) same in
+          sym (is_new first.0) ∙ ap new olds ∙ is_new second.0;
+      external = λ e it. let less = time_grows it in omega less;
+      coRW = λ address w r it same. reads_later it same;
+      coWM = λ address w e order it.
+          let h = is_there address e it in
+          allowed.coWM address (old w) (moved old e) (stays (omega (order.1, h)))
+            (rw (number_moved e) (stays h)) (order_moved (write w) e h order)
+            (before_moved address e it);
+      atomic = λ address n w first second.
+          allowed.atomic address (old n) (old w) (stays first.0.1.0) (stays second.0.1.0)
+            (before_moved address (read n) first) (before_moved address (write w) second);
+    }
+      where
+        given :
+            (address value : ℕ) (source : Option ℕ)
+            → elim source [
+              | none ↦ x.start address ≡ value
+              | some w ↦ (Writes x w address value) × (keeps w ≡ true)
+            ]
+            → elim (renumbered new source) [
+              | none ↦ x.start address ≡ value
+              | some w ↦ Writes cut w address value
+            ]
+        given address value none it = it
+        given address value (some w) ((h, writes), k) =
+            (is_new_number keeps h k, rw (old_of_new h k) writes)
+
+  -- ## What each thread did
+
+  kept_history : ThreadId → (n : ℕ) → List Instruction
+  kept_history t zero = []
+  kept_history t (suc n) = kept_history t n ++ cond (keeps n && eqb (x.thread n) t) [ x.does n ] []
+
+  history_of_new : (t : ThreadId) (n : ℕ) → n ≤ x.count → history cut t (new n) ≡ kept_history t n
+  unfolding history kept_history below
+  history_of_new t zero h = refl
+  history_of_new t (suc n) h = go (keeps n) refl (history_of_new t n omega)
+    where
+      go : (b : Bool)
+          → keeps n ≡ b
+          → history cut t (new n) ≡ kept_history t n
+          → history cut t (cond b (suc (new n)) (new n))
+            ≡ kept_history t n ++ cond (b && eqb (x.thread n) t) [ x.does n ] []
+      go true e rest = rw (old_of_new h e, rest) refl
+      go false e rest = rest ∙ sym (append-nil (kept_history t n))
+
+  all_kept : (t : ThreadId) (n : ℕ)
+      → ((m : ℕ) → m < n → x.thread m ≡ t → keeps m ≡ true)
+      → kept_history t n ≡ history x t n
+  unfolding history kept_history
+  all_kept t zero _ = refl
+  all_kept t (suc n) all =
+      rw (all_kept t n λ m h same. all m omega same) (go (eqb (x.thread n) t) refl)
+    where
+      go : (b : Bool)
+          → eqb (x.thread n) t ≡ b
+          → history x t n ++ cond (keeps n && b) [ x.does n ] []
+            ≡ history x t n ++ cond b [ x.does n ] []
+      go true e = rw (all n omega grind) refl
+      go false e = grind_qf
+
+  none_kept : (t : ThreadId) (n limit : ℕ)
+      → n ≤ limit
+      → ((m : ℕ) → n ≤ m → m < limit → x.thread m ≡ t → keeps m ≡ false)
+      → kept_history t limit ≡ kept_history t n
+  unfolding kept_history
+  none_kept t n zero h _ = let same : 0 ≡ n = omega h in ap (kept_history t) same
+  none_kept t n (suc last) h out = elim (ℕ_discrete n (suc last)) [
+    | yes same ↦ ap (kept_history t) (sym same)
+    | no f ↦
+        rw (none_kept t n last (omega (h, f)) λ m k less same. out m k omega same)
+          (go (eqb (x.thread last) t) refl (omega (h, f)))
+  ]
+    where
+      go : (b : Bool)
+          → eqb (x.thread last) t ≡ b
+          → n ≤ last
+          → kept_history t n ++ cond (keeps last && b) [ x.does last ] [] ≡ kept_history t n
+      go true e k = rw (out last k omega grind) (append-nil (kept_history t n))
+      go false e _ = rw (is_false (keeps last)) (append-nil (kept_history t n))
+        where
+          is_false : (b : Bool) → b && false ≡ false
+          is_false b = grind_qf
+
+  -- Of its thread, all that was before stays.
+  abbrev pub IsWhole : ℕ → Type 0
+  IsWhole n = (m : ℕ) → m < n → x.thread m ≡ x.thread n → keeps m ≡ true
+
+  pub history_of_kept : {n : ℕ}
+      → n < new x.count
+      → IsWhole (old n)
+      → history cut (cut.thread n) n ≡ history x (x.thread (old n)) (old n)
+  history_of_kept {n} h whole =
+      ap (history cut (x.thread (old n))) (sym (is_new h))
+      ∙ history_of_new (x.thread (old n)) (old n) (omega (is_old h))
+      ∙ all_kept (x.thread (old n)) (old n) whole
+
+  -- What a thread did in all, if it stops before `n`.
+  pub history_if_stopped : (t : ThreadId) {n : ℕ}
+      → n ≤ x.count
+      → ((m : ℕ) → m < n → x.thread m ≡ t → keeps m ≡ true)
+      → ((m : ℕ) → n ≤ m → m < x.count → x.thread m ≡ t → keeps m ≡ false)
+      → history cut t cut.count ≡ history x t n
+  history_if_stopped t {n} h whole stops =
+      history_of_new t x.count omega ∙ none_kept t n x.count h stops ∙ all_kept t n whole
+
+  pub history_of_stopped : {n : ℕ}
+      → n ≤ x.count
+      → IsWhole n
+      → ((m : ℕ) → n ≤ m → m < x.count → x.thread m ≡ x.thread n → keeps m ≡ false)
+      → history cut (x.thread n) cut.count ≡ history x (x.thread n) n
+  history_of_stopped {n} = history_if_stopped (x.thread n) {n = n}
+
+  pub cut_follows : (p : Program)
+      → ((n : ℕ) → n < x.count → keeps n ≡ true → IsWhole n × FollowsAt p x n)
+      → Follows p cut
+  cut_follows p follows n h =
+      let (whole, it) = follows (old n) (is_old h) (stays h) in
+      (it.0, rw (history_of_kept h whole) it.1, it.2)
+
+-- `x`, but with these instructions, sources and needs, cut.
+mod _ (x : Execution) (does : ℕ → Instruction) (source : (n address : ℕ) → Option ℕ)
+    (needs : (n m : ℕ) → Bool) where
+  abbrev pub redone : Execution
+  redone = record x { does = does; source = source; needs = needs }
+
+  abbrev pub cut_is_part : (keeps : ℕ → Bool)
+      → ((n : ℕ) → n < x.count → keeps n ≡ true → IsAlike (does n) (x.does n))
+      → ((m n : ℕ)
+          → n < x.count
+          → keeps n ≡ true
+          → m < n
+          → x.thread m ≡ x.thread n
+          → does n ≡ dmb_ish
+          → does m ≡ x.does m)
+      → ((m n : ℕ) → m < x.count → n < x.count → keeps n ≡ true → MustFollow x m n → keeps m ≡ true)
+      → IsPart (cut redone keeps) x
+  cut_is_part keeps alike same_before closed = record {
+    same_start = λ _. refl;
+    place = at keeps x.count;
+    is_inside = λ n h. is_old redone keeps h;
+    grows = λ m n less h. at_grows keeps less h;
+    same_thread = λ _ _. refl;
+    is_alike = λ n h. alike (at keeps x.count n) (is_old redone keeps h) (stays redone keeps h);
+    same_before = λ m n less h same is_fence.
+        same_before (at keeps x.count m) (at keeps x.count n) (is_old redone keeps h)
+          (stays redone keeps h) (at_grows keeps less h) same is_fence;
+    same_orders = λ _ _ _ _. refl;
+    is_closed = λ m n h k first.
+        let kept =
+          closed m (at keeps x.count n) h (is_old redone keeps k) (stays redone keeps k) first in
+        (below keeps m, is_new_number keeps h kept, at_below keeps h kept);
+  }
+
+pub is_earlier : {x y : Execution} (part : IsPart y x) (m n : ℕ)
+    → m < y.count
+    → part.place m < part.place n
+    → m < n
+is_earlier part m n h less = elim (dec_lt m n) [
+  | yes it ↦ it
+  | no f ↦ elim (ℕ_discrete m n) [
+    | yes same ↦ absurd (omega (ap part.place same, less))
+    | no g ↦ absurd (omega (part.grows n m (omega (f, g)) h, less))
+  ]
+]
+
+follows_in_part : {x y : Execution} (part : IsPart y x) (m n : ℕ)
+    → m < y.count
+    → n < y.count
+    → MustFollow x (part.place m) (part.place n)
+    → MustFollow y m n
+follows_in_part part m n h k (inl (same, less)) =
+    inl (part.same_thread m h ∙ same ∙ sym (part.same_thread n k), is_earlier part m n h less)
+follows_in_part {x} {y} part m n h k (inr (is_first, is_last, orders)) =
+    inr (fence_too (y.does m) (x.does (part.place m)) (part.is_alike m h) is_first,
+      fence_too (y.does n) (x.does (part.place n)) (part.is_alike n k) is_last,
+      part.same_orders m n h k ∙ orders)
+
+pub part_join : {x y z : Execution} → IsPart z y → IsPart y x → IsPart z x
+part_join {x} {y} {z} inner outer = record {
+  same_start = λ address. inner.same_start address ∙ outer.same_start address;
+  place = λ n. outer.place (inner.place n);
+  is_inside = λ n h. outer.is_inside (inner.place n) (inner.is_inside n h);
+  grows = λ m n less h.
+      outer.grows (inner.place m) (inner.place n) (inner.grows m n less h) (inner.is_inside n h);
+  same_thread =
+      λ n h. inner.same_thread n h ∙ outer.same_thread (inner.place n) (inner.is_inside n h);
+  is_alike = λ n h.
+      alike_join (z.does n) (y.does (inner.place n)) (x.does (outer.place (inner.place n)))
+        (inner.is_alike n h) (outer.is_alike (inner.place n) (inner.is_inside n h));
+  same_before = λ m n less h same is_fence.
+      inner.same_before m n less h same is_fence
+      ∙ outer.same_before (inner.place m) (inner.place n) (inner.grows m n less h)
+          (inner.is_inside n h)
+          (sym (inner.same_thread m (omega (less, h))) ∙ same ∙ inner.same_thread n h)
+          (fence_only (z.does n) (y.does (inner.place n)) (inner.is_alike n h) is_fence);
+  same_orders = λ m n h k.
+      inner.same_orders m n h k
+      ∙ outer.same_orders (inner.place m) (inner.place n) (inner.is_inside m h)
+          (inner.is_inside n k);
+  is_closed = λ m n h k first.
+      let (middle, inside, same) =
+        outer.is_closed m (inner.place n) h (inner.is_inside n k) first in
+      let (last, is_there, same_too) = inner.is_closed middle n inside k (
+        follows_in_part outer middle (inner.place n) inside (inner.is_inside n k)
+          (subst (λ m. MustFollow x m (outer.place (inner.place n))) (sym same) first)) in
+      (last, is_there, ap outer.place same_too ∙ same);
+}

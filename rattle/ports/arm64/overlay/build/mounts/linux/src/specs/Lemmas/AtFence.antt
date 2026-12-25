@@ -1,0 +1,296 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- New for ARM64.
+
+-- Where Linux does something for a thread, and `y` has the fence, the thread is where it is in `x`. And how a thread
+-- falls asleep, of which `y` may have only a part.
+
+from ArmMemory.Arm use Execution, dmb_ish, ldapr
+from ArmMemory.Program use IsAlike
+from ArmMemory.Proofs.Alike use fence_too
+from Prim.Native.Nat use suc, ℕ, ◌<◌, ◌≤◌
+from Rattle.assembler.specs.Arm64.Processor use Registers, arm_chip
+from Rattle.assembler.specs.Running use Abi, processor_of
+from Rattle.linux.specs.Effects use span_of
+from Rattle.linux.specs.Lemmas.Between use NoFence, NoneOf
+from Rattle.linux.specs.Lemmas.Following use number_of
+from Rattle.linux.specs.Lemmas.Inside use
+    Has, IsSame, UpTo, has_next, is_next, no_fence_left, none_left, only_ldapr, same_takes, skips,
+    stays_same, takes
+use Rattle.linux.specs.Lemmas.Moves as Moves
+from Rattle.linux.specs.Lemmas.Moves use Threads, by_itself, nearly_sleeps, pauses
+from Rattle.linux.specs.Lemmas.OneStep use skips_it
+from Rattle.linux.specs.Lemmas.Onward use IsOnlyBy, only_by
+from Rattle.linux.specs.Lemmas.Others use own_goes
+from Rattle.linux.specs.Lemmas.Parts use
+    IsFirst, before_it, by_linux, for_it, is_longer_run, linux_in_step, step_thread
+from Rattle.linux.specs.Lemmas.Settled use started, starts_of
+from Rattle.linux.specs.Lemmas.Turn use own_of
+from Rattle.linux.specs.Lemmas.Turns use at_other, at_own
+from Rattle.linux.specs.Lemmas.Whole use threads_of
+from Rattle.linux.specs.Lemmas.Within use
+    LiesIn, Stands, Within, as_there, is_apart, is_nearly_asleep, is_over, is_paused, walks
+from Rattle.linux.specs.Parallel use IsBy, Reaches, State, Step, goes_on, sleeps
+from RattleLanguage.Bytes use Range
+from RattleMemory.Memory use ThreadId
+from RattleThreads.Buffers use assigned
+from RattleThreads.Kernel use Service, waits
+from RattleThreads.Machine use Host, Process, Task, asleep, entered, in_kernel, with_task, word_at
+from RattleThreads.Runs use is_answered
+from native.Decide use dec_lt
+from std.Bool use true
+from std.Logic use inr
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+mod _ {abi : Abi arm_chip} {host : Host (processor_of arm_chip abi)} {x y : Execution}
+    {first : Process (processor_of arm_chip abi)} {last : State host}
+    (lies : LiesIn host x first last y) where
+  open lies use run, part
+
+  pub starts_now :
+      {n : ℕ} {there : State host} {before : Reaches host x first n there} {own : ThreadId}
+      {going : there.process.ended ≡ none} {later : ℕ} {next : State host}
+      {step : Step host x n there own later next} {registers : Registers} {id : ThreadId}
+      → started (there.process.tasks id) (next.process.tasks id) ≡ some (own_of registers)
+      → starts_of (goes_on own before going step) id (number_of x id later)
+        ≡ some (own_of registers)
+  unfolding starts_of
+  starts_now {before = before} {later = later} {registers = registers} {id = id} begins_now =
+      rw begins_now (at_own (starts_of before id) (number_of x id later) (some (own_of registers)))
+
+  pub record IsWith (n j : ℕ) (there : State host) (now : Threads host) (id : ThreadId)
+      : Type 0 where
+    pub is_task : now.process.tasks id ≡ there.process.tasks id
+    pub is_seen : now.seen id ≡ there.seen id
+    pub same : IsSame part id n j
+
+  pub is_fence_too : {m k : ℕ} {own : ThreadId} (up_to : UpTo part m k)
+      → Has part m
+      → IsBy host x own m dmb_ish
+      → IsBy host y own k dmb_ish
+  is_fence_too {k = k} up_to has (own_m, is_fence) =
+      let (h, is_m) = is_next part up_to has in
+      (part.same_thread k h ∙ ap x.thread is_m ∙ own_m,
+        fence_too (y.does k) (x.does (part.place k)) (part.is_alike k h)
+          (ap x.does is_m ∙ is_fence))
+
+  mod _ {n : ℕ} {there : State host} {before : Reaches host x first n there} {own : ThreadId}
+      {going : there.process.ended ≡ none} where
+    -- A thread for which Linux does something in `y` is where it is in `x`.
+    pub is_with_it : {later : ℕ} {next : State host} {step : Step host x n there own later next}
+        → IsFirst (goes_on own before going step) run.reaches
+        → n < later
+        → (within : Within lies n there) → for_it step ≡ true
+        → Has part n
+        → IsWith n within.j there within.now own
+    is_with_it {step = step} is_first more within is_linux has = by_place (within.stands own)
+      where
+        h : within.j < y.count
+        h = (is_next part within.up_to has).0
+
+        is_n : part.place within.j ≡ n
+        is_n = (is_next part within.up_to has).1
+
+        own_j : y.thread within.j ≡ own
+        own_j = part.same_thread within.j h ∙ ap x.thread is_n ∙ step_thread step n omega more
+
+        by_place :
+            Stands lies n within.j there within.now own → IsWith n within.j there within.now own
+        by_place (as_there is_task is_seen same _) = record {
+          is_task = is_task;
+          is_seen = is_seen;
+          same = same;
+        }
+        by_place (is_apart (is_over none_there _) _) = absurd (none_there within.j omega h own_j)
+        by_place (is_apart (walks _ _ no_linux _) _) = absurd (
+            cc only (no_linux within.j omega h own_j, ap (by_linux run.reaches) is_n,
+              linux_in_step is_first n omega more, is_linux))
+
+    pub falls_asleep :
+        {registers : Registers} {address expected : ℕ} {timeout : Option Range} (bytes : ℕ → ℕ)
+        (is_task : there.process.tasks own
+          ≡ in_kernel registers (waits address expected timeout) entered)
+        (is_word : word_at bytes address ≡ expected) (one : IsBy host x own n dmb_ish)
+        (two : IsBy host x own (suc n) (ldapr (span_of bytes address 4)))
+        (three : IsBy host x own (suc (suc n)) dmb_ish)
+        → IsFirst
+            (goes_on own before going (sleeps bytes is_task is_word one two three))
+            run.reaches
+        → Within lies n there
+        → Within lies (suc (suc (suc n))) (record there {
+          process =
+              with_task there.process own
+                (in_kernel registers (waits address expected timeout) (asleep true));
+        })
+    falls_asleep {registers} {address} {expected} {timeout} bytes is_task is_word one two three
+          is_first within =
+        elim (has_next part within.up_to) [
+          | no has_not ↦
+              skips_it lies is_first omega within in_x has_not
+                (inr (no_fence_left part within.up_to run.in_order has_not (omega longer) one.1))
+          | yes has ↦ with_first has
+        ]
+      where
+        call : Service
+        call = waits address expected timeout
+
+        longer : suc (suc (suc n)) ≤ x.count
+        longer = is_longer_run is_first
+
+        in_x : IsOnlyBy own (threads_of there) (record {
+          process = with_task there.process own (in_kernel registers call (asleep true));
+          seen = there.seen;
+        })
+        in_x = record {
+          same_rest = refl;
+          same_task = at_other there.process.tasks own (in_kernel registers call (asleep true));
+          same_seen = λ _ _. refl;
+        }
+
+        by_own : (m : ℕ) → n ≤ m → m < suc (suc (suc n)) → x.thread m ≡ own
+        by_own =
+            step_thread {host = host} {x = x} {now = there}
+              (sleeps bytes is_task is_word one two three)
+
+        with_first :
+            Has part n
+            → Within lies (suc (suc (suc n))) (record there {
+              process = with_task there.process own (in_kernel registers call (asleep true));
+            })
+        with_first has = elim (has_next part up_one) [
+          | no has_not ↦
+              let none_there : NoneOf y own (suc k) y.count =
+                none_left part up_one has_not (omega longer) two.0 in
+              let up_two = skips part up_one has_not in
+              let has_no_third : ¬ Has part (suc (suc n)) = λ (m, h, is_it).
+                none_there m
+                  (elim (dec_lt m (suc k)) [
+                    | no f ↦ omega f
+                    | yes early ↦ absurd (omega (up_two.before m early, is_it))
+                  ])
+                  h (part.same_thread m h ∙ ap x.thread is_it ∙ three.0) in
+              own_goes lies within in_x
+                (only_by now own (in_kernel registers call entered) (there.seen own)) omega by_own
+                omega
+                (Moves.goes_on own within.comes (by_itself is_mine it.is_seen (pauses one_too)))
+                (skips part up_two has_no_third)
+                (is_apart
+                  (is_over none_there (
+                    is_paused (before_it is_first)
+                      (at_own now.process.tasks own (in_kernel registers call entered)
+                        ∙ sym is_task)
+                      (at_own now.process.tasks own (in_kernel registers call entered))
+                      (ap is_answered
+                        (at_own now.process.tasks own (in_kernel registers call entered)))
+                      (at_own now.seen own (there.seen own))
+                      (stays_same y own (suc k) y.count up_one.is_inside none_there ∙ same_one)
+                      (inr (record {
+                        registers = registers;
+                        address = address;
+                        expected = expected;
+                        timeout = timeout;
+                        bytes = bytes;
+                        is_it = at_own now.process.tasks own (in_kernel registers call entered);
+                        is_inside = omega longer;
+                        is_next = two;
+                      }))))
+                  (inr
+                    (no_fence_left part up_two run.in_order has_no_third (omega longer) three.1)))
+          | yes has_second ↦ with_second has_second
+        ]
+          where
+            k : ℕ
+            k = within.j
+
+            now : Threads host
+            now = within.now
+
+            it : IsWith n k there now own
+            it = is_with_it is_first omega within refl has
+
+            is_mine : now.process.tasks own ≡ in_kernel registers call entered
+            is_mine = it.is_task ∙ is_task
+
+            one_too : IsBy host y own k dmb_ish
+            one_too = is_fence_too within.up_to has one
+
+            up_one : UpTo part (suc n) (suc k)
+            up_one = takes part within.up_to has
+
+            same_one : IsSame part own (suc n) (suc k)
+            same_one =
+                same_takes part own within.up_to has
+                  (λ _. one_too.1 ∙ sym (ap x.does (is_next part within.up_to has).1 ∙ one.1))
+                  it.same
+
+            with_second :
+                Has part (suc n)
+                → Within lies (suc (suc (suc n))) (record there {
+                  process = with_task there.process own (in_kernel registers call (asleep true));
+                })
+            with_second has = elim (has_next part up_two) [
+              | no has_not ↦
+                  let none_there : NoneOf y own (suc (suc k)) y.count =
+                    none_left part up_two has_not longer three.0 in
+                  let no_fence : NoFence y (suc (suc k)) y.count =
+                    no_fence_left part up_two run.in_order has_not longer three.1 in
+                  own_goes lies within in_x in_y omega by_own omega
+                    (Moves.goes_on own within.comes (
+                      by_itself is_mine it.is_seen (
+                        nearly_sleeps bytes is_word one_too two_too
+                          λ m late h. (none_there m late h, no_fence m late h))))
+                    (skips part up_two has_not)
+                    (is_apart
+                      (is_over none_there (
+                        is_nearly_asleep {bytes = bytes} (before_it is_first) is_task
+                          (at_own now.process.tasks own then)
+                          (stays_same y own (suc (suc k)) y.count up_two.is_inside none_there
+                            ∙ same_two)
+                          longer two three))
+                      (inr no_fence))
+              | yes has_third ↦
+                  let three_too = is_fence_too up_two has_third three in
+                  own_goes lies within in_x in_y omega by_own omega
+                    (Moves.goes_on own within.comes (
+                      by_itself is_mine it.is_seen
+                        (Moves.sleeps bytes is_word one_too two_too three_too)))
+                    (takes part up_two has_third)
+                    (as_there
+                      (at_own now.process.tasks own then
+                        ∙ sym (at_own there.process.tasks own then))
+                      (at_own now.seen own (there.seen own))
+                      (same_takes part own up_two has_third
+                        (λ _.
+                          three_too.1 ∙ sym (ap x.does (is_next part up_two has_third).1 ∙ three.1))
+                        same_two)
+                      λ _ is_ready _.
+                        absurd (cc only (at_own there.process.tasks own then, is_ready)))
+            ]
+              where
+                then : Task (processor_of arm_chip abi)
+                then = in_kernel registers call (asleep true)
+
+                in_y : IsOnlyBy own now (record {
+                  process = with_task now.process own then;
+                  seen = assigned now.seen own (there.seen own);
+                })
+                in_y = only_by now own then (there.seen own)
+
+                up_two : UpTo part (suc (suc n)) (suc (suc k))
+                up_two = takes part up_one has
+
+                two_too : IsBy host y own (suc k) (ldapr (span_of bytes address 4))
+                two_too =
+                    let (h, is_there) = is_next part up_one has in
+                    (part.same_thread (suc k) h ∙ ap x.thread is_there ∙ two.0,
+                      only_ldapr (y.does (suc k)) (
+                        subst (IsAlike (y.does (suc k))) (ap x.does is_there ∙ two.1)
+                          (part.is_alike (suc k) h)))
+
+                same_two : IsSame part own (suc (suc n)) (suc (suc k))
+                same_two =
+                    same_takes part own up_one has
+                      (λ _. two_too.1 ∙ sym (ap x.does (is_next part up_one has).1 ∙ two.1))
+                      same_one

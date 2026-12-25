@@ -1,0 +1,387 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- New for ARM64.
+
+-- A part `y` of an execution `x` goes on as `Moves.antt` says too, and where each thread is at its end. What has to
+-- hold of it is `LiesIn`.
+
+from ArmMemory.Arm use Execution, dmb_ish
+from ArmMemory.Program use Becomes, IsAlike, history
+from Prim.Native.Nat use suc, ℕ
+from Rattle.assembler.specs.Arm64.Processor use Registers, arm_chip
+from Rattle.assembler.specs.Running use Abi, processor_of
+from Rattle.linux.specs.Effects use Does
+from Rattle.linux.specs.Lemmas.Along use not_answered, subst2
+from Rattle.linux.specs.Lemmas.AtFence use
+    IsWith, falls_asleep, is_fence_too, is_with_it, starts_now
+from Rattle.linux.specs.Lemmas.Between use IsUp, NoneOf, is_awake, loads_awake, stores_awake
+from Rattle.linux.specs.Lemmas.Fences use holds_seen
+from Rattle.linux.specs.Lemmas.Inside use
+    Has, IsAsThere, UpTo, has_next, is_next, only_ldapr, only_stlr, same_takes, skips, stays_same,
+    takes, up_first
+use Rattle.linux.specs.Lemmas.Moves as Moves
+from Rattle.linux.specs.Lemmas.Moves use Comes, Threads, by_itself, computes, pauses
+from Rattle.linux.specs.Lemmas.OneStep use quietly, skips_it, takes_it
+from Rattle.linux.specs.Lemmas.Onward use IsOnlyBy, only_by
+from Rattle.linux.specs.Lemmas.Others use apart_later, same_here, settles
+from Rattle.linux.specs.Lemmas.Parts use IsFirst, before_it, is_begun, is_longer_run, itself
+from Rattle.linux.specs.Lemmas.Serves use is_served
+use Rattle.linux.specs.Lemmas.Settled as Settled
+from Rattle.linux.specs.Lemmas.Settled use its_program, starts_of
+from Rattle.linux.specs.Lemmas.Turn use own_of
+from Rattle.linux.specs.Lemmas.Turns use at_other, at_own
+from Rattle.linux.specs.Lemmas.Whole use threads_of
+from Rattle.linux.specs.Lemmas.Within use
+    Apart, LiesIn, Stands, Stopped, Within, as_there, is_apart, is_done, is_left_out, is_over,
+    is_paused, stands_there
+from Rattle.linux.specs.Parallel use
+    IsBy, MayLoad, MayStore, Reaches, State, Step, begins, enters, goes_on, leaves, loads, resumes,
+    runs, serves, sleeps, stores
+from RattleBehavior.Behavior use Status
+from RattleLists.Cases use same_some
+from RattleMemory.Memory use ThreadId
+from RattleThreads.Buffers use assigned, no_patch, patched
+from RattleThreads.Machine use Host, Process, absent, entered, in_kernel, ready, with_task
+from RattleThreads.Runs use is_answered
+from native.Decide use dec_lt, ℕ_discrete
+from std.Logic use inl, inr
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+mod _ {abi : Abi arm_chip} {host : Host (processor_of arm_chip abi)} {x y : Execution}
+    {first : Process (processor_of arm_chip abi)} {last : State host}
+    (lies : LiesIn host x first last y) where
+  open lies use start, runs_first, run, part, follows
+
+  -- ## All steps, but those of a service
+
+  begins_now : (id : ThreadId) {registers : Registers}
+      → first.tasks id ≡ ready registers
+      → starts_of {host = host} {x = x} {first = first} {n = 0} begins id 0
+        ≡ some (own_of registers)
+  unfolding starts_of
+  begins_now _ {registers} is_ready =
+      rw is_ready (at_own (λ (_ : ℕ). none) 0 (some (own_of registers)))
+
+  goes_with_it :
+      {n : ℕ} {there : State host} {before : Reaches host x first n there} {own : ThreadId}
+      {going : there.process.ended ≡ none} {later : ℕ} {next : State host}
+      (step : Step host x n there own later next)
+      → IsFirst (goes_on own before going step) run.reaches
+      → next.process.ended ≡ none
+      → Within lies n there
+      → Within lies later next
+  goes_with_it {n} {there} {own = own} (runs {before} {after} {it = none} is_ready asks does _)
+        is_first _ within =
+      let then = at_own there.process.tasks own (ready after.registers) in
+      quietly lies within
+        (record {
+          same_rest = refl;
+          same_task = at_other there.process.tasks own (ready after.registers);
+          same_seen = λ _ _. refl;
+        })
+        is_ready (λ _. rw then (computes asks does)) (λ (low, _). (low, ap is_awake then))
+        λ now is_task is_seen same _ sure.
+          as_there is_task is_seen same λ _ _ _. sure before.registers is_ready asks
+  goes_with_it {n} {there} {own = own}
+        (runs {before} {after} {flow} {it = some i} is_ready asks does shown) is_first _ within =
+      let then = at_own there.process.tasks own (ready after.registers) in
+      let low = is_begun start run (before_it is_first) own λ gone. cc only (is_ready, gone) in
+      let in_x : IsOnlyBy own (threads_of there) _ = record {
+        same_rest = refl;
+        same_task = at_other there.process.tasks own (ready after.registers);
+        same_seen = λ _ _. refl;
+      } in
+      elim (has_next part within.up_to) [
+        | no has_not ↦
+            skips_it lies is_first omega within in_x has_not
+              (inl ((low, ap is_awake is_ready), (low, ap is_awake then)))
+        | yes has ↦
+            takes_it lies is_first omega within in_x refl has is_ready
+              (λ own_j _ sure.
+                same_here lies (before_it is_first) within.up_to is_ready asks
+                  (sure before.registers is_ready asks) (is_next part within.up_to has) own_j)
+              (λ is_by. rw then (
+                Moves.shows asks
+                  (subst (λ i. Does host.image before after flow (some i)) (sym shown.0.1) does)
+                  is_by))
+              (inr (refl, (low, ap is_awake then), (before.registers, is_ready, asks)))
+      ]
+  goes_with_it {there = there} {own = own} (loads {task} {address} {value} is_task may shown)
+        is_first _ within =
+      let last = assigned (there.seen own) address (some value) in
+      let then = at_own there.seen own last in
+      let gone = λ (gone : there.process.tasks own ≡ absent).
+        subst (λ task. MayLoad host (there.seen own) task address) (sym is_task ∙ gone) may in
+      let up : IsUp (threads_of there) own = (is_begun start run (before_it is_first) own gone,
+        ap is_awake is_task ∙ loads_awake {x = x} start runs_first task may) in
+      let in_x : IsOnlyBy own (threads_of there) _ = record {
+        same_rest = refl;
+        same_task = λ _ _. refl;
+        same_seen = at_other there.seen own last;
+      } in
+      elim (has_next part within.up_to) [
+        | no has_not ↦ skips_it lies is_first omega within in_x has_not (inl (up, up))
+        | yes has ↦
+            let (h, is_n) = is_next part within.up_to has in
+            let is_it = ap x.does is_n ∙ shown.1 in
+            takes_it lies is_first omega within in_x refl has is_task
+              (λ _ _ _.
+                only_ldapr (y.does within.j)
+                  (subst (IsAlike (y.does within.j)) is_it (part.is_alike within.j h))
+                ∙ sym shown.1)
+              (λ is_by. rw (then, is_task) (Moves.loads may (is_by.0, is_by.1 ∙ shown.1)))
+              (inl (refl,
+                λ registers is_ready nothing.
+                  let (_, asks, _) : MayLoad host (there.seen own) (ready registers) address =
+                    subst (λ task. MayLoad host (there.seen own) task address)
+                      (sym is_task ∙ is_ready) may in
+                  cc only (asks, nothing)))
+      ]
+  goes_with_it {n} {there = there} {own = own} (stores {task} {address} {value} is_task may shown)
+        is_first _ within =
+      let last = assigned (there.seen own) address (some value) in
+      let then = at_own there.seen own last in
+      let gone = λ (gone : there.process.tasks own ≡ absent).
+        subst (λ task. MayStore host task address value) (sym is_task ∙ gone) may in
+      let up : IsUp (threads_of there) own = (is_begun start run (before_it is_first) own gone,
+        ap is_awake is_task ∙ stores_awake {x = x} start runs_first task may) in
+      let in_x : IsOnlyBy own (threads_of there) _ = record {
+        same_rest = refl;
+        same_task = λ _ _. refl;
+        same_seen = at_other there.seen own last;
+      } in
+      elim (has_next part within.up_to) [
+        | no has_not ↦ skips_it lies is_first omega within in_x has_not (inl (up, up))
+        | yes has ↦
+            let (h, is_n) = is_next part within.up_to has in
+            takes_it lies is_first omega within in_x refl has is_task
+              (λ own_j same _.
+                let (one, asks_one, becomes_one) =
+                  Settled.follows start run n (omega (is_longer_run is_first)) in
+                let (two, asks_two, becomes_two) = follows within.j h in
+                let same_one : one ≡ two = same_some (
+                  sym (rw shown.0 at asks_one)
+                  ∙ ap (its_program start run own) (sym same)
+                  ∙ rw own_j at asks_two) in
+                only_stlr two (y.does within.j) becomes_two
+                  (subst2 Becomes same_one shown.1 becomes_one)
+                ∙ sym shown.1)
+              (λ is_by. rw (then, is_task) (Moves.stores may (is_by.0, is_by.1 ∙ shown.1)))
+              (inl (refl,
+                λ registers is_ready _.
+                  subst (λ task. MayStore host task address value) (sym is_task ∙ is_ready) may))
+      ]
+  goes_with_it {there = there} {own = own} (enters {registers} {found = found} is_ready asks finds)
+        _ _ within =
+      let then = at_own there.process.tasks own (in_kernel registers found entered) in
+      quietly lies within
+        (record {
+          same_rest = refl;
+          same_task = at_other there.process.tasks own (in_kernel registers found entered);
+          same_seen = λ _ _. refl;
+        })
+        is_ready (λ _. rw then (Moves.enters asks finds)) (λ (low, _). (low, ap is_awake then))
+        λ now is_task is_seen same _ _.
+          as_there is_task is_seen same λ _ is_ready _. absurd (cc only (then, is_ready))
+  goes_with_it {there = there} {own = own}
+        (resumes {before} {after} {service} {result} is_task goes zeros) is_first _ within =
+      let then = at_own there.process.tasks own (ready after) in
+      let is_seen = at_own there.seen own no_patch in
+      quietly lies within
+        (record {
+          same_rest = refl;
+          same_task = at_other there.process.tasks own (ready after);
+          same_seen = at_other there.seen own no_patch;
+        })
+        is_task (λ _. rw (then, is_seen) (Moves.resumes goes zeros))
+        (λ (low, _). (low, ap is_awake then))
+        λ now is_task_too is_seen_too same shares _.
+          settles lies is_first within.up_to shares is_task_too is_seen_too same
+            λ registers is_ready. starts_now lies {step = resumes is_task goes zeros} (
+              rw (then, is_task)
+                (ap (λ (it : Registers). some (own_of it)) (cc only (then, is_ready))))
+  goes_with_it {there = there} {own = own} (leaves is_task) _ _ within =
+      let then = at_own there.process.tasks own absent in
+      quietly lies within
+        (record {
+          same_rest = refl;
+          same_task = at_other there.process.tasks own absent;
+          same_seen = λ _ _. refl;
+        })
+        is_task (λ _. rw then Moves.leaves) (λ (low, _). (low, ap is_awake then))
+        λ now is_task_too is_seen same _ _.
+          as_there is_task_too is_seen same λ _ is_ready _. absurd (cc only (then, is_ready))
+  goes_with_it (serves is_task steps awake is_by) is_first runs_on within =
+      is_served lies is_task steps awake is_by is_first runs_on within
+  goes_with_it (sleeps bytes is_task is_word one two three) is_first _ within =
+      falls_asleep lies bytes is_task is_word one two three is_first within
+
+  -- ## From the start to the end
+
+  gets_to : {n : ℕ} {there : State host} (before : Reaches host x first n there)
+      → IsFirst before run.reaches
+      → there.process.ended ≡ none
+      → Within lies n there
+  unfolding history
+  gets_to begins is_first _ = record {
+    j = 0;
+    now = record { process = first; seen = λ _. no_patch };
+    comes = Moves.begins;
+    up_to = up_first part;
+    shares = inl refl;
+    stands = λ id.
+        settles lies is_first (up_first part) (inl refl) refl refl refl
+          λ registers is_ready. begins_now id is_ready;
+  }
+  gets_to (goes_on own before going step) is_first runs_on =
+      goes_with_it step is_first runs_on (gets_to before (before_it is_first) going)
+
+  pub record Ends : Type 0 where
+    pub at : Threads host
+    pub comes : Comes host y first y.count at
+    pub stands : (id : ThreadId) → Apart lies id y.count (at.process.tasks id) (at.seen id)
+
+  has_all : {later j : ℕ} → UpTo part later j → later ≡ x.count → j ≡ y.count
+  has_all {later} {j} up_to is_all = elim (dec_lt j y.count) [
+    | no f ↦ omega (f, up_to.is_inside)
+    | yes h ↦ absurd (omega (up_to.after j omega h, part.is_inside j h, is_all))
+  ]
+
+  mod _ {n : ℕ} {there : State host} {before : Reaches host x first n there}
+      (is_first : IsFirst before run.reaches) (within : Within lies n there) where
+    ends_well : within.j ≡ y.count → ((id : ThreadId) → Stopped lies id before) → Ends
+    ends_well is_all why = record {
+      at = within.now;
+      comes = subst (λ j. Comes host y first j within.now) is_all within.comes;
+      stands = λ id. elim (within.stands id) [
+        | is_apart it _ ↦
+            subst (λ j. Apart lies id j (within.now.process.tasks id) (within.now.seen id)) is_all
+              it
+        | as_there is_task is_seen same _ ↦
+            is_over (λ m late h. absurd (omega (late, h)))
+              (stands_there is_first is_task is_seen
+                (subst (λ j. history y id j ≡ history x id n) is_all same) (why id))
+      ];
+    }
+
+  -- The last step ends the process, and Linux does that after a fence.
+  ends_with_it :
+      {n : ℕ} {there : State host} {before : Reaches host x first n there} {own : ThreadId}
+      {going : there.process.ended ≡ none} {later : ℕ} {next : State host} {status : Status}
+      (step : Step host x n there own later next)
+      → IsFirst (goes_on own before going step) run.reaches
+      → later ≡ x.count
+      → next.process.ended ≡ some status
+      → Within lies n there
+      → Ends
+  ends_with_it {n} {there} {before} {own} {going}
+        (serves {registers} {service} {phase} {after = after} is_task steps awake is_by) is_first
+        is_all _ within =
+      elim (has_next part within.up_to) [
+        | no has_not ↦
+            ends_well (before_it is_first) within (has_all (skips part within.up_to has_not) is_all)
+              λ id. elim (ℕ_discrete id own) [
+                | yes its ↦
+                    subst (λ id. Stopped lies id before) (sym its)
+                      (is_left_out {step = serves is_task steps awake is_by} is_first omega)
+                | no other ↦ others_done id other
+              ]
+        | yes has ↦ with_it has
+      ]
+    where
+      others_done : (id : ThreadId) → ¬ (id ≡ own) → Stopped lies id before
+      others_done id other =
+          is_done λ m late h its. other (sym its ∙ ap x.thread (omega (late, h, is_all)) ∙ is_by.0)
+
+      with_it : Has part n → Ends
+      with_it has = record {
+        at = then;
+        comes =
+            subst (λ k. Comes host y first k then) all
+              (Moves.goes_on own within.comes (by_itself is_mine it.is_seen (pauses is_by_there)));
+        stands = λ id. elim (ℕ_discrete id own) [
+          | yes its ↦
+              subst (λ id. Apart lies id y.count (then.process.tasks id) (then.seen id)) (sym its)
+                (is_over none_after (
+                  is_paused (before_it is_first) (now_there ∙ sym is_task) now_there
+                    (ap is_answered now_there
+                      ∙ let seen = there.seen own in
+                        let (_, _, _, goes) = steps (patched seen λ _. 0) (holds_seen seen) in
+                        not_answered phase goes)
+                    (at_own within.now.seen own (there.seen own))
+                    (subst (λ k. history y own k ≡ history x own (suc n)) all
+                      (same_takes part own within.up_to has as_in_x it.same))
+                    (inl is_all)))
+          | no other ↦
+              subst2 (Apart lies id y.count) (sym (in_y.same_task id other))
+                (sym (in_y.same_seen id other)) (by_other id other (within.stands id))
+        ];
+      }
+        where
+          it : IsWith lies n within.j there within.now own
+          it =
+              is_with_it lies {going = going}
+                {step = serves {after = after} is_task steps awake is_by} is_first omega within refl
+                has
+
+          is_mine : within.now.process.tasks own ≡ in_kernel registers service phase
+          is_mine = it.is_task ∙ is_task
+
+          is_by_there : IsBy host y own within.j dmb_ish
+          is_by_there = is_fence_too lies within.up_to has is_by
+
+          as_in_x : IsAsThere part own within.j
+          as_in_x _ = is_by_there.1 ∙ sym (ap x.does (is_next part within.up_to has).1 ∙ is_by.1)
+
+          all : suc within.j ≡ y.count
+          all = has_all (takes part within.up_to has) is_all
+
+          then : Threads host
+          then = record {
+            process = with_task within.now.process own (in_kernel registers service phase);
+            seen = assigned within.now.seen own (there.seen own);
+          }
+
+          in_y : IsOnlyBy own within.now then
+          in_y = only_by within.now own (in_kernel registers service phase) (there.seen own)
+
+          now_there : then.process.tasks own ≡ in_kernel registers service phase
+          now_there = at_own within.now.process.tasks own (in_kernel registers service phase)
+
+          none_after : {id : ThreadId} → NoneOf y id y.count y.count
+          none_after _ late h = absurd (omega (late, h))
+
+          none_here : (id : ThreadId) → ¬ (id ≡ own) → NoneOf y id within.j y.count
+          none_here id other m late h its =
+              other (sym its ∙ ap y.thread (omega (late, h, all)) ∙ is_by_there.0)
+
+          by_other : (id : ThreadId)
+              → ¬ (id ≡ own)
+              → Stands lies n within.j there within.now id
+              → Apart lies id y.count (within.now.process.tasks id) (within.now.seen id)
+          by_other id other (is_apart stands _) =
+              apart_later lies within.up_to.is_inside (none_here id other) stands
+          by_other id other (as_there is_task is_seen same _) = is_over none_after (
+              stands_there (before_it is_first) is_task is_seen
+                (stays_same y id within.j y.count within.up_to.is_inside (none_here id other)
+                  ∙ same)
+                (others_done id other))
+  ends_with_it {going = going} _ _ _ never _ = absurd (cc only (going, never))
+
+  ends_there : {n : ℕ} {there : State host} (whole : Reaches host x first n there)
+      → IsFirst whole run.reaches
+      → n ≡ x.count
+      → (ended : Option Status) → there.process.ended ≡ ended
+      → Ends
+  ends_there {n} whole is_first is_all none going =
+      let within = gets_to whole is_first going in
+      ends_well is_first within (has_all within.up_to is_all)
+        λ _. is_done λ m late h. absurd (omega (late, h, is_all))
+  ends_there begins _ _ (some _) never = absurd (cc only (runs_first, never))
+  ends_there (goes_on own before going step) is_first is_all (some _) is_ended =
+      ends_with_it step is_first is_all is_ended (gets_to before (before_it is_first) going)
+
+  pub ends : Ends
+  ends = ends_there run.reaches itself refl last.process.ended refl

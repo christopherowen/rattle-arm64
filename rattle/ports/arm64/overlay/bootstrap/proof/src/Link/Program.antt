@@ -52,7 +52,7 @@ from std.Bool use Bool, false, true
 from std.List use List, [], append-nil, map, ◌++◌, ◌∷◌
 from std.Logic use inl, inr, ◌⊎◌
 from std.Option use Option
-from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+from std.Path use ap, refl, subst⁻¹, sym, ◌∙◌, ◌≡◌
 
 pub AllPairs-map : {A B : Type 0} (R : B → B → Type 0) (f : A → B) (xs : List A)
     → AllPairs (λ a b. R (f a) (f b)) xs

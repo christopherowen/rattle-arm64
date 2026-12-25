@@ -16,6 +16,7 @@ pub mod Leaves
 pub mod Loops
 pub mod Numbers
 pub mod Operators
+pub mod Ordered
 pub mod Running
 pub mod Station
 pub mod Streams

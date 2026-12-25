@@ -8,19 +8,23 @@
 -- Trusted, with the encodings: it says what the Arm manual does of these instructions, for a program
 -- that starts no thread and installs no signal handler. `step` is none where nothing is claimed: a
 -- word that isn't one of our instructions, an access that isn't allowed, a misaligned `sp`, or `svc`.
--- `dmb` does nothing that one thread can tell.
+-- `dmb` does nothing that one thread can tell, and `ldapr` and `stlr` do what `ldr` and `str` do.
 
 from Prim.Native.Nat use
     bit_and, bit_or, bit_xor, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
 from Rattle.assembler.specs.Loaded use sign_extend
-from Rattle.assembler.specs.Words use invert, load as read, signed_shr, stored, wrap
+from Rattle.assembler.specs.Words use float_in, invert, load as read, signed_shr, stored, wrap
 from Rattle.assembler.specs.Arm64.Decoding use decode
+from Rattle.assembler.specs.Arm64.Floats use calculated, converted
 from Rattle.assembler.specs.Arm64.Instructions use
     Condition, Instruction, Size, Three, Two, adc, adcs, add, add_imm, adds, and, asr, jump, jump_if, call,
-    call_to, jump_to, bits8, cbnz, cbz, clz, cmp, cset, bits64, eor, eq, ge, gt, bits16, hi, hs, le, lo, load,
+    call_to, jump_to, bits8, cbnz, cbz, clz, cmp, cset, bits64, eor, eq, fcmp, fcvt, float, fmov_from, fmov_to,
+    ge, gt, bits16, hi, hs, ldapr, le, lo, load,
     load_under, ls, lsl, lsr, lt, mi, movk, movz, msub, mul, ne, orr, pl, rbit, ret, sbc, sbcs,
-    store, store_under, sub, sub_imm, subs, svc, sxtb, sxth, sxtw, three, two, udiv, umulh, uxtb,
+    stlr, store, store_under, sub, sub_imm, subs, svc, sxtb, sxth, sxtw, three, two, udiv, umulh, uxtb,
     uxth, uxtw, vc, vs, bits32
+use RattleIeee.Compare
+from RattleIeee.Float use Float, is_nan
 from RattleLemmas.Bits use count_leading_zeros
 from native.Bool use eqb, leb, ltb
 from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
@@ -33,9 +37,14 @@ pub record Flags : Type 0 where
   pub overflow : Bool
 
 pub record Core : Type 0 where
-  pub register : (r : ℕ) → ℕ  -- 31 is `sp`
+  pub register : (r : ℕ) → ℕ  -- 31 is `sp`, and `in_float` says what those above it are
   pub flags : Flags
   pub bytes : (address : ℕ) → ℕ
+
+-- Where the low 64 bits of the float register `v` are. An instruction that writes one of these clears
+-- the bits above, and none reads them.
+abbrev pub in_float : (v : ℕ) → ℕ
+in_float v = 32 + v
 
 abbrev pub set_register : (r word : ℕ) → Core → Core
 set_register r word s =
@@ -72,6 +81,15 @@ flags_of x y carry =
       carry = leb (2 ^ 64) (x + y + carry);
       overflow = same (is_high x) (is_high y) && not (same (is_high total) (is_high x));
     }
+
+-- The manual's `FPCompare`. Only a NaN sets the last.
+abbrev pub flags_between : (x y : Float) → Flags
+flags_between x y = record {
+  negative = Compare.lt x y;
+  zero = Compare.eq x y;
+  carry = not (Compare.lt x y);
+  overflow = is_nan x || is_nan y;
+}
 
 abbrev pub bit : Bool → ℕ
 bit b = cond b 1 0
@@ -138,9 +156,14 @@ holds le it = it.zero || not (same it.negative it.overflow)
 
 -- ---- Accesses
 
+-- `ldr` isn't ordered, so it `owns` what it reads: the thread needs the right to write there too.
+-- `RattleThreads.Runs` gives that right for any writable byte that no system call is using, and
+-- to many threads at once. The proof about each function keeps `ldr` and `str` to its thread's
+-- private stack, and to what its MIR wrote since it last synchronized. So no other thread touches it
+-- then (`RattleThreads.Proofs.Apart`).
 pub data Access : Type 0 where
   no_access : Access
-  reads writes : (start count : ℕ) → Access
+  reads writes owns : (start count : ℕ) → Access
 
 abbrev pub at_units : Size → (rn units : ℕ) → Core → ℕ
 at_units size rn units s = wrap (s.register rn + byte_count size * units)
@@ -149,10 +172,12 @@ abbrev pub at_under : (rn under : ℕ) → Core → ℕ
 at_under rn under s = wrap (s.register rn + (2 ^ 64 - under))
 
 abbrev pub access_of : Instruction → Core → Access
-access_of (load size _ rn units) s = reads (at_units size rn units s) (byte_count size)
+access_of (load size _ rn units) s = owns (at_units size rn units s) (byte_count size)
 access_of (store size _ rn units) s = writes (at_units size rn units s) (byte_count size)
-access_of (load_under _ rn under) s = reads (at_under rn under s) 8
+access_of (load_under _ rn under) s = owns (at_under rn under s) 8
 access_of (store_under _ rn under) s = writes (at_under rn under s) 8
+access_of (ldapr size _ rn) s = reads (s.register rn) (byte_count size)
+access_of (stlr size _ rn) s = writes (s.register rn) (byte_count size)
 access_of _ _ = no_access
 
 -- An access through `sp` needs it to be a multiple of 16.
@@ -188,8 +213,20 @@ execute (store size rt rn units) _ s =
     set_bytes (byte_count size) (at_units size rn units s) (s.register rt) s
 execute (load_under rt rn under) _ s = set_register rt (read 8 (at_under rn under s) s.bytes) s
 execute (store_under rt rn under) _ s = set_bytes 8 (at_under rn under s) (s.register rt) s
+execute (ldapr size rt rn) _ s = set_register rt (read (byte_count size) (s.register rn) s.bytes) s
+execute (stlr size rt rn) _ s = set_bytes (byte_count size) (s.register rn) (s.register rt) s
 execute (call _) pc s = set_register 30 (pc + 4) s
 execute (call_to _) pc s = set_register 30 (pc + 4) s
+execute (float op p vd vn vm) _ s =
+    set_register (in_float vd)
+      (calculated op p (s.register (in_float vn)) (s.register (in_float vm))) s
+execute (fcmp p vn vm) _ s =
+    set_flags
+      (flags_between (float_in p (s.register (in_float vn))) (float_in p (s.register (in_float vm)))) s
+execute (fcvt to vd vn) _ s =
+    set_register (in_float vd) (converted to (s.register (in_float vn))) s
+execute (fmov_to vd rn) _ s = set_register (in_float vd) (s.register rn) s
+execute (fmov_from rd vn) _ s = set_register rd (s.register (in_float vn)) s
 execute _ _ s = s
 
 -- A branch of this many words, from a field that counts up to `limit` and then from below zero.
@@ -218,10 +255,17 @@ unfoldable pub all_from : (test : ℕ → Bool) (count start : ℕ) → Bool
 all_from _ zero _ = true
 all_from test (suc count) start = test start && all_from test count (start + 1)
 
+-- And it is at a multiple of its size. `ldapr` and `stlr` may fault elsewhere, and there `ldr` and
+-- `str` needn't be one access for other threads.
 abbrev pub is_allowed : Around → Access → Bool
 is_allowed _ no_access = true
-is_allowed around (reads start count) = all_from around.may_read count start
-is_allowed around (writes start count) = all_from around.may_write count start
+is_allowed around (reads start count) =
+    eqb (start % count) 0 && all_from around.may_read count start
+is_allowed around (writes start count) =
+    eqb (start % count) 0 && all_from around.may_write count start
+is_allowed around (owns start count) =
+    eqb (start % count) 0
+    && (all_from around.may_read count start && all_from around.may_write count start)
 
 unfoldable pub fetched : (text : ℕ → Option ℕ) (count address : ℕ) → Option ℕ
 fetched _ zero _ = some 0

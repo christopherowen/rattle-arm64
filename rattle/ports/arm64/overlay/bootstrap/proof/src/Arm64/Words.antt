@@ -5,38 +5,38 @@
 
 -- A word's code computes its value.
 
-from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
-from Rattle.assembler.specs.Words use load as read, wrap
-use Rattle.assembler.specs.Words as Mini
+from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Words use byte_count, load as read
 from RattleMini.Arm64.Code use ahead, ahead_if_zero, emit
-from Rattle.assembler.specs.Arm64.Instructions use add_imm, load, load_under, three
+from Rattle.assembler.specs.Arm64.Instructions use add_imm, load_under, three
 use Rattle.assembler.specs.Arm64.Instructions as A64
-from Rattle.assembler.specs.Arm64.Machine use Around, Core, all_from, at_under, set_register
+from Rattle.assembler.specs.Arm64.Machine use Around, Core, all_from, at_under
 from RattleMiniProof.Arm64.Comparison use compares
 from RattleMiniProof.Arm64.Division use divides
 from RattleMiniProof.Arm64.Jumps use ahead_size, jumps, jumps_if_zero
 from RattleMiniProof.Arm64.Leaves use
-    Sets, apart, chain, leaf_runs, loads, put_runs, sets, sets_as, sets_changed
+    Sets, apart, chain, leaf_runs, put_runs, sets, sets_as, sets_changed
 from RattleMiniProof.Arm64.Operators use Gives, binary_runs, unary_runs
+from RattleMiniProof.Arm64.Ordered use loads_ordered
 from RattleMiniProof.Arm64.Running use From, Goal, Runs, assume_words, run, same_place
 from RattleMiniProof.Arm64.Station use
-    Changed, IsAt, Station, all_allowed, read_same, reloads, set_changed, shallower, slot, spill_fits,
+    Changed, IsAt, Station, all_allowed, is_multiple, read_same, reloads, set_changed, shallower, slot, spill_fits,
     spills, still_aside, still_at, then_changed
+from RattleMiniProof.Arm64.Streams use can_read
 from RattleMini.Arm64.Words use
-    binary_code, dividing, in_half, into, is_leaf, is_working, item_address, leaf_code,
-    comparison, long_division, put, reload, size_for, spill, unary_code
-from RattleMini.Code use Code, given, invalid, mention, size_of, ◌++◌
+    binary_code, dividing, in_half, into, is_home, is_leaf, is_working, item_address, leaf_code, load_ordered,
+    comparison, put, reload, spill
+from RattleMini.Code use Code, mention, size_of, ◌++◌
 from RattleMini.Item use Item
 from RattleMini.Words use
     Binary, Half, Word, above, address_of, below, binary, choose, compare_bytes, high,
     long_quotient, long_remainder, low, number, thread_pointer, unary
-use RattleMini.Words as Mini'
 from RattleMiniProof.Machine.Meaning use
     AllIn, CanApply, CanCompute, address_for, apply, compared, half_of, joined, value
 from RattleMiniProof.Machine.Placed use
     At, first_of, given_code, not_invalid, past, past-join, rest_of, was_given
 from RattleMini.Frames use image_depth
-from native.Bool use eqb, ltb
+from native.Bool use eqb
 from std.Bool use Bool, cond, false, true
 from std.Option use Option, none, some
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
@@ -63,11 +63,6 @@ mod _ {around : Around} (goal : Goal around) (station : Station around) {bytes :
       → Changed station.stack depth s t → Gives m t u → m ≡ n → Computed n depth s u
   computed_gives first it same =
       record { has = it.has ∙ same; changed = then_changed first (gives_changed it) }
-
-  computed_sets : {n depth : ℕ} {s t u : Core}
-      → Changed station.stack depth s t → Sets 0 n t u → Computed n depth s u
-  computed_sets first it =
-      record { has = it.has; changed = then_changed first (sets_changed refl it) }
 
   -- In any place, and from any state that stands where the function stands.
   abbrev pub Computes : Code → (n depth : ℕ) → Type 0
@@ -152,14 +147,6 @@ mod _ {around : Around} (goal : Goal around) (station : Station around) {bytes :
   unfolding item_address
   finds_item item depth from s standing at rest = by_place (station.frame.places item) refl
     where
-      Rest : Option ℕ → Code
-      Rest place = elim place [
-        | some offset ↦
-            given (ltb offset (2 ^ 31))
-              (emit (load_under 0 29 image_depth) ++ put 16 offset ++ emit (three A64.add 0 0 16))
-        | none ↦ invalid
-      ]
-
       by_place : (place : Option ℕ) → station.frame.places item ≡ place → From goal from s
       by_place none is_place = absurd (not_invalid (rw is_place at (rest_of at)))
       by_place (some offset) is_place = assume_words λ words.
@@ -172,6 +159,11 @@ mod _ {around : Around} (goal : Goal around) (station : Station around) {bytes :
           let pointer = station.frame.pointer in
           let there : at_under 29 image_depth s ≡ pointer - image_depth =
             rw standing.pointer (omega only (station.has_room, station.fits.pointer)) in
+          let whole =
+            is_multiple 8 (pointer - image_depth)
+              (omega only (station.is_even, station.has_room)) in
+          let owns : all_from around.may_write 8 (pointer - image_depth) ≡ true =
+            all_allowed around.may_write 8 _ station.writes_image in
           let may : all_from around.may_read 8 (pointer - image_depth) ≡ true =
             all_allowed around.may_read 8 _ station.reads_image in
           let has_image : read 8 (pointer - image_depth) s.bytes ≡ image =
@@ -189,7 +181,7 @@ mod _ {around : Around} (goal : Goal around) (station : Station around) {bytes :
                 ∙ past-join _ _ _
                 ∙ past-join _ _ _) in
           same_place start (
-            run (load_under 0 29 image_depth) (first_of both) (rw (there, may) refl) refl (
+            run (load_under 0 29 image_depth) (first_of both) (rw (there, whole, may, owns) refl) refl (
               put_runs goal 16 offset (first_of second) λ t it.
                 let base : t.register 0 ≡ image =
                   it.others 0 refl ∙ rw (there, has_image) (omega only is_low) in
@@ -483,12 +475,29 @@ mod _ {around : Around} (goal : Goal around) (station : Station around) {bytes :
   word_runs (above n) depth can = leaf (above n) depth refl can
   word_runs thread_pointer depth can = leaf thread_pointer depth refl can
   word_runs (address_of item) depth _ = finds_item item depth
-  word_runs (Word.load w address) depth can = λ from s standing at rest.
-      chain goal (word_runs address depth can.0 from s standing (first_of at))
-        (λ t it after.
-          loads goal station w 0 _ refl (still_at standing it.changed) it.has can.1 (rest_of at)
-            λ u last. after u (computed_sets it.changed last))
-        rest
+  word_runs (Word.load w address) depth can =
+      by_home (is_home (byte_count w) w address) refl (word_runs address depth can.0)
+    where
+      Whole : Bool → Code
+      Whole test = elim test [
+        | true ↦ leaf_code (Word.load w address) 0
+        | false ↦ Code' address depth ++ load_ordered w
+      ]
+      by_home : (test : Bool)
+          → is_home (byte_count w) w address ≡ test
+          → Computes (Code' address depth) (value' address) depth
+          → Computes (Whole test) (value' (Word.load w address)) depth
+      by_home true is _ = leaf (Word.load w address) depth is can
+      by_home false _ runs = λ from s standing at rest.
+          chain goal (runs from s standing (first_of at))
+            (λ t it after.
+              let standing_t = still_at standing it.changed in
+              let (_, same) = reads_here (value' address) (byte_count w) t standing_t can.1 in
+              loads_ordered goal w (value' address) t
+                (can_read station (value' address) (byte_count w) can.1) it.has (rest_of at)
+                λ u last.
+                  after u (computed_gives it.changed last (read_same _ _ t.bytes bytes same)))
+            rest
   word_runs (unary op a) depth can = λ from s standing at rest.
       chain goal (word_runs a depth can from s standing (first_of at))
         (λ t it after.

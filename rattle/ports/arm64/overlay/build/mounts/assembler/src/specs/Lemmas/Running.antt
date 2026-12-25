@@ -15,7 +15,7 @@ pub from Rattle.assembler.specs.Running use
 from RattleDenotation.Operations use Builtin, for_frame, for_tables, on_memory
 from RattleFunction.Frames use frames_after
 from RattleFunction.Operations use
-    HasFaulted, IsLocal, IsOverflowing, IsPanicking, at_builtin, is_writable, perform_local,
+    HasFaulted, IsLocal, IsOverflowing, IsPanicking, at_builtin, perform_local,
     resumed, touched_after
 from RattleFunction.Processor use overflow, panic, program_in
 from RattleFunction.Simulation use

@@ -1,0 +1,515 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Two accesses that aren't settled, and all that is past for one of them. Some `ldr` in that may be stale. Each of these
+-- reads again, at its own time. That is allowed.
+
+from ArmMemory.Arm use
+    Before, Directly, Effect, Execution, Exists, InOrder, Instruction, IsAfter, IsAllowed, IsBefore,
+    Meets, Reads, ReadsFrom, Writes, at_once, by_kernel, by_memory, by_need, by_swap, by_thread,
+    fence, is_kind, is_one_access, is_write_of_swap, keeps_order, ldr, number, read, read_by,
+    thread_of, write, written_by
+from ArmMemory.Program use IsAlike
+from ArmMemory.Proofs.Alike use reads_too, same_kind, same_order, writes_too
+from ArmMemory.Proofs.Cut use IsAllowedIn, redone
+from ArmMemory.Proofs.Decisions use clash, dec_either, dec_has, dec_true, either
+from ArmMemory.Proofs.First use AreLoose, IsStale, is_read, is_write, reads_later, stored
+from ArmMemory.Proofs.Order use rank, rank_grows
+from ArmMemory.Proofs.Past use IsHanded, before_taken, dec_handed, ends, from_other, is_taking
+from ArmMemory.Proofs.Stop use earlier_stays, if_kept, is_kept, keeps, kept_join
+from ArmMemory.Proofs.Times use taken_in_time, time, time_before, time_of_plain
+from ArmMemory.Runs use is_plain
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌<◌, ◌≤◌
+from native.Decide use dec_le, dec_lt, ℕ_discrete
+from std.Bool use Bool, cond, false, true, ◌||◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Logic.Dec use and, not
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+mod _ (x : Execution) where
+  -- What `r` got was its thread's own, handed to it, or there at first.
+  abbrev pub IsFresh : ℕ → Option ℕ → Type 0
+  IsFresh r none = Unit
+  IsFresh r (some w) = (x.thread w ≡ x.thread r) ⊎ IsHanded x w r
+
+  dec_fresh : (r : ℕ) (source : Option ℕ) → Dec (IsFresh r source)
+  dec_fresh r none = yes tt
+  dec_fresh r (some w) = dec_either (ℕ_discrete (x.thread w) (x.thread r)) (dec_handed x w r)
+
+mod _ (x : Execution) (keeps : ℕ → Bool) where
+  -- What `r` can get if it reads at its time.
+  abbrev pub MayGive : (r address w : ℕ) → Type 0
+  MayGive r address w =
+      (keeps w ≡ true)
+      × (((value : ℕ) × Writes x w address value)
+          × (((x.thread w ≡ x.thread r) × w < r)
+              ⊎ ((¬ (x.thread w ≡ x.thread r)) × rank x (write w) ≤ time x r)))
+
+  dec_may_give : (r address w : ℕ) → Dec (MayGive r address w)
+  dec_may_give r address w = and (dec_true (keeps w)) (
+      and (dec_has (written_by (x.does w) address) (dec_lt w x.count)) (
+        dec_either (and (ℕ_discrete (x.thread w) (x.thread r)) (dec_lt w r)) (
+          and (not (ℕ_discrete (x.thread w) (x.thread r))) (dec_le (rank x (write w)) (time x r)))))
+
+  -- The last of these stores.
+  abbrev pub IsLatest : (r address limit : ℕ) → Option ℕ → Type 0
+  IsLatest r address limit none = (w : ℕ) → w < limit → ¬ MayGive r address w
+  IsLatest r address limit (some w) =
+      MayGive r address w
+      × ((v : ℕ) → v < limit → MayGive r address v → x.place address v ≤ x.place address w)
+
+  latest : (r address limit : ℕ) → (found : Option ℕ) × IsLatest r address limit found
+  latest r address zero = (none, λ w h. absurd omega)
+  latest r address (suc n) = go (latest r address n) (dec_may_give r address n)
+    where
+      go :
+          ((found : Option ℕ) × IsLatest r address n found)
+          → Dec (MayGive r address n)
+          → (found : Option ℕ) × IsLatest r address (suc n) found
+      go (none, f) (no g) = (none,
+          λ w h it. elim (ℕ_discrete w n) [
+            | yes same ↦ g (subst (MayGive r address) same it)
+            | no differ ↦ f w (omega (h, differ)) it
+          ])
+      go (none, f) (yes new) = (some n, (new,
+          λ v h it. elim (ℕ_discrete v n) [
+            | yes same ↦ omega (ap (x.place address) same)
+            | no differ ↦ absurd (f v (omega (h, differ)) it)
+          ]))
+      go (some w, (old, f)) (no g) = (some w, (old,
+          λ v h it. elim (ℕ_discrete v n) [
+            | yes same ↦ absurd (g (subst (MayGive r address) same it))
+            | no differ ↦ f v (omega (h, differ)) it
+          ]))
+      go (some w, (old, f)) (yes new) = elim (dec_lt (x.place address w) (x.place address n)) [
+        | yes less ↦ (some n, (new,
+            λ v h it. elim (ℕ_discrete v n) [
+              | yes same ↦ omega (ap (x.place address) same)
+              | no differ ↦ omega (f v (omega (h, differ)) it, less)
+            ]))
+        | no less ↦ (some w, (old,
+            λ v h it. elim (ℕ_discrete v n) [
+              | yes same ↦ omega (ap (x.place address) same, less)
+              | no differ ↦ f v (omega (h, differ)) it
+            ]))
+      ]
+
+  again_or : (r address : ℕ) → Dec (IsFresh x r (x.source r address)) → Option ℕ
+  again_or r address (yes _) = x.source r address
+  again_or r address (no _) = (latest r address x.count).0
+
+  pub again : (r address : ℕ) → Option ℕ
+  again r address = again_or r address (dec_fresh x r (x.source r address))
+
+  pub again_is : (r address : ℕ)
+      → (IsFresh x r (x.source r address) × (again r address ≡ x.source r address))
+        ⊎ ((¬ IsFresh x r (x.source r address)) × IsLatest r address x.count (again r address))
+  unfolding again again_or
+  again_is r address = go (dec_fresh x r (x.source r address))
+    where
+      go : (d : Dec (IsFresh x r (x.source r address)))
+          → (IsFresh x r (x.source r address) × (again_or r address d ≡ x.source r address))
+            ⊎ ((¬ IsFresh x r (x.source r address))
+                × IsLatest r address x.count (again_or r address d))
+      go (yes it) = inl (it, refl)
+      go (no f) = inr (f, (latest r address x.count).1)
+
+-- When each effect is done, now that each `ldr` reads at its time.
+abbrev is_quick : Effect → Instruction → Bool
+is_quick (read _) (ldr _) = true
+is_quick _ _ = false
+
+both_quick : (a b : Effect) (i j : Instruction)
+    → is_quick a i ≡ true
+    → is_quick b j ≡ true
+    → ¬ (keeps_order a i b j ≡ true)
+both_quick a b i j h k e = grind_qf
+
+only_taken : (a b : Effect) (i j : Instruction)
+    → is_quick b j ≡ true
+    → keeps_order a i b j ≡ true
+    → is_taking a i || is_write_of_swap a i ≡ true
+only_taken a b i j h e = grind_qf
+
+quick_or_waits : (m : ℕ) (i : Instruction) (b : Effect) (j : Instruction)
+    → is_kind (read m) i ≡ true
+    → (is_quick (read m) i ≡ true) ⊎ (keeps_order (read m) i b j ≡ true)
+quick_or_waits m (ldr _) b j h = inl refl
+quick_or_waits m i b j h = inr grind_qf
+
+stores_slowly : (m : ℕ) (i : Instruction) → is_kind (write m) i ≡ true → is_quick (read m) i ≡ false
+stores_slowly m i h = grind_qf
+
+-- Only a swap reads and stores.
+is_no_swap : (i : Instruction) {address value other : ℕ}
+    → is_plain i ≡ true
+    → read_by i address ≡ some value
+    → ¬ (written_by i address ≡ some other)
+is_no_swap i plain reads writes = grind_qf
+
+quick_if_plain : (r : ℕ) (i : Instruction)
+    → is_kind (read r) i ≡ true
+    → is_plain i ≡ true
+    → is_quick (read r) i ≡ true
+quick_if_plain r i h plain = grind_qf
+
+plain_if_quick : (r : ℕ) (i : Instruction) → is_quick (read r) i ≡ true → is_plain i ≡ true
+plain_if_quick r i h = grind_qf
+
+mod _ (x : Execution) (allowed : IsAllowed x) where
+  pub when : Effect → ℕ
+  when e = cond (is_quick e (x.does (number e))) (2 * time x (number e) + 1) (2 * rank x e)
+
+  when_quick :
+      (e : Effect) → is_quick e (x.does (number e)) ≡ true → when e ≡ 2 * time x (number e) + 1
+  unfolding when
+  when_quick e it = rw it refl
+
+  when_slow : (e : Effect) → is_quick e (x.does (number e)) ≡ false → when e ≡ 2 * rank x e
+  unfolding when
+  when_slow e it = rw it refl
+
+  goes_before : {a b : Effect} → Before x a b → rank x a < rank x b
+  goes_before = rank_grows x allowed.external
+
+  mod _ {p q : Effect} (loose : AreLoose x p q)
+      (stale_is_plain : (r : ℕ)
+        → keeps x allowed loose r ≡ true
+        → IsStale x r
+        → is_plain (x.does r) ≡ true) where
+    abbrev kept : ℕ → Bool
+    kept = keeps x allowed loose
+
+    -- If it isn't fresh, it is stale.
+    pub stale_unless_fresh : {r address value : ℕ}
+        → Reads x r address value
+        → ¬ IsFresh x r (x.source r address)
+        → IsStale x r
+    stale_unless_fresh {r} {address} {value} reads f = go (x.source r address) refl f
+      where
+        go : (source : Option ℕ) → x.source r address ≡ source → ¬ IsFresh x r source → IsStale x r
+        go none _ f = absurd (f tt)
+        go (some w) e f = record {
+          address = address;
+          store = w;
+          reads = ((value, reads), e);
+          differ = λ same. f (inl same);
+          not_handed = λ it. f (inr it);
+        }
+
+    -- What a load that stays gets now is from before its time, and stays too.
+    pub gets : {r address value w : ℕ}
+        → kept r ≡ true
+        → Reads x r address value
+        → again x kept r address ≡ some w
+        → MayGive x kept r address w
+    gets {r} {address} {value} {w} e reads is_it = elim (again_is x kept r address) [
+      | inl (fresh, same) ↦
+          let from : ReadsFrom x address w r = ((value, reads), sym same ∙ is_it) in
+          let writes = stored x allowed from in
+          let old : IsFresh x r (some w) = subst (IsFresh x r) (sym same ∙ is_it) fresh in
+          elim (ℕ_discrete (x.thread w) (x.thread r)) [
+            | yes own ↦
+                let less = allowed.coRW address w r from own in
+                (earlier_stays x allowed loose w r e less own, (writes, inl (own, less)))
+            | no differ ↦ elim old [
+              | inl own ↦ absurd (differ own)
+              | inr it ↦
+                  let exists : Exists x (write w) =
+                    (writes.1.0, is_write w (x.does w) writes.1.1) in
+                  (if_kept x allowed loose
+                      (kept_join x allowed loose (from_other it) (is_kept x allowed loose e)),
+                    (writes,
+                    inr (differ,
+                      omega
+                        (goes_before {a = write w} {b = it.taken} (before_taken x it exists refl),
+                          taken_in_time x allowed {e = it.taken} {n = r} (ends x it.before)
+                            (or_swap it.taken (x.does (number it.taken)) it.takes) it.to.0
+                            it.to.1))))
+            ]
+          ]
+      | inr (_, last) ↦ (subst (IsLatest x kept r address x.count) is_it last).0
+    ]
+      where
+        or_swap : (e : Effect) (i : Instruction)
+            → is_taking e i ≡ true
+            → is_taking e i || is_write_of_swap e i ≡ true
+        or_swap e i h = grind_qf
+
+    -- A store that stays and comes after what a load got now also comes after what it got then, or it is too late for it.
+    comes_after : {r address value w : ℕ}
+        → Reads x r address value
+        → IsAfter x address (again x kept r address) w
+        → IsBefore x address (read r) w ⊎ (IsStale x r × ¬ MayGive x kept r address w)
+    comes_after {r} {address} {value} {w} reads after = elim (again_is x kept r address) [
+      | inl (_, same) ↦ inl ((value, reads), subst (λ it. IsAfter x address it w) same after)
+      | inr (f, last) ↦
+          inr (stale_unless_fresh reads f, λ it. too_late (again x kept r address) last after it)
+    ]
+      where
+        too_late : (source : Option ℕ)
+            → IsLatest x kept r address x.count source
+            → IsAfter x address source w
+            → ¬ MayGive x kept r address w
+        too_late none last after it = last w after.0.1.0 it
+        too_late (some v) last after it =
+            let below = last.1 w after.0.1.0 it in let above = after.1 in omega (below, above)
+
+    mod _ (does : ℕ → Instruction) (needs : (n m : ℕ) → Bool)
+        (alike : (n : ℕ) → n < x.count → kept n ≡ true → IsAlike (does n) (x.does n)) where
+      abbrev pub changed : Execution
+      changed = redone x does (again x kept) needs
+
+      same_exists : (e : Effect) → kept (number e) ≡ true → Exists changed e → Exists x e
+      same_exists e it exists = (exists.0,
+          sym (same_kind e (does (number e)) (x.does (number e)) (alike (number e) exists.0 it))
+            ∙ exists.1)
+
+      same_reads : {n address value : ℕ}
+          → kept n ≡ true
+          → Reads changed n address value
+          → (old : ℕ) × Reads x n address old
+      same_reads {n} it reads =
+          let (old, is_old) = reads_too (does n) (x.does n) (alike n reads.0 it) reads.1 in
+          (old, (reads.0, is_old))
+
+      same_writes : {n address value : ℕ}
+          → kept n ≡ true
+          → Writes changed n address value
+          → (old : ℕ) × Writes x n address old
+      same_writes {n} it writes =
+          let (old, is_old) = writes_too (does n) (x.does n) (alike n writes.0 it) writes.1 in
+          (old, (writes.0, is_old))
+
+      same_after : {address w : ℕ} (source : Option ℕ)
+          → kept w ≡ true
+          → IsAfter changed address source w
+          → IsAfter x address source w
+      same_after none it (writes, _) = (same_writes it writes.1, tt)
+      same_after (some v) it (writes, less) = (same_writes it writes.1, less)
+
+      -- Whatever waits for a plain load is later than its time.
+      after_quick : {a b : Effect}
+          → is_quick a (x.does (number a)) ≡ true
+          → is_quick b (x.does (number b)) ≡ false
+          → time x (number a) < rank x b
+          → when a < when b
+      after_quick {a} {b} quick slow less = omega (when_quick a quick, when_slow b slow, less)
+
+      by_ranks : {a b : Effect}
+          → is_quick a (x.does (number a)) ≡ false
+          → is_quick b (x.does (number b)) ≡ false
+          → rank x a < rank x b
+          → when a < when b
+      by_ranks {a} {b} slow slow_too less = omega (when_slow a slow, when_slow b slow_too, less)
+
+      before_quick : {a b : Effect}
+          → is_quick a (x.does (number a)) ≡ false
+          → is_quick b (x.does (number b)) ≡ true
+          → rank x a ≤ time x (number b)
+          → when a < when b
+      before_quick {a} {b} slow quick less = omega (when_slow a slow, when_quick b quick, less)
+
+      step_in_thread : (a b : Effect)
+          → Exists x a
+          → Exists x b
+          → InOrder x a b
+          → keeps_order a (x.does (number a)) b (x.does (number b)) ≡ true
+          → when a < when b
+      step_in_thread a b h k (same, less) order = elim (either (is_quick a (x.does (number a)))) [
+        | inl quick ↦ elim (either (is_quick b (x.does (number b)))) [
+          | inl quick_too ↦
+              absurd (both_quick a b (x.does (number a)) (x.does (number b)) quick quick_too order)
+          | inr slow ↦
+              after_quick quick slow (time_before x allowed {n = number a} {b = b} k same less)
+        ]
+        | inr slow ↦ elim (either (is_quick b (x.does (number b)))) [
+          | inl quick ↦ before_quick slow quick (
+              taken_in_time x allowed {e = a} {n = number b} h
+                (only_taken a b (x.does (number a)) (x.does (number b)) quick order) same omega)
+          | inr slow_too ↦
+              by_ranks slow slow_too (goes_before (at_once h k (by_thread (same, less) order)))
+        ]
+      ]
+
+      step_by_need : (m n : ℕ)
+          → Exists x (read m)
+          → Exists x (write n)
+          → InOrder x (read m) (write n)
+          → when (read m) < when (write n)
+      step_by_need m n h k (same, less) =
+          elim (quick_or_waits m (x.does m) (write n) (x.does n) h.1) [
+            | inl quick ↦
+                after_quick {a = read m} {b = write n} quick refl
+                  (time_before x allowed {n = m} {b = write n} k same less)
+            | inr order ↦ step_in_thread (read m) (write n) h k (same, less) order
+          ]
+
+      step_by_memory : (a b : Effect)
+          → kept (number a) ≡ true
+          → kept (number b) ≡ true
+          → ¬ (thread_of x a ≡ thread_of x b)
+          → Meets changed a b
+          → when a < when b
+      step_by_memory (write w) (read r) e k differ (address, (reads, is_it)) =
+          let old_reads = (same_reads k reads.1).1 in
+          let (_, (writes, how)) = gets k old_reads is_it in
+          let exists_w : Exists x (write w) = (writes.1.0, is_write w (x.does w) writes.1.1) in
+          let exists_r : Exists x (read r) = (old_reads.0, is_read r (x.does r) old_reads.1) in
+          elim how [
+            | inl own ↦ absurd (differ own.0)
+            | inr (_, less) ↦ elim (either (is_quick (read r) (x.does r))) [
+              | inl quick ↦ before_quick {a = write w} {b = read r} refl quick less
+              | inr slow ↦ elim (again_is x kept r address) [
+                | inl (_, same) ↦
+                    let old : ReadsFrom x address w r = ((_, old_reads), sym same ∙ is_it) in
+                    by_ranks {a = write w} {b = read r} refl slow
+                      (goes_before (reads_later x allowed old differ))
+                | inr (f, _) ↦
+                    let plain = stale_is_plain r k (stale_unless_fresh old_reads f) in
+                    absurd (clash (quick_if_plain r (x.does r) exists_r.1 plain) slow)
+              ]
+            ]
+          ]
+      step_by_memory (read r) (write w) e k differ (address, (reads, after)) =
+          let old_reads = (same_reads e reads.1).1 in
+          let old_after = same_after (again x kept r address) k after in
+          let exists_r : Exists x (read r) = (old_reads.0, is_read r (x.does r) old_reads.1) in
+          let writes = old_after.0.1 in
+          let exists_w : Exists x (write w) = (writes.0, is_write w (x.does w) writes.1) in
+          elim (comes_after old_reads old_after) [
+            | inl before ↦
+                let less =
+                  goes_before {a = read r} {b = write w}
+                    (at_once exists_r exists_w (by_memory differ (address, before))) in
+                elim (either (is_quick (read r) (x.does r))) [
+                  | inl quick ↦ after_quick {a = read r} {b = write w} quick refl (
+                      omega
+                        (time_of_plain x allowed {e = read r} exists_r
+                            (plain_if_quick r (x.does r) quick),
+                          less))
+                  | inr slow ↦ by_ranks {a = read r} {b = write w} slow refl less
+                ]
+            | inr (stale, too_late) ↦
+                after_quick {a = read r} {b = write w}
+                  (quick_if_plain r (x.does r) exists_r.1 (stale_is_plain r e stale)) refl
+                  (elim (dec_lt (time x r) (rank x (write w))) [
+                    | yes less ↦ less
+                    | no f ↦ absurd (
+                        too_late
+                          (k, ((old_after.0.0, writes), inr (λ same. differ (sym same), omega f))))
+                  ])
+          ]
+      step_by_memory (write v) (write w) e k differ (address, (writes, after)) =
+          let first = same_writes e writes.1 in
+          let second = same_after (some v) k after in
+          let more = second.0.1 in
+          by_ranks {a = write v} {b = write w} refl refl (
+            goes_before (
+              at_once {a = write v} {b = write w} (first.1.0, is_write v (x.does v) first.1.1)
+                (more.0, is_write w (x.does w) more.1)
+                (by_memory differ (address, (first, second)))))
+      step_by_memory (fence _) (write _) _ _ _ (_, it) = absurd it
+      step_by_memory _ _ _ _ _ it = absurd it
+
+      one_step : (a b : Effect)
+          → Exists changed a
+          → Exists changed b
+          → kept (number a) ≡ true
+          → kept (number b) ≡ true
+          → Directly changed a b
+          → when a < when b
+      one_step a b h k e f (by_thread order keeps_it) =
+          step_in_thread a b (same_exists a e h) (same_exists b f k) order (
+            sym (
+              same_order a b (does (number a)) (x.does (number a)) (does (number b))
+                (x.does (number b)) (alike (number a) h.0 e) (alike (number b) k.0 f))
+            ∙ keeps_it)
+      one_step (read m) (write n) h k e f (by_need order _) =
+          step_by_need m n (same_exists (read m) e h) (same_exists (write n) f k) order
+      one_step _ _ _ _ _ _ (by_need _ it) = absurd it
+      one_step (read m) (write n) h k e f (by_swap same) =
+          let first = same_exists (read m) e h in
+          let second = same_exists (write n) f k in
+          by_ranks {a = read m} {b = write n}
+            (stores_slowly m (x.does m)
+              (subst (λ n. is_kind (write n) (x.does n) ≡ true) (sym same) second.1))
+            refl (goes_before (at_once first second (by_swap same)))
+      one_step _ _ _ _ _ _ (by_swap it) = absurd it
+      one_step a b _ _ e f (by_memory differ it) = step_by_memory a b e f differ it
+      one_step (fence m) (fence n) h k e f (by_kernel it) =
+          by_ranks {a = fence m} {b = fence n} refl refl (
+            goes_before
+              (at_once (same_exists (fence m) e h) (same_exists (fence n) f k) (by_kernel it)))
+      one_step _ _ _ _ _ _ (by_kernel it) = absurd it
+
+      -- If the bytes are right, all that stays is allowed.
+      pub again_is_allowed :
+          ((n : ℕ) → n < x.count → kept n ≡ true → is_one_access (does n) ≡ true)
+          → ((n address value : ℕ)
+              → Reads changed n address value
+              → kept n ≡ true
+              → elim (again x kept n address) [
+                | none ↦ x.start address ≡ value
+                | some w ↦ Writes changed w address value
+              ])
+          → IsAllowedIn changed kept when
+      again_is_allowed one_access gives = record {
+        has_accesses = one_access;
+        gives = λ n address value reads it.
+            given n address value reads it (again x kept n address) refl
+              (gives n address value reads it);
+        one_by_one = λ address m n v w first second e f same.
+            let old = same_writes e first in
+            let old_too = same_writes f second in
+            allowed.one_by_one address m n old.0 old_too.0 old.1 old_too.1 same;
+        grows = one_step;
+        coRW = λ address w r e reads same.
+            let (_, (_, how)) = gets e (same_reads e reads.0.1).1 reads.1 in
+            elim how [ inl own ↦ own.1 | inr other ↦ absurd (other.0 same) ];
+        coWM = not_before;
+        atomic = λ address n w e f first second.
+            let reads = same_reads e first.0.1 in
+            let after = same_after (again x kept n address) f first.1 in
+            let next = same_after (some w) e second.1 in
+            elim (comes_after reads.1 after) [
+              | inl before ↦ allowed.atomic address n w before (after.0, next)
+              | inr (stale, _) ↦
+                  is_no_swap (x.does n) (stale_is_plain n e stale) reads.1.1 next.0.1.1
+            ];
+      }
+        where
+          given :
+              (n address value : ℕ)
+              → Reads changed n address value
+              → kept n ≡ true
+              → (source : Option ℕ) → again x kept n address ≡ source
+              → elim source [
+                | none ↦ x.start address ≡ value
+                | some w ↦ Writes changed w address value
+              ]
+              → elim source [
+                | none ↦ x.start address ≡ value
+                | some w ↦ (Writes changed w address value) × (kept w ≡ true)
+              ]
+          given n address value reads it none _ gives = gives
+          given n address value reads it (some w) e gives =
+              (gives, (gets it (same_reads it reads).1 e).0)
+
+          not_before : (address w : ℕ) (e : Effect)
+              → kept w ≡ true
+              → kept (number e) ≡ true
+              → InOrder changed (write w) e
+              → ¬ IsBefore changed address e w
+          not_before address w (read r) f k order (reads, after) =
+              let old_after = same_after (again x kept r address) f after in
+              let old_reads = (same_reads k reads.1).1 in
+              elim (comes_after old_reads old_after) [
+                | inl before ↦ allowed.coWM address w (read r) order before
+                | inr (_, too_late) ↦ too_late (f, (old_after.0, inl order))
+              ]
+          not_before address w (write v) f k order (writes, after) =
+              allowed.coWM address w (write v) order
+                (same_writes k writes.1, same_after (some v) f after)
+          not_before address w (fence _) _ _ _ it = absurd it

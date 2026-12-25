@@ -1,0 +1,156 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- New for ARM64.
+
+-- How the threads of an execution go on, with less said of each step than in `Parallel.antt`: not what a store waits
+-- for, nor which loads anything comes from. So a part of a run can have it too, which may end in the middle of a wait.
+-- The step that ends a process isn't here. `Whole.antt` has it.
+
+use ArmMemory.Arm as Arm
+from ArmMemory.Arm use Execution, dmb_ish, ldapr, stlr
+from Prim.Native.Nat use suc, ℕ, ◌<◌
+from Rattle.assembler.specs.Arm64.Machine use fetched
+from Rattle.assembler.specs.Arm64.Processor use MayRun, Registers, arm_chip, code_text, counter_in
+from Rattle.assembler.specs.Running use Abi, processor_of
+from Rattle.linux.specs.Effects use Does, Flow, span_of
+from Rattle.linux.specs.Kernel use dmb_word
+from Rattle.linux.specs.Parallel use IsAlike, IsBy, MayLoad, MayStore, just
+from RattleFunction.Processor use Cpu, Rights
+from RattleIntegers.Integer use ℤ
+from RattleLanguage.Bytes use Range
+from RattleMemory.Memory use ThreadId
+from RattleThreads.Buffers use Buffered, Holds, Patch, assigned, no_patch
+from RattleThreads.Kernel use Service, ends_thread, found_in, waits
+from RattleThreads.Machine use
+    Host, KernelStep, Phase, Process, Task, absent, answered, asleep, entered, in_kernel,
+    pages_from, ready, with_task, word_at
+from std.Bool use true
+from std.List use [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+mod _ {abi : Abi arm_chip} (host : Host (processor_of arm_chip abi)) where
+  pub record Threads : Type 0 where
+    pub process : Process (processor_of arm_chip abi)  -- its `memory` says nothing here
+    pub seen : ThreadId → Patch
+
+  abbrev pub IsAtFence : (counter : ℕ) → Type 0
+  IsAtFence counter = fetched (code_text host.image) 4 counter ≡ some dmb_word
+
+  -- It asks for no service, and with no rights could its next instruction run.
+  pub record IsLost (registers : Registers) : Type 0 where
+    pub asks_nothing : host.kernel.service_at registers ≡ none
+    pub cannot_run : (rights : Rights) (bytes : ℕ → ℕ)
+        → ¬ MayRun host.image rights (record { registers = registers; bytes = bytes })
+
+  mod _ (x : Execution) where
+    -- What changes nothing but the thread's own task, and what Linux has seen for it.
+    pub data Own (n : ℕ) (id : ThreadId)
+        : Task (processor_of arm_chip abi)
+          → Patch
+          → (later : ℕ) → Task (processor_of arm_chip abi)
+          → Patch
+          → Type 0 where
+      computes : {before after : Cpu Registers} {flow : Flow} {seen : Patch}
+          → host.kernel.service_at before.registers ≡ none
+          → Does host.image before after flow none
+          → Own n id (ready before.registers) seen n (ready after.registers) seen
+      shows : {before after : Cpu Registers} {flow : Flow} {seen : Patch} {it : Arm.Instruction}
+          → host.kernel.service_at before.registers ≡ none
+          → Does host.image before after flow (some it)
+          → IsBy host x id n it
+          → Own n id (ready before.registers) seen (suc n) (ready after.registers) seen
+      -- No thread gets there. Until that is proved, nothing is said of what it does next.
+      is_lost : {registers : Registers} {seen : Patch}
+          → IsLost registers
+          → ¬ IsAtFence (counter_in registers)
+          → x.thread n ≡ id
+          → Own n id (ready registers) seen (suc n) (ready registers) seen
+      loads : {task : Task (processor_of arm_chip abi)} {seen : Patch} {address value : ℕ}
+          → MayLoad host seen task address
+          → IsBy host x id n (ldapr (record { start = address; bytes = [ value ] }))
+          → Own n id task seen (suc n) task (assigned seen address (some value))
+      stores : {task : Task (processor_of arm_chip abi)} {seen : Patch} {address value : ℕ}
+          → MayStore host task address value
+          → IsBy host x id n (stlr (record { start = address; bytes = [ value ] }))
+          → Own n id task seen (suc n) task (assigned seen address (some value))
+      enters : {registers : Registers} {service found : Service} {seen : Patch}
+          → host.kernel.service_at registers ≡ some service
+          → ((bytes : ℕ → ℕ) → Holds bytes seen → found_in bytes service ≡ found)
+          → Own n id (ready registers) seen n (in_kernel registers found entered) seen
+      sleeps :
+          {registers : Registers} {address expected : ℕ} {timeout : Option Range} {seen : Patch}
+          (bytes : ℕ → ℕ)
+          → word_at bytes address ≡ expected
+          → IsBy host x id n dmb_ish
+          → IsBy host x id (suc n) (ldapr (span_of bytes address 4))
+          → IsBy host x id (suc (suc n)) dmb_ish
+          → Own n id
+              (in_kernel registers (waits address expected timeout) entered)
+              seen
+              (suc (suc (suc n)))
+              (in_kernel registers (waits address expected timeout) (asleep true))
+              seen
+      -- The execution ends before the second fence.
+      nearly_sleeps :
+          {registers : Registers} {address expected : ℕ} {timeout : Option Range} {seen : Patch}
+          (bytes : ℕ → ℕ)
+          → word_at bytes address ≡ expected
+          → IsBy host x id n dmb_ish
+          → IsBy host x id (suc n) (ldapr (span_of bytes address 4))
+          → ((m : ℕ) → suc n < m → m < x.count → ¬ (x.thread m ≡ id) × ¬ (x.does m ≡ dmb_ish))
+          → Own n id
+              (in_kernel registers (waits address expected timeout) entered)
+              seen
+              (suc (suc n))
+              (in_kernel registers (waits address expected timeout) (asleep true))
+              seen
+      -- Or what Linux does at this fence isn't counted.
+      pauses : {registers : Registers} {service : Service} {phase : Phase} {seen : Patch}
+          → IsBy host x id n dmb_ish
+          → Own n id
+              (in_kernel registers service phase)
+              seen
+              (suc n)
+              (in_kernel registers service phase)
+              seen
+      resumes : {before after : Registers} {service : Service} {result : ℤ} {seen : Patch}
+          → host.kernel.Resumes before result after
+          → ((address : ℕ) → pages_from service result address ≡ true → seen address ≡ some 0)
+          → Own n id (in_kernel before service (answered result)) seen n (ready after) no_patch
+      leaves : {registers : Registers} {seen : Patch}
+          → Own n id (in_kernel registers ends_thread entered) seen n absent seen
+
+    pub data Move (n : ℕ) (now : Threads) (id : ThreadId) : (later : ℕ) → Threads → Type 0 where
+      by_itself : {task next : Task (processor_of arm_chip abi)} {seen last : Patch} {later : ℕ}
+          → now.process.tasks id ≡ task
+          → now.seen id ≡ seen
+          → Own n id task seen later next last
+          → Move n now id later
+              (record { process = with_task now.process id next; seen = assigned now.seen id last })
+      -- As in `Parallel.Step`, but for the end of the process.
+      serves :
+          {registers : Registers} {service : Service} {phase next : Phase}
+          {after : Process (processor_of arm_chip abi)}
+          → now.process.tasks id ≡ in_kernel registers service phase
+          → ((bytes : ℕ → ℕ)
+              → Holds bytes (now.seen id)
+              → (memory : Buffered) × (into : Phase) × IsAlike service into next
+                × KernelStep host
+                    (record now.process { memory = just bytes })
+                    id registers service phase into
+                    (record after { memory = memory }))
+          → ¬ (next ≡ asleep true)
+          → after.ended ≡ none
+          → IsBy host x id n dmb_ish
+          → Move n now id
+              (suc n)
+              (record now { process = with_task after id (in_kernel registers service next) })
+
+    pub data Comes (first : Process (processor_of arm_chip abi)) : (n : ℕ) → Threads → Type 0 where
+      begins : Comes first 0 (record { process = first; seen = λ _. no_patch })
+      goes_on : {n later : ℕ} {now next : Threads} (id : ThreadId)
+          → Comes first n now
+          → Move n now id later next
+          → Comes first later next

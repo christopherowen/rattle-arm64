@@ -1,0 +1,299 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Threads that count, wait for each other and end, and a wait with a time. `tests/run_programs.sh` runs
+-- both programs.
+
+from Build.Small use at, plain, with_main, word
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+from RattleLanguage.Syntax use
+    Body, Function, Local, Operand, Place, Rvalue, Statement, Ty, abort, add, address_of, assign,
+    atomic_load, atomic_store, binary, block, bool, call, cast, compare_exchange, cond, constant,
+    copy, deref, eq, exit, fetch, function, function_pointer, further, ge, int, intrinsic, isize,
+    load, loop, lt, map_pages, mul, non_null, operand, raw_pointer, return, seq_cst, skip, spawn,
+    store, strict, sub, swap, system_call, thread_local_pointer, u32, u64, u8, unit, unmap_pages,
+    user_abort, usize, wait, wake, wrapping, ◌⨾◌
+from RattleMini.Source use Source
+from native.Bool use eqb
+from std.Bool use false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use none, some
+
+-- More than there are processors, and what each counts.
+abbrev pub thread_count : ℕ
+thread_count = 40
+abbrev pub counts : ℕ
+counts = 500
+
+-- Each thread calls itself this often. That takes more than 300 KiB, and the threads of the second round
+-- have stacks of 320.
+abbrev pub depth : ℕ
+depth = 2200
+
+-- Each function has the same locals.
+abbrev pub page : Local
+page = 0
+abbrev pub left : Local
+left = 1
+abbrev pub own : Local
+own = 2
+abbrev pub test : Local
+test = 3
+abbrev pub place : Local
+place = 4
+abbrev pub seen : Local
+seen = 5
+abbrev pub nothing : Local
+nothing = 6
+abbrev pub sum : Local
+sum = 7
+abbrev pub entry : Local
+entry = 8
+
+abbrev pub others : List Ty
+others = [ bool, raw_pointer, int u32, unit, word, non_null ]
+
+-- What the threads share: words of a page. MIR lets Linux refuse the page, so each program looks.
+abbrev pub counted : ℕ
+counted = 0
+abbrev pub lock : ℕ
+lock = 1  -- 0 if it is free, 1 if a thread has it, and 2 if another may sleep
+abbrev pub guarded : ℕ
+guarded = 2
+abbrev pub arrived : ℕ
+arrived = 3
+abbrev pub gate : ℕ
+gate = 4
+abbrev pub running : ℕ
+running = 5
+abbrev pub numbers : ℕ
+numbers = 6
+abbrev pub idle : ℕ
+idle = 7
+
+abbrev pub n32 : ℕ → Operand
+n32 = constant (int u32)
+
+abbrev pub cell : ℕ → Place
+cell index = further (deref (copy page) (int u32)) (constant usize index)
+
+abbrev pub on : (index : ℕ) → Body → Body
+on index rest = assign place (address_of (cell index)) ⨾ rest
+
+abbrev pub if : Ty → Local → ℕ → (same different rest : Body) → Body
+if type local n same different rest =
+    assign test (binary eq type (copy local) (constant type n)) ⨾ cond (copy test) same different ⨾ rest
+
+abbrev pub stops : Body
+stops = abort user_abort ⨾ skip
+
+abbrev pub maps : Body → Body
+maps rest =
+    assign page (intrinsic map_pages [ constant usize 65536 ])
+    ⨾ if raw_pointer page 0 stops skip rest
+
+abbrev pub adds : ℕ → Rvalue
+adds n = intrinsic (fetch (add wrapping) seq_cst (int u32)) [ copy place, n32 n ]
+
+abbrev pub sleeps : ℕ → Statement
+sleeps n = assign nothing (intrinsic wait [ copy place, n32 n ])
+
+abbrev pub wakes_all : Statement
+wakes_all = assign nothing (intrinsic wake [ copy place ])
+
+-- Sleeps until the word is another number.
+abbrev pub waits_while : (index n : ℕ) → Body → Body
+waits_while index n rest =
+    on index (
+      block (
+          loop (
+              assign seen (intrinsic (atomic_load seq_cst (int u32)) [ copy place ])
+              ⨾ if (int u32) seen n (sleeps n ⨾ skip) (exit 1 ⨾ skip) skip)
+          ⨾ skip)
+      ⨾ rest)
+
+-- The last thread that leaves wakes the one that waits for all.
+abbrev pub leaves : Body
+leaves =
+    on running (
+      assign seen (adds (2 ^ 32 - 1))
+      ⨾ if (int u32) seen 1 (wakes_all ⨾ skip) skip (return (constant unit 0) ⨾ skip))
+
+abbrev pub waits_until_none : Body → Body
+waits_until_none rest =
+    on running (
+      block (
+          loop (
+              assign seen (intrinsic (atomic_load seq_cst (int u32)) [ copy place ])
+              ⨾ if (int u32) seen 0 (exit 1 ⨾ skip)
+                  (assign nothing (intrinsic wait [ copy place, copy seen ]) ⨾ skip) skip)
+          ⨾ skip)
+      ⨾ rest)
+
+abbrev pub takes_lock : Body → Body
+takes_lock rest =
+    on lock (
+      assign seen (intrinsic (compare_exchange seq_cst (int u32)) [ copy place, n32 0, n32 1 ])
+      ⨾ if (int u32) seen 0 skip
+          (block (
+              loop (
+                  assign seen (intrinsic (swap seq_cst (int u32)) [ copy place, n32 2 ])
+                  ⨾ if (int u32) seen 0 (exit 1 ⨾ skip) (sleeps 2 ⨾ skip) skip)
+              ⨾ skip)
+            ⨾ skip)
+          rest)
+
+abbrev pub gives_lock : Body → Body
+gives_lock rest =
+    on lock (
+      assign seen (intrinsic (swap seq_cst (int u32)) [ copy place, n32 0 ])
+      ⨾ if (int u32) seen 2 (assign nothing (intrinsic wake [ copy place, n32 1 ]) ⨾ skip) skip rest)
+
+abbrev pub times : ℕ → (Body → Body) → Body → Body
+times n step rest =
+    assign left (operand (constant word n))
+    ⨾ block (
+        loop (
+            if word left 0 (exit 1 ⨾ skip) skip (
+              step (assign left (binary (sub strict) word (copy left) (constant word 1)) ⨾ skip)))
+        ⨾ skip)
+    ⨾ rest
+
+-- `own + left + … + 1`. All threads meet at the gate when their stacks are at their largest.
+abbrev pub deep : Function
+deep =
+    plain [ raw_pointer, word, word ] others word
+      (if word left 0
+        (on arrived (
+            assign seen (adds 1)
+            ⨾ if (int u32) seen (thread_count - 1)
+                (on gate (
+                    assign nothing (intrinsic (atomic_store seq_cst (int u32)) [ copy place, n32 1 ])
+                    ⨾ wakes_all
+                    ⨾ skip))
+                (waits_while gate 0 skip) (return (copy own) ⨾ skip)))
+        skip
+        (assign sum (binary (sub strict) word (copy left) (constant word 1))
+          ⨾ call sum (function 1 []) [ copy page, copy sum, copy own ]
+          ⨾ assign sum (binary (add strict) word (copy sum) (copy left))
+          ⨾ return (copy sum)
+          ⨾ skip))
+
+abbrev pub counts_once : Body → Body
+counts_once rest =
+    on counted (
+      assign seen (adds 1)
+      ⨾ takes_lock (
+          assign seen (load (cell guarded))
+          ⨾ assign seen (binary (add strict) (int u32) (copy seen) (n32 1))
+          ⨾ store (cell guarded) (copy seen)
+          ⨾ gives_lock rest))
+
+-- Its thread local is 0 at first, and stays its own. A thread with no page is one that Linux should have
+-- refused.
+abbrev pub worker : Function
+worker =
+    plain [ raw_pointer ] ([ word, word ] ++ others) unit
+      (if raw_pointer page 0 stops skip (
+        assign place (thread_local_pointer 7)
+        ⨾ assign sum (load (at place))
+        ⨾ if word sum 0 skip stops (
+            on numbers (
+              assign seen (adds 1)
+              ⨾ assign own (cast (int u32) word (copy seen))
+              ⨾ assign place (thread_local_pointer 7)
+              ⨾ store (at place) (copy own)
+              ⨾ call sum (function 1 []) [ copy page, constant word depth, copy own ]
+              ⨾ assign sum (binary (sub strict) word (copy sum) (copy own))
+              ⨾ if word sum (depth * (depth + 1) / 2) skip stops (
+                  times counts counts_once (
+                    assign place (thread_local_pointer 7)
+                    ⨾ assign sum (load (at place))
+                    ⨾ assign test (binary eq word (copy sum) (copy own))
+                    ⨾ cond (copy test) skip stops
+                    ⨾ leaves))))))
+
+abbrev pub starts : (stack_size : ℕ) → (started refused : Body) → Body → Body
+starts stack_size started refused rest =
+    assign test (intrinsic spawn [ copy entry, copy page, constant (int u64) stack_size ])
+    ⨾ cond (copy test) started refused
+    ⨾ rest
+
+abbrev pub round : (stack_size : ℕ) → Body → Body
+round stack_size rest =
+    maps (
+      store (cell running) (n32 thread_count)
+      ⨾ store (cell numbers) (n32 1)
+      ⨾ times thread_count (starts stack_size skip stops) (
+          waits_until_none (
+            assign seen (load (cell counted))
+            ⨾ if (int u32) seen (thread_count * counts) skip stops (
+                assign seen (load (cell guarded))
+                ⨾ if (int u32) seen (thread_count * counts) skip stops (
+                    assign nothing (intrinsic unmap_pages [ copy page, constant usize 65536 ])
+                    ⨾ rest)))))
+
+abbrev pub threads : Source
+threads = record (with_main skip) {
+  functions = λ id. elim (eqb id 0) [
+    | true ↦
+        some (
+          plain [] ([ raw_pointer, word, word ] ++ others) (int u8)
+            (assign entry (function_pointer (function 2 []))
+              ⨾ assign place (thread_local_pointer 7)
+              ⨾ store (at place) (constant word 99)
+              ⨾ assign page (operand (constant raw_pointer 0))
+              -- No stack is this large.
+              ⨾ starts (2 ^ 63) stops skip (
+                  round 0 (
+                    round 0x4_0000 (
+                      assign place (thread_local_pointer 7)
+                      ⨾ assign sum (load (at place))
+                      ⨾ if word sum 99 skip stops (return (constant (int u8) 7) ⨾ skip))))))
+    | false ↦ elim (eqb id 1) [
+      | true ↦ some deep
+      | false ↦ elim (eqb id 2) [ true ↦ some worker | false ↦ none ]
+    ]
+  ];
+}
+
+-- One thread waits for 1.2 seconds, and less than 6, by the clock before and after. A wait ends at once if
+-- the word is another number, and with no time.
+abbrev pub waits : Source
+waits = record (with_main skip) {
+  functions = λ id. elim (eqb id 0) [
+    | true ↦
+        some (
+          plain [] ([ raw_pointer, word, word ] ++ (others ++ [ isize ])) (int u8)
+            (maps (
+                on idle (
+                  sleeps 1
+                  ⨾ assign nothing (intrinsic wait [ copy place, n32 0, constant (int u64) 0 ])
+                  ⨾ clock left (
+                      assign nothing
+                        (intrinsic wait [ copy place, n32 0, constant (int u64) 1_200_000_000 ])
+                      ⨾ clock own (
+                          assign sum (binary (sub wrapping) word (copy own) (copy left))
+                          ⨾ assign test (binary ge word (copy sum) (constant word 1_200_000_000))
+                          ⨾ cond (copy test) skip stops
+                          ⨾ assign test (binary lt word (copy sum) (constant word 6_000_000_000))
+                          ⨾ cond (copy test) skip stops
+                          ⨾ assign nothing (intrinsic unmap_pages [ copy page, constant usize 65536 ])
+                          ⨾ return (constant (int u8) 7)
+                          ⨾ skip))))))
+    | false ↦ none
+  ];
+}
+  where
+    part : (index : ℕ) → Rvalue
+    part index = load (further (deref (copy page) word) (constant usize index))
+
+    -- `CLOCK_MONOTONIC`, in nanoseconds. MIR lets the clock give any two numbers.
+    clock : (to : Local) → Body → Body
+    clock to rest =
+        assign 9 (intrinsic (system_call "clock_gettime") [ n32 1, copy page ])
+        ⨾ assign to (part 0)
+        ⨾ assign to (binary (mul wrapping) word (copy to) (constant word 1_000_000_000))
+        ⨾ assign sum (part 1)
+        ⨾ assign to (binary (add wrapping) word (copy to) (copy sum))
+        ⨾ rest

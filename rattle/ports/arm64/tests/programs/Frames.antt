@@ -1,0 +1,90 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A program that reaches its frames through pointers. `tests/run_programs.sh` runs it.
+
+from Build.Small use at, expect, plain, with_main, word
+from Prim.Native.Nat use ℕ
+from RattleIntegers.Integer use pos
+from RattleLanguage.Syntax use
+    Body, Function, Ty, TypeDefinition, add, array, assign, binary, bool, call, cast, constant,
+    copy, default_repr, deref, function, further, i32, int, intrinsic, isize, load, mul, named,
+    offset, operand, raw_pointer, return, skip, static_pointer, store, strict, system_call, u128,
+    u32, u64, u8, unaligned, usize, variant_at, with_storage, ◌⨾◌
+from RattleMini.Source use Source
+from native.Bool use eqb
+from std.Bool use false, true
+from std.List use List, [], ◌∷◌
+from std.Option use some
+
+abbrev pub long : Ty
+long = int u128
+
+-- What static 5 has.
+abbrev pub letters : Ty
+letters = array (int u8) 6
+
+-- An enum of two variants, whose tag is a word.
+abbrev pub choice : TypeDefinition
+choice = record {
+  generics = record { parameter_count = 0; terms = [] };
+  variants = [ [], [] ];
+  repr = record default_repr { tag = some u64; discriminants = [ pos 0, pos 0x0807060504030201 ] };
+  hides_niche = false;
+}
+
+-- Puts the numbers in these locals, as digits, after the number in local 9.
+abbrev pub digits : List ℕ → Body → Body
+digits [] rest = rest
+digits (next ∷ more) rest =
+    assign 9 (binary (mul strict) word (copy 9) (constant word 10))
+    ⨾ assign 9 (binary (add strict) word (copy 9) (copy next))
+    ⨾ digits more rest
+
+-- Three of its nine arguments are on the stack, and two are addresses, as its result is. Local 1 is
+-- for `expect`. It stores two words, reads a tag that crosses a multiple of 16, and copies the letters.
+abbrev pub reaches : Function
+reaches =
+    plain [ word, bool, long, word, word, word, word, word, letters ]
+      [ word, raw_pointer, raw_pointer, int u32 ] letters
+      (assign 9 (operand (copy 0))
+        ⨾ digits [ 3, 4, 5, 6, 7 ] (
+            expect 9 134567 (
+              with_storage 10 (array long 2) (
+                store (deref (copy 10) long) (copy 2)
+                ⨾ assign 9 (load (at 10))
+                ⨾ expect 9 8 (
+                    assign 9 (load (further (at 10) (constant isize 1)))
+                    ⨾ expect 9 9 (
+                        assign 11 (intrinsic offset [ copy 10, constant isize 11 ])
+                        ⨾ store (unaligned (at 11)) (constant word 0x0807060504030201)
+                        ⨾ assign 12 (variant_at (unaligned (deref (copy 11) (named 0))))
+                        ⨾ assign 9 (cast (int u32) word (copy 12))
+                        ⨾ expect 9 1 (
+                            store (deref (copy 10) letters) (copy 8)
+                            ⨾ assign 8 (load (deref (copy 10) letters))
+                            ⨾ skip))))
+              ⨾ return (copy 8)
+              ⨾ skip)))
+
+-- Prints the line.
+abbrev pub frames : Source
+frames = record (with_main skip) {
+  declarations.types = λ _. some choice;
+  functions = λ id. some (elim (eqb id 0) [
+    | true ↦ plain [] [ isize, raw_pointer, letters, letters ] (int u8) (
+        assign 1 (static_pointer 5)
+        ⨾ assign 2 (load (deref (copy 1) letters))
+        ⨾ call 3 (function 1 []) [ constant word 1, constant bool 0,
+            constant long 0x90000000000000008, constant word 3, constant word 4, constant word 5,
+            constant word 6, constant word 7, copy 2 ]
+        ⨾ with_storage 1 letters (
+            store (deref (copy 1) letters) (copy 3)
+            ⨾ assign 0
+                (intrinsic (system_call "write") [ constant (int i32) 1, copy 1, constant usize 6 ])
+            ⨾ skip)
+        ⨾ return (constant (int u8) 0)
+        ⨾ skip)
+    | false ↦ reaches
+  ]);
+}

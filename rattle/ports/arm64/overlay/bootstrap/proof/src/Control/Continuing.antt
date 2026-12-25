@@ -40,7 +40,7 @@ from RattleMiniProof.Control.Storage use storage_is_freed
 from RattleMiniProof.Host use runner_of
 from RattleMiniProof.Invariant use Activation, At, Heap, Ready
 from RattleMiniProof.Machine.Placed use
-    ends_low, first_of, past, rest_of, size_of-join
+    first_of, past, rest_of, size_of-join
 from RattleTrees.Node use choose, fin, ◌⊕◌
 from RattleTrees.Proofs.Tree use again, pure-bind, step-bind
 from RattleTrees.Tree use Tree, pure, ◌>>=◌

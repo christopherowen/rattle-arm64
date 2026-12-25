@@ -1,0 +1,122 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- New for ARM64.
+
+-- What it means that `RattleThreads.Machine` stands where the threads of an execution do.
+
+from ArmMemory.Arm use Execution, dmb_ish
+from Prim.Native.Nat use ℕ, ◌<◌
+from Rattle.assembler.specs.Arm64.Processor use Registers, arm_chip
+from Rattle.assembler.specs.Running use Abi, processor_of
+from Rattle.linux.specs.Lemmas.Moves use Threads
+from Rattle.linux.specs.Lemmas.Turns use IsStart
+from Rattle.linux.specs.Parallel use IsAlike
+from RattleBehavior.Behavior use Ledger, Status
+from RattleDenotation.Platform use Event
+from RattleLanguage.Bytes use Range
+from RattleMemory.Memory use ThreadId
+from RattleThreads.Buffers use Buffered, Patch, seen_by
+from RattleThreads.Kernel use Service, found_in
+from RattleThreads.Machine use Host, Label, Process, Task, entered, in_kernel, is_new, ready
+from RattleThreads.Runs use IsSound, ProcessSteps, is_answered, is_pinned
+from std.Bool use Bool, false, true
+from std.List use List, []
+from std.Logic use ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+-- What Linux is about to store is the same only where the call wants an answer.
+abbrev pub IsSameTask :
+    {abi : Abi arm_chip} (mine theirs : Task (processor_of arm_chip abi)) → Type 0
+IsSameTask (in_kernel before service phase) theirs = elim theirs [
+  | in_kernel own other next ↦ (before ≡ own) × (service ≡ other) × IsAlike service phase next
+  | _ ↦ ⊥
+]
+IsSameTask task theirs = task ≡ theirs
+
+-- All but the tasks, memory, and what is `stable`.
+pub record Shared : Type 0 where
+  pub task_count : ℕ
+  pub mapped : (address : ℕ) → Bool
+  pub leaving : (address : ℕ) → Bool
+  pub trace : List Event
+  pub ledger : Ledger
+  pub is_set_up : Bool
+  pub has_stack : Bool
+  pub main_stack : Range
+  pub ended : Option Status
+
+abbrev pub shared_of : {abi : Abi arm_chip} → Process (processor_of arm_chip abi) → Shared
+shared_of now = record {
+  task_count = now.task_count;
+  mapped = now.mapped;
+  leaving = now.leaving;
+  trace = now.trace;
+  ledger = now.ledger;
+  is_set_up = now.is_set_up;
+  has_stack = now.has_stack;
+  main_stack = now.main_stack;
+  ended = now.ended;
+}
+
+mod _ {abi : Abi arm_chip} where
+  -- What Linux has seen for a call is still so.
+  abbrev pub Keeps :
+      (own : Task (processor_of arm_chip abi)) (mine : Buffered) (id : ThreadId) → Patch → Type 0
+  Keeps own mine id seen =
+      (address value : ℕ)
+      → seen address ≡ some value
+      → is_answered own ≡ false
+      → (is_pinned own address ≡ true) × (seen_by mine id address ≡ value)
+
+mod _ {abi : Abi arm_chip} (host : Host (processor_of arm_chip abi)) where
+  -- Linux has loaded some of a request already, and the machine is in the call by then.
+  pub record IsInKernel (mine theirs : Task (processor_of arm_chip abi)) : Type 0 where
+    pub registers : Registers
+    pub service : Service
+    pub bytes : ℕ → ℕ
+    pub is_ready : theirs ≡ ready registers
+    pub asks : host.kernel.service_at registers ≡ some service
+    pub is_it : mine ≡ in_kernel registers (found_in bytes service) entered
+
+  -- With all stores in memory. A page that a call gives is 0 in the machine at once, and in an execution when Linux has
+  -- stored that.
+  pub record IsThere (now : Threads host) (memory : Buffered)
+      (mine : Process (processor_of arm_chip abi)) : Type 0 where
+    pub same : shared_of mine ≡ shared_of now.process
+    pub same_tasks : (id : ThreadId)
+        → IsSameTask (mine.tasks id) (now.process.tasks id)
+          ⊎ IsInKernel (mine.tasks id) (now.process.tasks id)
+    pub keeps : (id : ThreadId) → Keeps (mine.tasks id) mine.memory id (now.seen id)
+    pub has_landed : (id : ThreadId) → mine.memory.buffers id ≡ []
+    pub same_ram : (address : ℕ)
+        → ((id : ThreadId) → is_new (mine.tasks id) address ≡ false)
+        → mine.memory.ram address ≡ memory.ram address
+
+  mod _ (first : Process (processor_of arm_chip abi)) where
+    -- What is proved of the machine, in every state that it reaches.
+    abbrev pub IsAlwaysSound : Type 0
+    IsAlwaysSound =
+        (labels : List Label) (now : Process (processor_of arm_chip abi))
+        → ProcessSteps host first labels now
+        → now.ended ≡ none
+        → (id : ThreadId) → IsSound host now id
+
+    pub record IsRight : Type 1 where
+      pub start : IsStart host first
+      pub is_empty : (id : ThreadId) → first.memory.buffers id ≡ []
+      pub runs : first.ended ≡ none
+      pub writable_is_loaded :
+          (address : ℕ) → host.is_loaded_writable address ≡ true → host.is_loaded address ≡ true
+      pub is_sound : IsAlwaysSound
+
+    -- Whose fences are in the order of their numbers.
+    pub record Fits (x : Execution) : Type 0 where
+      pub has_memory : (address : ℕ) → x.start address ≡ first.memory.ram address
+      pub in_order : (m n : ℕ)
+          → m < n
+          → n < x.count
+          → x.does m ≡ dmb_ish
+          → x.does n ≡ dmb_ish
+          → x.kernel_orders m n ≡ true

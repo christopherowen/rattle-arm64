@@ -26,10 +26,11 @@ from RattleMini.Item use Item, Places, routine_item
 from RattleMini.Objects use object, size
 use RattleMini.Operands
 use RattleMini.Words as Words
-from RattleMini.Words use Command, Word, above, address_of, below, load, number, skip, ◌⨾◌
-from native.Bool use leb, ltb
+from RattleMini.Words use
+    Command, Word, above, address_of, below, binary, load, number, skip, subtract, ◌⨾◌
+from native.Bool use eqb, leb, ltb
 from native.List use length
-from std.Bool use Bool, false, true, ◌&&◌
+from std.Bool use Bool, false, true
 from std.List use List, [], ◌∷◌
 from std.Option use Option, none, some
 
@@ -43,14 +44,22 @@ is_word (scalar (Ty.int i128)) = false
 is_word (scalar _) = true
 is_word _ = false
 
+-- An address in the frame that is no home's.
+abbrev pub deep : (depth : ℕ) → Word
+deep depth = binary subtract (below 0) (number depth)
+
 -- ---- Words that one register finds
 
 pub data Passed : Type 0 where
   word_at address_at : (depth : ℕ) → Passed
   a_number : ℕ → Passed
 
+-- Homes start at whole words, and the code may use no other.
+abbrev pub at_word : (depth : ℕ) → Code → Code
+at_word depth code = given (eqb (depth % 8) 0) code
+
 unfoldable pub put : (r : ℕ) → Passed → Code
-put r (word_at depth) = leaf_code (load Bits64 (below depth)) r
+put r (word_at depth) = at_word depth (leaf_code (load Bits64 (below depth)) r)
 put r (address_at depth) = leaf_code (below depth) r
 put r (a_number n) = leaf_code (number n) r
 
@@ -61,7 +70,7 @@ word_in home = elim home.size [ zero ↦ a_number 0 | suc _ ↦ word_at home.dep
 unfoldable pub keep_result : Home → Code
 keep_result home = elim home.size [
   | zero ↦ nothing
-  | suc _ ↦ under_frame 1 home.depth ++ emit (A64.store A64.bits64 0 1 0)
+  | suc _ ↦ at_word home.depth (under_frame 1 home.depth ++ emit (A64.store A64.bits64 0 1 0))
 ]
 
 unfoldable pub pass : (index : ℕ) → Passed → Code
@@ -192,7 +201,7 @@ mod _ (context : Context) (plan : Plan) (places : Places) where
         own ← concrete context ty
         bytes ← size context.declarations own
         depth ← only_if (leb (top + padded bytes) plan.limit) (top + padded bytes)
-        writes ← Operands.write context plan places (constant ty bits) (object (below depth) own)
+        writes ← Operands.write context plan places (constant ty bits) (object (deep depth) own)
         later ← lay rest depth
         some (record { command = writes ⨾ later.command; passed = address_at depth ∷ later.passed })
     ]

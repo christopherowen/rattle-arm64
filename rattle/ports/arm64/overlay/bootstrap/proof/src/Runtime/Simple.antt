@@ -5,38 +5,37 @@
 
 -- What the simplest routines do on the machine.
 
-from Prim.Native.Nat use zero, ℕ, ◌%◌, ◌+◌, ◌<◌, ◌^◌
+from Prim.Native.Nat use ℕ, ◌%◌
 from Rattle.assembler.specs.Arm64.Decoding use or_else, pick
-from Rattle.assembler.specs.Arm64.Instructions use movz, svc
+from Rattle.assembler.specs.Arm64.Instructions use movz
 from Rattle.assembler.specs.Arm64.Machine use Core, set_register
 from Rattle.assembler.specs.Arm64.Processor use arm_chip
 from Rattle.assembler.specs.Running use Abi, processor_of
-from Rattle.linux.specs.Kernel use own_service, service_of, svc_word
+from Rattle.linux.specs.Kernel use own_service
 from RattleBehavior.Behavior use exited, overflowed, panicked
 from RattleIntegers.Integer use ℤ
 from RattleLanguage.Bytes use range
-from RattleMini.Arm64.Code use emit
 from RattleMini.Code use ◌++◌
 from RattleMini.Runtime use
     ask, back, exit_code, overflow_code, panic_code, remap_code, unmap_code
 from RattleMiniProof.Arm64.Jumps use jumps_if_zero
 from RattleMiniProof.Arm64.Running use AreWords, run, set_words, word_fetched
-from RattleMiniProof.Machine.Placed use At, first_of, past, rest_of
+from RattleMiniProof.Machine.Placed use At, first_of, rest_of
 from RattleMiniProof.Runtime.Running use
-    Answered, Here, IsForLinux, Keeps, Serves, answers, asks, gets, goes_back, serves, shown_words, text
+    Answered, Here, IsForLinux, Keeps, Serves, answers, asking_at, asks, gets, goes_back,
+    is_untouched, serves, text
 from RattleThreads.Build use Build
 from RattleThreads.Kernel use ends_process, unmaps
 from RattleThreads.Stubs use Condition, OnResult, Requests, RunsWithin
 from native.Bool use eqb, leb, ltb
 from std.Bool use Bool, false, true
-from std.Option use some
 from std.Path use refl, ◌∙◌, ◌≡◌
 
 -- A routine may change this register.
 pub still : (start s : Core) (r n : ℕ)
     → leb 18 r ≡ false
-    → ((q : ℕ) → leb 18 q ≡ true → s.register q ≡ start.register q)
-    → (q : ℕ) → leb 18 q ≡ true → (set_register r n s).register q ≡ start.register q
+    → ((q : ℕ) → is_untouched q ≡ true → s.register q ≡ start.register q)
+    → (q : ℕ) → is_untouched q ≡ true → (set_register r n s).register q ≡ start.register q
 still _ _ r _ is_low keeps q is_high =
     let differs : eqb q r ≡ false = grind_qf only (is_low, is_high) in rw differs (keeps q is_high)
 
@@ -73,7 +72,8 @@ mod _ {abi : Abi arm_chip} {build : Build (processor_of arm_chip abi)} (for_linu
       → Returning build Done start Result
       → Here build
           (OnResult build scratch result (RunsWithin build scratch also Done))
-          (past (emit (movz 8 number 0)) pc) s
+          (asking_at number pc)
+          s
   answers_and_returns Result start number at is_whole keeps has done =
       answers build number for_linux (first_of at) λ u answered.
         returns_here Result start (rest_of at) is_whole
@@ -144,10 +144,10 @@ mod _ {abi : Abi arm_chip} {build : Build (processor_of arm_chip abi)} (for_linu
       → At (text build) overflow_code pc
       → Here build (Serves build (ends_process overflowed)) pc s
   unfolding overflow_code
-  overflows at = serves build for_linux (word_fetched _ omega at) refl
+  overflows at _ = serves build.host for_linux.is_linux (word_fetched _ omega at) refl refl
 
   pub panics : {pc : ℕ} {s : Core}
       → At (text build) panic_code pc
       → Here build (Serves build (ends_process panicked)) pc s
   unfolding panic_code
-  panics at = serves build for_linux (word_fetched _ omega at) refl
+  panics at _ = serves build.host for_linux.is_linux (word_fetched _ omega at) refl refl

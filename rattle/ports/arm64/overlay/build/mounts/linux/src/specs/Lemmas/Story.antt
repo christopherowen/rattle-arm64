@@ -1,0 +1,333 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- New for ARM64.
+
+-- A program for an execution: `ArmMemory.Program`, with `ArmMemory.Needs.IsEnough`.
+--
+-- What a thread does by itself comes from its registers and from what it loads (`Walk.antt`). For all else it does what
+-- it did in that execution: in a call, where Linux acts for it, and after a `casal` without its `cbz`. So the program
+-- can follow any execution. That no sound thread gets to such a `casal` is shown elsewhere (`Tested.antt`).
+--
+-- At an `svc`, that is also right for `ArmMemory.Program.IsPart`: a `dmb ish` comes before it, so what the thread loaded
+-- is the same there. A trap needs none. So at a trap the program says what Linux does there, a `dmb ish`.
+
+use ArmMemory.Arm as Arm
+from ArmMemory.Arm use
+    Execution, IsAllowed, Span, casal_fails, dmb_ish, is_one_access, is_single, ldr, str, swaps
+from ArmMemory.Needs use IsEnough, Use, Uses, for_value, for_way, read_at
+from ArmMemory.Program use
+    Becomes, Program, Request, compares, fences, history, loads, loads_acquire, loads_pc, stores,
+    stores_release, updates
+from ArmMemory.Proofs.Histories use from_history, in_history
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.linux.specs.Effects use Loads, no_sources
+from Rattle.linux.specs.Lemmas.Close use AreClose, AreIn
+from Rattle.linux.specs.Lemmas.Enough use
+    AreLeft, AsksBytes, AsksSame, HasBytes, IsRest, Same, asks_bytes, asks_same, ends_alike,
+    has_bytes, request_at, way_stays
+from Rattle.linux.specs.Lemmas.Steered use starts_steered
+from Rattle.linux.specs.Lemmas.Turn use Own
+from Rattle.linux.specs.Lemmas.Walk use End, begun, tires, used_at, walk
+from RattleFunction.Processor use Image
+from RattleLists.Cases use both_true, either_true, same_some
+from RattleMemory.Memory use ThreadId
+from native.Bool use ltb
+from native.Decide use dec_lt, ℕ_discrete
+from native.List use
+    drop, drop-append_of_le, get_elem?, get_elem?-eq-none, get_or, length, length-append,
+    length-drop
+from std.Bool use Bool, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## To do just what was done
+
+-- Other bytes, and as many.
+abbrev others : List ℕ → List ℕ
+others [] = []
+others (zero ∷ rest) = 1 ∷ rest
+others (suc _ ∷ rest) = 0 ∷ rest
+
+abbrev pub request_of : Arm.Instruction → Request
+request_of (ldr old) = loads old.start (length old.bytes)
+request_of (Arm.ldapr old) = loads_pc old.start (length old.bytes)
+request_of (Arm.ldar old) = loads_acquire old.start (length old.bytes)
+request_of (str new) = stores new
+request_of (Arm.stlr new) = stores_release new
+request_of (swaps old new) = updates old.start (length old.bytes) λ _. new.bytes
+request_of (casal_fails old) =
+    let other : Span = record { start = old.start; bytes = others old.bytes } in
+    compares other other
+request_of dmb_ish = fences
+
+as_many : (bytes : List ℕ) → length (others bytes) ≡ length bytes
+as_many [] = refl
+as_many (zero ∷ _) = refl
+as_many (suc _ ∷ _) = refl
+
+are_others : (bytes : List ℕ) {start : ℕ}
+    → is_single (record { start = start; bytes = bytes }) ≡ true
+    → ¬ (bytes ≡ others bytes)
+are_others [] never _ = absurd (cc only never)
+are_others (zero ∷ _) _ same = absurd (omega (ap (λ bytes. get_or bytes 0 0) same))
+are_others (suc _ ∷ _) _ same = absurd (omega (ap (λ bytes. get_or bytes 0 0) same))
+
+pub does_it_again : (i : Arm.Instruction) → is_one_access i ≡ true → Becomes (request_of i) i
+does_it_again (ldr old) _ = (old.bytes, refl, refl)
+does_it_again (Arm.ldapr old) _ = (old.bytes, refl, refl)
+does_it_again (Arm.ldar old) _ = (old.bytes, refl, refl)
+does_it_again (swaps old new) single =
+    let same : new.start ≡ old.start = grind_qf only single in (old.bytes, refl, rw (← same) refl)
+does_it_again (casal_fails old) single =
+    inr (old.bytes, sym (as_many old.bytes), are_others old.bytes single, inl refl)
+does_it_again _ _ = refl
+
+request_bytes : (i : Arm.Instruction) → is_one_access i ≡ true → HasBytes (request_of i)
+request_bytes (str _) single = grind_qf only single
+request_bytes (Arm.stlr _) single = grind_qf only single
+request_bytes _ _ = tt
+
+-- ## A thread
+
+-- What the execution says of a thread, where its registers don't.
+pub record Story : Type 0 where
+  -- With what it goes on by itself after `k` instructions, if it starts there or a call of its ends.
+  pub begins : (k : ℕ) → Option Own
+  pub did : (k : ℕ) → Option Arm.Instruction  -- its `k`-th
+  pub fuel : ℕ
+
+pub record Start : Type 0 where
+  pub first : ℕ
+  pub own : Option Own
+
+-- Where it began to go by itself last. Before its first start it is none.
+unfoldable pub start_of : (begins : (k : ℕ) → Option Own) (k : ℕ) → Start
+start_of begins zero = record { first = 0; own = begins 0 }
+start_of begins (suc k) = elim (begins (suc k)) [
+  | none ↦ start_of begins k
+  | some own ↦ record { first = suc k; own = some own }
+]
+
+abbrev pub end_from : Image → (fuel : ℕ) → Start → List Arm.Instruction → End
+end_from image fuel start done = elim start.own [
+  | none ↦ tires
+  | some own ↦ walk image fuel (begun own) start.first (drop start.first done)
+]
+
+abbrev pub told_at : Story → (k : ℕ) → Option Request
+told_at story k = elim (story.did k) [ none ↦ none | some i ↦ some (request_of i) ]
+
+-- All that comes before a start is behind a `dmb ish`, so it can count for the way.
+abbrev pub used_from : Start → End → (k : ℕ) → Use → Loads
+used_from start e k for_way m = ltb m k && (ltb m start.first || used_at e for_way m)
+used_from start e k for_value m = used_at e for_value m
+
+-- It lies no later than `k`, and one instruction further on it is the same, or right there.
+abbrev Later : (begins : (k : ℕ) → Option Own) (k : ℕ) → Start → Type 0
+Later begins k later = (later ≡ start_of begins k) ⊎ (later.first ≡ suc k)
+
+next_start : (begins : (k : ℕ) → Option Own) (k : ℕ) → Later begins k (start_of begins (suc k))
+unfolding start_of
+next_start begins k = by_start (begins (suc k))
+  where
+    by_start : (it : Option Own)
+        → Later begins k (elim it [
+          | none ↦ start_of begins k
+          | some own ↦ record { first = suc k; own = some own }
+        ])
+    by_start none = inl refl
+    by_start (some _) = inr refl
+
+first_low : (begins : (k : ℕ) → Option Own) (k : ℕ) → (start_of begins k).first ≤ k
+unfolding start_of
+first_low begins zero = omega
+first_low begins (suc k) = elim (next_start begins k) [
+  | inl same ↦ let low = first_low begins k in rw same (omega only low)
+  | inr same ↦ omega only same
+]
+
+-- Where it began at `first`, and nowhere since.
+pub starts_at : (begins : (k : ℕ) → Option Own) (first k : ℕ) {own : Own}
+    → begins first ≡ some own
+    → first ≤ k
+    → ((j : ℕ) → first < j → j ≤ k → begins j ≡ none)
+    → start_of begins k ≡ record { first = first; own = some own }
+unfolding start_of
+starts_at begins zero zero there _ _ = rw there refl
+starts_at begins (suc first) zero _ h _ = absurd (omega h)
+starts_at begins first (suc k) there h nowhere = elim (ℕ_discrete first (suc k)) [
+  | yes same ↦
+      let its : begins (suc k) ≡ some _ = subst (λ n. begins n ≡ some _) same there in
+      rw (its, same) refl
+  | no differ ↦ rw (nowhere (suc k) (omega (h, differ)) omega) (
+      starts_at begins first k there (omega (h, differ)) λ j more less. nowhere j more (omega less))
+]
+
+-- What thread `t` did in `x`.
+abbrev pub did_in : Execution → ThreadId → (k : ℕ) → Option Arm.Instruction
+did_in x t = get_elem? (history x t x.count)
+
+pub did_there : (x : Execution) (t : ThreadId) (n : ℕ)
+    → x.thread n ≡ t
+    → n < x.count
+    → did_in x t (length (history x t n)) ≡ some (x.does n)
+did_there x t n own h = in_history x t x.count own h
+
+pub did_single : (x : Execution) (t : ThreadId) (k : ℕ) (i : Arm.Instruction)
+    → IsAllowed x
+    → did_in x t k ≡ some i
+    → is_one_access i ≡ true
+did_single x t k i allowed is_it = by_length (dec_lt k (length (history x t x.count)))
+  where
+    by_length : Dec (k < length (history x t x.count)) → is_one_access i ≡ true
+    by_length (yes inside) =
+        let (n, h, own, there) = from_history x t x.count k inside in
+        let same : i ≡ x.does n =
+          same_some (sym is_it ∙ ap (did_in x t) (sym there) ∙ did_there x t n own h) in
+        rw same (allowed.has_accesses n h)
+    by_length (no outside) =
+        absurd (cc only (is_it, get_elem?-eq-none (history x t x.count) {n = k} (omega outside)))
+
+-- ## The program
+
+is_rest : (all : List Arm.Instruction) (n : ℕ) → IsRest all n (drop n all)
+is_rest all zero i = let same : 0 + i ≡ i = omega in rw same refl
+is_rest [] (suc n) i = refl
+is_rest (_ ∷ rest) (suc n) i =
+    let same : suc n + i ≡ suc (n + i) = omega in rw same (is_rest rest n i)
+
+none_there : (done : List Arm.Instruction) (m : ℕ) → length done ≤ m → read_at done m ≡ none
+none_there done m h = rw (get_elem?-eq-none done h) refl
+
+-- For two lists of the same length, by where they began and what they are told.
+ends_same :
+    (image : Image) (fuel : ℕ) (one other : List Arm.Instruction) (first : ℕ) (own : Option Own)
+    (told : Option Request) {r : Request}
+    → let start : Start = record { first = first; own = own } in
+      let end = end_from image fuel start in
+      length one ≡ length other
+      → ((m : ℕ)
+          → used_from start (end one) (length one) for_way m ≡ true
+          → read_at one m ≡ read_at other m)
+      → request_at image told (end one) ≡ some r
+      → AsksSame image one other told (end one) (end other) r
+ends_same image fuel one other first none told _ _ never = absurd (cc only never)
+ends_same image fuel one other first (some own) told same_length same is_r =
+    asks_same image one other told (walk image fuel (begun own) first (drop first one))
+      (walk image fuel (begun own) first (drop first other))
+      (ends_alike one other {image = image} fuel (begun own) (begun own) first (drop first one)
+        (drop first other) (starts_steered own.last) itself left all_same)
+      is_r
+  where
+    itself : AreClose (Same one other) no_sources.register own own
+    itself = record {
+      registers = λ _ _ _. refl;
+      same_flags = λ _. refl;
+      counter = refl;
+      last = refl;
+    }
+
+    left : AreLeft one other first (drop first one) (drop first other)
+    left = record {
+      of_one = is_rest one first;
+      of_other = is_rest other first;
+      same_length =
+          length-drop first one ∙ ap (λ n. n - first) same_length ∙ sym (length-drop first other);
+    }
+
+    all_same :
+        AreIn
+          (Same one other)
+          (used_at (walk image fuel (begun own) first (drop first one)) for_way)
+    all_same m used = by_place (ltb m (length one)) refl
+      where
+        by_place : (test : Bool) → ltb m (length one) ≡ test → read_at one m ≡ read_at other m
+        by_place true inside = same m (rw (inside, used) (grind_qf only []))
+        by_place false outside =
+            let high : length one ≤ m = grind_qf only outside in
+            none_there one m high ∙ sym (none_there other m (omega only (high, same_length)))
+
+-- What the way needed once, it still needs one instruction later.
+stays_from :
+    (image : Image) (fuel first : ℕ) (own : Option Own) (before : List Arm.Instruction)
+    (i : Arm.Instruction) (m : ℕ)
+    → first ≤ length before
+    → let end = end_from image fuel (record { first = first; own = own }) in
+      used_at (end before) for_way m ≡ true → used_at (end (before ++ [ i ])) for_way m ≡ true
+stays_from image fuel first none before i m _ _ = refl
+stays_from image fuel first (some own) before i m low used =
+    rw (drop-append_of_le first before [ i ] low)
+      (way_stays fuel (begun own) first (drop first before) [ i ] m used)
+
+bytes_from : (image : Image) (fuel first : ℕ) (own : Option Own) (done : List Arm.Instruction)
+    → AsksBytes (end_from image fuel (record { first = first; own = own }) done)
+bytes_from image fuel first none done = tt
+bytes_from image fuel first (some own) done = asks_bytes fuel (begun own) first (drop first done)
+
+told_bytes : (did : Option Arm.Instruction) (r : Request)
+    → ((i : Arm.Instruction) → did ≡ some i → is_one_access i ≡ true)
+    → elim did [ none ↦ none | some i ↦ some (request_of i) ] ≡ some r
+    → HasBytes r
+told_bytes none r _ never = absurd (cc only never)
+told_bytes (some i) r single is_r =
+    subst HasBytes (same_some is_r) (request_bytes i (single i refl))
+
+mod _ (image : Image) (story : ThreadId → Story) where
+  abbrev pub start_at : ThreadId → List Arm.Instruction → Start
+  start_at t done = start_of (story t).begins (length done)
+
+  abbrev pub end_at : ThreadId → List Arm.Instruction → End
+  end_at t done = end_from image (story t).fuel (start_at t done) done
+
+  abbrev pub program : Program
+  program t done = request_at image (told_at (story t) (length done)) (end_at t done)
+
+  abbrev pub uses : Uses
+  uses t done = used_from (start_at t done) (end_at t done) (length done)
+
+  pub is_enough :
+      ((t : ThreadId) (k : ℕ) (i : Arm.Instruction)
+        → (story t).did k ≡ some i
+        → is_one_access i ≡ true)
+      → IsEnough program uses
+  is_enough are_single = record {
+    same_way = λ t one other r _ _ same_length same is_r.
+        rw (← same_length)
+          let it =
+              ends_same image (story t).fuel one other (start_at t one).first (start_at t one).own
+                (told_at (story t) (length one)) same_length same is_r in
+            (it.other_request, it.is_asked, it.same_way);
+    same_value = λ t one other r _ _ same_length same same_value is_r.
+        rw (← same_length)
+          let it =
+              ends_same image (story t).fuel one other (start_at t one).first (start_at t one).own
+                (told_at (story t) (length one)) same_length same is_r in
+            it.is_asked ∙ ap some (it.same_value same_value);
+    stays = λ t before i r m _ _ used.
+        let (start, k) : Start × ℕ = (start_at t before, length before) in
+        let longer : length (before ++ [ i ]) ≡ suc k = length-append before [ i ] ∙ omega in
+        let (is_in, needed) = both_true (ltb m k) _ used in
+        let still_in : ltb m (suc k) ≡ true = grind_qf only is_in in
+        rw (longer, still_in)
+          (elim (next_start (story t).begins k) [
+            | inl same ↦ rw same (elim (either_true (ltb m start.first) _ needed) [
+              | inl it ↦ rw it refl
+              | inr it ↦
+                  let its =
+                    stays_from image (story t).fuel start.first start.own before i m
+                      (first_low (story t).begins k) it in
+                  grind_qf only its
+            ])
+            | inr same ↦ rw (same, still_in) refl
+          ]);
+    stores_bytes = λ t before new _ is_r.
+        let (start, k) : Start × ℕ = (start_at t before, length before) in
+        let has : (r : Request) → program t before ≡ some r → HasBytes r = λ r is_r.
+          has_bytes image (told_at (story t) k) (end_at t before) r
+            (λ r. told_bytes ((story t).did k) r (are_single t k))
+            (bytes_from image (story t).fuel start.first start.own before) is_r in
+        elim is_r [ inl it ↦ has (stores new) it | inr it ↦ has (stores_release new) it ];
+  }

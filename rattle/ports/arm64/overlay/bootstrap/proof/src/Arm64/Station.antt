@@ -6,27 +6,22 @@
 -- Where a function's code stands while it computes: its frame, its temporaries, and what it keeps.
 
 from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
-from Rattle.assembler.specs.Instructions use Bits16, Bits32, Bits64, Bits8, Width
-from Rattle.assembler.specs.Words use load as read, stored, wrap
-use Rattle.assembler.specs.Words as Mini
+from Rattle.assembler.specs.Words use load as read, stored
 from RattleMini.Arm64.Code use emit
-from Rattle.assembler.specs.Arm64.Instructions use Size, load, load_under, store_under
-from Rattle.assembler.specs.Arm64.Machine use Around, Core, all_from, at_under, byte_count, set_bytes, set_register
-from RattleMiniProof.Arm64.Jumps use jumps
+from Rattle.assembler.specs.Arm64.Instructions use load_under, store_under
+from Rattle.assembler.specs.Arm64.Machine use Around, Core, all_from, at_under, set_bytes, set_register
 from RattleMiniProof.Arm64.Running use AreWords, From, Goal, Runs, assume_words, run, same_place
-from RattleMini.Arm64.Words use depth_under, is_working, reload, size_for, spill
-from RattleFunction.Proofs.Blocks use by_test
-from RattleMini.Code use Code, size_of, ◌++◌
+from RattleMini.Arm64.Words use depth_under, is_working, reload, spill
 from RattleMini.Frames use image_depth, temporary_bytes
 from RattleMiniProof.Machine.Meaning use AllIn, Frame, Rights
-from RattleMiniProof.Machine.Placed use At, first_of, given_code, past, past-join, rest_of, was_given
+from RattleMiniProof.Machine.Placed use At, given_code, past, was_given
 from RattleMiniProof.Machine.Processor use IsAside
 from RattleMiniProof.Machine.Scene use Fits
-from native.Bool use eqb, leb, ltb
+from native.Bool use eqb
 from native.Nat use pow-succ'
-from std.Bool use Bool, cond, false, true, ◌&&◌
-from std.Logic use inl, inr, ◌⊎◌
-from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+from std.Bool use Bool, false, true, ◌&&◌
+from std.Logic use ◌⊎◌
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
 
 -- What stays true while MIR stands still. `stack` is `sp`.
 pub record Station (around : Around) : Type 0 where
@@ -39,6 +34,9 @@ pub record Station (around : Around) : Type 0 where
   pub reads_temporaries : AllIn around.may_read (stack - temporary_bytes) temporary_bytes
   pub writes_temporaries : AllIn around.may_write (stack - temporary_bytes) temporary_bytes
   pub reads_image : AllIn around.may_read (frame.pointer - image_depth) 8
+  pub writes_image : AllIn around.may_write (frame.pointer - image_depth) 8
+  pub writes_homes : AllIn around.may_write (frame.pointer - frame.homes) frame.homes
+  pub is_even : frame.pointer % 16 ≡ 0
   pub reads : (address : ℕ)
       → rights.may_read address ≡ true
       → (around.may_read address ≡ true) × IsAside stack 0 address
@@ -63,9 +61,6 @@ pub record Changed (stack depth : ℕ) (s t : Core) : Type 0 where
   pub bytes : (address : ℕ) → IsAside stack depth address → t.bytes address ≡ s.bytes address
 
 mod _ {stack depth : ℕ} where
-  pub unchanged : {s : Core} → Changed stack depth s s
-  unchanged = record { registers = λ _ _. refl; bytes = λ _ _. refl }
-
   pub then_changed : {s t u : Core}
       → Changed stack depth s t
       → Changed stack depth t u
@@ -104,6 +99,16 @@ unfolding all_from
 all_allowed _ zero _ _ = refl
 all_allowed test (suc count) start all =
     rw (all start omega omega) (all_allowed test count (start + 1) λ a above below. all a (omega only above) (omega only below))
+
+-- An access has to be at a multiple of its size.
+pub is_multiple : (count start : ℕ) → start % count ≡ 0 → eqb (start % count) 0 ≡ true
+is_multiple _ _ is_whole = rw is_whole refl
+
+pub one_allowed : (test : ℕ → Bool) (address : ℕ)
+    → test address ≡ true
+    → (eqb (address % 1) 0 && all_from test 1 address) ≡ true
+unfolding all_from
+one_allowed _ address can = rw (is_multiple 1 address omega, can) refl
 
 pub read_same : (count start : ℕ) (one other : ℕ → ℕ)
     → ((a : ℕ) → start ≤ a → a < start + count → one a ≡ other a)
@@ -167,6 +172,10 @@ mod _ {around : Around} (goal : Goal around) (station : Station around) where
   unfolding spill
   spill_fits at = let (passes, _) = was_given _ _ at in grind_qf only passes
 
+  slot_is_even : (depth : ℕ) → 8 * depth + 8 ≤ 256 → eqb (slot depth % 8) 0 ≡ true
+  slot_is_even depth small =
+      is_multiple 8 (slot depth) (omega only (small, station.is_whole, station.has_room))
+
   -- What was put aside before stays.
   pub still_aside : {early depth : ℕ} {s t : Core}
       → early < depth
@@ -203,7 +212,8 @@ mod _ {around : Around} (goal : Goal around) (station : Station around) where
                     (omega only (aside, small, station.has_room));
             },
             read_stored 8 (slot depth) (s.register 0) s.bytes (words 0))) in
-      run (store_under 0 31 (depth_under depth)) own (rw (sp_is_whole s is_stack, there, may) refl) refl
+      run (store_under 0 31 (depth_under depth)) own
+        (rw (sp_is_whole s is_stack, there, slot_is_even depth small, may) refl) refl
         (rw there after)
 
   pub reloads : (r depth : ℕ) {from : ℕ} {s : Core}
@@ -218,5 +228,10 @@ mod _ {around : Around} (goal : Goal around) (station : Station around) where
         all_allowed around.may_read 8 (slot depth) λ a above below.
           station.reads_temporaries a (omega only (above, station.has_room, small))
             (omega only (below, station.has_room, small)) in
-      run (load_under r 31 (depth_under depth)) at (rw (sp_is_whole s is_stack, there, may) refl) refl
+      let owns : all_from around.may_write 8 (slot depth) ≡ true =
+        all_allowed around.may_write 8 (slot depth) λ a above below.
+          station.writes_temporaries a (omega only (above, station.has_room, small))
+            (omega only (below, station.has_room, small)) in
+      run (load_under r 31 (depth_under depth)) at
+        (rw (sp_is_whole s is_stack, there, slot_is_even depth small, may, owns) refl) refl
         (rest _ (rw there refl))

@@ -8,6 +8,7 @@
 from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
 from Rattle.assembler.specs.Instructions use Bits16, Bits32, Bits64, Bits8
 from Rattle.assembler.specs.Words use flip_sign, invert, wrap
+from RattleLemmas.Proofs.Bits.Counting use count_leading_zeros-le
 from RattleMini.Arm64.Code use emit
 from Rattle.assembler.specs.Arm64.Instructions use
     Condition, Three, Two, asr, clz, cmp, cset, eor, eq, lo, lsl, lsr, lt, msub, mul, orr, rbit,
@@ -17,7 +18,7 @@ from Rattle.assembler.specs.Arm64.Machine use Around, Core, bit, changed, divide
 from RattleMiniProof.Arm64.Counting use counts
 from RattleMiniProof.Arm64.Leaves use apart, chain, runs_nothing
 from RattleMiniProof.Arm64.Numbers use
-    and_small, extended_small, extends_whole, leading_at_most, or_small, reversed_leading,
+    and_small, extended_small, extends_whole, or_small, reversed_leading,
     reversed_small, shifted_small, tests_below, tests_equal, tests_less, xor_small
 from RattleMiniProof.Arm64.Running use From, Goal, Runs, assume_words, run, same_place
 from RattleMini.Arm64.Words use binary_code, is_working, unary_code
@@ -132,7 +133,7 @@ mod _ {around : Around} (goal : Goal around) where
           bytes = λ _. refl;
         }) rest
   unary_runs leading_zeros s at rest =
-      two_runs clz _ s (omega only (leading_at_most 64 (s.register 0))) at rest
+      two_runs clz _ s (omega only (count_leading_zeros-le 64 (s.register 0))) at rest
   unary_runs trailing_zeros {from} s at rest =
       let x = s.register 0 in
       let small = reversed_small 64 x in
@@ -141,7 +142,7 @@ mod _ {around : Around} (goal : Goal around) where
         (λ t it after.
           two_runs clz (count_trailing_zeros 64 x) t
             (rw it.has (
-              omega only (leading_at_most 64 (reversed 64 x), reversed_leading 64 x)))
+              omega only (count_leading_zeros-le 64 (reversed 64 x), reversed_leading 64 x)))
             (rest_of at) λ u last. after u (then_gives it last))
         rest
   unary_runs count_ones s at rest =

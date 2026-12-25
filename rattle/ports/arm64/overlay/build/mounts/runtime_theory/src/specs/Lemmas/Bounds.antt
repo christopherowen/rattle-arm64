@@ -9,7 +9,6 @@ from Prim.Native.Nat use suc, ℕ, ◌*◌, ◌+◌, ◌<◌, ◌≤◌
 from Rattle.assembler.specs.Lemmas.Bytes use stored_writes
 from Rattle.assembler.specs.Words use stored
 from Rattle.linux.specs.Inputs use HoldsEach
-from Rattle.x64_refinement.specs.Convention use word_bytes
 from Rattle.x64_refinement.specs.Lemmas.Values use word_bytes-stored
 from RattleLanguage.Bytes use in_range, range
 from native.List use length

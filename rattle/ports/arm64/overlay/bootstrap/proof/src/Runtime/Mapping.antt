@@ -6,20 +6,20 @@
 -- Mapping pages. After a refusal the routine unmaps the regions that wait for a thread. It takes them
 -- by an atomic swap.
 
-from Prim.Native.Nat use max, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Prim.Native.Nat use max, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
 from Rattle.assembler.specs.Arm64.Atomics use Atomic, performed
 from Rattle.assembler.specs.Arm64.Decoding use or_else, pick
 from Rattle.assembler.specs.Arm64.Instructions use
-    add_imm, cmp, cset, eq, lsr, movz, sub_imm, svc, three
+    add_imm, cmp, cset, eq, lsr, movz, sub_imm, three
 use Rattle.assembler.specs.Arm64.Instructions as A64
-from Rattle.assembler.specs.Arm64.Machine use Core, bit, fetched, set_register
+from Rattle.assembler.specs.Arm64.Machine use Around, Core, bit, fetched, set_register
 from Rattle.assembler.specs.Arm64.Processor use Is, arm_chip, register_in
 from Rattle.assembler.specs.Follows use Shows
 from Rattle.assembler.specs.Lemmas.Atomics use same_atomic
 from Rattle.assembler.specs.Lemmas.Bytes use load-stored, load_cong
 from Rattle.assembler.specs.Running use Abi, processor_of
 from Rattle.assembler.specs.Words use invert, load, stored, wrap
-from Rattle.linux.specs.Kernel use own_service
+from Rattle.linux.specs.Kernel use may_change, own_service
 from RattleFunction.Processor use updates
 from RattleFunction.Proofs.Blocks use by_test
 from RattleIntegers.Integer use negsuc, pos, ℤ
@@ -30,15 +30,15 @@ from RattleMini.Arm64.Words use put
 use RattleMini.Code
 from RattleMini.Code use Code, size_of, ◌++◌
 from RattleMini.Runtime use
-    ask, ask_for_pages, back, make_room, map_code, release, take_slot, unmap_region
+    ask, ask_for_pages, back, if_refused, make_room, map_code, release, take_slot, unmap_region
 from RattleMiniProof.Arm64.Jumps use jumps_if_zero
-from RattleMiniProof.Arm64.Leaves use Sets, chain, put_runs
+from RattleMiniProof.Arm64.Leaves use put_runs
 from RattleMiniProof.Arm64.Running use
-    assume_words, atomic_emitted, run, same_place, stored_small
+    From, Goal, assume_words, atomic_emitted, run, same_place, stored_small
 from RattleMiniProof.Machine.Placed use At, first_of, past, past-join, rest_of
 from RattleMiniProof.Runtime.Running use
-    Answered, Goes, Here, IsForLinux, Keeps, answers, asks, gets, goes_back, goes_here, running,
-    shown_words, stops, text
+    Goes, Here, IsForLinux, Keeps, SameBytes, Serves, Within, answers, asking_at, asks,
+    gets, goes_back, goes_here, running, stops, text
 from RattleMiniProof.Runtime.Simple use Returning, still
 from RattleMiniProof.Runtime.Values use sign_of
 from RattleThreads.Build use ArePages, Build, kept_at, slot_at, slot_value
@@ -47,8 +47,8 @@ from RattleThreads.Machine use long_at
 from RattleThreads.Stubs use
     Condition, IsAtLock, OnResult, Releases, Requests, RunsWithin
 from native.Bool use eqb, leb, ltb
-from std.Bool use Bool, cond, false, true
-from std.Option use some
+from std.Bool use Bool, cond, false, not, true, ◌&&◌
+from std.Option use Option
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
 -- Where the two slots are, and the size of the regions that they name.
@@ -102,6 +102,50 @@ swap_leaves a from word bytes small same is_zero =
     ∙ load-stored 8 a word bytes
     ∙ rw is_zero refl
 
+-- ## The answer
+
+-- The sign of the answer is tested then.
+abbrev pub tested : Core → Core
+tested s =
+    let counted = set_register 16 (63 * 2 ^ (16 * 0)) s in
+    set_register 17 (counted.register 0 / 2 ^ (counted.register 16 % 64)) counted
+
+-- Where the code for a refusal is.
+abbrev pub on_refusal : (code : Code) (pc : ℕ) → ℕ
+on_refusal code pc =
+    past (ahead_if_zero 17 (size_of code)) (past (emit (three lsr 17 0 16)) (past (emit (movz 16 63 0)) pc))
+
+pub refusal_at : {text : (address : ℕ) → Option ℕ} {code : Code} {pc : ℕ}
+    → At text (if_refused code) pc
+    → At text code (on_refusal code pc) × (past (if_refused code) pc ≡ past code (on_refusal code pc))
+unfolding if_refused
+refusal_at {code = code} {pc} at = (rest_of (rest_of (rest_of at)),
+    past-join (emit (movz 16 63 0)) _ pc
+    ∙ past-join (emit (three lsr 17 0 16)) _ _
+    ∙ past-join (ahead_if_zero 17 (size_of code)) code _)
+
+pub tests_answer : {around : Around} {goal : Goal around} {code : Code} {pc : ℕ} (s : Core)
+    → At around.text (if_refused code) pc
+    → (2 ^ 63 ≤ s.register 0 → From goal (on_refusal code pc) (tested s))
+    → (s.register 0 < 2 ^ 63 → From goal (past (if_refused code) pc) (tested s))
+    → From goal pc s
+unfolding if_refused
+tests_answer s at if_failed if_not = assume_words λ words.
+    run (movz 16 63 0) (first_of at) refl refl (
+      run (three lsr 17 0 16) (first_of (rest_of at)) refl refl (
+        jumps_if_zero 17 _ (first_of (rest_of (rest_of at)))
+          (λ is_low.
+            same_place (refusal_at at).1 (if_not (omega only (is_low, words 0))))
+          λ is_high. if_failed (omega only (is_high, words 0))))
+
+pub tested_keeps : {abi : Abi arm_chip} (build : Build (processor_of arm_chip abi)) (start s : Core)
+    → Keeps build start s
+    → Keeps build start (tested s)
+tested_keeps build start s keeps =
+    let counted = set_register 16 (63 * 2 ^ (16 * 0)) s in
+    still start counted 17 (counted.register 0 / 2 ^ (counted.register 16 % 64)) refl
+      (still start s 16 (63 * 2 ^ (16 * 0)) refl keeps)
+
 mod _ {abi : Abi arm_chip} {build : Build (processor_of arm_chip abi)} (for_linux : IsForLinux build)
     {slots region : ℕ} (has_slots : HasSlots build slots region) {scratch : ℕ → Bool} where
   abbrev Unmaps : Condition build → (value : ℕ) → Condition build
@@ -109,7 +153,7 @@ mod _ {abi : Abi arm_chip} {build : Build (processor_of arm_chip abi)} (for_linu
       Requests build scratch (unmaps (kept_at build value))
         λ cpu. (result : ℤ) → OnResult build scratch result Then cpu
 
-  abbrev Then' : Condition build → Condition build
+  abbrev pub Then' : Condition build → Condition build
   Then' Done = RunsWithin build scratch (λ _. false) Done
 
   -- From the swap on. `x1` has what the slot held.
@@ -169,7 +213,7 @@ mod _ {abi : Abi arm_chip} {build : Build (processor_of arm_chip abi)} (for_linu
                                   later still_same may_read may_write))
                           registers shows))
 
-  abbrev AtLock : (index : ℕ) → Condition build → Condition build
+  abbrev pub AtLock : (index : ℕ) → Condition build → Condition build
   AtLock index Then = IsAtLock build index λ found left cpu.
       (left ≡ 0)
       × (found ≡ 0 → Then cpu)
@@ -204,9 +248,10 @@ mod _ {abi : Abi arm_chip} {build : Build (processor_of arm_chip abi)} (for_linu
                 ((take_slot, record { fits = refl; is_word = is_here },
                     ap (λ (n : ℕ). updates (range n 8)) (sym shown),
                     ap (λ (n : ℕ). n % 8) shown
-                      ∙ omega only (is_slot, there, has_slots.are_aligned)),
+                      ∙ omega only (is_slot, there, has_slots.are_aligned),
+                    refl),
                   λ after went.
-                    let (i, is_next, its) = went in
+                    let (i, is_next, its, _) = went in
                     let is_it : i ≡ take_slot =
                       same_atomic i take_slot is_next.fits refl (
                         same_some (sym is_next.is_word ∙ is_here)) in
@@ -270,15 +315,15 @@ mod _ {abi : Abi arm_chip} {build : Build (processor_of arm_chip abi)} (for_linu
         goes_back build {start = start} at is_whole keeps same (done s keeps words has)
 
   -- It empties both slots, and gives null.
-  makes_room : {Null : Condition build} {pc : ℕ} (start s : Core)
-      → At (text build) (make_room slots region ++ back) pc
+  pub makes_room : {Null : Condition build} {pc : ℕ} (start s : Core)
+      → At (text build) (make_room slots region) pc
+      → At (text build) back (past (make_room slots region) pc)
       → start.register 30 % 4 ≡ 0
       → Keeps build start s
       → Returning build Null start (λ word. word ≡ 0)
       → Goes build scratch (AtLock 0 (Then' (AtLock 1 (Then' Null)))) pc s
   unfolding make_room
-  makes_room {pc = pc} start s at is_whole keeps done =
-      let own = first_of at in
+  makes_room {pc = pc} start s own returns is_whole keeps done =
       let second = rest_of own in
       releases 0 slots start s omega omega (first_of own) keeps
         λ t saved. releases 1 (slots + 8) start t omega omega (first_of second) saved
@@ -288,58 +333,35 @@ mod _ {abi : Abi arm_chip} {build : Build (processor_of arm_chip abi)} (for_linu
               same_place
                 (past-join (release slots region) _ pc
                   ∙ past-join (release (slots + 8) region) _ _)
-                (goes_back_with (λ word. word ≡ 0) start v (rest_of at) is_whole
+                (goes_back_with (λ word. word ≡ 0) start v returns is_whole
                   (still start u 0 (0 * 2 ^ (16 * 0)) refl still_saved) refl done bytes same readable
                   writable))
 
-  abbrev after_code : Code
-  after_code =
-      emit (movz 16 63 0)
-      ++ (emit (three lsr 17 0 16)
-          ++ (ahead_if_zero 17 (size_of (make_room slots region))
-              ++ (make_room slots region ++ back)))
-
-  mod _ {pc : ℕ} (start s : Core) (at : At (text build) after_code pc)
+  mod _ {pc : ℕ} (start s : Core)
+      (at : At (text build) (if_refused (make_room slots region) ++ back) pc)
       (is_whole : start.register 30 % 4 ≡ 0) (keeps : Keeps build start s) where
-    abbrev counted : Core
-    counted = set_register 16 (63 * 2 ^ (16 * 0)) s
-
-    abbrev top_bit : ℕ
-    top_bit = counted.register 0 / 2 ^ (counted.register 16 % 64)
-
-    abbrev shifted : Core
-    shifted = set_register 17 top_bit counted
-
-    shifted_keeps : Keeps build start shifted
-    shifted_keeps =
-        still start counted 17 top_bit refl (still start s 16 (63 * 2 ^ (16 * 0)) refl keeps)
-
     -- `x0` has the answer.
     was_refused : {Null : Condition build}
         → 2 ^ 63 ≤ s.register 0
         → Returning build Null start (λ word. word ≡ 0)
         → Goes build scratch (AtLock 0 (Then' (AtLock 1 (Then' Null)))) pc s
-    was_refused failed done bytes same readable writable = assume_words λ words.
-        run (movz 16 63 0) (first_of at) refl refl (
-          run (three lsr 17 0 16) (first_of (rest_of at)) refl refl (
-            jumps_if_zero 17 _ (first_of (rest_of (rest_of at)))
-              (λ below. absurd (omega only (below, failed, words 0)))
-              λ _.
-                makes_room start shifted (rest_of (rest_of (rest_of at))) is_whole shifted_keeps done
-                  bytes same readable writable))
+    was_refused failed done bytes same readable writable =
+        tests_answer s (first_of at)
+          (λ _.
+            let (own, ends) = refusal_at (first_of at) in
+            makes_room start (tested s) own (subst (At (text build) back) ends (rest_of at)) is_whole
+              (tested_keeps build start s keeps) done bytes same readable writable)
+          λ below. absurd (omega only (below, failed))
 
     was_granted : {Given : Condition build}
         → s.register 0 < 2 ^ 63
         → Returning build Given start (λ word. word ≡ s.register 0)
         → Goes build scratch Given pc s
     was_granted granted done bytes same readable writable =
-        run (movz 16 63 0) (first_of at) refl refl (
-          run (three lsr 17 0 16) (first_of (rest_of at)) refl refl (
-            jumps_if_zero 17 _ (first_of (rest_of (rest_of at)))
-              (λ _.
-                goes_back_with (λ word. word ≡ s.register 0) start shifted
-                  (rest_of (rest_of (rest_of (rest_of at)))) is_whole shifted_keeps refl done bytes same readable writable)
-              λ above. absurd (above (omega only granted))))
+        tests_answer s (first_of at) (λ failed. absurd (omega only (failed, granted)))
+          λ _.
+            goes_back_with (λ word. word ≡ s.register 0) start (tested s) (rest_of at) is_whole
+              (tested_keeps build start s keeps) refl done bytes same readable writable
 
   abbrev Gives : {Block : Type 0}
       → (Null : Condition build) (Given : (address : ℕ) → Block → Condition build) → Condition build
@@ -356,7 +378,7 @@ mod _ {abi : Abi arm_chip} {build : Build (processor_of arm_chip abi)} (for_linu
       {Given : (address : ℕ) → Block → Condition build} {pc end : ℕ} (start s : Core)
       → At (text build) (ask 222) pc
       → past (ask 222) pc ≡ end
-      → At (text build) after_code end
+      → At (text build) (if_refused (make_room slots region) ++ back) end
       → start.register 30 % 4 ≡ 0
       → s.register 8 ≡ 222
       → Keeps build start s
@@ -364,7 +386,7 @@ mod _ {abi : Abi arm_chip} {build : Build (processor_of arm_chip abi)} (for_linu
       → ((address : ℕ) (block : Block)
           → address < 2 ^ 48
           → Returning build (Given address block) start λ word. word ≡ address)
-      → Here build (Gives Null Given) (past (emit (movz 8 222 0)) pc) s
+      → Here build (Gives Null Given) (asking_at 222 pc) s
   answers_map start s own ends at is_whole is_number keeps null given registers shows =
       (λ error. answers build 222 for_linux own
           (λ u answered. goes_here build λ bytes same readable writable. assume_words λ words.
@@ -384,26 +406,32 @@ mod _ {abi : Abi arm_chip} {build : Build (processor_of arm_chip abi)} (for_linu
           registers shows)
     where
       kept : (u : Core)
-          → ((r : ℕ) → eqb r 0 ≡ false → u.register r ≡ s.register r)
+          → ((r : ℕ) → may_change r ≡ false → u.register r ≡ s.register r)
           → Keeps build start u
       kept _ same r is_high = same r (grind_qf only is_high) ∙ keeps r is_high
 
-  pub runs_map : {Block : Type 0} {Null : Condition build}
-      {Given : (address : ℕ) → Block → Condition build} {pc : ℕ} (s : Core)
-      → At (text build) (map_code slots region) pc
-      → s.register 30 % 4 ≡ 0
-      → Returning build Null s (λ word. word ≡ 0)
-      → ((address : ℕ) (block : Block)
-          → address < 2 ^ 48
-          → Returning build (Given address block) s λ word. word ≡ address)
-      → Here build
-          (Requests build scratch (maps (max 1 (s.register 0)))
-            (Gives Null Given))
+  -- The registers that the request for pages leaves alone.
+  abbrev pub is_kept : (r : ℕ) → Bool
+  is_kept r = leb 6 r && (not (eqb r 8) && not (eqb r 17))
+
+  pub asks_for_pages : {readable writable : ℕ → Bool} {bytes : ℕ → ℕ} {Done : Condition build}
+      {pc : ℕ} {s : Core} (size : ℕ)
+      → max 1 (s.register 0) ≡ size
+      → At (text build) ask_for_pages pc
+      → SameBytes build bytes s.bytes
+      → ((t : Core) (own : ℕ)
+          → At (text build) (ask 222) own × (past ask_for_pages pc ≡ past (ask 222) own)
+          → t.register 8 ≡ 222
+          → ((r : ℕ) → is_kept r ≡ true → t.register r ≡ s.register r)
+          → Here build Done (asking_at 222 own) t)
+      → From
+          (running build readable writable (
+            Within build scratch bytes λ cpu.
+              Serves build (maps size) cpu × Done cpu))
           pc s
-  unfolding map_code ask_for_pages own_service or_else pick
-  runs_map {pc = pc} s at is_whole null given = gets build λ _ words readable writable.
-      let c1 = first_of at in
-      let c2 = rest_of c1 in
+  unfolding ask_for_pages own_service or_else pick
+  asks_for_pages {pc = pc} {s = s} size is_size at same done = assume_words λ words.
+      let c2 = rest_of at in
       let c3 = rest_of c2 in
       let c4 = rest_of c3 in
       let c5 = rest_of c4 in
@@ -413,7 +441,7 @@ mod _ {abi : Abi arm_chip} {build : Build (processor_of arm_chip abi)} (for_linu
       let c9 = rest_of c8 in
       let c10 = rest_of c9 in
       let own = rest_of c10 in
-      run (movz 17 0 0) (first_of c1) refl refl (
+      run (movz 17 0 0) (first_of at) refl refl (
         run (cmp 0 17) (first_of c2) refl refl (
           run (cset eq 17) (first_of c3) refl refl (
             run (three A64.add 1 0 17) (first_of c4) refl refl (
@@ -424,22 +452,21 @@ mod _ {abi : Abi arm_chip} {build : Build (processor_of arm_chip abi)} (for_linu
                       run (sub_imm 4 4 1) (first_of c9) refl refl (
                         run (movz 5 0 0) (first_of c10) refl refl (
                           asks build 222 for_linux own
-                            (rw (at_least_one (s.register 0) (words 0)) (
-                                let some_size : ltb 0 (max 1 (s.register 0)) ≡ true = grind_qf in
+                            (rw (at_least_one (s.register 0) (words 0), is_size) (
+                                let some_size : ltb 0 size ≡ true = grind_qf only is_size in
                                 rw some_size refl))
-                            (λ _. refl)
-                            (answers_map s _ own (sym (ends pc)) (rest_of at) is_whole refl
-                              (λ r is_high.
-                                let n0 : eqb r 0 ≡ false = grind_qf only is_high in
-                                let n1 : eqb r 1 ≡ false = grind_qf only is_high in
-                                let n2 : eqb r 2 ≡ false = grind_qf only is_high in
-                                let n3 : eqb r 3 ≡ false = grind_qf only is_high in
-                                let n4 : eqb r 4 ≡ false = grind_qf only is_high in
-                                let n5 : eqb r 5 ≡ false = grind_qf only is_high in
-                                let n8 : eqb r 8 ≡ false = grind_qf only is_high in
-                                let n17 : eqb r 17 ≡ false = grind_qf only is_high in
-                                rw (n0, n1, n2, n3, n4, n5, n8, n17) refl)
-                              null given)))))))))))
+                            same
+                            (done _ _ (own, ends pc) refl
+                              λ r is_other.
+                                let n0 : eqb r 0 ≡ false = grind_qf only is_other in
+                                let n1 : eqb r 1 ≡ false = grind_qf only is_other in
+                                let n2 : eqb r 2 ≡ false = grind_qf only is_other in
+                                let n3 : eqb r 3 ≡ false = grind_qf only is_other in
+                                let n4 : eqb r 4 ≡ false = grind_qf only is_other in
+                                let n5 : eqb r 5 ≡ false = grind_qf only is_other in
+                                let n8 : eqb r 8 ≡ false = grind_qf only is_other in
+                                let n17 : eqb r 17 ≡ false = grind_qf only is_other in
+                                rw (n0, n1, n2, n3, n4, n5, n8, n17) refl)))))))))))
     where
       ends : (from : ℕ) → past ask_for_pages from ≡ past (ask 222) (past (emit (movz 5 0 0)) (
           past (emit (sub_imm 4 4 1)) (past (emit (movz 4 0 0)) (past (emit (movz 3 0x22 0)) (
@@ -457,3 +484,22 @@ mod _ {abi : Abi arm_chip} {build : Build (processor_of arm_chip abi)} (for_linu
           ∙ past-join (emit (movz 4 0 0)) _ _
           ∙ past-join (emit (sub_imm 4 4 1)) _ _
           ∙ past-join (emit (movz 5 0 0)) (ask 222) _
+
+  pub runs_map : {Block : Type 0} {Null : Condition build}
+      {Given : (address : ℕ) → Block → Condition build} {pc : ℕ} (s : Core)
+      → At (text build) (map_code slots region) pc
+      → s.register 30 % 4 ≡ 0
+      → Returning build Null s (λ word. word ≡ 0)
+      → ((address : ℕ) (block : Block)
+          → address < 2 ^ 48
+          → Returning build (Given address block) s λ word. word ≡ address)
+      → Here build
+          (Requests build scratch (maps (max 1 (s.register 0)))
+            (Gives Null Given))
+          pc s
+  unfolding map_code
+  runs_map s at is_whole null given = gets build λ _ _ _ _.
+      asks_for_pages _ refl (first_of at) (λ _. refl)
+        λ t _ (own, ends) is_number keeps.
+          answers_map s t own (sym ends) (rest_of at) is_whole is_number
+            (λ r is_high. keeps r (grind_qf only is_high)) null given

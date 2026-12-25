@@ -7,7 +7,7 @@
 
 from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
 from Rattle.assembler.specs.Arm64.Instructions use Instruction
-from Rattle.assembler.specs.Arm64.Machine use Around, Core, execute, may_run, next, step
+from Rattle.assembler.specs.Arm64.Machine use Around, Core, execute, fetched, may_run, next, step
 from Rattle.assembler.specs.Follows use Shows
 from Rattle.assembler.specs.Lemmas.Running use
     From, Goal, Runner, World, after_an_instruction, forget_instruction, may_read, state_of,
@@ -27,7 +27,7 @@ from RattleMiniProof.Arm64.Running use steps_to
 from RattleMiniProof.Machine.Placed use At
 from std.Bool use Bool, not, true, ◌&&◌
 from std.Option use some
-from std.Path use subst, subst⁻¹, ◌≡◌
+from std.Path use ap, subst, subst⁻¹, ◌∙◌, ◌≡◌
 
 -- What the code has around it while MIR stands still.
 abbrev pub around : {linked : Linked} (runner : Runner linked) → World runner → Around
@@ -69,12 +69,20 @@ mod _ {linked : Linked} {runner : Runner linked} (w : World runner) where
         omega only ((well_formed.is_mapped address (grind_qf only can_write)).1)
 
 mod _ {linked : Linked} {runner : Runner linked} (goal : Goal runner) (w : World runner) where
-  pub by_one : {pc after : ℕ} {s t : Core}
+  -- And the registers then have its word.
+  pub by_one_known : {pc after : ℕ} {s t : Core}
       → step (around runner w) pc s ≡ some (after, t)
       → after % 4 ≡ 0
-      → From (after_an_instruction goal) w after t
+      → ((registers : runner.chip.Registers) (steps count : ℕ)
+          → Shows runner.chip registers after t
+          → ((word : ℕ)
+              → fetched linked.text 4 pc ≡ some word
+              → runner.chip.last registers ≡ word)
+          → (goal.steps ≤ steps) × (suc goal.instructions ≤ count)
+          → Reaches (the_processor runner) runner.setting goal.Holds
+              (state_of w registers t.bytes steps count))
       → From goal w pc s
-  by_one {pc} {after} {s} {t} taken is_whole rest = record {
+  by_one_known {pc} {after} {s} {t} taken is_whole rest = record {
     reaches = λ registers steps count shows counts.
         let (may_run, goes) =
           runner.follows.steps runner.setting.image linked.text (may_read w)
@@ -86,8 +94,22 @@ mod _ {linked : Linked} {runner : Runner linked} (goal : Goal runner) (w : World
             (λ bytes.
               Reaches (the_processor runner) runner.setting goal.Holds
                 (state_of w cpu.registers bytes steps (suc count)))
-            has_bytes (rest.reaches cpu.registers steps (suc count) now_shows (omega only counts));
+            has_bytes
+            (rest cpu.registers steps (suc count) now_shows
+              (λ word found.
+                runner.follows.shows_last runner.setting.image linked.text _ _ cpu word
+                  runner.has_code
+                  (ap (fetched linked.text 4) shows.is_at ∙ found) went)
+              (omega only counts));
   }
+
+  pub by_one : {pc after : ℕ} {s t : Core}
+      → step (around runner w) pc s ≡ some (after, t)
+      → after % 4 ≡ 0
+      → From (after_an_instruction goal) w after t
+      → From goal w pc s
+  by_one taken is_whole rest =
+      by_one_known taken is_whole λ registers steps count shows _. rest.reaches registers steps count shows
 
   -- Afterwards the goal is known to be an instruction away.
   pub counted : {from to : ℕ} {s : Core} (i : Instruction)

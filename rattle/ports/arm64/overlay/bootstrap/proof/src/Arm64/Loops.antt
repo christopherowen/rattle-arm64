@@ -3,18 +3,41 @@
 --
 -- New for ARM64, and in part follows Rattle's code and proofs for x86-64.
 
--- Loops that end when a register is zero.
+-- A choice, and loops that end, when a register is zero.
 
 from Prim.Native.Nat use suc, zero, ℕ, ◌+◌
-from RattleMini.Arm64.Code use ahead_if_zero, behind, until_zero
+from RattleMini.Arm64.Code use ahead, ahead_if_zero, behind, if_zero, until_zero
 from Rattle.assembler.specs.Arm64.Machine use Around, Core
-from RattleMiniProof.Arm64.Jumps use ahead_if_zero_size, behind_size, jumps_back, jumps_if_zero
+from RattleMiniProof.Arm64.Jumps use
+    ahead_if_zero_size, ahead_size, behind_size, jumps, jumps_back, jumps_if_zero
 from RattleMiniProof.Arm64.Running use From, Goal, Runs, same_place
 from RattleMini.Code use Code, size_of, ◌++◌
 from RattleMiniProof.Machine.Placed use At, first_of, past, past-join, rest_of
-from std.Path use refl, ◌∙◌, ◌≡◌
+from std.Path use ◌∙◌, ◌≡◌
 
 mod _ {around : Around} (goal : Goal around) where
+  -- The code that `if_zero` picks.
+  pub picks_code : (r : ℕ) (first second : Code) {from : ℕ} {s : Core} {Then : Core → Type 0}
+      → At around.text (if_zero r first second) from
+      → (s.register r ≡ 0 → (start : ℕ) → At around.text first start → Runs goal first start s Then)
+      → (¬ (s.register r ≡ 0)
+          → (start : ℕ) → At around.text second start
+          → Runs goal second start s Then)
+      → Runs goal (if_zero r first second) from s Then
+  unfolding if_zero
+  picks_code r first second {from} at runs_first runs_second rest =
+      let skip = ahead_if_zero r (size_of second + 4) in
+      let over = ahead (size_of first) in
+      let to_second = rest_of at in
+      let to_over = rest_of to_second in
+      let ends = past-join skip _ from ∙ past-join second _ _ ∙ past-join over first _ in
+      jumps_if_zero r (size_of second + 4) (first_of at)
+        (λ is_zero.
+          same_place (omega only (ahead_size _ (first_of to_over)))
+            (runs_first is_zero _ (rest_of to_over) λ t it. same_place ends (rest t it)))
+        λ is_not. runs_second is_not _ (first_of to_second) λ t it.
+          jumps (size_of first) (first_of to_over) (same_place (ends ∙ omega only) (rest t it))
+
   -- `Is k` holds with at most `k` turns to go. The body may also leave the loop, by a jump to 4 bytes
   -- past its end.
   pub loops_or_leaves : (r : ℕ) (body : Code) {from : ℕ} {s : Core} {Then : Core → Type 0}

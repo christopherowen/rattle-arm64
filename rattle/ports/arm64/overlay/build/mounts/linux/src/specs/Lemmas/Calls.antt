@@ -1,0 +1,559 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- New for ARM64.
+
+-- What a thread of an execution does without an instruction, the machine does too.
+
+from ArmMemory.Arm use Execution
+from Prim.Native.Nat use ℕ
+from Rattle.assembler.specs.Arm64.Processor use Registers, arm_chip
+from Rattle.assembler.specs.Running use Abi, processor_of
+from Rattle.linux.specs.Effects use Does, Flow
+from Rattle.linux.specs.Lemmas.Beside use IsRight, IsSameTask, Keeps, Shared
+from Rattle.linux.specs.Lemmas.Between use IsAsleep, is_awake
+from Rattle.linux.specs.Lemmas.Carries use Carried, Reached, reach, runs_one
+from Rattle.linux.specs.Lemmas.Chain use Quietly, Silent, rests, then_goes
+from Rattle.linux.specs.Lemmas.Fences use
+    AwaitsFence, IsFineTask, resumed_awaits, silent_awaits, stays_fine
+use Rattle.linux.specs.Lemmas.Moves as Moves
+from Rattle.linux.specs.Lemmas.Moves use Own, computes
+from Rattle.linux.specs.Lemmas.Served use is_copying, same_phase
+from Rattle.linux.specs.Lemmas.Stands use
+    AreZeros, HasMemory, IsAt, IsBeside, IsZeroed, both_act, has_entered, has_looked, is_resting,
+    is_same, no_step, not_new, steps_then
+from Rattle.linux.specs.Lemmas.Turns use at_other, at_own
+from Rattle.linux.specs.Parallel use IsAlike
+from RattleFunction.Processor use Cpu
+from RattleIntegers.Integer use ℤ
+from RattleLanguage.Bytes use Range
+from RattleLanguage.Options use any, is_some
+from RattleLists.Cases use same_some
+from RattleMemory.Memory use ThreadId
+from RattleThreads.Buffers use Buffered, Holds, Patch, Store, assigned, loads, no_patch, seen_by
+from RattleThreads.Kernel use Service, ends_thread, found_in, waits
+from RattleThreads.Machine use
+    Host, Phase, Process, Task, absent, answered, asleep, by_user, entered, enters, executing,
+    in_kernel, is_new, leaves, pages_from, ready, resumes, with_task
+from RattleThreads.Runs use is_answered, is_buffered
+from native.Decide use ℕ_discrete
+from std.Bool use false, true
+from std.List use []
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## The same task
+
+pub same_ready :
+    {abi : Abi arm_chip} (own : Task (processor_of arm_chip abi)) {registers : Registers}
+    → IsSameTask own (ready registers)
+    → own ≡ ready registers
+same_ready (ready _) same = same
+same_ready (executing _ _) same = same
+same_ready RattleThreads.Machine.absent same = same
+same_ready (in_kernel _ _ _) never = absurd never
+
+pub record InCall {abi : Abi arm_chip} (own : Task (processor_of arm_chip abi))
+    (registers : Registers) (service : Service) (phase : Phase) : Type 0 where
+  pub now : Phase
+  pub is_it : own ≡ in_kernel registers service now
+  pub is_alike : IsAlike service now phase
+
+pub same_call :
+    {abi : Abi arm_chip} (own : Task (processor_of arm_chip abi)) {registers : Registers}
+    {service : Service} {phase : Phase}
+    → IsSameTask own (in_kernel registers service phase)
+    → InCall own registers service phase
+same_call (in_kernel before asked now) {phase = phase} (same_registers, same_service, alike) =
+    record {
+      now = now;
+      is_it =
+          ap (λ registers. in_kernel registers asked now) same_registers
+          ∙ ap (λ service. in_kernel _ service now) same_service;
+      is_alike = subst (λ service. IsAlike service now phase) same_service alike;
+    }
+same_call (ready _) never = absurd (cc only never)
+same_call (executing _ _) never = absurd (cc only never)
+same_call RattleThreads.Machine.absent never = absurd (cc only never)
+
+-- Where one of the two sleeps, both do, at the same.
+pub same_asleep : {abi : Abi arm_chip} (own task : Task (processor_of arm_chip abi))
+    → IsSameTask own task
+    → IsAsleep own ⊎ IsAsleep task
+    → own ≡ task
+same_asleep (ready _) _ same _ = same
+same_asleep (executing _ _) _ same _ = same
+same_asleep RattleThreads.Machine.absent _ same _ = same
+same_asleep (in_kernel _ service phase) (in_kernel _ _ next) (same_registers, same_service, alike)
+      sleeps_now =
+    cc only (same_registers, same_service,
+      same_phase service phase next
+        (elim sleeps_now [
+          | inl it ↦
+              let is_it : phase ≡ asleep it.may_retry = cc only it.is_it in
+              inl (ap is_copying is_it)
+          | inr it ↦
+              let is_it : next ≡ asleep it.may_retry = cc only it.is_it in inr (ap is_copying is_it)
+        ])
+        alike)
+same_asleep (in_kernel _ _ _) _ never _ = absurd never
+
+-- A thread that sleeps in the machine sleeps in the execution, or is within its wait.
+pub asleep_too :
+    {abi : Abi arm_chip} {host : Host (processor_of arm_chip abi)}
+    {own task : Task (processor_of arm_chip abi)} {seen : Patch}
+    → IsAt host own task seen
+    → IsAsleep own
+    → IsAsleep task
+      ⊎ ((registers : Registers) × (address expected : ℕ) × (timeout : Option Range) × (task
+            ≡ in_kernel registers (waits address expected timeout) entered))
+asleep_too (has_looked _) _ = inr (_, _, _, _, refl)
+asleep_too (has_entered _ is_own _ _ _) sleeps_now = absurd (cc only (is_own, sleeps_now.is_it))
+asleep_too {own = own} {task} (is_same same) sleeps_now =
+    inl (subst IsAsleep (same_asleep own task same (inl sleeps_now)) sleeps_now)
+
+pub not_asleep :
+    {abi : Abi arm_chip} {host : Host (processor_of arm_chip abi)}
+    {own task : Task (processor_of arm_chip abi)} {seen : Patch}
+    → IsAt host own task seen
+    → IsAsleep own
+    → is_awake task ≡ true
+    → (registers : Registers) × (address expected : ℕ) × (timeout : Option Range) × (task
+        ≡ in_kernel registers (waits address expected timeout) entered)
+not_asleep is_at sleeps_now awake = elim (asleep_too is_at sleeps_now) [
+  | inl it ↦ absurd (cc only (awake, ap is_awake it.is_it))
+  | inr it ↦ it
+]
+
+-- One that isn't is at the same call.
+pub same_unless :
+    {abi : Abi arm_chip} {host : Host (processor_of arm_chip abi)}
+    {own : Task (processor_of arm_chip abi)} {registers : Registers} {service : Service}
+    {phase : Phase} {seen : Patch}
+    → IsAt host own (in_kernel registers service phase) seen
+    → (IsAsleep own → ¬ (is_awake {abi = abi} (in_kernel registers service phase) ≡ true))
+    → IsSameTask own (in_kernel registers service phase)
+same_unless (is_same same) _ = same
+same_unless (has_looked is_own) never =
+    absurd (never (record { registers = _; service = _; may_retry = _; is_it = is_own }) refl)
+
+-- One that is down is at the same in both.
+pub same_down :
+    {abi : Abi arm_chip} {host : Host (processor_of arm_chip abi)}
+    {own task : Task (processor_of arm_chip abi)} {seen : Patch}
+    → IsAt host own task seen
+    → (task ≡ absent) ⊎ IsAsleep task
+    → own ≡ task
+same_down {abi = abi} {own = own} {task} (is_same same) down = elim down [
+  | inl gone ↦ same_absent own (subst (IsSameTask own) gone same) ∙ sym gone
+  | inr it ↦ same_asleep own task same (inr it)
+]
+  where
+    same_absent : (own : Task (processor_of arm_chip abi)) → IsSameTask own absent → own ≡ absent
+    same_absent (in_kernel _ _ _) never = absurd never
+    same_absent _ same = same
+same_down (has_entered _ _ _ _ _) down =
+    absurd (elim down [ inl never ↦ cc only never | inr never ↦ cc only never.is_it ])
+same_down (has_looked _) down =
+    absurd (elim down [ inl never ↦ cc only never | inr never ↦ cc only never.is_it ])
+
+mod _ {abi : Abi arm_chip} {host : Host (processor_of arm_chip abi)}
+    {first : Process (processor_of arm_chip abi)} (right : IsRight host first) where
+  unfoldable pub carried_then :
+      {id : ThreadId} {mine : Process (processor_of arm_chip abi)} {theirs after last : Buffered}
+      {task next : Task (processor_of arm_chip abi)} {seen seen_then : Patch}
+      (one : Carried right id mine theirs after task seen)
+      → Carried right id one.later after last next seen_then
+      → Carried right id mine theirs last next seen_then
+  carried_then one two = record {
+    later = two.later;
+    reached = two.reached;
+    same = two.same ∙ one.same;
+    has_memory = two.has_memory;
+    is_step = steps_then one.is_step two.is_step;
+    beside = two.beside;
+  }
+
+  mod _ {mine : Process (processor_of arm_chip abi)} {theirs : Buffered}
+      (reached : Reached right mine) (runs : mine.ended ≡ none)
+      (has : HasMemory mine.tasks mine.memory theirs) (id : ThreadId) where
+    -- A step that only changes its task.
+    unfoldable pub only_task :
+        (next : Task (processor_of arm_chip abi)) {task : Task (processor_of arm_chip abi)}
+        {seen : Patch}
+        → Reached right (with_task mine id next)
+        → is_answered (mine.tasks id) ≡ false
+        → is_answered next ≡ false
+        → (is_resting next ≡ true → mine.memory.buffers id ≡ [])
+        → IsAt host next task seen
+        → Keeps next mine.memory id seen
+        → Carried right id mine theirs theirs task seen
+    only_task next {task} {seen} reached_then waits_now waits_then at_rest is_at keeps = record {
+      later = with_task mine id next;
+      reached = reached_then;
+      same = refl;
+      has_memory =
+          both_act has id next waits_now waits_then (loads no_patch)
+            (λ _ _ never. absurd (cc only never)) (λ _ never. absurd (cc only never)) at_rest;
+      is_step = no_step id mine.tasks next mine.memory theirs;
+      beside =
+          subst (λ own. IsBeside host own mine.memory theirs id task seen)
+            (sym (at_own mine.tasks id next))
+            (record {
+              is_at = is_at;
+              keeps = keeps;
+              is_zeroed = λ address new. absurd (cc only (new, not_new next waits_then address));
+            });
+    }
+
+    -- The machine is there already.
+    unfoldable pub nothing : {task : Task (processor_of arm_chip abi)} {seen : Patch}
+        → IsBeside host (mine.tasks id) mine.memory theirs id task seen
+        → Carried right id mine theirs theirs task seen
+    nothing beside = record {
+      later = mine;
+      reached = reached;
+      same = refl;
+      has_memory = has;
+      is_step = record {
+        same_tasks = λ _ _. refl;
+        same_views = λ _ _ _ _. refl;
+        same_zeros = λ _ _ _ _ zero. zero;
+        same_buffers = λ _ _. refl;
+      };
+      beside = beside;
+    }
+
+    computes_here : {before after : Cpu Registers} {flow : Flow} {seen : Patch}
+        → host.kernel.service_at before.registers ≡ none
+        → Does host.image before after flow none
+        → IsAt host (mine.tasks id) (ready before.registers) seen
+        → Keeps (mine.tasks id) mine.memory id seen
+        → Carried right id mine theirs theirs (ready after.registers) seen
+    computes_here {seen = seen} asks does (is_same same) keeps =
+        let is_ready = same_ready (mine.tasks id) same in
+        runs_one right reached runs has id is_ready asks does
+          (record {
+            finds = λ _ _ never. absurd (cc only never);
+            writes_bytes = λ _ _ never. absurd (cc only never);
+            is_drained = λ never. absurd never;
+          })
+          (subst (λ own. Keeps own mine.memory id seen) is_ready keeps)
+    computes_here asks _ (has_entered _ _ asks_some _ _) _ = absurd (cc only (asks, asks_some))
+
+    -- Then it doesn't sleep there.
+    abbrev AwakeThen : Task (processor_of arm_chip abi) → Patch → Type 0
+    AwakeThen task seen =
+        (one : Carried right id mine theirs theirs task seen) × ¬ IsAsleep (one.later.tasks id)
+
+    enters_here : {registers : Registers} {service found : Service} {seen : Patch}
+        → host.kernel.service_at registers ≡ some service
+        → ((bytes : ℕ → ℕ) → Holds bytes seen → found_in bytes service ≡ found)
+        → IsAt host (mine.tasks id) (ready registers) seen
+        → IsBeside host (mine.tasks id) mine.memory theirs id (ready registers) seen
+        → AwakeThen (in_kernel registers found entered) seen
+    unfolding only_task nothing
+    enters_here {registers} {service} {found} {seen} asks finds (is_same same) beside =
+        let is_ready = same_ready (mine.tasks id) same in
+        let nothing_seen : (address value : ℕ) → ¬ (seen address ≡ some value) =
+          λ address value is_it.
+            cc only
+              (subst (λ own. Keeps own mine.memory id seen) is_ready beside.keeps address value
+                is_it refl).0 in
+        let next : Task (processor_of arm_chip abi) =
+          in_kernel registers (found_in (seen_by mine.memory id) service) entered in
+        (only_task next (reach right reached runs (by_user is_ready (enters asks)))
+            (ap is_answered is_ready) refl (λ never. absurd (cc only never))
+            (is_same (refl,
+              finds (seen_by mine.memory id)
+                λ address value is_it. absurd (nothing_seen address value is_it),
+              refl))
+            λ address value is_it. absurd (nothing_seen address value is_it),
+          λ sleeps_now. cc only (at_own mine.tasks id next, sleeps_now.is_it))
+    enters_here {registers} {found = found} asks finds
+          (has_entered {found = entered_with} bytes is_own asks_too holds is_found) beside =
+        let is_it : in_kernel registers entered_with entered ≡ in_kernel registers found entered =
+          ap (λ found. in_kernel registers found entered)
+            (sym is_found
+              ∙ ap (found_in bytes) (same_some (sym asks_too ∙ asks))
+              ∙ finds bytes holds) in
+        (nothing (record {
+          is_at = is_same (
+              subst (λ own. IsSameTask own (in_kernel registers found entered))
+                (sym (is_own ∙ is_it)) (refl, refl, refl));
+          keeps = beside.keeps;
+          is_zeroed = beside.is_zeroed;
+        }),
+          λ sleeps_now. cc only (is_own, sleeps_now.is_it))
+
+    -- Its new pages are 0 for all, now that Linux has stored that.
+    after_resuming : {before after : Registers} {service : Service} {result : ℤ}
+        → mine.tasks id ≡ in_kernel before service (answered result)
+        → ((address : ℕ) → pages_from service result address ≡ true → theirs.ram address ≡ 0)
+        → theirs.buffers id ≡ []
+        → HasMemory (assigned mine.tasks id (ready after)) mine.memory theirs
+    after_resuming {before} {after} {service} {result} is_own zeros drained =
+        let was : (other : ThreadId) (address : ℕ)
+            → is_new (assigned mine.tasks id (ready after) other) address ≡ true
+            → is_new (mine.tasks other) address ≡ true =
+          λ other address new. by_new other address (ℕ_discrete other id) new in
+        record {
+          same_buffers = λ other. by_buffer other (ℕ_discrete other id);
+          rests_empty = λ other at_rest. by_rest other at_rest (ℕ_discrete other id);
+          same_ram = λ address. by_ram address (has.same_ram address);
+          new_is_zero = λ other address new. has.new_is_zero other address (was other address new);
+          new_unbuffered =
+              λ other own address new. has.new_unbuffered other own address (was other address new);
+          are = has.are;
+          are_small = has.are_small;
+        }
+      where
+        by_new : (other : ThreadId) (address : ℕ)
+            → Dec (other ≡ id)
+            → is_new (assigned mine.tasks id (ready after) other) address ≡ true
+            → is_new (mine.tasks other) address ≡ true
+        by_new other address (yes is_it) new = absurd (
+            cc only (
+              sym new
+              ∙ ap (λ other. is_new (assigned mine.tasks id (ready after) other) address) is_it
+              ∙ ap (λ task. is_new task address) (at_own mine.tasks id (ready after))))
+        by_new other address (no apart) new =
+            ap (λ task. is_new task address)
+              (sym (at_other mine.tasks id (ready after) other apart))
+            ∙ new
+
+        by_buffer : (other : ThreadId)
+            → Dec (other ≡ id)
+            → (mine.memory.buffers other ≡ theirs.buffers other)
+              ⊎ ((is_answered (assigned mine.tasks id (ready after) other) ≡ true)
+                  × AreZeros
+                      (is_new (assigned mine.tasks id (ready after) other))
+                      (theirs.buffers other))
+        by_buffer other (yes is_it) = inl (
+            ap mine.memory.buffers is_it
+            ∙ has.rests_empty id (ap is_resting is_own)
+            ∙ sym drained
+            ∙ ap theirs.buffers (sym is_it))
+        by_buffer other (no apart) =
+            subst
+              (λ task.
+                (mine.memory.buffers other ≡ theirs.buffers other)
+                ⊎ ((is_answered task ≡ true) × AreZeros (is_new task) (theirs.buffers other)))
+              (sym (at_other mine.tasks id (ready after) other apart)) (has.same_buffers other)
+
+        by_rest : (other : ThreadId)
+            → is_resting (assigned mine.tasks id (ready after) other) ≡ true
+            → Dec (other ≡ id)
+            → mine.memory.buffers other ≡ []
+        by_rest other at_rest (yes is_it) = absurd (
+            cc only (
+              sym at_rest
+              ∙ ap (λ other. is_resting (assigned mine.tasks id (ready after) other)) is_it
+              ∙ ap is_resting (at_own mine.tasks id (ready after))))
+        by_rest other at_rest (no apart) =
+            has.rests_empty other
+              (ap is_resting (sym (at_other mine.tasks id (ready after) other apart)) ∙ at_rest)
+
+        by_ram : (address : ℕ)
+            → (mine.memory.ram address ≡ theirs.ram address)
+              ⊎ ((other : ThreadId) × (is_new (mine.tasks other) address ≡ true))
+            → (mine.memory.ram address ≡ theirs.ram address)
+              ⊎ ((other : ThreadId) × (is_new (assigned mine.tasks id (ready after) other) address
+                    ≡ true))
+        by_ram address (inl same) = inl same
+        by_ram address (inr (other, new)) = by_other (ℕ_discrete other id)
+          where
+            by_other :
+                Dec (other ≡ id)
+                → (mine.memory.ram address ≡ theirs.ram address)
+                  ⊎ ((other : ThreadId) × (is_new
+                          (assigned mine.tasks id (ready after) other)
+                          address
+                        ≡ true))
+            by_other (yes is_it) =
+                let own_new =
+                  ap (λ task. is_new task address) (sym (ap mine.tasks is_it ∙ is_own)) ∙ new in
+                inl (has.new_is_zero other address new ∙ sym (zeros address own_new))
+            by_other (no apart) = inr (other,
+                ap (λ task. is_new task address) (at_other mine.tasks id (ready after) other apart)
+                  ∙ new)
+
+    resumes_here : {before after : Registers} {service : Service} {result : ℤ} {seen : Patch}
+        → host.kernel.Resumes before result after
+        → ((address : ℕ) → pages_from service result address ≡ true → seen address ≡ some 0)
+        → theirs.buffers id ≡ []
+        → IsAt host (mine.tasks id) (in_kernel before service (answered result)) seen
+        → IsZeroed (mine.tasks id) theirs id seen
+        → Carried right id mine theirs theirs (ready after) no_patch
+    resumes_here {before} {after} {service} {result} {seen} goes zeros drained (is_same same)
+          is_zeroed =
+        let own = same_call (mine.tasks id) same in
+        let is_it =
+          own.is_it
+          ∙ ap (in_kernel before service)
+              (same_phase service own.now (answered result) (inr refl) own.is_alike) in
+        let none_waits : (address : ℕ) → is_buffered theirs id address ≡ false = λ address.
+          ap (λ buffer. any (λ (it : Store). is_some (it.patch address)) buffer) drained in
+        record {
+          later = with_task mine id (ready after);
+          reached = reach right reached runs (by_user is_it (resumes goes));
+          same = refl;
+          has_memory =
+              after_resuming is_it
+                (λ address new.
+                  elim (is_zeroed address (ap (λ task. is_new task address) is_it ∙ new)
+                    (zeros address new)) [
+                      | inl zero ↦ zero
+                      | inr waiting ↦ absurd (cc only (waiting, none_waits address))
+                    ])
+                drained;
+          is_step = no_step id mine.tasks (ready after) mine.memory theirs;
+          beside =
+              subst (λ own. IsBeside host own mine.memory theirs id (ready after) no_patch)
+                (sym (at_own mine.tasks id (ready after)))
+                (record {
+                  is_at = is_same refl;
+                  keeps = λ _ _ never. absurd (cc only never);
+                  is_zeroed = λ _ never. absurd (cc only never);
+                });
+        }
+
+    leaves_here : {registers : Registers} {seen : Patch}
+        → IsAt host (mine.tasks id) (in_kernel registers ends_thread entered) seen
+        → Keeps (mine.tasks id) mine.memory id seen
+        → Carried right id mine theirs theirs absent seen
+    leaves_here {registers} {seen} (is_same same) keeps =
+        let own = same_call (mine.tasks id) same in
+        let is_it =
+          own.is_it
+          ∙ ap (in_kernel registers ends_thread)
+              (same_phase ends_thread own.now entered (inr refl) own.is_alike) in
+        only_task absent (reach right reached runs (by_user is_it leaves)) (ap is_answered is_it)
+          refl (λ never. absurd (cc only never)) (is_same refl)
+          λ address value seen_it _. absurd (
+            cc only
+              (subst (λ own. Keeps own mine.memory id seen) is_it keeps address value seen_it
+                refl).0)
+
+    is_up : {task : Task (processor_of arm_chip abi)} {seen : Patch}
+        → is_awake task ≡ true
+        → ((registers : Registers) (address expected : ℕ) (timeout : Option Range)
+            → ¬ (task ≡ in_kernel registers (waits address expected timeout) entered))
+        → Carried right id mine theirs theirs task seen
+        → AwakeThen task seen
+    is_up awake waits_not one = (one,
+        λ sleeps_now.
+          let (_, _, _, _, is_wait) = not_asleep one.beside.is_at sleeps_now awake in
+          waits_not _ _ _ _ is_wait)
+
+    pub carries_silent : {task next : Task (processor_of arm_chip abi)} {seen last : Patch}
+        → IsBeside host (mine.tasks id) mine.memory theirs id task seen
+        → (AwaitsFence host next → theirs.buffers id ≡ [])
+        → IsFineTask host task
+        → Silent host task seen next last
+        → AwakeThen next last
+    carries_silent beside _ _ (Silent.computes asks does) =
+        is_up refl (λ _ _ _ _ never. cc only never)
+          (computes_here asks does beside.is_at beside.keeps)
+    carries_silent beside _ _ (Silent.enters asks finds) =
+        enters_here asks finds beside.is_at beside
+    carries_silent beside drained called (Silent.resumes goes zeros) =
+        is_up refl (λ _ _ _ _ never. cc only never)
+          (resumes_here goes zeros (drained (resumed_awaits right.start.is_linux called goes))
+            beside.is_at beside.is_zeroed)
+    carries_silent beside _ _ Silent.leaves =
+        is_up refl (λ _ _ _ _ never. cc only never) (leaves_here beside.is_at beside.keeps)
+
+  -- ## Several
+
+  mod _ (x : Execution) where
+    silent_fine : {task next : Task (processor_of arm_chip abi)} {seen last : Patch}
+        → Silent host task seen next last
+        → IsFineTask host task
+        → IsFineTask host next
+    silent_fine step fine = (stays_fine {x = x} right.start right.runs (by_own step) fine).0
+      where
+        by_own : {task next : Task (processor_of arm_chip abi)} {seen last : Patch}
+            → Silent host task seen next last
+            → Own host x 0 0 task seen 0 next last
+        by_own (Silent.computes asks does) = computes asks does
+        by_own (Silent.enters asks finds) = Moves.enters asks finds
+        by_own (Silent.resumes goes zeros) = Moves.resumes goes zeros
+        by_own Silent.leaves = Moves.leaves
+
+    quietly_awaits : {task next : Task (processor_of arm_chip abi)} {seen last : Patch}
+        → Quietly host task seen next last
+        → IsFineTask host task
+        → AwaitsFence host task
+        → AwaitsFence host next
+    quietly_awaits rests _ awaits = awaits
+    quietly_awaits (then_goes step rest) fine awaits =
+        quietly_awaits rest (silent_fine step fine)
+          (silent_awaits {x = x} right.start right.runs fine awaits step)
+
+    -- A step or more.
+    carries_quietly : {between next : Task (processor_of arm_chip abi)} {seen_then last : Patch}
+        → Quietly host between seen_then next last
+        → {task : Task (processor_of arm_chip abi)} {seen : Patch}
+        → Silent host task seen between seen_then
+        → {mine : Process (processor_of arm_chip abi)} {theirs : Buffered} → Reached right mine
+        → mine.ended ≡ none
+        → HasMemory mine.tasks mine.memory theirs
+        → (id : ThreadId) → IsBeside host (mine.tasks id) mine.memory theirs id task seen
+        → (AwaitsFence host next → theirs.buffers id ≡ [])
+        → IsFineTask host task
+        → (one : Carried right id mine theirs theirs next last) × ¬ IsAsleep (one.later.tasks id)
+    unfolding carried_then
+    carries_quietly rests step reached runs has id beside drained fine =
+        carries_silent reached runs has id beside drained fine step
+    carries_quietly (then_goes another rest) step reached runs has id beside drained fine =
+        let after = silent_fine step fine in
+        let (one, _) =
+          carries_silent reached runs has id beside
+            (λ awaits. drained (quietly_awaits (then_goes another rest) after awaits)) fine step in
+        let (two, awake) =
+          carries_quietly rest another one.reached (ap (λ (it : Shared). it.ended) one.same ∙ runs)
+            one.has_memory id one.beside drained after in
+        (carried_then one two, awake)
+
+    asleep_stops : {own task next : Task (processor_of arm_chip abi)} {seen last : Patch}
+        → IsAt host own task seen
+        → IsAsleep own
+        → ¬ Silent host task seen next last
+    asleep_stops (has_looked _) _ step = elim step [ ]
+    asleep_stops (has_entered _ is_own _ _ _) sleeps_now _ = cc only (is_own, sleeps_now.is_it)
+    asleep_stops {own} (is_same same) sleeps_now step = by_step step same
+      where
+        by_step : {task next : Task (processor_of arm_chip abi)} {seen last : Patch}
+            → Silent host task seen next last
+            → ¬ IsSameTask own task
+        by_step (Silent.computes _ _) same = cc only (same_ready own same, sleeps_now.is_it)
+        by_step (Silent.enters _ _) same = cc only (same_ready own same, sleeps_now.is_it)
+        by_step (Silent.resumes {service = service} {result = result} _ _) same =
+            let it = same_call own same in
+            cc only (it.is_it, sleeps_now.is_it,
+              same_phase service it.now (answered result) (inr refl) it.is_alike)
+        by_step Silent.leaves same =
+            let it = same_call own same in
+            cc only (it.is_it, sleeps_now.is_it,
+              same_phase ends_thread it.now entered (inr refl) it.is_alike)
+
+    pub catches_up : {task next : Task (processor_of arm_chip abi)} {seen last : Patch}
+        → Quietly host task seen next last
+        → {mine : Process (processor_of arm_chip abi)} {theirs : Buffered} → Reached right mine
+        → mine.ended ≡ none
+        → HasMemory mine.tasks mine.memory theirs
+        → (id : ThreadId) → IsBeside host (mine.tasks id) mine.memory theirs id task seen
+        → (AwaitsFence host next → theirs.buffers id ≡ [])
+        → IsFineTask host task
+        → (one : Carried right id mine theirs theirs next last) × (IsAsleep (mine.tasks id)
+            → IsAsleep (one.later.tasks id))
+          × (IsAsleep (one.later.tasks id) → IsAsleep (mine.tasks id))
+    unfolding nothing
+    catches_up rests reached runs has id beside _ _ =
+        (nothing reached runs has id beside, λ asleep_now. asleep_now, λ asleep_now. asleep_now)
+    catches_up (then_goes step rest) reached runs has id beside drained fine =
+        let (one, awake) = carries_quietly rest step reached runs has id beside drained fine in
+        (one, λ asleep_now. absurd (asleep_stops beside.is_at asleep_now step),
+          λ asleep_now. absurd (awake asleep_now))

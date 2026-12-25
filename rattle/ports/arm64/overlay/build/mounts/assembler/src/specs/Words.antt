@@ -9,7 +9,6 @@ from Rattle.assembler.specs.Instructions use
     TowardNegative, TowardPositive, TowardZero, Width
 use RattleIeee.Arithmetic
 use RattleIeee.Bits as FloatBits
-use RattleIeee.Compare
 use RattleIeee.Convert
 use RattleIeee.Float as Ieee
 from RattleIntegers.Integer use negsuc, pos, ℤ

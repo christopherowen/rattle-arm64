@@ -5,9 +5,9 @@
 
 -- The loop that counts the bits of `x0` that are one.
 
-from Prim.Native.Nat use bit_and, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Prim.Native.Nat use bit_and, suc, zero, ℕ, ◌%◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
 from Rattle.assembler.specs.Words use wrap
-from RattleMini.Arm64.Code use emit, until_zero
+from RattleMini.Arm64.Code use until_zero
 from Rattle.assembler.specs.Arm64.Instructions use add_imm, lsr, movz, three
 use Rattle.assembler.specs.Arm64.Instructions as A64
 from Rattle.assembler.specs.Arm64.Machine use Around, Core
@@ -16,12 +16,10 @@ from RattleMiniProof.Arm64.Loops use loops
 from RattleMiniProof.Arm64.Running use Goal, Runs, assume_words, run, same_place
 from RattleMini.Arm64.Words use count_step, counting, is_working
 from RattleLemmas.Bits use count_low_ones
-from RattleMini.Code use ◌++◌
-from RattleMiniProof.Machine.Placed use At, first_of, past, past-join, rest_of
+from RattleMiniProof.Machine.Placed use At, first_of, past-join, rest_of
 from native.Bits use bit_and-two-pow-sub-one
-from native.Bool use eqb
 from native.Nat use pow-succ'
-from std.Bool use false, true
+from std.Bool use false
 from std.Path use ap, refl, ◌∙◌, ◌≡◌
 
 mod _ {around : Around} (goal : Goal around) where

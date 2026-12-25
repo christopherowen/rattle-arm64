@@ -1,0 +1,420 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- New for ARM64.
+
+-- A thread that is sound never gets to a `casal` without its `cbz`. So `steers_first` of `Parallel.antt` holds wherever
+-- `RattleThreads.Machine` is always sound and gets to where the threads of the execution are, with the same registers.
+-- That is with Linux's kernel, and for a process that starts with no thread in a call. That the machine gets there isn't
+-- shown here.
+
+use ArmMemory.Arm as Arm
+from ArmMemory.Arm use Execution
+from Prim.Native.Nat use ℕ, ◌%◌, ◌/◌
+from Rattle.assembler.specs.Arm64.Atomics use Atomic, casal, encode_atomic, sharing_top
+from Rattle.assembler.specs.Arm64.Instructions use Instruction
+from Rattle.assembler.specs.Arm64.Machine use Around, Core, fetch, is_aligned, is_call, next, step
+from Rattle.assembler.specs.Arm64.Processor use
+    IsNext, MayRun, Registers, arm_chip, around, core_in, counter_in
+from Rattle.assembler.specs.Lemmas.Atomics use has_top
+from Rattle.assembler.specs.Running use Abi, processor_of
+from Rattle.linux.specs.Effects use Does, Flow, Sources, no_sources, sources_after
+from Rattle.linux.specs.Kernel use Forked, Resumed, called_at, dmb_word, linux_for
+from Rattle.linux.specs.Lemmas.Kernel use shares_no_service
+from Rattle.linux.specs.Lemmas.Steered use IsSteered, starts_steered, steered_for, still_steered
+from Rattle.linux.specs.Lemmas.Taken use IsStep, is_step, is_turn, ordinary_next, sharing_next
+from Rattle.linux.specs.Lemmas.Tasks use
+    Changed, HasReturn, IsAtFence, IsChild, by_test, changes, filled, has_return, is_same,
+    is_started, is_woken, keeps_return, some_bytes
+from Rattle.linux.specs.Lemmas.Turn use
+    Own, Turn, can_go, flow_at, is_ready, is_taken, next_turn, ordinary, own_of, sharing,
+    taken_next, turn_at
+from Rattle.linux.specs.Parallel use
+    Reaches, State, Step, begins, enters, goes_on, leaves, loads, resumes, runs, serves, sleeps,
+    stores
+from RattleBehavior.Behavior use Status
+from RattleFunction.Processor use Cpu, Image, Rights, atomic, plain
+from RattleIntegers.Integer use ℤ
+from RattleLists.Cases use both_true, same_some
+from RattleMemory.Memory use ThreadId
+from RattleThreads.Buffers use assigned
+from RattleThreads.Kernel use Kernel, Service
+use RattleThreads.Machine as Machine
+from RattleThreads.Machine use
+    Host, KernelStep, Label, Phase, Process, ProcessStep, Task, UserStep, absent, answered,
+    by_kernel, by_user, entered, executing, flushes, flushes_early, in_kernel, ready
+from RattleThreads.Runs use IsSound, ProcessSteps, stays, then_steps
+from native.Bool use eqb, eqb-eq-true_iff
+from std.Bool use Bool, cond, false, not, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub steps_by : (own : Around) (pc : ℕ) (s : Core) (after : ℕ) (t : Core)
+    → step own pc s ≡ some (after, t)
+    → (i : Instruction) × IsStep own pc s i after t
+unfolding step
+steps_by own pc s after t goes = by_fetch (fetch own pc) refl
+  where
+    by_fetch : (it : Option Instruction)
+        → fetch own pc ≡ it
+        → (i : Instruction) × IsStep own pc s i after t
+    by_fetch none is_none = absurd (cc only (rw is_none at goes))
+    by_fetch (some i) is_it = (i, is_step own pc s i after t is_it goes)
+
+-- What the processor may run, `walk` takes, and it can go on from there.
+pub may_run_next : (image : Image) (rights : Rights) (cpu : Cpu Registers)
+    → MayRun image rights cpu
+    → (turn : Turn) × (next_turn image (own_of cpu.registers) ≡ some turn)
+      × (can_go turn (own_of cpu.registers) ≡ true)
+may_run_next image (plain readable writable) cpu (after, t, goes, level) =
+    let pc = counter_in cpu.registers in
+    let (i, it) = steps_by (around image readable writable) pc (core_in cpu) after t goes in
+    let whole : pc % 4 ≡ 0 = omega in
+    (_, taken_next (ordinary_next image pc it.word i whole it.is_word it.is_it it.no_call) refl,
+      goes_on i
+        (both_true (is_aligned i (core_in cpu)) _ (both_true (not (is_call i)) _ it.may).1).0
+        (rw it.goes_to level))
+  where
+    goes_on : (i : Instruction)
+        → is_aligned i (core_in cpu) ≡ true
+        → next i (counter_in cpu.registers) (core_in cpu) % 4 ≡ 0
+        → can_go (ordinary i) (own_of cpu.registers) ≡ true
+    goes_on _ aligned level = grind_qf only (aligned, level)
+may_run_next image (atomic _) cpu (i, is_next, _, _, tested) =
+    let pc = counter_in cpu.registers in
+    let whole : pc % 4 ≡ 0 = omega in
+    (_, taken_next (sharing_next image pc i whole is_next.fits is_next.is_word) tested, refl)
+
+-- ## In all that a process does
+
+mod _ {abi : Abi arm_chip} (host : Host (processor_of arm_chip abi))
+    (is_linux : host.kernel ≡ linux_for abi host.image) where
+  -- At first, no thread is in a call.
+  abbrev pub IsOutside : Task (processor_of arm_chip abi) → Type 0
+  IsOutside (in_kernel _ _ _) = ⊥
+  IsOutside _ = Unit {0}
+
+  -- A thread's `cbz` was its last instruction, or a call ended and a `dmb ish` comes next.
+  abbrev pub IsFine : Task (processor_of arm_chip abi) → Sources → Type 0
+  IsFine (ready registers) was =
+      IsSteered registers.last was ⊎ IsAtFence host.image (counter_in registers)
+  IsFine (in_kernel registers service phase) _ = HasReturn host.image registers service phase
+  IsFine _ _ = Unit {0}
+
+  starts_fine : (task : Task (processor_of arm_chip abi)) → IsOutside task → IsFine task no_sources
+  starts_fine (ready registers) _ = inl (starts_steered registers.last)
+  starts_fine (in_kernel _ _ _) never = absurd never
+  starts_fine (executing _ _) _ = tt
+  starts_fine absent _ = tt
+
+  -- What another thread's call did to it.
+  still_fine :
+      {registers : Registers} {service : Service} {phase : Phase} {count next : ℕ} {id : ThreadId}
+      {before after : Task (processor_of arm_chip abi)} {was : Sources}
+      → HasReturn host.image registers service phase
+      → Changed (IsChild host registers service) count next id before after
+      → IsFine before was
+      → IsFine after was
+  still_fine _ is_same fine = fine
+  still_fine _ is_woken (inl it) = inl it
+  still_fine _ is_woken (inr (_, never, _)) = absurd (cc only never)
+  still_fine {registers} (inl it) (is_started {child} (_, forks) _ _) _ =
+      let is_forked : Forked registers child =
+        subst (λ (kernel : Kernel (processor_of arm_chip abi)). kernel.Forks registers child)
+          is_linux forks in
+      inr (rw is_forked.is_next it)
+  still_fine (inr (_, is_end, _)) (is_started (is_start, _) _ _) _ =
+      absurd (cc only (is_end, is_start))
+
+  is_back : {before after : Registers} {service : Service} {result : ℤ} (was : Sources)
+      → HasReturn host.image before service (answered result)
+      → host.kernel.Resumes before result after
+      → IsFine (ready after) was
+  is_back {before} {after} {result = result} _ (inl it) resumed =
+      let is_resumed : Resumed before result after =
+        subst (λ (kernel : Kernel (processor_of arm_chip abi)). kernel.Resumes before result after)
+          is_linux resumed in
+      inr (rw is_resumed.is_next it)
+  is_back _ (inr (_, _, never)) _ = absurd (cc only never)
+
+  is_after :
+      {n : ℕ} {before after : Cpu Registers} {flow : Flow} {it : Option Arm.Instruction}
+      (was : Sources)
+      → Does host.image before after flow it
+      → IsFine (ready after.registers) (sources_after n flow it was)
+  is_after {n} {before} {after} {it = it} was does =
+      let turn = is_turn does in
+      let steered = still_steered {own = own_of before.registers} turn.turn n it was turn.is_next in
+      inl (
+        rw turn.has_flow (
+          subst (λ (own : Own). IsSteered own.last (sources_after n (flow_at turn.turn) it was))
+            (sym turn.is_after) steered))
+
+  mod _ (own id : ThreadId) (tasks : ThreadId → Task (processor_of arm_chip abi))
+      (sources : ThreadId → Sources) (others : IsFine (tasks id) (sources id)) where
+    with_new : {task : Task (processor_of arm_chip abi)}
+        → ((was : Sources) → IsFine task was)
+        → IsFine (assigned tasks own task id) (sources id)
+    with_new {task} fine =
+        by_test (λ task. IsFine task (sources id)) (eqb id own) (λ _. fine (sources id)) λ _. others
+
+    with_both : {task : Task (processor_of arm_chip abi)} {was : Sources}
+        → IsFine task was
+        → IsFine (assigned tasks own task id) (assigned sources own was id)
+    with_both {task} {was} fine = by_own (eqb id own)
+      where
+        by_own : (test : Bool) → IsFine (cond test task (tasks id)) (cond test was (sources id))
+        by_own true = fine
+        by_own false = others
+
+  unfoldable pub AreFine : State host → Type 0
+  AreFine now = (id : ThreadId) → IsFine (now.process.tasks id) (now.sources id)
+
+  step_fine : {x : Execution} {n : ℕ} {own : ThreadId} {later : ℕ} {now next : State host}
+      → Step host x n now own later next
+      → AreFine now
+      → AreFine next
+  unfolding AreFine
+  step_fine {n = n} {own = own} {now = now} (runs _ _ does _) fine id =
+      with_both own id now.process.tasks now.sources (fine id) (is_after (now.sources own) does)
+  step_fine (loads _ _ _) fine id = fine id
+  step_fine (stores _ _ _) fine id = fine id
+  step_fine {own = own} {now = now} (enters {registers} {service} {found} _ asks finds) fine id =
+      let asked : called_at host.image registers ≡ some service =
+        subst
+          (λ (kernel : Kernel (processor_of arm_chip abi)).
+            kernel.service_at registers ≡ some service)
+          is_linux asks in
+      let bytes = filled (now.seen own) in
+      let returns : HasReturn host.image registers found entered =
+        subst (λ service. HasReturn host.image registers service entered)
+          (finds bytes (some_bytes (now.seen own))) (has_return host.image registers bytes asked) in
+      with_new own id now.process.tasks now.sources (fine id) λ _. returns
+  step_fine {own = own} {now = now} (serves {after = after} is_there steps _ _) fine id =
+      let seen = now.seen own in
+      let (_, _, alike, step) = steps (filled seen) (some_bytes seen) in
+      let returns = subst (λ task. IsFine task (now.sources own)) is_there (fine own) in
+      with_new own id after.tasks now.sources (still_fine returns (changes step id) (fine id))
+        λ _. keeps_return host.image step alike returns
+  step_fine {own = own} {now = now} (sleeps _ is_there _ _ _ _) fine id =
+      let returns = subst (λ task. IsFine task (now.sources own)) is_there (fine own) in
+      with_new own id now.process.tasks now.sources (fine id)
+        λ _. elim returns [ inl it ↦ inl it | inr it ↦ absurd (cc only it.1) ]
+  step_fine {own = own} {now = now} (resumes is_there resumed _) fine id =
+      let returns = subst (λ task. IsFine task (now.sources own)) is_there (fine own) in
+      with_new own id now.process.tasks now.sources (fine id) λ was. is_back was returns resumed
+  step_fine {own = own} {now = now} (leaves _) fine id =
+      with_new own id now.process.tasks now.sources (fine id) λ _. tt
+
+  pub all_fine :
+      {x : Execution} {first : Process (processor_of arm_chip abi)} {n : ℕ} {now : State host}
+      → ((id : ThreadId) → IsOutside (first.tasks id))
+      → Reaches host x first n now
+      → AreFine now
+  unfolding AreFine
+  all_fine {first = first} outside begins id = starts_fine (first.tasks id) (outside id)
+  all_fine outside (goes_on _ before _ step) id = step_fine step (all_fine outside before) id
+
+  -- ## What `is_sound` gives
+
+  one_more :
+      {first now next : Process (processor_of arm_chip abi)} {labels : List Label} {label : Label}
+      {id : ThreadId}
+      → ProcessSteps host first labels now
+      → now.ended ≡ none
+      → ProcessStep host now id label next
+      → ProcessSteps host first (labels ++ [ label ]) next
+  one_more {id = id} stays going last = then_steps id going last stays
+  one_more {id = id} (then_steps other before first rest) going last =
+      then_steps other before first (one_more rest going last)
+
+  pub record CanRun (registers : Registers) : Type 0 where
+    pub rights : Rights
+    pub bytes : ℕ → ℕ
+    pub may_run : MayRun host.image rights (record { registers = registers; bytes = bytes })
+
+  -- A `casal` that can run compares with what has steered its thread.
+  steers : {registers : Registers} (was : Sources) (i : Atomic)
+      → IsFine (ready registers) was
+      → CanRun registers
+      → IsNext host.image i registers
+      → i.does ≡ casal
+      → (m : ℕ) → was.register i.rs m ≡ true
+      → was.way m ≡ true
+  steers {registers} was i fine can is_next is_casal m from = by_place fine
+    where
+      own : Own
+      own = own_of registers
+
+      is_there : turn_at host.image own.counter ≡ some (sharing i)
+      is_there =
+          let whole : counter_in registers % 4 ≡ 0 = omega in
+          sharing_next host.image (counter_in registers) i whole is_next.fits is_next.is_word
+
+      is_ready_for : is_ready (sharing i) own.last ≡ true
+      is_ready_for =
+          let (turn, takes, _) = may_run_next host.image can.rights _ can.may_run in
+          let taken = is_taken host.image own turn takes in
+          let same : turn ≡ sharing i = same_some (sym taken.is_there ∙ is_there) in
+          subst (λ (turn : Turn). is_ready turn own.last ≡ true) same taken.is_ready_for
+
+      by_place : IsFine (ready registers) was → was.way m ≡ true
+      by_place (inl steered) =
+          steered_for (sharing i) was is_next.fits is_ready_for steered m
+            (rw is_casal (grind_qf only from))
+      by_place (inr fence) =
+          let is_fence : encode_atomic i ≡ dmb_word = same_some (sym is_next.is_word ∙ fence) in
+          let top : encode_atomic i / 0x200000 % 512 ≡ 0x47 =
+            has_top i is_next.fits ∙ ap sharing_top is_casal in
+          absurd (omega only (is_fence, top))
+
+  -- What the step does that ends the process, to a thread that isn't in a call.
+  ends_by :
+      {registers : Registers} {service : Service} {phase next : Phase} {own : ThreadId}
+      {now after : Process (processor_of arm_chip abi)} {status : Status}
+      → KernelStep host now own registers service phase next after
+      → now.ended ≡ none
+      → after.ended ≡ some status
+      → after.tasks ≡ now.tasks
+  ends_by Machine.ends _ _ = refl
+  ends_by _ going ended = absurd (cc only (going, ended))
+
+  last :
+      {next now : Process (processor_of arm_chip abi)} {labels : List Label} {id : ThreadId}
+      {registers : Registers} {status : Status}
+      → ProcessSteps host next labels now
+      → next.ended ≡ some status
+      → now.tasks id ≡ ready registers
+      → next.tasks id ≡ ready registers
+  last stays _ there = there
+  last (then_steps _ going _ _) ended _ = absurd (cc only (going, ended))
+
+  no_user_ends :
+      {own : ThreadId} {task : Task (processor_of arm_chip abi)} {label : Label}
+      {now next : Process (processor_of arm_chip abi)}
+      → UserStep host now own task label next
+      → next.ended ≡ now.ended
+  no_user_ends (Machine.begins _) = refl
+  no_user_ends _ = refl
+
+  before_it :
+      {own id : ThreadId} {label : Label} {now next : Process (processor_of arm_chip abi)}
+      {registers : Registers} {status : Status}
+      → ProcessStep host now own label next
+      → now.ended ≡ none
+      → next.ended ≡ some status
+      → next.tasks id ≡ ready registers
+      → now.tasks id ≡ ready registers
+  before_it (by_user _ it) going ended _ = absurd (cc only (no_user_ends it, going, ended))
+  before_it {own = own} {id = id} {now = now} {registers = registers}
+        (by_kernel {registers = its} {service = service} {next = next} {after = after} _ it) going
+        ended there =
+      by_own (eqb id own) there
+    where
+      by_own : (test : Bool)
+          → cond test (in_kernel its service next) (after.tasks id) ≡ ready registers
+          → now.tasks id ≡ ready registers
+      by_own true never = absurd (cc only never)
+      by_own false there =
+          ap (λ (tasks : ThreadId → Task (processor_of arm_chip abi)). tasks id)
+            (sym (ends_by it going ended))
+          ∙ there
+  before_it (flushes _ _ _) going ended _ = absurd (cc only (going, ended))
+  before_it (flushes_early _ _ _ _ _ _) going ended _ = absurd (cc only (going, ended))
+
+  -- It is the same thread there, and the process hasn't ended.
+  pub record Before (first : Process (processor_of arm_chip abi)) (id : ThreadId)
+      (registers : Registers) : Type 0 where
+    pub labels : List Label
+    pub now : Process (processor_of arm_chip abi)
+    pub comes : ProcessSteps host first labels now
+    pub going : now.ended ≡ none
+    pub there : now.tasks id ≡ ready registers
+
+  not_ended :
+      {first now : Process (processor_of arm_chip abi)} {labels : List Label} {id : ThreadId}
+      {registers : Registers}
+      → ProcessSteps host first labels now
+      → first.ended ≡ none
+      → now.tasks id ≡ ready registers
+      → Before first id registers
+  not_ended {first} stays going there = record {
+    labels = [];
+    now = first;
+    comes = stays;
+    going = going;
+    there = there;
+  }
+  not_ended {first} {now} {id = id} {registers} (then_steps {next = next} other _ one rest) going
+        there =
+      by_end next.ended refl λ still. not_ended rest still there
+    where
+      by_end : (it : Option Status)
+          → next.ended ≡ it
+          → (next.ended ≡ none → Before next id registers)
+          → Before first id registers
+      by_end none still later =
+          let was = later still in
+          record {
+            labels = _;
+            now = was.now;
+            comes = then_steps other going one was.comes;
+            going = was.going;
+            there = was.there;
+          }
+      by_end (some status) ended _ = record {
+        labels = [];
+        now = first;
+        comes = stays;
+        going = going;
+        there = before_it one going ended (last rest ended there);
+      }
+
+  -- Rattle's machine is sound in each state that it gets to.
+  mod _ {first : Process (processor_of arm_chip abi)}
+      (is_sound : (labels : List Label) (now : Process (processor_of arm_chip abi))
+        → ProcessSteps host first labels now
+        → now.ended ≡ none
+        → (id : ThreadId) → IsSound host now id) where
+    can_run :
+        {labels : List Label} {now : Process (processor_of arm_chip abi)} {id : ThreadId}
+        {registers : Registers}
+        → ProcessSteps host first labels now
+        → now.ended ≡ none
+        → now.tasks id ≡ ready registers
+        → host.kernel.service_at registers ≡ none
+        → CanRun registers
+    can_run {now = now} {id = id} {registers = registers} comes going there asks_nothing =
+        let sound =
+          is_sound _ _ (one_more comes going (by_user there (Machine.begins asks_nothing))) going
+            id in
+        let itself : eqb id id ≡ true = (eqb-eq-true_iff id id).1 refl in
+        let found = sound.instruction registers [] (rw itself refl) in
+        record { rights = found.0; bytes = found.1; may_run = found.2.may_run }
+
+    -- `steers_first`, where the machine stands as `Parallel.antt` says that the threads do.
+    pub steers_first :
+        {x : Execution} {n : ℕ} {now : State host} {labels : List Label}
+        {mine : Process (processor_of arm_chip abi)}
+        → ((id : ThreadId) → IsOutside (first.tasks id))
+        → first.ended ≡ none
+        → Reaches host x first n now
+        → ProcessSteps host first labels mine
+        → (id : ThreadId) {registers : Registers} (i : Atomic)
+        → now.process.tasks id ≡ ready registers
+        → mine.tasks id ≡ ready registers
+        → IsNext host.image i registers
+        → i.does ≡ casal
+        → (m : ℕ) → (now.sources id).register i.rs m ≡ true
+        → (now.sources id).way m ≡ true
+    unfolding AreFine
+    steers_first {now = now} outside starts reached comes id {registers} i there here is_next =
+        let was = now.sources id in
+        let fine = subst (λ task. IsFine task was) there (all_fine outside reached id) in
+        let asks_nothing : host.kernel.service_at registers ≡ none =
+          ap (λ (kernel : Kernel (processor_of arm_chip abi)). kernel.service_at registers) is_linux
+          ∙ rw (shares_no_service host.image registers i is_next) refl in
+        let before = not_ended comes starts here in
+        steers was i fine (can_run before.comes before.going before.there asks_nothing) is_next

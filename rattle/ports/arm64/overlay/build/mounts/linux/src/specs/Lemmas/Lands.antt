@@ -1,0 +1,307 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- New for ARM64.
+
+-- When a store lands in the run of an execution, it does in the machine, too. If only the run has it, then the machine
+-- zeroed the page before.
+
+from Prim.Native.Nat use ℕ, ◌<◌
+from Rattle.assembler.specs.Arm64.Processor use arm_chip
+from Rattle.assembler.specs.Running use Abi, processor_of
+from Rattle.linux.specs.Lemmas.Beside use IsRight
+from Rattle.linux.specs.Lemmas.Carries use Carried, Reached, reach
+from Rattle.linux.specs.Lemmas.Stands use
+    AreSmall, AreZeros, HasMemory, IsBeside, answered_rests, is_resting, not_new, through_at
+from Rattle.linux.specs.Lemmas.Turns use at_other, at_own
+from RattleLanguage.Options use any, is_some
+from RattleLemmas.Proofs.Tests use or_of_left
+from RattleMemory.Memory use ThreadId
+from RattleThreads.Buffers use Buffered, Patch, Store, assigned, patched, through
+from RattleThreads.Machine use Host, Process, Task, flushes, is_new
+from RattleThreads.Runs use is_answered, is_buffered, is_pinned
+from native.Decide use ℕ_discrete
+from std.Bool use Bool, false, true, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev pub landed : Buffered → (id : ThreadId) (oldest : Store) (rest : List Store) → Buffered
+landed memory id oldest rest = record {
+  ram = patched oldest.patch memory.ram;
+  buffers = assigned memory.buffers id rest;
+}
+
+mod _ {abi : Abi arm_chip} {host : Host (processor_of arm_chip abi)}
+    {first : Process (processor_of arm_chip abi)} (right : IsRight host first)
+    {mine : Process (processor_of arm_chip abi)} {theirs : Buffered} (reached : Reached right mine)
+    (runs : mine.ended ≡ none) (has : HasMemory mine.tasks mine.memory theirs) (id : ThreadId)
+    (oldest : Store) (rest : List Store) (is_oldest : theirs.buffers id ≡ oldest ∷ rest) where
+  -- Of a buffer that isn't its own, nothing changes.
+  by_buffer :
+      (P : (other : ThreadId) → List Store → Type 0) (buffers : ThreadId → List Store)
+      (other : ThreadId)
+      → P id rest
+      → (¬ (other ≡ id) → P other (buffers other))
+      → P other (assigned buffers id rest other)
+  by_buffer P buffers other own others = elim (ℕ_discrete other id) [
+    | yes is_own ↦
+        subst (λ other. P other (assigned buffers id rest other)) (sym is_own)
+          (subst (P id) (sym (at_own buffers id rest)) own)
+    | no apart ↦ subst (P other) (sym (at_other buffers id rest other apart)) (others apart)
+  ]
+
+  -- No thread's task changes by it.
+  abbrev pub LandsHere : Task (processor_of arm_chip abi) → Patch → Type 0
+  LandsHere task seen =
+      (one : Carried right id mine theirs (landed theirs id oldest rest) task seen)
+      × (one.later.tasks ≡ mine.tasks)
+
+  is_there :
+      (address : ℕ) → is_some (oldest.patch address) ≡ true → is_buffered theirs id address ≡ true
+  is_there address is_it =
+      ap (any λ (it : Store). is_some (it.patch address)) is_oldest ∙ rw is_it refl
+
+  -- ## Both have it
+
+  mod _ (same : mine.memory.buffers id ≡ theirs.buffers id) where
+    own_oldest : mine.memory.buffers id ≡ oldest ∷ rest
+    own_oldest = same ∙ is_oldest
+
+    not_resting : is_resting (mine.tasks id) ≡ true → ⊥
+    not_resting rests = cc only (own_oldest, has.rests_empty id rests)
+
+    -- It isn't to a page that a call has got and not given yet.
+    unwritten : (other : ThreadId) (address : ℕ)
+        → is_new (mine.tasks other) address ≡ true
+        → (byte : Option ℕ) → oldest.patch address ≡ byte
+        → (old : ℕ) → elim byte [ some n ↦ n | none ↦ old ] ≡ old
+    unwritten _ _ _ none _ _ = refl
+    unwritten other address new (some n) is_it _ = absurd (
+        cc only (has.new_unbuffered other id address new,
+          ap (any λ (it : Store). is_some (it.patch address)) own_oldest
+            ∙ or_of_left (is_some (oldest.patch address)) _ (ap is_some is_it)))
+
+    -- And no call of another thread uses it.
+    unseen : (other : ThreadId)
+        → ¬ (other ≡ id)
+        → (address : ℕ) → is_pinned (mine.tasks other) address ≡ true
+        → patched oldest.patch mine.memory.ram address ≡ mine.memory.ram address
+    unseen other apart address pinned = by_byte (oldest.patch address) refl
+      where
+        by_byte : (byte : Option ℕ)
+            → oldest.patch address ≡ byte
+            → elim byte [ some n ↦ n | none ↦ mine.memory.ram address ] ≡ mine.memory.ram address
+        by_byte none _ = refl
+        by_byte (some _) is_it = absurd (apart (
+              ((right.is_sound reached.0 mine reached.1 runs id).buffer address (
+                  ap (any λ (it : Store). is_some (it.patch address)) same
+                  ∙ is_there address (ap is_some is_it))).no_race
+                other pinned))
+
+    both_have :
+        HasMemory mine.tasks (landed mine.memory id oldest rest) (landed theirs id oldest rest)
+    both_have = record {
+      same_buffers = λ other.
+          by_buffer
+            (λ other buffer.
+              (buffer ≡ assigned theirs.buffers id rest other)
+              ⊎ ((is_answered (mine.tasks other) ≡ true)
+                  × AreZeros (is_new (mine.tasks other)) (assigned theirs.buffers id rest other)))
+            mine.memory.buffers other (inl (sym (at_own theirs.buffers id rest)))
+            λ apart.
+              subst
+                (λ buffer.
+                  (mine.memory.buffers other ≡ buffer)
+                  ⊎ ((is_answered (mine.tasks other) ≡ true)
+                      × AreZeros (is_new (mine.tasks other)) buffer))
+                (sym (at_other theirs.buffers id rest other apart)) (has.same_buffers other);
+      rests_empty = λ other.
+          by_buffer (λ other buffer. is_resting (mine.tasks other) ≡ true → buffer ≡ [])
+            mine.memory.buffers other (λ rests. absurd (not_resting rests))
+            λ _. has.rests_empty other;
+      same_ram = λ address. by_byte (oldest.patch address) (has.same_ram address);
+      new_is_zero = λ other address new.
+          unwritten other address new (oldest.patch address) refl (mine.memory.ram address)
+          ∙ has.new_is_zero other address new;
+      new_unbuffered = λ other own address new.
+          by_buffer (λ _ buffer. any (λ (it : Store). is_some (it.patch address)) buffer ≡ false)
+            mine.memory.buffers own
+            (in_rest (is_some (oldest.patch address)) (
+              ap (any λ (it : Store). is_some (it.patch address)) (sym own_oldest)
+              ∙ has.new_unbuffered other id address new))
+            λ _. has.new_unbuffered other own address new;
+      are = λ address. by_small address (oldest.patch address) refl;
+      are_small = λ other.
+          by_buffer (λ _ buffer. AreSmall buffer) mine.memory.buffers other
+            (subst AreSmall own_oldest (has.are_small id)).1 λ _. has.are_small other;
+    }
+      where
+        by_byte : {address : ℕ} (byte : Option ℕ)
+            → (mine.memory.ram address ≡ theirs.ram address)
+              ⊎ ((other : ThreadId) × (is_new (mine.tasks other) address ≡ true))
+            → (elim byte [ some n ↦ n | none ↦ mine.memory.ram address ]
+                ≡ elim byte [ some n ↦ n | none ↦ theirs.ram address ])
+              ⊎ ((other : ThreadId) × (is_new (mine.tasks other) address ≡ true))
+        by_byte (some _) _ = inl refl
+        by_byte none same = same
+
+        in_rest : (first : Bool) {others : Bool} → first || others ≡ false → others ≡ false
+        in_rest false is_it = is_it
+        in_rest true never = absurd (cc only never)
+
+        by_small : (address : ℕ) (byte : Option ℕ)
+            → oldest.patch address ≡ byte
+            → elim byte [ some n ↦ n | none ↦ mine.memory.ram address ] < 256
+        by_small address (some n) is_it =
+            (subst AreSmall own_oldest (has.are_small id)).0 address n is_it
+        by_small address none _ = has.are address
+
+    both_land : {task : Task (processor_of arm_chip abi)} {seen : Patch}
+        → IsBeside host (mine.tasks id) mine.memory theirs id task seen
+        → LandsHere task seen
+    both_land beside =
+        (record {
+          later = record mine { memory = landed mine.memory id oldest rest };
+          reached = reach right reached runs (flushes oldest rest own_oldest);
+          same = refl;
+          has_memory = both_have;
+          is_step = record {
+            same_tasks = λ _ _. refl;
+            same_views = λ other apart address pinned.
+                ap (λ buffer. through buffer (patched oldest.patch mine.memory.ram) address)
+                  (at_other mine.memory.buffers id rest other apart)
+                ∙ through_at (mine.memory.buffers other) (patched oldest.patch mine.memory.ram)
+                    mine.memory.ram address (unseen other apart address pinned);
+            same_zeros = λ other apart address new zero. elim zero [
+              | inl in_ram ↦ inl (
+                  unwritten other address new (oldest.patch address) refl (theirs.ram address)
+                  ∙ in_ram)
+              | inr buffered ↦ inr (
+                  ap (any λ (it : Store). is_some (it.patch address))
+                    (at_other theirs.buffers id rest other apart)
+                  ∙ buffered)
+            ];
+            same_buffers = λ other apart. at_other theirs.buffers id rest other apart;
+          };
+          beside = record {
+            is_at = beside.is_at;
+            keeps = λ address value seen_it waits_now.
+                let (pinned, is_there) = beside.keeps address value seen_it waits_now in
+                (pinned,
+                  ap (λ buffer. through buffer (patched oldest.patch mine.memory.ram) address)
+                      (at_own mine.memory.buffers id rest)
+                    ∙ ap (λ buffer. through buffer mine.memory.ram address) (sym own_oldest)
+                    ∙ is_there);
+            is_zeroed =
+                λ address new _. absurd (by_test (is_answered (mine.tasks id)) refl address new);
+          };
+        },
+          refl)
+      where
+        by_test : (answers : Bool)
+            → is_answered (mine.tasks id) ≡ answers
+            → (address : ℕ) → is_new (mine.tasks id) address ≡ true
+            → ⊥
+        by_test true answers _ _ = not_resting (answered_rests (mine.tasks id) answers)
+        by_test false waits_now address new =
+            cc only (new, not_new (mine.tasks id) waits_now address)
+
+  -- ## Only the run has it
+
+  only_theirs : {task : Task (processor_of arm_chip abi)} {seen : Patch}
+      → is_answered (mine.tasks id) ≡ true
+      → AreZeros (is_new (mine.tasks id)) (theirs.buffers id)
+      → IsBeside host (mine.tasks id) mine.memory theirs id task seen
+      → LandsHere task seen
+  only_theirs answers zeros beside =
+      let (zero, zeros_left) = subst (AreZeros (is_new (mine.tasks id))) is_oldest zeros in
+      (record {
+        later = mine;
+        reached = reached;
+        same = refl;
+        has_memory = record {
+          same_buffers = λ other.
+              by_buffer
+                (λ other buffer.
+                  (mine.memory.buffers other ≡ buffer)
+                  ⊎ ((is_answered (mine.tasks other) ≡ true)
+                      × AreZeros (is_new (mine.tasks other)) buffer))
+                theirs.buffers other (inr (answers, zeros_left)) λ _. has.same_buffers other;
+          rests_empty = has.rests_empty;
+          same_ram =
+              λ address. by_ram address zero (oldest.patch address) refl (has.same_ram address);
+          new_is_zero = has.new_is_zero;
+          new_unbuffered = has.new_unbuffered;
+          are = has.are;
+          are_small = has.are_small;
+        };
+        is_step = record {
+          same_tasks = λ _ _. refl;
+          same_views = λ _ _ _ _. refl;
+          same_zeros = λ other apart address _ is_zero. elim is_zero [
+            | inl in_ram ↦ inl (still_zero address zero (oldest.patch address) refl in_ram)
+            | inr buffered ↦ inr (
+                ap (any λ (it : Store). is_some (it.patch address))
+                  (at_other theirs.buffers id rest other apart)
+                ∙ buffered)
+          ];
+          same_buffers = λ other apart. at_other theirs.buffers id rest other apart;
+        };
+        beside = record {
+          is_at = beside.is_at;
+          keeps = beside.keeps;
+          is_zeroed = λ address new seen_it. elim (beside.is_zeroed address new seen_it) [
+            | inl in_ram ↦ inl (still_zero address zero (oldest.patch address) refl in_ram)
+            | inr buffered ↦
+                by_place address zero (oldest.patch address) refl
+                  (ap (any λ (it : Store). is_some (it.patch address)) (sym is_oldest) ∙ buffered)
+          ];
+        };
+      },
+        refl)
+    where
+      IsZero : Type 0
+      IsZero =
+          (address value : ℕ)
+          → oldest.patch address ≡ some value
+          → (is_new (mine.tasks id) address ≡ true) × (value ≡ 0)
+
+      by_ram : (address : ℕ)
+          → IsZero
+          → (byte : Option ℕ) → oldest.patch address ≡ byte
+          → (mine.memory.ram address ≡ theirs.ram address)
+            ⊎ ((other : ThreadId) × (is_new (mine.tasks other) address ≡ true))
+          → (mine.memory.ram address ≡ elim byte [ some n ↦ n | none ↦ theirs.ram address ])
+            ⊎ ((other : ThreadId) × (is_new (mine.tasks other) address ≡ true))
+      by_ram address zero (some n) is_it _ = inr (id, (zero address n is_it).0)
+      by_ram _ _ none _ same = same
+
+      still_zero : (address : ℕ)
+          → IsZero
+          → (byte : Option ℕ) → oldest.patch address ≡ byte
+          → theirs.ram address ≡ 0
+          → elim byte [ some n ↦ n | none ↦ theirs.ram address ] ≡ 0
+      still_zero address zero (some n) is_it _ = (zero address n is_it).1
+      still_zero _ _ none _ in_ram = in_ram
+
+      by_place : (address : ℕ)
+          → IsZero
+          → (byte : Option ℕ) → oldest.patch address ≡ byte
+          → is_some byte || any (λ (it : Store). is_some (it.patch address)) rest ≡ true
+          → (elim byte [ some n ↦ n | none ↦ theirs.ram address ] ≡ 0)
+            ⊎ (any (λ (it : Store). is_some (it.patch address)) (assigned theirs.buffers id rest id)
+                ≡ true)
+      by_place address zero (some n) is_it _ = inl (zero address n is_it).1
+      by_place address _ none _ in_rest = inr (
+          ap (any λ (it : Store). is_some (it.patch address)) (at_own theirs.buffers id rest)
+          ∙ in_rest)
+
+  pub lands_too : {task : Task (processor_of arm_chip abi)} {seen : Patch}
+      → IsBeside host (mine.tasks id) mine.memory theirs id task seen
+      → LandsHere task seen
+  lands_too beside = elim (has.same_buffers id) [
+    | inl same ↦ both_land same beside
+    | inr (answers, zeros) ↦ only_theirs answers zeros beside
+  ]

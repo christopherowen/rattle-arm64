@@ -5,22 +5,22 @@
 
 -- The loop that divides 128-bit numbers.
 
-from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
 from Rattle.assembler.specs.Words use invert, wrap
-from RattleMini.Arm64.Code use ahead_if, emit, until_zero
+from RattleMini.Arm64.Code use ahead_if, emit
 from Rattle.assembler.specs.Arm64.Instructions use add_imm, adcs, adds, lo, movz, sbcs, sub_imm, subs, three
 from Rattle.assembler.specs.Arm64.Machine use Around, Core, bit, flags_of, holds
 from RattleMiniProof.Arm64.Divided use Divided, at_first, at_last, doubled, has_room, kept_back, taken
-from RattleMiniProof.Arm64.Jumps use ahead_if_size, jumps_if
-from RattleMiniProof.Arm64.Leaves use apart, chain
+from RattleMiniProof.Arm64.Jumps use jumps_if
+from RattleMiniProof.Arm64.Leaves use apart
 from RattleMiniProof.Arm64.Loops use loops
 from RattleMiniProof.Arm64.Running use From, Goal, Runs, assume_words, run, same_place
 from RattleMini.Arm64.Words use division_step, double, is_working, long_division, take_divisor, try_divisor
-from RattleMini.Code use Code, size_of, ◌++◌
+from RattleMini.Code use size_of
 from RattleMiniProof.Machine.Meaning use joined
 from RattleMiniProof.Machine.Placed use At, first_of, past, past-join, rest_of
 from native.Bool use eqb, leb, ltb
-from std.Bool use Bool, false, true
+from std.Bool use false
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
 -- ---- Words

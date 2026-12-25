@@ -17,10 +17,11 @@ while read -r folder; do
 done < "$here/folders"
 while read -r path; do rm -r "${out:?}.new/$path"; done < "$here/removed"
 
-# Addresses have 48 bits.
+# Addresses have 48 bits, and Linux gives a program the last page too. On x86-64 it stops a page earlier.
 (cd "$out.new" && grep -rlE --include='*.antt' 'x86_64|2 \^ 47|is_for_x86' \
   bootstrap build/mounts/{assembler,x64_refinement} compiler/backend/refinement/{behavior,function,threads}/src |
-  xargs sed -i 's/\bx86_64\b/aarch64/g; s/2 ^ 47/2 ^ 48/g; s/is_for_x86/is_for_arm64/g')
+  xargs sed -i 's/\bx86_64\b/aarch64/g; s/is_for_x86/is_for_arm64/g
+    s/ + \(4096\|aarch64\.page_size\) \(<\|≤\) 2 ^ 47/ \2 2 ^ 47/g; s/2 ^ 47/2 ^ 48/g')
 # Pages have 64 KiB.
 (cd "$out.new/compiler/backend/refinement" && grep -rlE --include='*.antt' '\b(4095|4096|8192)\b' {behavior,threads}/src |
   xargs sed -i 's/\b4096\b/65536/g; s/\b4095\b/65535/g; s/\b8192\b/131072/g')
@@ -33,13 +34,37 @@ sed -i 's/2 ^ 15/2 ^ 14/g' "$out.new"/compiler/backend/refinement/function/src/{
 # On x86-64 the arguments and the environment lie on Linux's stack, so no object may define them.
 # Here a program gets none, and its file defines the empty ones like any other static.
 sed -i '/^is_from_linux (Static id) = /d; s/^-- These two lie on Linux.s stack\. .*/-- Linux gives a program no statics here./' "$out.new/build/mounts/link/src/specs/Link.antt"
+# `below` is for the locals' homes alone, so that `ldr` may read what it points to.
+(cd "$out.new/bootstrap/proof/src" &&
+  sed -i 's/^  pub pointer : ℕ .*/&\n  pub homes : ℕ  -- how far below that the locals go/
+    s/CanCompute _ (below offset) = offset ≤ frame.pointer/CanCompute _ (below offset) = offset ≤ frame.homes/' Machine/Meaning.antt &&
+  sed -i 's/^  pub pointer : frame.pointer .*/&\n  pub homes : frame.homes < frame.pointer + 1/' Machine/Scene.antt &&
+  sed -i 's/depth ≤ scene.frame.pointer = points.can_compute/depth ≤ scene.frame.homes = points.can_compute/
+    s/(fits, same, is_near, scene.fits.pointer)/(fits, same, is_near, scene.fits.pointer, scene.fits.homes)/' Objects/Addresses.antt &&
+  sed -i 's/(below depth) own/(deep depth) own/
+    s/^from RattleMini.Statements.Calls use$/& deep,/
+    s/has_value = refl;/has_value = omega only (bounds, order.has_frame, order.has_plan, order.is_low);/' Control/Arguments/Laying.antt &&
+  sed -i 's/(below (\(.*\)))/(deep (\1))/; s/^from RattleMini.Words use Word,/from RattleMini.Statements.Calls use deep\n&/
+    s/can_compute = λ _ _. fits;/can_compute = λ _ _. (omega, tt, tt);/
+    s/has_value = λ _. refl;/has_value = λ _. omega only (fits, is_low);/
+    s/^  *let is_less = .*/&\n      let is_highest : value frame (λ _. 0) (deep (top + bytes)) ≡ highest = omega only (fits, is_low) in/
+    s/rw is_word (omega/rw (is_word, is_highest) (omega/' Control/Storage.antt)
 # The scripts that check a verdict again. Ours go over them below.
 cp -R "$rattle/bootstrap/recheck" "$out.new/bootstrap/recheck"
 # The scripts that run the backend, and check its theorem for each program.
 cp "$rattle"/bootstrap/{modules.sh,imports,assemble.sh} "$out.new/bootstrap/"
 sed -i 's/4096/65536/g; s/x86_64/aarch64/g' "$out.new/bootstrap/assemble.sh"
+# Then a look at where the finished program has a plain `ldr` or `str`.
+cp "$here/tests/plain_accesses.py" "$out.new/bootstrap/"
+echo '"$here/plain_accesses.py" "$output" >&2 || { rm "$output"; exit 1; }' >> "$out.new/bootstrap/assemble.sh"
 python3 -I "$here/shared.py" "$rattle" "$out.new"
 cp -R "$here/overlay/." "$out.new/"
+# The model of ARM64's memory, which is a library of its own.
+mkdir -p "$out.new/ports/arm64"
+cp -R "$here/memory" "$out.new/ports/arm64/memory"
+sed -i 's|\.\./\.\./\.\./\.\./antt|../../../antt|' "$out.new/ports/arm64/memory/antt-project.json"
+# Rattle's proof about threads says that no two of them clash, too.
+patch --silent --fuzz=0 --strip=1 --directory="$out.new" < "$here/apart.patch"
 # No library names one that isn't here.
 python3 -I - "$out.new" <<'PY'
 import json, pathlib, sys

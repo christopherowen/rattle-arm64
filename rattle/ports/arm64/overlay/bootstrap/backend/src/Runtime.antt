@@ -5,20 +5,21 @@
 
 -- The routines that call Linux. They are the compiler's own.
 --
--- Each may use `x0` to `x17`. It returns to `x30`, with its result in `x0`, and uses no stack.
+-- Each may use `x0` to `x17`. It returns to `x30`, with its result in `x0`. `sp` stays, and
+-- some store 16 bytes below it.
 
 from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌/◌
 from Prim.Native.String use String
 from Rattle.assembler.specs.Arm64.Atomics use Atomic, swpal
 from Rattle.assembler.specs.Arm64.Instructions use
-    add_imm, cmp, cset, eq, load, lsr, movz, msub, ret, store, sub_imm, svc, three, two, uxtw
+    add_imm, cmp, cset, dmb, eq, ldapr, lsr, movz, msub, ret, stlr, sub_imm, svc, three, two, uxtw
 use Rattle.assembler.specs.Arm64.Instructions as A64
 from Rattle.base.specs.Item use item_id
 from Rattle.link.specs.Internal.Sections use in_pages
 from Rattle.object.specs.Object use Definition
 from Rattle.object.types use
-    IgnoreAction, MapPages, Overflow, Panic, RemapPages, Settings, Start, SystemCall, UnmapPages,
-    contents-Contents as Kinds, symbol-Runtime as Runtime, symbol-Symbol as Symbol
+    IgnoreAction, MapPages, Overflow, Panic, RemapPages, Settings, Spawn, Start, SystemCall,
+    UnmapPages, Wait, Wake, contents-Contents as Kinds, symbol-Runtime as Runtime, symbol-Symbol as Symbol
 from RattleMini.Arm64.Code use ahead_if_zero, emit, emit_atomic, until_zero
 from RattleMini.Arm64.Words use put
 from RattleMini.Code use Code, bytes_of, nothing, piece, size_of, ◌++◌
@@ -36,11 +37,11 @@ abbrev pub reserve : ℕ
 reserve = 4112
 
 -- What the main thread claims. Linux lets a stack have 8 MiB, with the arguments and environment.
--- The first 64 KiB below them stay unused, as a thread's stack may not end in the last page of all.
+-- The first 64 KiB below them stay unused.
 abbrev pub main_stack : ℕ
 main_stack = 0x40_0000
 
--- What a spawn would map, with `locals` bytes of thread locals. Nothing starts a thread yet.
+-- What a spawn maps for a stack of this size, with `locals` bytes of thread locals.
 abbrev pub region_for : (stack_size locals : ℕ) → ℕ
 region_for stack_size locals = in_pages stack_size + in_pages locals
 
@@ -55,9 +56,10 @@ panic_code = piece 4 0
 unfoldable pub back : Code
 back = emit (ret 30)
 
--- Linux takes the call's number in `x8`.
+-- Linux takes the call's number in `x8`. An exception orders no memory, so the barriers do: what
+-- the thread did before comes before what Linux does, and that before what the thread does next.
 unfoldable pub ask : (number : ℕ) → Code
-ask number = emit (movz 8 number 0) ++ emit svc
+ask number = emit (movz 8 number 0) ++ (emit dmb ++ (emit svc ++ emit dmb))
 
 unfoldable pub exit_code : Code
 exit_code = ask 94
@@ -203,54 +205,174 @@ ask_for_pages =
                             ++ (emit (movz 4 0 0)
                                 ++ (emit (sub_imm 4 4 1) ++ (emit (movz 5 0 0) ++ ask 222)))))))))
 
--- After a refusal it unmaps the regions that wait for a thread, and gives null.
+-- Runs this code only if Linux's answer in `x0` is an error.
+unfoldable pub if_refused : Code → Code
+if_refused code =
+    emit (movz 16 63 0)
+    ++ (emit (three lsr 17 0 16) ++ (ahead_if_zero 17 (size_of code) ++ code))
+
+-- After a refusal it unmaps the regions that wait for a thread, and gives null. Here none ever does, but
+-- `RattleThreads.Stubs` asks for the swaps.
 unfoldable pub map_code : (slots region : ℕ) → Code
-map_code slots region =
-    ask_for_pages
-    ++ (emit (movz 16 63 0)
-        ++ (emit (three lsr 17 0 16)
-            ++ (ahead_if_zero 17 (size_of (make_room slots region)) ++ (make_room slots region ++ back))))
+map_code slots region = ask_for_pages ++ (if_refused (make_room slots region) ++ back)
+
+-- ## Threads
+
+unfoldable pub yield_code : Code
+yield_code = ask 124 ++ back
+
+-- `futex(x0, FUTEX_WAIT_PRIVATE, x1, x4)`
+unfoldable pub sleep_code : Code
+sleep_code =
+    emit (add_imm 3 4 0)
+    ++ (emit (two uxtw 2 1) ++ (emit (movz 1 128 0) ++ (ask 98 ++ back)))
+
+-- Stores the time in `x3` below the stack, as seconds and nanoseconds, and points `x4` there.
+unfoldable pub store_time : Code
+store_time =
+    put 9 1000000000
+    ++ (emit (three A64.udiv 10 3 9)
+        ++ (emit (msub 11 10 9 3)
+            ++ (emit (A64.store_under 10 31 16)
+                ++ (emit (A64.store_under 11 31 8) ++ emit (sub_imm 4 31 16)))))
+
+-- Skips the code after this one, up to `yield_code`, if the time is 0.
+unfoldable pub find_time : Code
+find_time = ahead_if_zero 3 (size_of store_time + size_of sleep_code) ++ store_time
+
+unfoldable pub need_time : Code
+need_time =
+    emit (movz 4 0 0) ++ (emit (two A64.uxtb 2 2) ++ ahead_if_zero 2 (size_of find_time))
+
+-- `fn(word: *const u32, expected: u32, has_timeout: bool, nanoseconds: u64)`. The time counts from now,
+-- and the wait may end early. A time of 0 only lets other threads run.
+unfoldable pub wait_code : Code
+wait_code = need_time ++ (find_time ++ (sleep_code ++ yield_code))
+
+-- `fn(address: u64, count: u32)`. Linux takes the count for an `int`, so one that is too large for that
+-- is halved. It still wakes them all.
+unfoldable pub wake_code : Code
+wake_code =
+    emit (two uxtw 2 1)
+    ++ (emit (movz 3 31 0)
+        ++ (emit (three lsr 3 2 3)
+            ++ (emit (three lsr 2 2 3) ++ (emit (movz 1 129 0) ++ (ask 98 ++ back)))))
+
+-- Turns the stack's size in `x2` into its region's in `x13`: whole pages, and then the thread's own copy
+-- of the `locals`. A size beyond any address is cut, and Linux still refuses it.
+unfoldable pub cut_size : Code
+cut_size =
+    emit (movz 10 48 0)
+    ++ (emit (three lsr 10 2 10)
+        ++ (ahead_if_zero 10 (size_of (emit (movz 2 1 3))) ++ emit (movz 2 1 3)))
+
+unfoldable pub round_size : (locals : ℕ) → Code
+round_size locals =
+    cut_size
+    ++ (put 13 (0x1_0000 + locals)
+        ++ (emit (three A64.add 13 2 13)
+            ++ (emit (movz 10 16 0)
+                ++ (emit (three lsr 13 13 10) ++ emit (three A64.lsl 13 13 10)))))
+
+-- A size of 0 asks for a stack of the usual size, whose region has the size `region`.
+unfoldable pub find_size : (region locals : ℕ) → Code
+find_size region locals =
+    put 13 region ++ (ahead_if_zero 2 (size_of (round_size locals)) ++ round_size locals)
+
+-- `clone(0x5_0F00, x0 + x13 - locals)`: a thread that shares all that threads share. Its stack ends where
+-- its locals start. The region stays in `x14`.
+unfoldable pub clone_code : (locals : ℕ) → Code
+clone_code locals =
+    emit (add_imm 14 0 0)
+    ++ (put 10 locals
+        ++ (emit (three A64.add 1 14 13)
+            ++ (emit (three A64.sub 1 1 10) ++ (put 0 0x5_0F00 ++ ask 220))))
+
+unfoldable pub give_back : (slots region : ℕ) → Code
+give_back slots region =
+    emit (add_imm 0 14 0)
+    ++ (emit (add_imm 1 13 0) ++ (ask 215 ++ (make_room slots region ++ back)))
+
+unfoldable pub parent_code : (slots region : ℕ) → Code
+parent_code slots region = if_refused (give_back slots region) ++ (emit (movz 0 1 0) ++ back)
+
+-- Asks Linux to unmap the thread's own region, and ends the thread without using its stack again.
+unfoldable pub end_code : Code
+end_code = emit (add_imm 0 19 0) ++ (emit (add_imm 1 20 0) ++ (ask 215 ++ ask 93))
+
+-- The new thread sets its stack's limit and its thread pointer, and calls its function. `first` is where
+-- the locals are in the executable.
+unfoldable pub child_code : (first : ℕ) → Code
+child_code first =
+    put 10 reserve
+    ++ (emit (three A64.add 27 14 10)
+        ++ (put 10 first
+            ++ (emit (add_imm 9 A64.sp 0)
+                ++ (emit (three A64.sub 28 9 10)
+                    ++ (emit (add_imm 0 12 0)
+                        ++ (emit (add_imm 19 14 0)
+                            ++ (emit (add_imm 20 13 0)
+                                ++ (emit (A64.call_to 11) ++ end_code))))))))
+
+-- `fn(entry: fn(*mut u8), argument: *mut u8, stack_size: u64) -> bool`, which is false if Linux refuses.
+-- The function's address is 8 bytes before the entry. No register that this keeps changes in a system
+-- call, and the new thread starts with them all.
+unfoldable pub spawn_code : (slots region locals first : ℕ) → Code
+spawn_code slots region locals first =
+    emit (sub_imm 11 0 8)
+    ++ (emit (ldapr A64.bits64 11 11)
+        ++ (emit (add_imm 12 1 0)
+            ++ (find_size region locals
+                ++ (emit (add_imm 0 13 0)
+                    ++ (ask_for_pages
+                        ++ (if_refused (make_room slots region ++ back)
+                            ++ (clone_code locals
+                                ++ (ahead_if_zero 0 (size_of (parent_code slots region))
+                                    ++ (parent_code slots region ++ child_code first)))))))))
 
 -- ## The arguments and the environment
 
 -- Finds the end of the string that `x7` points to: the address after its zero.
 unfoldable pub past_text : Code
 past_text =
-    emit (movz 8 1 0) ++ until_zero 8 (emit (load A64.bits8 8 7 0) ++ emit (add_imm 7 7 1))
+    emit (movz 8 1 0) ++ until_zero 8 (emit (ldapr A64.bits8 8 7) ++ emit (add_imm 7 7 1))
 
 -- Linux leaves `argc` where the stack pointer points, then `argv` and a null, then `envp` and a null.
 -- This leaves `argv` in `x1`, `envp` in `x4`, the first string in `x0`, and the last argument in `x7`,
 -- which is also where `x5` points.
 unfoldable pub find_lists : Code
 find_lists =
-    emit (load A64.bits64 4 A64.sp 0)
-    ++ (emit (add_imm 1 A64.sp 8)
-        ++ (emit (three A64.add 4 4 4)
+    emit (add_imm 1 A64.sp 0)
+    ++ (emit (ldapr A64.bits64 4 1)
+        ++ (emit (add_imm 1 1 8)
             ++ (emit (three A64.add 4 4 4)
                 ++ (emit (three A64.add 4 4 4)
-                    ++ (emit (three A64.add 4 4 1)
-                        ++ (emit (sub_imm 5 4 8)
-                            ++ (emit (add_imm 4 4 8)
-                                ++ (emit (load A64.bits64 0 1 0) ++ emit (load A64.bits64 7 5 0)))))))))
+                    ++ (emit (three A64.add 4 4 4)
+                        ++ (emit (three A64.add 4 4 1)
+                            ++ (emit (sub_imm 5 4 8)
+                                ++ (emit (add_imm 4 4 8)
+                                    ++ (emit (ldapr A64.bits64 0 1)
+                                        ++ emit (ldapr A64.bits64 7 5))))))))))
 
 -- Goes through `envp` with `x5`, which ends after its null. The last pointer before that is in `x7`.
 unfoldable pub pass_list : Code
 pass_list =
-    emit (load A64.bits64 7 5 0)
-    ++ (emit (load A64.bits64 3 4 0)
+    emit (ldapr A64.bits64 7 5)
+    ++ (emit (ldapr A64.bits64 3 4)
         ++ (emit (add_imm 5 4 8)
             ++ until_zero 3
-                (emit (add_imm 7 3 0) ++ (emit (load A64.bits64 3 5 0) ++ emit (add_imm 5 5 8)))))
+                (emit (add_imm 7 3 0) ++ (emit (ldapr A64.bits64 3 5) ++ emit (add_imm 5 5 8)))))
+
+abbrev pub record_next : (r : ℕ) → Code
+record_next r = emit (stlr A64.bits64 r 6) ++ emit (add_imm 6 6 8)
 
 -- `bounds` are the 48 bytes of the static that points to the arguments and to the environment.
 unfoldable pub record_bounds : (bounds : ℕ) → Code
 record_bounds bounds =
     put 6 bounds
-    ++ (emit (store A64.bits64 0 6 0)
-        ++ (emit (store A64.bits64 2 6 1)
-            ++ (emit (store A64.bits64 7 6 2)
-                ++ (emit (store A64.bits64 1 6 3)
-                    ++ (emit (store A64.bits64 4 6 4) ++ emit (store A64.bits64 5 6 5))))))
+    ++ (record_next 0
+        ++ (record_next 2
+            ++ (record_next 7 ++ (record_next 1 ++ (record_next 4 ++ record_next 5)))))
 
 unfoldable pub find_inputs : (bounds : ℕ) → Code
 find_inputs bounds =
@@ -334,8 +456,9 @@ input_bounds = record {
 }
 
 -- The addresses are those in memory. `slots` are the 16 bytes of `Settings`.
-unfoldable pub runtime_definitions : (bounds action slots main region : ℕ) → List Definition
-runtime_definitions bounds action slots main region =
+unfoldable pub runtime_definitions :
+    (bounds action slots main region locals first : ℕ) → List Definition
+runtime_definitions bounds action slots main region locals first =
     record {
       declaration = record { symbol = Symbol.Runtime Settings; name = []; interface = [] };
       contents = Kinds.Zeroed 16 8;
@@ -348,6 +471,9 @@ runtime_definitions bounds action slots main region =
     ∷ coded MapPages (bytes_of (map_code slots region))
     ∷ coded UnmapPages (bytes_of unmap_code)
     ∷ coded RemapPages (bytes_of remap_code)
+    ∷ coded Wait (bytes_of wait_code)
+    ∷ coded Wake (bytes_of wake_code)
+    ∷ coded Spawn (bytes_of (spawn_code slots region locals first))
     ∷ coded (SystemCall (item_id [ codes "exit_group" ])) (bytes_of exit_code)
     ∷ coded (SystemCall (item_id [ codes "report" ])) (bytes_of report_code)
     ∷ coded_calls numbered_calls

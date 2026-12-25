@@ -7,40 +7,45 @@
 
 from Prim.Native.Nat use ℕ, ◌%◌, ◌/◌
 from Rattle.assembler.specs.Arm64.Atomics use
-    Sharing, casal, encode_atomic, ldaddal, ldar, sharing_top, swpal
+    Atomic, Sharing, encode_atomic, fits_atomic, ldar, sharing_top
 from Rattle.assembler.specs.Arm64.Decoding use
-    by_top, checked, condition_with, decode, from_fields, guess, mapped, or_else, pick, size_with,
-    three_with, two_with
-from Rattle.assembler.specs.Arm64.Instructions use Instruction, svc
+    by_top, checked, condition_with, decode, float_with, from_fields, guess, mapped, or_else, other_float,
+    pick, size_with, three_with, two_with
+from Rattle.assembler.specs.Arm64.Instructions use Instruction, dmb, svc
 from Rattle.assembler.specs.Arm64.Machine use
     Around, Core, execute, fetch, fetched, may_run, next, step
 from Rattle.assembler.specs.Arm64.Processor use
-    MayRun, Registers, around, code_text, core_in, counter_in, register_in
+    IsNext, MayRun, Registers, around, code_text, core_in, counter_in, register_in
 from Rattle.assembler.specs.Lemmas.Atomics use has_top
-from Rattle.linux.specs.Kernel use brk_word, service_of, svc_word, udf_word
+from Rattle.linux.specs.Kernel use brk_word, called_at, dmb_word, service_of, svc_word, udf_word
 from RattleFunction.Processor use Cpu, Image, Rights, atomic, plain
 from RattleLists.Cases use by_test
 from RattleThreads.Kernel use Service
 from native.Bool use eqb
-from std.Bool use Bool, cond, false, true
+from std.Bool use Bool, cond, false, true, ◌||◌
 from std.Logic use inl, inr, ◌⊎◌
 from std.Option use Option, none, some
 from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
 
-decodes_svc : decode svc_word ≡ some svc
+pub decodes_svc : decode svc_word ≡ some svc
 unfolding decode checked guess from_fields by_top pick mapped or_else condition_with size_with two_with
     three_with
 decodes_svc = refl
 
 decodes_udf : decode udf_word ≡ none
 unfolding decode checked guess from_fields by_top pick mapped or_else condition_with size_with two_with
-    three_with
+    three_with float_with other_float
 decodes_udf = refl
 
 decodes_brk : decode brk_word ≡ none
 unfolding decode checked guess from_fields by_top pick mapped or_else condition_with size_with two_with
-    three_with
+    three_with float_with other_float
 decodes_brk = refl
+
+pub decodes_dmb : decode dmb_word ≡ some dmb
+unfolding decode checked guess from_fields by_top pick mapped or_else condition_with size_with two_with
+    three_with
+decodes_dmb = refl
 
 mod _ (own : Around) (pc : ℕ) (s : Core) where
   abbrev after : Option Instruction → Option (ℕ × Core)
@@ -106,22 +111,92 @@ tops : (it : Sharing)
     → ¬ (sharing_top it ≡ 0) × ¬ (sharing_top it ≡ 0xA0) × ¬ (sharing_top it ≡ 0xA1)
 tops ldar = (λ same. absurd (omega only same), λ same. absurd (omega only same),
     λ same. absurd (omega only same))
-tops swpal = (λ same. absurd (omega only same), λ same. absurd (omega only same),
-    λ same. absurd (omega only same))
-tops ldaddal = (λ same. absurd (omega only same), λ same. absurd (omega only same),
-    λ same. absurd (omega only same))
-tops casal = (λ same. absurd (omega only same), λ same. absurd (omega only same),
-    λ same. absurd (omega only same))
+tops _ = (λ same. absurd (omega only same), λ same. absurd (omega only same), λ same. absurd (omega only same))
+
+-- It is no word that asks for a service.
+is_no_call : (i : Atomic)
+    → fits_atomic i ≡ true
+    → (eqb (encode_atomic i) svc_word ≡ false)
+      × (eqb (encode_atomic i) udf_word ≡ false)
+      × (eqb (encode_atomic i) brk_word ≡ false)
+is_no_call i right =
+    let word = encode_atomic i in
+    let is_top : word / 0x200000 % 512 ≡ sharing_top i.does = has_top i right in
+    let (not_udf, not_svc, not_brk) = tops i.does in
+    let differs : (known top : ℕ)
+        → known / 0x200000 % 512 ≡ top
+        → ¬ (sharing_top i.does ≡ top)
+        → eqb word known ≡ false = λ known top is_known is_not.
+      by_test (eqb word known)
+        (λ same.
+          let is_known' : word ≡ known = grind_qf only same in
+          absurd (is_not (sym is_top ∙ ap (λ (n : ℕ). n / 0x200000 % 512) is_known' ∙ is_known)))
+        λ other. other in
+    (differs svc_word 0xA0 refl not_svc, differs udf_word 0 refl not_udf,
+      differs brk_word 0xA1 refl not_brk)
+
+-- The next instruction shares memory, so it asks for no service.
+pub shares_no_service : (image : Image) (registers : Registers) (i : Atomic)
+    → IsNext image i registers
+    → service_of image (fetched (code_text image) 4 (counter_in registers)) (register_in registers)
+      ≡ none
+shares_no_service image registers i is_next =
+    let (not_svc, not_udf, not_brk) = is_no_call i is_next.fits in
+    ap (λ (it : Option ℕ). service_of image it (register_in registers)) is_next.is_word
+    ∙ rw (not_svc, not_udf, not_brk) refl
+
+-- ## Traps
+
+-- `udf` or `brk`. Linux ends the process there. Unlike an `svc`, it needs no fence before it.
+abbrev pub is_trap : Image → (counter : ℕ) → Bool
+is_trap image counter = elim (fetched (code_text image) 4 counter) [
+  | none ↦ false
+  | some word ↦ eqb word udf_word || eqb word brk_word
+]
+
+pub shares_no_trap : (i : Atomic)
+    → fits_atomic i ≡ true
+    → (eqb (encode_atomic i) udf_word || eqb (encode_atomic i) brk_word) ≡ false
+shares_no_trap i right = let (_, not_udf, not_brk) = is_no_call i right in rw (not_udf, not_brk) refl
+
+pub plain_no_trap : (word : ℕ) (i : Instruction)
+    → decode word ≡ some i
+    → (eqb word udf_word || eqb word brk_word) ≡ false
+plain_no_trap word i is_it =
+    let differs : (known : ℕ) → decode known ≡ none → eqb word known ≡ false = λ known is_none.
+      by_test (eqb word known)
+        (λ same.
+          let is_known : word ≡ known = grind_qf only same in
+          absurd (cc only (sym is_it ∙ ap decode is_known ∙ is_none)))
+        λ other. other in
+    rw (differs udf_word decodes_udf, differs brk_word decodes_brk) refl
+
+-- All else that asks for a service has a fence right before it.
+pub has_fence : (image : Image) (registers : Registers) {service : Service}
+    → called_at image registers ≡ some service
+    → (is_trap image (counter_in registers) ≡ true) ⊎ (registers.last ≡ dmb_word)
+has_fence image registers asks =
+    by_word (fetched (code_text image) 4 (counter_in registers)) refl
+  where
+    by_word : (word : Option ℕ)
+        → fetched (code_text image) 4 (counter_in registers) ≡ word
+        → (is_trap image (counter_in registers) ≡ true) ⊎ (registers.last ≡ dmb_word)
+    by_word none is_word = absurd (cc only (rw is_word at asks))
+    by_word (some word) is_word =
+        by_test (eqb word svc_word)
+          (λ same. inr (grind_qf only (rw is_word at asks, same)))
+          λ not_svc. by_test (eqb word udf_word || eqb word brk_word)
+            (λ there. inl (rw is_word there))
+            λ other. absurd (grind_qf only (rw is_word at asks, not_svc, other))
 
 mod _ (image : Image) (cpu : Cpu Registers) where
   abbrev here : Option ℕ
   here = fetched (code_text image) 4 (counter_in cpu.registers)
 
-  -- A request to the kernel isn't an ordinary instruction.
-  pub is_not_run : (rights : Rights)
+  asks_for_nothing : (rights : Rights)
       → MayRun image rights cpu
       → service_of image here (register_in cpu.registers) ≡ none
-  is_not_run (plain readable writable) (to, t, gives, _) = by_word here refl
+  asks_for_nothing (plain readable writable) (to, t, gives, _) = by_word here refl
     where
       own : Around
       own = around image readable writable
@@ -145,21 +220,8 @@ mod _ (image : Image) (cpu : Cpu Registers) where
               λ not_udf. by_test (eqb word brk_word)
                 (λ same. absurd (never brk_word same (rw decodes_brk refl)))
                 λ not_brk. rw (not_svc, not_udf, not_brk) refl
-  is_not_run (atomic _) (i, is_next, _, _) =
-      let word = encode_atomic i in
-      let is_top : word / 0x200000 % 512 ≡ sharing_top i.does = has_top i is_next.fits in
-      let (not_udf, not_svc, not_brk) = tops i.does in
-      let differs : (known top : ℕ)
-          → known / 0x200000 % 512 ≡ top
-          → ¬ (sharing_top i.does ≡ top)
-          → eqb word known ≡ false = λ known top is_known is_not.
-        by_test (eqb word known)
-          (λ same.
-            let is_known' : word ≡ known = grind_qf only same in
-            absurd (is_not (sym is_top ∙ ap (λ (n : ℕ). n / 0x200000 % 512) is_known' ∙ is_known)))
-          λ other. other in
-      ap (λ (it : Option ℕ). service_of image it (register_in cpu.registers)) is_next.is_word
-      ∙ rw
-          (differs svc_word 0xA0 refl not_svc, differs udf_word 0 refl not_udf,
-            differs brk_word 0xA1 refl not_brk)
-          refl
+  asks_for_nothing (atomic _) (i, is_next, _, _, _) = shares_no_service image cpu.registers i is_next
+
+  -- A request to the kernel isn't an ordinary instruction.
+  pub is_not_run : (rights : Rights) → MayRun image rights cpu → called_at image cpu.registers ≡ none
+  is_not_run rights may = rw (asks_for_nothing rights may) refl

@@ -6,7 +6,7 @@
 -- The code of each statement follows the statement's tree.
 
 from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
-from Rattle.assembler.specs.Lemmas.Running use has_aborted, has_trapped, same_address
+from Rattle.assembler.specs.Lemmas.Running use has_aborted, has_trapped
 from Rattle.assembler.specs.Loaded use Linked
 from Rattle.assembler.specs.Machine use Core, bit
 from Rattle.assembler.specs.Running use Goal, the_processor
@@ -47,7 +47,7 @@ from RattleMiniProof.Activation.Assigning use Poised, view_of
 from RattleMiniProof.Activation.Changes use scene_of
 from RattleMiniProof.Activation.Trees use
     along, assuming, at_address, at_fault, at_root, regrouped, unless_fault
-from RattleMiniProof.Arm64.Jumps use ahead_size, jumps
+from RattleMiniProof.Arm64.Jumps use jumps
 from RattleMiniProof.Arm64.Worlds use run_code, then_mir
 from RattleMiniProof.Control.Atomics use IsAtomic, atomic_runs
 from RattleMiniProof.Control.Calls use before_call
@@ -55,6 +55,7 @@ from RattleMiniProof.Control.Claims use IsAt, IsRunBy, body_tree, statement_tree
 from RattleMiniProof.Control.Continuing use
     continues_before, continues_in_block, continues_in_loop, continues_in_storage, continues_past,
     is_loop, leave
+from RattleMiniProof.Control.Floats use float_runs
 from RattleMiniProof.Control.Position use
     Continuation, Continues, Position, Spans, after_a_call, arms_code, block_ends, body_code,
     body_follows, goal_from, skips, statement_code, storage_ends, turn_ends, turn_of, with_exit
@@ -122,7 +123,8 @@ mod _ {linked : Linked} (this : Activation linked) where
         | inl it ↦ routine_runs this scope target home name operands code it is_home found
         | inr it ↦ atomic_runs this scope target home name operands code it is_home found
       ]
-  special_runs _ _ _ _ _ _ never = absurd (cc only never)
+  special_runs scope target home rvalue code is_home found =
+      float_runs this scope target home rvalue code is_home found
 
   simply_runs : (scope : Scope this) (statement : Statement) (other : Unit {0} → Option Code)
       → ((code : Code) → other tt ≡ some code → IsRunBy this scope statement code)

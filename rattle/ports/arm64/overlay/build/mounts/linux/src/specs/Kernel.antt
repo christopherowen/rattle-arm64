@@ -3,12 +3,18 @@
 --
 -- New for ARM64, and in part follows Rattle's code and proofs for x86-64.
 
--- What Linux does for a process on ARM64 that has one thread, handles no signal, and has pages of
--- 64 KiB and addresses of 48 bits.
+-- What Linux does for a process on ARM64 that handles no signal, and has pages of 64 KiB and
+-- addresses of 48 bits.
 --
--- Trusted: it says which service a thread asks for, by its next instruction and its registers.
+-- Trusted: it says which service a thread asks for, by its next instruction, the ones that it does
+-- before and after it, and its registers.
 -- `RattleThreads.Machine` says what each service does, for any processor. Where nothing is claimed
 -- there is no service, so the proofs show that a program never gets there.
+--
+-- The machine keeps memory in order across threads here. For Linux that is assumed: what a thread did
+-- before `clone` comes before all that the child does, what it did before a wake comes before the
+-- return of each wait that it ends, and no access to a page is under way once `munmap` has taken it
+-- away.
 
 from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
 from Rattle.assembler.specs.Arm64.Decoding use or_else, pick
@@ -22,14 +28,15 @@ from RattleBehavior.Behavior use exited, overflowed, panicked
 from RattleFunction.Processor use Image
 from RattleIntegers.Integer use ℤ
 from RattleLanguage.Bytes use range
-from RattleLanguage.Options use bind, find
+from RattleLanguage.Options use bind, find, only_if
 from RattleLanguage.Syntax use i64
 from RattleLanguage.Value use from_bits
 from RattleLinux.Proofs use Indirect, indirect_calls, indirect_row
 from RattleThreads.Kernel use
-    Kernel, Service, claims_stack, ends_process, maps, reads_size, sets_up, stack_limit, unmaps
-from native.Bool use eqb, ltb
-from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+    Kernel, Service, claims_stack, ends_process, ends_thread, maps, reads_size, sets_up,
+    stack_limit, starts_thread, unmaps, waits, wakes, yields
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, cond, false, not, ◌&&◌, ◌||◌
 from std.List use List, [], ◌∷◌
 from std.Option use Option, none, some
 from std.Path use ◌≡◌
@@ -96,7 +103,7 @@ asked_by number word =
 unfoldable pub transfer_in : (number : ℕ) (word : ℕ → ℕ) → Option Service
 transfer_in number word = bind (usual_number number) λ usual. asked_by usual (as_usual number word)
 
--- ## Calls that start and stop the process, and those for memory
+-- ## Calls that start and stop the process and its threads, and those for memory
 
 abbrev pub holds_long : Image → (address n : ℕ) → Bool
 holds_long image address n = elim (fetched (code_text image) 8 address) [
@@ -142,7 +149,20 @@ own_service image number word =
                   && (eqb (word 2) 0 && (eqb (word 3) 8 && holds_ignore image (word 1))))),
           sets_up (range (word 1) 32)),
         -- exit_group(code)
-        (eqb number 94, ends_process (exited (word 0 % 256))) ]
+        (eqb number 94, ends_process (exited (word 0 % 256))),
+        -- clone(CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD | CLONE_SYSVSEM,
+        -- stack), which with these flags uses no other argument
+        (eqb number 220 && (eqb (word 0) 0x5_0F00 && ltb 0 (word 1)), starts_thread),
+        -- exit(code)
+        (eqb number 93, ends_thread),
+        -- futex(address, FUTEX_WAIT_PRIVATE, expected, timeout)
+        (eqb number 98 && (eqb (word 1) 128 && ltb (word 2) (2 ^ 32)),
+          waits (word 0) (word 2) (only_if (ltb 0 (word 3)) (range (word 3) 16))),
+        -- futex(address, FUTEX_WAKE_PRIVATE, count). Linux has at most 2^22 threads.
+        (eqb number 98 && (eqb (word 1) 129 && ltb (word 2) (2 ^ 31)),
+          wakes (word 0) (only_if (leb (word 2) (2 ^ 22)) (word 2))),
+        -- sched_yield()
+        (eqb number 124, yields) ]
       none
 
 -- ## The next instruction
@@ -164,17 +184,53 @@ service_of image (some next) register =
       (cond (eqb next udf_word) (some (ends_process panicked))
         (cond (eqb next brk_word) (some (ends_process overflowed)) none))
 
--- After a call only `x0` has changed, but for the flags.
+abbrev pub dmb_word : ℕ  -- `dmb ish`, a full barrier
+dmb_word = 0xD503_3BBF
+
+abbrev pub is_word : (word : ℕ) → Option ℕ → Bool
+is_word _ none = false
+is_word word (some found) = eqb found word
+
+-- `svc` orders no memory, and some calls return without any barrier of Linux's own. So a call has a
+-- service only between two of the thread's: one that it did last, and one that it does next, if the call
+-- returns.
+abbrev pub is_fenced : (last : ℕ) (next after : Option ℕ) → Bool
+is_fenced last next after =
+    not (is_word svc_word next) || (eqb last dmb_word && is_word dmb_word after)
+
+-- A call answers in `x0`. If it waits with a time, and the process is stopped and goes on, `x8` can have
+-- another number then (`setup_restart_syscall` in Linux 6.8's `arch/arm64/kernel/signal.c`). Linux keeps
+-- the float registers too, but nothing here needs that.
+abbrev pub may_change : (r : ℕ) → Bool
+may_change r = eqb r 0 || (eqb r 8 || leb 32 r)
+
+-- The flags may be anything.
 pub record Resumed (before : Registers) (result : ℤ) (after : Registers) : Type 0 where
   pub is_next : counter_in after ≡ counter_in before + 4
   pub has_result :
       from_bits i64 (usual_answer (register_in before) (register_in after 0)) ≡ result
-  pub keeps : (r : ℕ) → eqb r 0 ≡ false → register_in after r ≡ register_in before r
+  pub keeps : (r : ℕ) → may_change r ≡ false → register_in after r ≡ register_in before r
+
+-- The new thread of a `clone` starts after the same `svc`, on its own stack. It has its parent's other
+-- registers (`copy_thread` in Linux 6.8's `arch/arm64/kernel/process.c`).
+pub record Forked (parent child : Registers) : Type 0 where
+  pub is_next : counter_in child ≡ counter_in parent + 4
+  pub has_result : register_in child 0 ≡ 0
+  pub has_stack : register_in child 31 ≡ register_in parent 1
+  pub keeps : (r : ℕ)
+      → may_change r || eqb r 31 ≡ false
+      → register_in child r ≡ register_in parent r
+
+abbrev pub called_at : Image → Registers → Option Service
+called_at image registers =
+    let word_at = fetched (code_text image) 4 in
+    let at = counter_in registers in
+    bind (service_of image (word_at at) (register_in registers))
+      (only_if (is_fenced registers.last (word_at at) (word_at (at + 4))))
 
 abbrev pub linux_for : (abi : Abi arm_chip) → Image → Kernel (processor_of arm_chip abi)
 linux_for _ image = record {
-  service_at = λ registers.
-      service_of image (fetched (code_text image) 4 (counter_in registers)) (register_in registers);
+  service_at = called_at image;
   Resumes = Resumed;
-  Forks = λ _ _. ⊥;  -- no thread is ever started
+  Forks = Forked;
 }

@@ -1,0 +1,779 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- New for ARM64.
+
+-- What comes right before a call in an execution: a `dmb ish`, and what Linux loads to find the request. From then on
+-- the thread stays at that call until Linux answers.
+
+use ArmMemory.Arm as Arm
+from ArmMemory.Arm use Execution, Span, dmb_ish, ldapr
+from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.assembler.specs.Arm64.Atomics use Sharing, encode_atomic, ldar, sharing_top
+from Rattle.assembler.specs.Arm64.Instructions use dmb
+from Rattle.assembler.specs.Arm64.Processor use Registers, arm_chip, around, core_in, counter_in
+from Rattle.assembler.specs.Lemmas.Atomics use has_top
+from Rattle.assembler.specs.Running use Abi, processor_of
+from Rattle.linux.specs.Effects use Does, Flow, anywhere, atomically, done_by, plainly
+from Rattle.linux.specs.Kernel use Forked, Resumed, dmb_word, linux_for
+from Rattle.linux.specs.Lemmas.Called use Ends, trap_ends
+from Rattle.linux.specs.Lemmas.Fences use fine, same_calls
+from Rattle.linux.specs.Lemmas.Kernel use decodes_dmb, has_fence
+from Rattle.linux.specs.Lemmas.Parts use IsFirst, further, is_longer_run, itself, step_thread
+from Rattle.linux.specs.Lemmas.Served use alike_by
+from Rattle.linux.specs.Lemmas.Settled use grows
+from Rattle.linux.specs.Lemmas.Taken use is_step
+from Rattle.linux.specs.Lemmas.Tasks use
+    Changed, HasReturn, IsAtFence, IsChild, changes, filled, is_same, is_started, is_woken,
+    some_bytes
+from Rattle.linux.specs.Lemmas.Tested use AreFine, IsFine, IsOutside, all_fine
+from Rattle.linux.specs.Lemmas.Turns use IsStart, at_other, at_own
+from Rattle.linux.specs.Lemmas.Whole use comes
+from Rattle.linux.specs.Parallel use
+    IsAlike, IsBy, MayLoad, MayStore, Reaches, Shows, State, Step, begins, enters, goes_on, leaves,
+    loads, resumes, runs, serves, sleeps, stores
+from RattleFunction.Processor use Cpu, Image
+from RattleLists.Cases use same_some
+from RattleMemory.Memory use ThreadId
+from RattleThreads.Buffers use Holds, Patch, assigned, no_patch
+from RattleThreads.Kernel use Kernel, Service, found_in, waits
+from RattleThreads.Machine use
+    Host, KernelStep, Phase, Process, Task, absent, answered, asleep, ends, entered, executing,
+    grants_thread, in_kernel, ready, wakes_some
+from RattleThreads.Runs use is_answered
+from native.Decide use dec_lt, ℕ_discrete
+from std.Bool use Bool, false, true
+from std.List use [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- Only a `dmb ish` leaves its word behind.
+fences_only :
+    {image : Image} {before after : Cpu Registers} {flow : Flow} {it : Option Arm.Instruction}
+    → Does image before after flow it
+    → after.registers.last ≡ dmb_word
+    → it ≡ some dmb_ish
+fences_only {image} {before} {after} (plainly i is_it (after_it, t, goes, _, is_last)) is_fence =
+    let step =
+      is_step (around image anywhere anywhere) (counter_in before.registers) (core_in before) i
+        after_it t is_it goes in
+    let is_word : step.word ≡ dmb_word =
+      same_some (sym step.is_word ∙ is_last ∙ ap (λ (n : ℕ). some n) is_fence) in
+    let is_dmb : i ≡ dmb = same_some (sym (rw is_word at step.is_it) ∙ decodes_dmb) in
+    ap (λ i. done_by i (core_in before) (core_in after)) is_dmb
+fences_only (atomically i _ is_next _ (j, too, _, is_last) _) is_fence =
+    let is_word : encode_atomic i ≡ dmb_word =
+      same_some (sym is_next.is_word ∙ is_last ∙ ap (λ (n : ℕ). some n) is_fence) in
+    absurd (by_top i.does (sym (has_top i is_next.fits) ∙ ap (λ n. n / 0x200000 % 512) is_word))
+  where
+    by_top : (does : Sharing) → ¬ (sharing_top does ≡ dmb_word / 0x200000 % 512)
+    by_top ldar never = omega never
+    by_top _ never = omega never
+
+-- It is in no call, or that has its answer.
+abbrev pub IsOut : {abi : Abi arm_chip} → Task (processor_of arm_chip abi) → Type 0
+IsOut (ready _) = Unit
+IsOut (in_kernel _ _ (answered _)) = Unit
+IsOut _ = ⊥
+
+mod _ {abi : Abi arm_chip} (host : Host (processor_of arm_chip abi)) {x : Execution}
+    {first : Process (processor_of arm_chip abi)} where
+  -- What Linux has loaded of a request from the `from`-th instruction on, before the `until`-th.
+  pub data Loaded (id : ThreadId) (from until : ℕ) (registers : Registers)
+      : (seen : Patch) → Type 0 where
+    none_yet : Loaded id from until registers no_patch
+    one_more : {seen : Patch} {address value n : ℕ}
+        → Loaded id from until registers seen
+        → MayLoad host seen (ready registers) address
+        → from ≤ n
+        → n < until
+        → IsBy host x id n (ldapr (record { start = address; bytes = [ value ] }))
+        → Loaded id from until registers (assigned seen address (some value))
+
+  abbrev pub OnlyLoads : ThreadId → (fence until : ℕ) → Type 0
+  OnlyLoads id fence until =
+      (m : ℕ) → fence < m → m < until → x.thread m ≡ id → (old : Span) × (x.does m ≡ ldapr old)
+
+  pub record AfterFence (id : ThreadId) (registers : Registers) (until : ℕ) (seen : Patch)
+      : Type 0 where
+    pub fence : ℕ
+    pub is_before : fence < until
+    pub is_by : IsBy host x id fence dmb_ish
+    pub loaded : Loaded id (suc fence) until registers seen
+    pub only_loads : OnlyLoads id fence until
+
+  -- It is about to do the fence, or about to call, or in the call, which has no answer yet.
+  pub data IsAtCall (id : ThreadId) (fence : ℕ) (registers : Registers) (service : Option Service)
+      (m : ℕ) (then : State host) : Type 0 where
+    not_yet : m ≡ fence → IsOut (then.process.tasks id) → IsAtCall id fence registers service m then
+    about_to :
+        then.process.tasks id ≡ ready registers
+        → OnlyLoads id fence m
+        → IsAtCall id fence registers service m then
+    is_in : {own : Service} {phase : Phase}
+        → then.process.tasks id ≡ in_kernel registers own phase
+        → is_answered (then.process.tasks id) ≡ false
+        → service ≡ some own
+        → IsAtCall id fence registers service m then
+
+  abbrev pub AllSince :
+      ThreadId
+      → (fence : ℕ) → Registers
+      → Option Service
+      → {n : ℕ} {now : State host} → Reaches host x first n now
+      → Type 0
+  AllSince id fence registers service part =
+      (m : ℕ) (then : State host) (before : Reaches host x first m then)
+      → IsFirst before part
+      → fence ≤ m
+      → IsAtCall id fence registers service m then
+
+  -- The call that a thread is in.
+  pub record Calls (id : ThreadId) (registers : Registers) (service : Service) (called : ℕ) {n : ℕ}
+      {now : State host} (part : Reaches host x first n now) : Type 0 where
+    pub asked : Service
+    pub asks : host.kernel.service_at registers ≡ some asked
+    pub seen : Patch
+    pub after : AfterFence id registers called seen
+    pub is_found : (bytes : ℕ → ℕ) → Holds bytes seen → found_in bytes asked ≡ service
+    pub is_later : called ≤ n
+    pub since : AllSince id after.fence registers (some service) part
+
+  -- No other thread has done anything.
+  abbrev pub IsOnly :
+      ThreadId → (n : ℕ) (tasks : ThreadId → Task (processor_of arm_chip abi)) → Type 0
+  IsOnly id n tasks =
+      ((other : ThreadId) → ¬ (other ≡ id) → tasks other ≡ absent)
+      × ((m : ℕ) → m < n → x.thread m ≡ id)
+
+  -- An `svc` comes later, or never.
+  abbrev NoCall : Registers → Type 0
+  NoCall registers = ¬ (registers.last ≡ dmb_word) ⊎ IsAtFence host.image (counter_in registers)
+
+  -- For a thread at this task, with what Linux has seen for it and where it called last.
+  abbrev pub Since :
+      ThreadId
+      → {n : ℕ} {now : State host} → Reaches host x first n now
+      → (tasks : ThreadId → Task (processor_of arm_chip abi)) (seen : Patch) (called : ℕ)
+        (task : Task (processor_of arm_chip abi))
+      → Type 0
+  Since id {n} part tasks seen _ (ready registers) =
+      ((it : AfterFence id registers n seen) × AllSince id it.fence registers none part)
+      ⊎ (Loaded id 0 n registers seen × (NoCall registers ⊎ IsOnly id n tasks))
+  Since id {n} part tasks _ called (in_kernel registers service phase) =
+      (is_answered {processor = processor_of arm_chip abi} (in_kernel registers service phase)
+        ≡ true)
+      ⊎ (Ends service ⊎ (Calls id registers service called part ⊎ IsOnly id n tasks))
+  Since _ _ _ _ _ _ = Unit {0}
+
+  abbrev pub IsSince : ThreadId → {n : ℕ} {now : State host} → Reaches host x first n now → Type 0
+  IsSince id {now = now} part =
+      Since id part now.process.tasks (now.seen id) (now.called id) (now.process.tasks id)
+
+  -- ## One step
+
+  no_loads_yet : {id : ThreadId} {from until : ℕ} {registers : Registers} {seen : Patch}
+      → Loaded id from until registers seen
+      → host.kernel.service_at registers ≡ none
+      → seen ≡ no_patch
+  no_loads_yet none_yet _ = refl
+  no_loads_yet (one_more _ (_, asks, _) _ _ _) nothing = absurd (cc only (asks, nothing))
+
+  loaded_on : {id : ThreadId} {from until later : ℕ} {registers : Registers} {seen : Patch}
+      → until ≤ later
+      → Loaded id from until registers seen
+      → Loaded id from later registers seen
+  loaded_on _ none_yet = none_yet
+  loaded_on more (one_more before may low high is_by) =
+      one_more (loaded_on more before) may low (omega (high, more)) is_by
+
+  all_on :
+      {id : ThreadId} {fence : ℕ} {registers : Registers} {service : Option Service} {n later : ℕ}
+      {now next : State host} {part : Reaches host x first n now} {own : ThreadId}
+      {going : now.process.ended ≡ none} {step : Step host x n now own later next}
+      → AllSince id fence registers service part
+      → IsAtCall id fence registers service later next
+      → AllSince id fence registers service (goes_on own part going step)
+  all_on since here _ _ _ itself _ = here
+  all_on since here m then before (further it) more = since m then before it more
+
+  -- Without an instruction, a thread doesn't get out of a call that has no answer.
+  was_out_before : {n : ℕ} {own : ThreadId} {later : ℕ} {now next : State host}
+      → Step host x n now own later next
+      → later ≤ n
+      → (id : ThreadId) → IsOut (next.process.tasks id)
+      → IsOut (now.process.tasks id)
+  was_out_before {n} {own} {now = now} step low id = by_step step low
+    where
+      by_task : {task : Task (processor_of arm_chip abi)}
+          → (id ≡ own → IsOut task → IsOut (now.process.tasks id))
+          → IsOut (assigned now.process.tasks own task id)
+          → IsOut (now.process.tasks id)
+      by_task {task} for_own out = elim (ℕ_discrete id own) [
+        | yes same ↦ for_own same (
+            subst IsOut
+              (ap (assigned now.process.tasks own task) same ∙ at_own now.process.tasks own task)
+              out)
+        | no other ↦ subst IsOut (at_other now.process.tasks own task id other) out
+      ]
+
+      by_step : {later : ℕ} {next : State host}
+          → Step host x n now own later next
+          → later ≤ n
+          → IsOut (next.process.tasks id)
+          → IsOut (now.process.tasks id)
+      by_step (runs {it = none} is_ready _ _ _) _ =
+          by_task λ same _. rw (ap now.process.tasks same ∙ is_ready) tt
+      by_step (enters _ _ _) _ = by_task λ _ never. absurd never
+      by_step (resumes is_there _ _) _ =
+          by_task λ same _. rw (ap now.process.tasks same ∙ is_there) tt
+      by_step (leaves _) _ = by_task λ _ never. absurd never
+      by_step _ low = absurd (omega low)
+
+  was_out :
+      {m : ℕ} {then : State host} {before : Reaches host x first m then} {n : ℕ} {now : State host}
+      {part : Reaches host x first n now} (id : ThreadId)
+      → IsFirst before part
+      → n ≤ m
+      → IsOut (now.process.tasks id)
+      → IsOut (then.process.tasks id)
+  was_out _ itself _ out = out
+  was_out id (further {step = step} it) low out =
+      was_out id it (omega (grows step, low))
+        (was_out_before step (omega (is_longer_run it, low)) id out)
+
+  loads_on : {id : ThreadId} {fence n later : ℕ}
+      → OnlyLoads id fence n
+      → ((m : ℕ) → n ≤ m → m < later → x.thread m ≡ id → (old : Span) × (x.does m ≡ ldapr old))
+      → OnlyLoads id fence later
+  loads_on {n} before more m high low own = elim (dec_lt m n) [
+    | yes early ↦ before m high early own
+    | no late ↦ more m (omega late) low own
+  ]
+
+  only_on :
+      {id : ThreadId} {n later : ℕ} {tasks after : ThreadId → Task (processor_of arm_chip abi)}
+      → IsOnly id n tasks
+      → ((other : ThreadId) → ¬ (other ≡ id) → after other ≡ tasks other)
+      → ((m : ℕ) → n ≤ m → m < later → x.thread m ≡ id)
+      → IsOnly id later after
+  only_on {n} (absent_there, mine) same more =
+      (λ other apart. same other apart ∙ absent_there other apart,
+        λ m low. elim (dec_lt m n) [ yes early ↦ mine m early | no late ↦ more m (omega late) low ])
+
+  abbrev has_answer : Registers → Service → Phase → Bool
+  has_answer registers service phase =
+      is_answered {processor = processor_of arm_chip abi} (in_kernel registers service phase)
+
+  mod _ {n later : ℕ} {now next : State host} {part : Reaches host x first n now} {own : ThreadId}
+      {going : now.process.ended ≡ none} {step : Step host x n now own later next} where
+    ready_on : {id : ThreadId} {registers : Registers} {seen after : Patch} (called : ℕ)
+        → next.process.tasks id ≡ ready registers
+        → n ≤ later
+        → ((m : ℕ) → n ≤ m → m < later → x.thread m ≡ id → (old : Span) × (x.does m ≡ ldapr old))
+        → (IsOnly id n now.process.tasks → IsOnly id later next.process.tasks)
+        → ((from : ℕ)
+            → from ≤ n
+            → Loaded id from n registers seen
+            → Loaded id from later registers after)
+        → Since id part now.process.tasks seen called (ready registers)
+        → Since id (goes_on own part going step) next.process.tasks after called (ready registers)
+    ready_on _ is_there low more only loaded (inl (it, since)) =
+        let loads_too = loads_on it.only_loads more in
+        inl
+          (record {
+            fence = it.fence;
+            is_before = omega (it.is_before, low);
+            is_by = it.is_by;
+            loaded = loaded (suc it.fence) (omega it.is_before) it.loaded;
+            only_loads = loads_too;
+          },
+            all_on since (about_to is_there loads_too))
+    ready_on _ is_there _ _ only loaded (inr (it, place)) =
+        inr (loaded 0 omega it,
+          elim place [ inl no_call ↦ inl no_call | inr alone ↦ inr (only alone) ])
+
+    call_on :
+        {id : ThreadId} {registers : Registers} {service : Service} {phase into : Phase}
+        {seen after : Patch} {called : ℕ}
+        → next.process.tasks id ≡ in_kernel registers service into
+        → ((has_answer registers service phase ≡ true) → has_answer registers service into ≡ true)
+        → (IsOnly id n now.process.tasks
+            → (has_answer registers service into ≡ true) ⊎ IsOnly id later next.process.tasks)
+        → n ≤ later
+        → Since id part now.process.tasks seen called (in_kernel registers service phase)
+        → Since id
+            (goes_on own part going step)
+            next.process.tasks after called
+            (in_kernel registers service into)
+    call_on _ answers _ _ (inl it) = inl (answers it)
+    call_on _ _ _ _ (inr (inl over)) = inr (inl over)
+    call_on _ _ only _ (inr (inr (inr alone))) = elim (only alone) [
+      | inl answered_now ↦ inl answered_now
+      | inr still ↦ inr (inr (inr still))
+    ]
+    call_on {id = id} {registers = registers} {service = service} {into = into} {called = called}
+          is_there _ _ more (inr (inr (inl calls))) =
+        by_answer (has_answer registers service into) refl
+      where
+        by_answer : (answer : Bool)
+            → has_answer registers service into ≡ answer
+            → (has_answer registers service into ≡ true)
+              ⊎ (Ends service
+                  ⊎ (Calls id registers service called (goes_on own part going step)
+                      ⊎ IsOnly id later next.process.tasks))
+        by_answer true it = inl it
+        by_answer false it = inr (inr (inl (record {
+          asked = calls.asked;
+          asks = calls.asks;
+          seen = calls.seen;
+          after = calls.after;
+          is_found = calls.is_found;
+          is_later = omega (calls.is_later, more);
+          since = all_on calls.since (is_in is_there (rw is_there it) refl);
+        })))
+
+  -- An `svc` needs a fence right before it.
+  no_call :
+      (is_linux : host.kernel ≡ linux_for abi host.image) {registers : Registers}
+      {service : Service}
+      → NoCall registers
+      → host.kernel.service_at registers ≡ some service
+      → Ends service
+  no_call is_linux {registers} {service} never asks =
+      let asked = sym (same_calls {host = host} is_linux registers) ∙ asks in
+      elim (has_fence host.image registers asked) [
+        | inl trapped ↦ trap_ends host.image registers asked trapped
+        | inr is_last ↦ elim never [
+          | inl not_last ↦ absurd (not_last is_last)
+          | inr at_fence ↦ absurd (grind_qf only (rw at_fence at asked))
+        ]
+      ]
+
+  no_step_after :
+      {now : Process (processor_of arm_chip abi)} {id : ThreadId} {registers : Registers}
+      {service : Service} {phase into : Phase} {after : Process (processor_of arm_chip abi)}
+      → KernelStep host now id registers service phase into after
+      → has_answer registers service phase ≡ false
+  no_step_after ends = refl
+  no_step_after _ = refl
+
+  -- Only its parent can start one, and only a call that is over by then.
+  still_absent :
+      {now : Process (processor_of arm_chip abi)} {id : ThreadId} {registers : Registers}
+      {service : Service} {phase into : Phase} {after : Process (processor_of arm_chip abi)}
+      → KernelStep host now id registers service phase into after
+      → (has_answer registers service into ≡ true) ⊎ (after.tasks ≡ now.tasks)
+  still_absent (grants_thread _ _ _ _) = inl refl
+  still_absent (wakes_some _ _ _ _ _) = inl refl
+  still_absent _ = inr refl
+
+  alike_answered : (registers : Registers) (service : Service) (into next : Phase)
+      → IsAlike service into next
+      → has_answer registers service into ≡ has_answer registers service next
+  alike_answered registers service =
+      alike_by (has_answer registers service) (λ _ _ _ _. refl) service
+
+  is_active : {n : ℕ} {own : ThreadId} {later : ℕ} {now next : State host}
+      → Step host x n now own later next
+      → ¬ (now.process.tasks own ≡ absent)
+  is_active (runs is_there _ _ _) none_there = cc only (is_there, none_there)
+  is_active (enters is_there _ _) none_there = cc only (is_there, none_there)
+  is_active (serves is_there _ _ _) none_there = cc only (is_there, none_there)
+  is_active (sleeps _ is_there _ _ _ _) none_there = cc only (is_there, none_there)
+  is_active (resumes is_there _ _) none_there = cc only (is_there, none_there)
+  is_active (leaves is_there) none_there = cc only (is_there, none_there)
+  is_active {own = own} {now = now} (loads {address = address} is_there may _) none_there =
+      subst (λ task. MayLoad host (now.seen own) task address) (sym is_there ∙ none_there) may
+  is_active (stores {address = address} {value = value} is_there may _) none_there =
+      subst (λ task. MayStore host task address value) (sym is_there ∙ none_there) may
+
+  mod _ {n later : ℕ} {now next : State host} {part : Reaches host x first n now} {own : ThreadId}
+      {going : now.process.ended ≡ none} {step : Step host x n now own later next} where
+    -- Another thread's step leaves it where it is, or wakes or starts it.
+    since_beside :
+        {id : ThreadId} {Begins : Registers → Type 0} {count more called : ℕ}
+        {before after : Task (processor_of arm_chip abi)}
+        → ¬ (id ≡ own)
+        → Changed Begins count more id before after
+        → next.process.tasks id ≡ after
+        → ((child : Registers) → Begins child → IsAtFence host.image (counter_in child))
+        → (count ≤ id → now.seen id ≡ no_patch)
+        → Since id part now.process.tasks (now.seen id) called before
+        → Since id (goes_on own part going step) next.process.tasks (now.seen id) called after
+    since_beside {id = id} {called = called} other (is_same {task}) is_there _ _ was =
+        by_task task is_there was
+      where
+        no_loads :
+            (m : ℕ) → n ≤ m → m < later → x.thread m ≡ id → (old : Span) × (x.does m ≡ ldapr old)
+        no_loads m high low mine = absurd (other (sym mine ∙ step_thread step m high low))
+
+        not_only : ¬ IsOnly id n now.process.tasks
+        not_only (others, _) = is_active step (others own λ same. other (sym same))
+
+        by_task : (task : Task (processor_of arm_chip abi))
+            → next.process.tasks id ≡ task
+            → Since id part now.process.tasks (now.seen id) called task
+            → Since id (goes_on own part going step) next.process.tasks (now.seen id) called task
+        by_task (ready _) is_there was =
+            ready_on called is_there (grows step) no_loads (λ only. absurd (not_only only))
+              (λ _ _. loaded_on (grows step)) was
+        by_task (in_kernel _ _ _) is_there was =
+            call_on {seen = now.seen id} {after = now.seen id} is_there (λ it. it)
+              (λ only. absurd (not_only only)) (grows step) was
+        by_task (executing _ _) _ _ = tt
+        by_task absent _ _ = tt
+    since_beside _ is_woken _ _ _ _ = inl refl
+    since_beside _ (is_started {child = child} can_begin is_id _) _ at_fence is_empty _ =
+        inr (subst (Loaded _ 0 _ child) (sym (is_empty (omega is_id))) none_yet,
+          inl (inr (at_fence child can_begin)))
+
+  mod _ {n : ℕ} {now : State host} {part : Reaches host x first n now} (own : ThreadId)
+      (going : now.process.ended ≡ none) where
+    -- Its call begins after a fence, or right there with nothing else about, or it ends the process.
+    since_called :
+        {registers : Registers} {service found : Service} {next : State host}
+        {step : Step host x n now own n next}
+        → host.kernel ≡ linux_for abi host.image
+        → host.kernel.service_at registers ≡ some service
+        → ((bytes : ℕ → ℕ) → Holds bytes (now.seen own) → found_in bytes service ≡ found)
+        → next.process.tasks own ≡ in_kernel registers found entered
+        → ((other : ThreadId)
+            → ¬ (other ≡ own)
+            → next.process.tasks other ≡ now.process.tasks other)
+        → Since own part now.process.tasks (now.seen own) (now.called own) (ready registers)
+        → Since own
+            (goes_on own part going step)
+            next.process.tasks
+            (now.seen own)
+            n
+            (in_kernel registers found entered)
+    since_called {registers} {service} {found} {next} _ asks finds is_there _ (inl (it, since)) =
+        inr (inr (inl (record {
+          asked = service;
+          asks = asks;
+          seen = now.seen own;
+          after = it;
+          is_found = finds;
+          is_later = omega;
+          since = all_on in_call (is_in is_there (rw is_there refl) refl);
+        })))
+      where
+        in_call : AllSince own it.fence registers (some found) part
+        in_call m then before is_part more = elim (since m then before is_part more) [
+          | not_yet same out ↦ not_yet same out
+          | about_to there loads_only ↦ about_to there loads_only
+          | is_in _ _ never ↦ absurd (cc only never)
+        ]
+    since_called {found = found} is_linux asks finds _ _ (inr (_, inl never)) =
+        let (status, is_end) = no_call is_linux never asks in
+        let seen = now.seen own in
+        inr (
+          inl (status,
+            sym (finds (filled seen) (some_bytes seen)) ∙ ap (found_in (filled seen)) is_end))
+    since_called _ _ _ _ same (inr (_, inr only)) =
+        inr (inr (inr (only_on only same λ m high low. absurd (omega (high, low)))))
+
+    -- An instruction of its own. After a `dmb ish` it may be at an `svc`.
+    since_ran :
+        {before after : Cpu Registers} {flow : Flow} {it : Option Arm.Instruction}
+        {later called : ℕ} {next : State host} {step : Step host x n now own later next}
+        → now.process.tasks own ≡ ready before.registers
+        → host.kernel.service_at before.registers ≡ none
+        → Does host.image before after flow it
+        → Shows host x own n flow it (now.sources own)
+        → later ≡ elim it [ none ↦ n | some _ ↦ suc n ]
+        → next.process.tasks own ≡ ready after.registers
+        → Since own part now.process.tasks (now.seen own) (now.called own) (ready before.registers)
+        → Since own
+            (goes_on own part going step)
+            next.process.tasks
+            (now.seen own)
+            called
+            (ready after.registers)
+    since_ran {before} {after} {flow} {it} {later} {called} {next} {step} is_ready asks does shows
+          is_later is_there was =
+        elim (ℕ_discrete after.registers.last dmb_word) [
+          | no other ↦ inr (empty 0, inl (inl other))
+          | yes is_fence ↦ by_fence it (fences_only does is_fence) shows is_later
+        ]
+      where
+        empty : (from : ℕ) → Loaded own from later after.registers (now.seen own)
+        empty from = subst (Loaded own from later after.registers) (sym nothing) none_yet
+          where
+            nothing : now.seen own ≡ no_patch
+            nothing = elim was [
+              | inl (it, _) ↦ no_loads_yet it.loaded asks
+              | inr (loaded, _) ↦ no_loads_yet loaded asks
+            ]
+
+        by_fence : (it : Option Arm.Instruction)
+            → it ≡ some dmb_ish
+            → Shows host x own n flow it (now.sources own)
+            → later ≡ elim it [ none ↦ n | some _ ↦ suc n ]
+            → Since own
+                (goes_on own part going step)
+                next.process.tasks
+                (now.seen own)
+                called
+                (ready after.registers)
+        by_fence none never _ _ = absurd (cc only never)
+        by_fence (some _) is_dmb ((mine, does_it), _) is_later =
+            let nothing_since : OnlyLoads own n later =
+              λ m high low. absurd (omega (high, low, is_later)) in
+            inl
+              (record {
+                fence = n;
+                is_before = omega is_later;
+                is_by = (mine, does_it ∙ same_some is_dmb);
+                loaded = empty (suc n);
+                only_loads = nothing_since;
+              },
+                all_on
+                  (λ m then before is_part more.
+                    not_yet (omega (more, is_longer_run is_part))
+                      (was_out own is_part more (rw is_ready tt)))
+                  (about_to is_there nothing_since))
+
+    -- A step of Linux for its call, or a load or a store.
+    since_served :
+        {registers : Registers} {service : Service} {phase into : Phase} {later : ℕ} {seen : Patch}
+        {next : State host} {step : Step host x n now own later next}
+        → next.process.tasks own ≡ in_kernel registers service into
+        → (has_answer registers service phase ≡ true → has_answer registers service into ≡ true)
+        → (has_answer registers service into ≡ true)
+          ⊎ ((other : ThreadId)
+              → ¬ (other ≡ own)
+              → next.process.tasks other ≡ now.process.tasks other)
+        → Since own part now.process.tasks
+            (now.seen own)
+            (now.called own)
+            (in_kernel registers service phase)
+        → Since own
+            (goes_on own part going step)
+            next.process.tasks seen
+            (now.called own)
+            (in_kernel registers service into)
+    since_served {seen = seen} {step = step} is_there answers others was =
+        call_on {seen = now.seen own} {after = seen} is_there answers
+          (λ only. elim others [
+            | inl answer ↦ inl answer
+            | inr same ↦ inr (only_on only same (step_thread step))
+          ])
+          (grows step) was
+
+    since_loaded :
+        {address value : ℕ} {next : State host} {step : Step host x n now own (suc n) next}
+        (task : Task (processor_of arm_chip abi))
+        → next.process.tasks own ≡ task
+        → ((other : ThreadId)
+            → ¬ (other ≡ own)
+            → next.process.tasks other ≡ now.process.tasks other)
+        → MayLoad host (now.seen own) task address
+        → IsBy host x own n (ldapr (record { start = address; bytes = [ value ] }))
+        → Since own part now.process.tasks (now.seen own) (now.called own) task
+        → Since own
+            (goes_on own part going step)
+            next.process.tasks
+            (assigned (now.seen own) address (some value))
+            (now.called own)
+            task
+    since_loaded {step = step} (ready _) is_there others may (mine, does_it) was =
+        ready_on (now.called own) is_there omega (λ m high low _. (_, ap x.does omega ∙ does_it))
+          (λ only. only_on only others (step_thread step))
+          (λ from low before. one_more (loaded_on omega before) may low omega (mine, does_it)) was
+    since_loaded (in_kernel _ _ _) is_there others _ _ was =
+        since_served {seen = now.seen own} is_there (λ it. it) (inr others) was
+    since_loaded (executing _ _) _ _ _ _ _ = tt
+    since_loaded absent _ _ _ _ _ = tt
+
+  -- ## In all that a process does
+
+  mod _ (start : IsStart host first) where
+    pub outside : (id : ThreadId) → IsOutside host start.is_linux (first.tasks id)
+    outside id = by_task (first.tasks id) (start.is_ready id)
+      where
+        by_task : (task : Task (processor_of arm_chip abi))
+            → elim task [ ready _ ↦ Unit | absent ↦ Unit | _ ↦ ⊥ ]
+            → IsOutside host start.is_linux task
+        by_task (ready _) _ = tt
+        by_task absent _ = tt
+        by_task (executing _ _) never = absurd never
+        by_task (in_kernel _ _ _) never = absurd never
+
+    -- Where a call goes back to, for as long as the thread is in it.
+    returns :
+        {n : ℕ} {now : State host} {id : ThreadId} {registers : Registers} {service : Service}
+        {phase : Phase}
+        → Reaches host x first n now
+        → now.process.tasks id ≡ in_kernel registers service phase
+        → HasReturn host.image registers service phase
+    unfolding AreFine
+    returns {now = now} {id = id} part is_there =
+        subst (λ task. IsFine host start.is_linux task (now.sources id)) is_there
+          (all_fine host start.is_linux outside part id)
+
+    child_at_fence : {registers child : Registers} {service : Service} {phase : Phase}
+        → HasReturn host.image registers service phase
+        → IsChild host registers service child
+        → IsAtFence host.image (counter_in child)
+    child_at_fence {registers} {child} (inl it) (_, forks) =
+        let is_forked : Forked registers child =
+          subst (λ (kernel : Kernel (processor_of arm_chip abi)). kernel.Forks registers child)
+            start.is_linux forks in
+        rw is_forked.is_next it
+    child_at_fence (inr (_, is_end, _)) (is_start, _) = absurd (cc only (is_end, is_start))
+
+    since_own :
+        {n : ℕ} {own : ThreadId} {later : ℕ} {now next : State host}
+        {part : Reaches host x first n now} (going : now.process.ended ≡ none)
+        (step : Step host x n now own later next)
+        → IsSince own part
+        → IsSince own (goes_on own part going step)
+    since_own {own = own} {now = now} {part = part} going
+          (runs {after = after} is_there asks does shows) was =
+        let is_next = at_own now.process.tasks own (ready after.registers) in
+        rw is_next (
+          since_ran {part = part} own going {called = now.called own}
+            {step = runs is_there asks does shows} is_there asks does shows refl is_next
+            (rw is_there at was))
+    since_own {own = own} {now = now} going (loads {task} {address} {value} is_there may is_by)
+          was =
+        rw (is_there, at_own now.seen own (assigned (now.seen own) address (some value)))
+          (since_loaded own going task is_there (λ _ _. refl) may is_by (rw is_there at was))
+    since_own {own = own} {now = now} going (stores {task = in_kernel _ _ _} is_there _ _) was =
+        rw is_there (
+          since_served own going {seen = now.seen own} is_there (λ it. it) (inr λ _ _. refl)
+            (rw is_there at was))
+    since_own _ (stores {task = ready _} _ never _) _ = absurd never
+    since_own _ (stores {task = executing _ _} _ never _) _ = absurd never
+    since_own _ (stores {task = absent} _ never _) _ = absurd never
+    since_own {n} {own} {now = now} going (enters {registers} {found = found} is_there asks finds)
+          was =
+        let is_next = at_own now.process.tasks own (in_kernel registers found entered) in
+        rw (is_next, at_own now.called own n)
+          (since_called own going start.is_linux asks finds is_next
+            (at_other now.process.tasks own (in_kernel registers found entered))
+            (rw is_there at was))
+    since_own {own = own} {now = now} going
+          (serves {registers} {service} {phase} {next} {after} is_there steps _ _) was =
+        let seen = now.seen own in
+        let (_, into, alike, step) = steps (filled seen) (some_bytes seen) in
+        let same = alike_answered registers service into next alike in
+        let its = in_kernel registers service next in
+        let is_next = at_own after.tasks own its in
+        rw is_next (
+          since_served own going {seen = seen} is_next
+            (λ never. absurd (cc only (no_step_after step, never)))
+            (elim (still_absent step) [
+              | inl answer ↦ inl (sym same ∙ answer)
+              | inr kept ↦ inr λ other apart.
+                  at_other after.tasks own its other apart
+                  ∙ ap (λ (tasks : ThreadId → Task (processor_of arm_chip abi)). tasks other) kept
+            ])
+            (rw is_there at was))
+    since_own {own = own} {now = now} going
+          (sleeps {registers} {address} {expected} {timeout} _ is_there _ _ _ _) was =
+        let its = in_kernel registers (waits address expected timeout) (asleep true) in
+        let is_next = at_own now.process.tasks own its in
+        rw is_next (
+          since_served own going {phase = entered} {seen = now.seen own} is_next
+            (λ never. absurd (cc only never)) (inr (at_other now.process.tasks own its))
+            (rw is_there at was))
+    since_own {own = own} {now = now} {part = part} going
+          (resumes {before} {after} is_there resumed _) _ =
+        let is_resumed : Resumed before _ after =
+          subst (λ (kernel : Kernel (processor_of arm_chip abi)). kernel.Resumes before _ after)
+            start.is_linux resumed in
+        rw (at_own now.process.tasks own (ready after), at_own now.seen own no_patch)
+          (inr (none_yet,
+            inl (elim (returns part is_there) [
+              | inl fence ↦ inr (rw is_resumed.is_next fence)
+              | inr (_, _, never) ↦ absurd (cc only never)
+            ])))
+    since_own {own = own} {now = now} going (leaves _) _ =
+        rw (at_own now.process.tasks own absent) tt
+
+    beside_other :
+        {n : ℕ} {own : ThreadId} {later : ℕ} {now next : State host}
+        {part : Reaches host x first n now} (runs_first : first.ended ≡ none)
+        (going : now.process.ended ≡ none) (step : Step host x n now own later next) (id : ThreadId)
+        → ¬ (id ≡ own)
+        → IsSince id part
+        → IsSince id (goes_on own part going step)
+    beside_other {n} {own} {now = now} {part = part} runs_first going step id other was =
+        by_step step
+      where
+        same : {later : ℕ} {next : State host} (step : Step host x n now own later next)
+            → next.process.tasks id ≡ now.process.tasks id
+            → next.seen id ≡ now.seen id
+            → next.called id ≡ now.called id
+            → IsSince id (goes_on own part going step)
+        same step is_there same_seen same_called =
+            rw (is_there, same_seen, same_called)
+              (since_beside {step = step} {Begins = λ _. ⊥} {count = suc id} {more = suc id} other
+                is_same is_there (λ _ never. absurd never) (λ high. absurd (omega high)) was)
+
+        by_step : {later : ℕ} {next : State host} (step : Step host x n now own later next)
+            → IsSince id (goes_on own part going step)
+        by_step (runs is_there asks does shows) =
+            same (runs is_there asks does shows) (at_other now.process.tasks own _ id other) refl
+              refl
+        by_step (loads is_there may is_by) =
+            same (loads is_there may is_by) refl (at_other now.seen own _ id other) refl
+        by_step (stores is_there may is_by) =
+            same (stores is_there may is_by) refl (at_other now.seen own _ id other) refl
+        by_step (enters is_there asks finds) =
+            same (enters is_there asks finds) (at_other now.process.tasks own _ id other) refl
+              (at_other now.called own n id other)
+        by_step
+              (serves {registers} {service} {next = next} {after = after} is_there steps awake
+                is_by) =
+            let (_, _, _, step) = steps (filled (now.seen own)) (some_bytes (now.seen own)) in
+            let its = in_kernel registers service next in
+            let is_next = at_other after.tasks own its id other in
+            rw is_next (
+              since_beside {step = serves is_there steps awake is_by} other (changes step id)
+                is_next (λ _. child_at_fence (returns part is_there))
+                (λ high. ((fine start runs_first (comes part going)).is_absent id high).1) was)
+        by_step (sleeps bytes is_there finds one two three) =
+            same (sleeps bytes is_there finds one two three)
+              (at_other now.process.tasks own _ id other) refl refl
+        by_step (resumes is_there resumed zeros) =
+            same (resumes is_there resumed zeros) (at_other now.process.tasks own _ id other)
+              (at_other now.seen own no_patch id other) refl
+        by_step (leaves is_there) =
+            same (leaves is_there) (at_other now.process.tasks own absent id other) refl refl
+
+    -- Each call has its fence, and all that Linux found it from is loaded after that. A process starts with one thread.
+    pub all_since :
+        first.ended ≡ none
+        → ((id : ThreadId) → ¬ (id ≡ 0) → first.tasks id ≡ absent)
+        → {n : ℕ} {now : State host} (part : Reaches host x first n now) (id : ThreadId)
+        → IsSince id part
+    all_since _ is_only begins id = by_task (first.tasks id) refl (start.is_ready id)
+      where
+        by_task : (task : Task (processor_of arm_chip abi))
+            → first.tasks id ≡ task
+            → elim task [ ready _ ↦ Unit | absent ↦ Unit | _ ↦ ⊥ ]
+            → Since id begins first.tasks no_patch 0 task
+        by_task (ready registers) is_there _ = inr (none_yet,
+            inr (λ other apart. is_only other λ same. apart (same ∙ sym is_first),
+              λ _ low. absurd (omega low)))
+          where
+            is_first : id ≡ 0
+            is_first = elim (ℕ_discrete id 0) [
+              | yes same ↦ same
+              | no other ↦ absurd (cc only (is_there, is_only id other))
+            ]
+        by_task absent _ _ = tt
+        by_task (executing _ _) _ never = absurd never
+        by_task (in_kernel _ _ _) _ never = absurd never
+    all_since runs_first is_only (goes_on own before going step) id = elim (ℕ_discrete id own) [
+      | yes same ↦
+          subst (λ id. IsSince id (goes_on own before going step)) (sym same)
+            (since_own going step (all_since runs_first is_only before own))
+      | no other ↦
+          beside_other runs_first going step id other (all_since runs_first is_only before id)
+    ]

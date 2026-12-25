@@ -1,0 +1,89 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- New for ARM64.
+
+-- No two threads of the process ever clash. This stands beside `threads_are_correct`, and has the same premises.
+
+from Prim.Native.Nat use suc, zero, ℕ
+from RattleFunction.Processor use Processor, Rights, atomic, reads
+from RattleInstances.Behavior use IsSafe, Source
+from RattleLanguage.Bytes use range
+from RattleMemory.Memory use ThreadId
+from RattleThreads.Apart use AreApart, StaysApart, may_touch
+from RattleThreads.Buffers use IsPlain
+from RattleThreads.Machine use Host, MayBeAlone, Process, Task, executing
+from RattleThreads.Proofs.Endless.Ghost use ghost_at
+from RattleThreads.Proofs.Endless.Timeline use path_timeline
+from RattleThreads.Proofs.Forward use Forward
+from RattleThreads.Proofs.Solo.Beginning use always
+from RattleThreads.Proofs.Solo.Boot use booting_is_sound, can_boot
+from RattleThreads.Proofs.Solo.Booting use IsBooting, MayBoot, Outcome
+from RattleThreads.Proofs.Solo.Ranks use Bound
+from RattleThreads.Proofs.Theorem use goes_forward
+from RattleThreads.Start use IsStart, Layouts
+from RattleThreads.Theorem use IsLinked
+from std.Bool use false≢true, true
+from std.Path use ap, conn_and, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- Only the main thread runs yet.
+mod _ {processor : Processor} {host : Host processor} (boot : MayBoot host)
+    (now : Process processor) (bound : Bound (Outcome host))
+    (booting : IsBooting boot now bound) where
+  abbrev rights_when : (id : ThreadId) (task : Task processor) → now.tasks id ≡ task → Rights
+  rights_when id (executing start log) is_task =
+      ((booting_is_sound boot now bound booting id).instruction start log is_task).0
+  rights_when _ _ _ = atomic (reads (range 0 0))
+
+  only_main_runs : (id : ThreadId) (task : Task processor) (is_task : now.tasks id ≡ task)
+      → IsPlain (rights_when id task is_task)
+      → id ≡ 0
+  only_main_runs zero _ _ _ = refl
+  only_main_runs (suc n) (executing _ _) is_task _ =
+      absurd (cc only (sym (booting.is_early.no_others n) ∙ is_task))
+  only_main_runs (suc _) _ _ never = absurd never
+
+  only_main_touches : (id : ThreadId) (rights : Rights) (address : ℕ)
+      → may_touch (now.tasks id) rights address ≡ true
+      → id ≡ 0
+  only_main_touches zero _ _ _ = refl
+  only_main_touches (suc n) rights address touches = absurd (false≢true
+        (ap (λ task. may_touch task rights address) (sym (booting.is_early.no_others n)) ∙ touches))
+
+  booting_is_apart : AreApart host now
+  booting_is_apart = record {
+    rights = λ id. rights_when id (now.tasks id) refl;
+    can_run = λ id start log is_task.
+        subst
+          (λ (it : (task : Task processor) × now.tasks id ≡ task).
+            (bytes : ℕ → ℕ) × MayBeAlone host (now.stable id) start log (rights_when id it.0 it.1)
+              bytes)
+          (sym λ i. (is_task i, λ j. conn_and is_task i j))
+          let it = (booting_is_sound boot now bound booting id).instruction start log is_task in
+            (it.1, it.2);
+    is_alone = λ id other address plain _ touches.
+        only_main_touches other _ address touches
+        ∙ sym (only_main_runs id (now.tasks id) refl plain);
+  }
+
+goes_apart :
+    {processor : Processor} {host : Host processor} {source : Source} {first : Process processor}
+    → Forward host source first
+    → StaysApart host first
+goes_apart {host} forward _ now path is_alive =
+    let (line, starts, end, reaches) = path_timeline host path in
+    let it = ghost_at forward line starts end in
+    subst (AreApart host) reaches (
+      forward.is_apart (line.state end) it.foresight it.state it.used it.measures it.related
+        (ap (λ (it : Process _). it.ended) reaches ∙ is_alive))
+
+pub threads_stay_apart :
+    {processor : Processor} {host : Host processor} {source : Source}
+    (layouts : Layouts host source) (first : Process processor)
+    → ((place : layouts.Place) → IsLinked (layouts.build place))
+    → IsStart host layouts first
+    → IsSafe source
+    → StaysApart host first
+threads_stay_apart {host} layouts first linked it safe =
+    always first it (AreApart host) (booting_is_apart (can_boot it))
+      λ origin booted. goes_apart (goes_forward layouts first linked it safe origin booted)

@@ -1,0 +1,377 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- New for ARM64.
+
+-- The walk leaves out no load that a thread's way or its stores rest on.
+
+use ArmMemory.Arm as Arm
+from ArmMemory.Arm use are_bytes
+from ArmMemory.Needs use IsSameWay, bytes_read, for_value, for_way, read_at
+from ArmMemory.Program use Request, fences, stores, stores_release
+from ArmMemory.Proofs.Needed use way_refl
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌
+from Rattle.assembler.specs.Arm64.Atomics use Sharing, ldar
+from Rattle.assembler.specs.Arm64.Instructions use
+    dmb, ldapr, load, load_under, stlr, store, store_under
+from Rattle.assembler.specs.Arm64.Machine use byte_count
+from Rattle.linux.specs.Effects use all_of, loaded
+from Rattle.linux.specs.Lemmas.Bytes use found, word_has_bytes
+from Rattle.linux.specs.Lemmas.Close use
+    AreClose, AreIn, asks_alike, asks_neither, next_same, same_place, turn_close
+from Rattle.linux.specs.Lemmas.Following use
+    asking_step, silent_step, stopping_step, tired_step, visible_step
+from Rattle.linux.specs.Lemmas.Kernel use is_trap
+from Rattle.linux.specs.Lemmas.Steered use IsSteered, steered_for, still_steered
+from Rattle.linux.specs.Lemmas.Turn use
+    Own, Turn, asked, asked_by, compared, flow_at, is_right, is_taken, next_turn, ordinary,
+    place_of, sharing
+from Rattle.linux.specs.Lemmas.Walk use
+    End, Thread, asks, moved, stops, tires, used_at, value_at, walk
+from RattleFunction.Processor use Image
+from RattleLists.Cases use same_some
+from native.Bool use eqb, eqb-eq-true_iff
+from native.List use get_elem?, length
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## What a store has is bytes
+
+abbrev pub HasBytes : Request → Type 0
+HasBytes (stores new) = are_bytes new.bytes ≡ true
+HasBytes (stores_release new) = are_bytes new.bytes ≡ true
+HasBytes _ = Unit {0}
+
+abbrev pub AsksBytes : End → Type 0
+AsksBytes (asks _ r _) = HasBytes r
+AsksBytes _ = Unit {0}
+
+-- Where it stops, it asks for what it is told to. But at a trap, what it loaded last needn't be what the execution has,
+-- and then what it did there says nothing. Linux only does a `dmb ish` there.
+abbrev pub request_at : Image → (told : Option Request) → End → Option Request
+request_at _ _ (asks _ r _) = some r
+request_at image told (stops now _ _) = cond (is_trap image now.own.counter) (some fences) told
+request_at _ _ tires = none
+
+pub has_bytes : (image : Image) (told : Option Request) (e : End) (r : Request)
+    → ((r : Request) → told ≡ some r → HasBytes r)
+    → AsksBytes e
+    → request_at image told e ≡ some r
+    → HasBytes r
+has_bytes _ _ (asks _ s _) r _ it is_r = subst HasBytes (same_some is_r) it
+has_bytes image told (stops now _ _) r told_bytes _ is_r =
+    by_test (is_trap image now.own.counter) is_r
+  where
+    by_test : (test : Bool) → cond test (some fences) told ≡ some r → HasBytes r
+    by_test true is_fence = subst HasBytes (same_some is_fence) tt
+    by_test false is_told = told_bytes r is_told
+has_bytes _ _ tires r _ _ never = absurd (cc only never)
+
+turn_bytes : (turn : Turn) (own : Own) (r : Request) → asked turn own ≡ some r → HasBytes r
+turn_bytes turn own r is_asked =
+    subst (λ r. elim r [ none ↦ Unit {0} | some r ↦ HasBytes r ]) is_asked (by_turn turn)
+  where
+    by_turn : (turn : Turn) → elim (asked turn own) [ none ↦ Unit {0} | some r ↦ HasBytes r ]
+    by_turn (ordinary (store size rt _ _)) = word_has_bytes (byte_count size) (own.register rt)
+    by_turn (ordinary (store_under rt _ _)) = word_has_bytes 8 (own.register rt)
+    by_turn (ordinary (stlr size rt _)) = word_has_bytes (byte_count size) (own.register rt)
+    by_turn (ordinary (load _ _ _ _)) = tt
+    by_turn (ordinary (load_under _ _ _)) = tt
+    by_turn (ordinary (ldapr _ _ _)) = tt
+    by_turn (ordinary dmb) = tt
+    by_turn (ordinary _) = tt
+    by_turn (sharing i) = by_sharing i.does
+      where
+        by_sharing : (does : Sharing) → HasBytes (asked_by (record i { does = does }) own)
+        by_sharing ldar = tt
+        by_sharing _ = tt
+
+-- ## The walk
+
+mod _ {image : Image} where
+  -- What its next step in the walk can be.
+  data Stands (now : Thread) : List Arm.Instruction → Type 0 where
+    is_stopped : {done : List Arm.Instruction} → next_turn image now.own ≡ none → Stands now done
+    is_silent : {done : List Arm.Instruction} (turn : Turn)
+        → next_turn image now.own ≡ some turn
+        → asked turn now.own ≡ none
+        → Stands now done
+    is_seen : {it : Arm.Instruction} {rest : List Arm.Instruction} (turn : Turn) (r : Request)
+        → next_turn image now.own ≡ some turn
+        → asked turn now.own ≡ some r
+        → Stands now (it ∷ rest)
+    is_asking : (turn : Turn) (r : Request)
+        → next_turn image now.own ≡ some turn
+        → asked turn now.own ≡ some r
+        → Stands now []
+
+  stands : (now : Thread) (done : List Arm.Instruction) → Stands now done
+  stands now done = by_turn (next_turn image now.own) refl
+    where
+      by_request : (turn : Turn)
+          → next_turn image now.own ≡ some turn
+          → (r : Option Request) → asked turn now.own ≡ r
+          → (done : List Arm.Instruction) → Stands now done
+      by_request turn is_next none is_asked _ = is_silent turn is_next is_asked
+      by_request turn is_next (some r) is_asked [] = is_asking turn r is_next is_asked
+      by_request turn is_next (some r) is_asked (_ ∷ _) = is_seen turn r is_next is_asked
+
+      by_turn : (turn : Option Turn) → next_turn image now.own ≡ turn → Stands now done
+      by_turn none is_none = is_stopped is_none
+      by_turn (some turn) is_next = by_request turn is_next (asked turn now.own) refl done
+
+  -- ## The way only grows
+
+  grows : (fuel : ℕ) (now : Thread) (n : ℕ) (done : List Arm.Instruction) (m : ℕ)
+      → Stands now done
+      → now.sources.way m ≡ true
+      → used_at (walk image fuel now n done) for_way m ≡ true
+  unfolding walk
+  grows zero now n done m _ it = refl
+  grows (suc fuel) now n done m (is_stopped is_none) it =
+      rw (stopping_step {now = now} fuel n done is_none) it
+  grows (suc fuel) now n done m (is_silent turn is_next is_asked) it =
+      let next = moved n turn none now in
+      rw (silent_step {fuel = fuel} {now = now} {n = n} is_next done is_asked)
+        (grows fuel next n done m (stands next done) (grind_qf only it))
+  grows (suc fuel) now n (i ∷ rest) m (is_seen turn r is_next is_asked) it =
+      let next = moved n turn (some i) now in
+      rw (visible_step {fuel = fuel} {now = now} {n = n} is_next i rest is_asked)
+        (grows fuel next (suc n) rest m (stands next rest) (grind_qf only it))
+  grows (suc fuel) now n [] m (is_asking turn r is_next is_asked) it =
+      rw (asking_step {fuel = fuel} {now = now} {n = n} is_next is_asked) (grind_qf only it)
+
+  pub way_grows : (fuel : ℕ) (now : Thread) (n : ℕ) (done : List Arm.Instruction) (m : ℕ)
+      → now.sources.way m ≡ true
+      → used_at (walk image fuel now n done) for_way m ≡ true
+  way_grows fuel now n done m = grows fuel now n done m (stands now done)
+
+  -- What the thread has gone by once, it still goes by after more of its instructions.
+  stays : (fuel : ℕ) (now : Thread) (n : ℕ) (done more : List Arm.Instruction) (m : ℕ)
+      → Stands now done
+      → used_at (walk image fuel now n done) for_way m ≡ true
+      → used_at (walk image fuel now n (done ++ more)) for_way m ≡ true
+  unfolding walk
+  stays zero now n done more m _ it = refl
+  stays (suc fuel) now n done more m (is_stopped is_none) it =
+      rw (stopping_step {now = now} fuel n (done ++ more) is_none)
+        (rw (stopping_step {now = now} fuel n done is_none) at it)
+  stays (suc fuel) now n done more m (is_silent turn is_next is_asked) it =
+      let next = moved n turn none now in
+      rw (silent_step {fuel = fuel} {now = now} {n = n} is_next (done ++ more) is_asked) (
+        stays fuel next n done more m (stands next done)
+          (rw (silent_step {fuel = fuel} {now = now} {n = n} is_next done is_asked) at it))
+  stays (suc fuel) now n (i ∷ rest) more m (is_seen turn r is_next is_asked) it =
+      let next = moved n turn (some i) now in
+      rw (visible_step {fuel = fuel} {now = now} {n = n} is_next i (rest ++ more) is_asked) (
+        stays fuel next (suc n) rest more m (stands next rest)
+          (rw (visible_step {fuel = fuel} {now = now} {n = n} is_next i rest is_asked) at it))
+  stays (suc fuel) now n [] [] m (is_asking turn r is_next is_asked) it = it
+  stays (suc fuel) now n [] (i ∷ more) m (is_asking turn r is_next is_asked) it =
+      let needed = rw (asking_step {fuel = fuel} {now = now} {n = n} is_next is_asked) at it in
+      rw (visible_step {fuel = fuel} {now = now} {n = n} is_next i more is_asked)
+        (way_grows fuel (moved n turn (some i) now) (suc n) more m (grind_qf only needed))
+
+  pub way_stays : (fuel : ℕ) (now : Thread) (n : ℕ) (done more : List Arm.Instruction) (m : ℕ)
+      → used_at (walk image fuel now n done) for_way m ≡ true
+      → used_at (walk image fuel now n (done ++ more)) for_way m ≡ true
+  way_stays fuel now n done more m = stays fuel now n done more m (stands now done)
+
+  gives_bytes : (fuel : ℕ) (now : Thread) (n : ℕ) (done : List Arm.Instruction)
+      → Stands now done
+      → AsksBytes (walk image fuel now n done)
+  gives_bytes zero now n done _ = rw (tired_step image now n done) tt
+  gives_bytes (suc fuel) now n done (is_stopped is_none) =
+      rw (stopping_step {image = image} {now = now} fuel n done is_none) tt
+  gives_bytes (suc fuel) now n done (is_silent turn is_next is_asked) =
+      let next = moved n turn none now in
+      rw (silent_step {image = image} {fuel = fuel} {now = now} {n = n} is_next done is_asked)
+        (gives_bytes fuel next n done (stands next done))
+  gives_bytes (suc fuel) now n (i ∷ rest) (is_seen turn r is_next is_asked) =
+      let next = moved n turn (some i) now in
+      rw (visible_step {image = image} {fuel = fuel} {now = now} {n = n} is_next i rest is_asked)
+        (gives_bytes fuel next (suc n) rest (stands next rest))
+  gives_bytes (suc fuel) now n [] (is_asking turn r is_next is_asked) =
+      rw (asking_step {image = image} {fuel = fuel} {now = now} {n = n} is_next is_asked)
+        (turn_bytes turn now.own r is_asked)
+
+  pub asks_bytes : (fuel : ℕ) (now : Thread) (n : ℕ) (done : List Arm.Instruction)
+      → AsksBytes (walk image fuel now n done)
+  asks_bytes fuel now n done = gives_bytes fuel now n done (stands now done)
+
+-- ## Two ways that read the same where it counts
+
+-- What is left of the instructions of a thread, from the `n`-th on.
+abbrev pub IsRest : (all : List Arm.Instruction) (n : ℕ) (rest : List Arm.Instruction) → Type 0
+IsRest all n rest = (i : ℕ) → get_elem? all (n + i) ≡ get_elem? rest i
+
+-- What the next one of them reads.
+reads_at : (all : List Arm.Instruction) (n : ℕ) (i : Arm.Instruction) (rest : List Arm.Instruction)
+    → IsRest all n (i ∷ rest)
+    → read_at all n ≡ some (bytes_read i)
+reads_at all n i rest is_rest =
+    let same : n + 0 ≡ n = omega in
+    let is_it : get_elem? all n ≡ some i = subst (λ n. get_elem? all n ≡ some i) same (is_rest 0) in
+    rw is_it refl
+
+mod _ (one other : List Arm.Instruction) where
+  abbrev pub Same : (m : ℕ) → Type 0
+  Same m = read_at one m ≡ read_at other m
+
+  pub record AreLeft (n : ℕ) (rest rest' : List Arm.Instruction) : Type 0 where
+    pub of_one : IsRest one n rest
+    pub of_other : IsRest other n rest'
+    pub same_length : length rest ≡ length rest'
+
+  -- They end in the same place, and about to do the same.
+  abbrev pub EndAlike : End → End → Type 0
+  EndAlike (asks turn r now) (asks _ s _) =
+      IsSameWay r s × (AreIn Same (value_at turn now.sources) → s ≡ r)
+  EndAlike (stops now n rest) (stops now' n' rest') =
+      AreClose Same now.sources.register now.own now'.own × (n ≡ n') × AreLeft n rest rest'
+  EndAlike tires tires = Unit {0}
+  EndAlike _ _ = ⊥
+
+  same_bytes :
+      {n : ℕ} {i i' : Arm.Instruction} {rest rest' : List Arm.Instruction} (start start' : ℕ)
+      → AreLeft n (i ∷ rest) (i' ∷ rest')
+      → start ≡ start'
+      → Same n
+      → found start (bytes_read i) ≡ found start' (bytes_read i')
+  same_bytes {n} {i} {i'} {rest} {rest'} start start' left same_start same =
+      let bytes : bytes_read i ≡ bytes_read i' = same_some (
+        sym (reads_at one n i rest left.of_one) ∙ same ∙ reads_at other n i' rest' left.of_other) in
+      rw (same_start, bytes) refl
+
+  fewer_left : {n : ℕ} {i i' : Arm.Instruction} {rest rest' : List Arm.Instruction}
+      → AreLeft n (i ∷ rest) (i' ∷ rest')
+      → AreLeft (suc n) rest rest'
+  fewer_left {n} left = record {
+    of_one = λ j. let same : suc n + j ≡ n + suc j = omega in rw same (left.of_one (suc j));
+    of_other = λ j. let same : suc n + j ≡ n + suc j = omega in rw same (left.of_other (suc j));
+    same_length = omega left.same_length;
+  }
+
+  mod _ {image : Image} where
+    alike : (fuel : ℕ) (now next : Thread) (n : ℕ) (rest rest' : List Arm.Instruction)
+        → Stands {image = image} now rest
+        → IsSteered now.own.last now.sources
+        → AreClose Same now.sources.register now.own next.own
+        → AreLeft n rest rest'
+        → AreIn Same (used_at (walk image fuel now n rest) for_way)
+        → EndAlike (walk image fuel now n rest) (walk image fuel next n rest')
+    alike zero now next n rest rest' _ _ _ _ _ =
+        rw (tired_step image now n rest, tired_step image next n rest') tt
+    alike (suc fuel) now next n rest rest' (is_stopped is_none) _ close left same =
+        rw (stopping_step {image = image} {now = now} fuel n rest is_none,
+            stopping_step {image = image} {now = next} fuel n rest'
+              (sym (next_same Same image close) ∙ is_none))
+          (close, refl, left)
+    alike (suc fuel) now next n rest rest' (is_silent turn is_next is_asked) steered close left
+          same =
+        let (then, then') : Thread × Thread = (moved n turn none now, moved n turn none next) in
+        let step =
+          silent_step {image = image} {fuel = fuel} {now = now} {n = n} is_next rest is_asked in
+        let step' =
+          silent_step {image = image} {fuel = fuel} {now = next} {n = n}
+            (sym (next_same Same image close) ∙ is_next) rest'
+            (asks_neither Same close turn is_asked) in
+        let still = rw step at same in
+        let steers : AreIn Same (all_of now.sources.register (flow_at turn).steers) =
+          λ m it. still m (way_grows fuel then n rest m (grind_qf only it)) in
+        let taken = is_taken image now.own turn is_next in
+        let next_close =
+          turn_close Same close turn (is_right image now.own.counter turn taken.is_there) steers
+            (loaded n (flow_at turn) none now.sources) (λ _. 0) (λ _. 0) λ _. refl in
+        rw (step, step')
+          (alike fuel then then' n rest rest' (stands then rest)
+            (still_steered {own = now.own} turn n none now.sources taken.is_there) next_close left
+            still)
+    alike (suc fuel) now next n (i ∷ rest) (i' ∷ rest') (is_seen turn r is_next is_asked) steered
+          close left same =
+        let (then, then') : Thread × Thread =
+          (moved n turn (some i) now, moved n turn (some i') next) in
+        let step =
+          visible_step {image = image} {fuel = fuel} {now = now} {n = n} is_next i rest is_asked in
+        let still = rw step at same in
+        let steers : AreIn Same (all_of now.sources.register (flow_at turn).steers) =
+          λ m it. still m (way_grows fuel then (suc n) rest m (grind_qf only it)) in
+        let taken = is_taken image now.own turn is_next in
+        let right = is_right image now.own.counter turn taken.is_there in
+        let ready = taken.is_ready_for in
+        let expects : AreIn Same (all_of now.sources.register (compared turn)) = λ m it.
+          let its = steered_for turn now.sources right ready steered m it in
+          still m (way_grows fuel then (suc n) rest m (grind_qf only its)) in
+        let its = asks_alike Same close turn r right steers expects is_asked in
+        let step' =
+          visible_step {image = image} {fuel = fuel} {now = next} {n = n}
+            (sym (next_same Same image close) ∙ is_next) i' rest' its.is_asked in
+        let brings = loaded n (flow_at turn) (some i) now.sources in
+        let (start, start') : ℕ × ℕ = (place_of turn now.own, place_of turn next.own) in
+        let next_close =
+          turn_close Same close turn right steers brings (found start (bytes_read i))
+            (found start' (bytes_read i'))
+            λ all. same_bytes start start' left (same_place Same close turn right steers) (
+              all n
+                let is_it : eqb n n ≡ true = (eqb-eq-true_iff n n).1 refl in grind_qf only is_it) in
+        rw (step, step')
+          (alike fuel then then' (suc n) rest rest' (stands then rest)
+            (still_steered {own = now.own} turn n (some i) now.sources taken.is_there) next_close
+            (fewer_left left) still)
+    alike (suc fuel) now next n (_ ∷ _) [] (is_seen _ _ _ _) _ _ left _ =
+        absurd (omega left.same_length)
+    alike (suc fuel) now next n [] [] (is_asking turn r is_next is_asked) steered close left same =
+        let step = asking_step {image = image} {fuel = fuel} {now = now} {n = n} is_next is_asked in
+        let needed = rw step at same in
+        let taken = is_taken image now.own turn is_next in
+        let right = is_right image now.own.counter turn taken.is_there in
+        let ready = taken.is_ready_for in
+        let its =
+          asks_alike Same close turn r right (λ m it. needed m (grind_qf only it))
+            (λ m it.
+              let its = steered_for turn now.sources right ready steered m it in
+              needed m (grind_qf only its))
+            is_asked in
+        rw (step,
+            asking_step {image = image} {fuel = fuel} {now = next} {n = n}
+              (sym (next_same Same image close) ∙ is_next) its.is_asked)
+          (its.same_way, its.same_value)
+    alike (suc fuel) now next n [] (_ ∷ _) (is_asking _ _ _ _) _ _ left _ =
+        absurd (omega left.same_length)
+
+    -- The two threads start alike, and what `one` needed for its way was the same in both.
+    pub ends_alike : (fuel : ℕ) (now next : Thread) (n : ℕ) (rest rest' : List Arm.Instruction)
+        → IsSteered now.own.last now.sources
+        → AreClose Same now.sources.register now.own next.own
+        → AreLeft n rest rest'
+        → AreIn Same (used_at (walk image fuel now n rest) for_way)
+        → EndAlike (walk image fuel now n rest) (walk image fuel next n rest')
+    ends_alike fuel now next n rest rest' = alike fuel now next n rest rest' (stands now rest)
+
+pub record AsksSame (image : Image) (one other : List Arm.Instruction) (told : Option Request)
+    (e f : End) (r : Request) : Type 0 where
+  pub other_request : Request
+  pub is_asked : request_at image told f ≡ some other_request
+  pub same_way : IsSameWay r other_request
+  pub same_value : AreIn (Same one other) (used_at e for_value) → other_request ≡ r
+
+pub asks_same :
+    (image : Image) (one other : List Arm.Instruction) (told : Option Request) (e f : End)
+    {r : Request}
+    → EndAlike one other e f
+    → request_at image told e ≡ some r
+    → AsksSame image one other told e f r
+asks_same image one other told (asks turn r now) (asks turn' s now') it is_r =
+    let same : r ≡ _ = same_some is_r in
+    subst (AsksSame image one other told (asks turn r now) (asks turn' s now')) same
+      (record { other_request = s; is_asked = refl; same_way = it.0; same_value = it.1 })
+asks_same image one other told (stops now _ _) (stops now' _ _) {r} (close, _, _) is_r = record {
+  other_request = r;
+  is_asked = rw (sym close.counter) is_r;
+  same_way = way_refl r;
+  same_value = λ _. refl;
+}
+asks_same image one other told tires _ _ never = absurd (cc only never)
+asks_same image one other told _ _ never _ = absurd never

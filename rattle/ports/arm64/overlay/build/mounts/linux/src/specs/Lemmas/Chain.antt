@@ -1,0 +1,377 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- New for ARM64.
+
+-- Where a thread is between two instructions of an execution.
+
+from ArmMemory.Arm use Execution
+from Prim.Native.Nat use suc, ℕ, ◌<◌, ◌≤◌
+from Rattle.assembler.specs.Arm64.Processor use Registers, arm_chip
+from Rattle.assembler.specs.Running use Abi, processor_of
+from Rattle.linux.specs.Effects use Does, Flow
+from Rattle.linux.specs.Lemmas.Beside use shared_of
+from Rattle.linux.specs.Lemmas.Moves use
+    Comes, Move, Own, Threads, begins, by_itself, computes, enters, goes_on, is_lost, leaves, loads,
+    nearly_sleeps, pauses, resumes, serves, shows, sleeps, stores
+from RattleFunction.Processor use Cpu
+from RattleIntegers.Integer use ℤ
+from RattleMemory.Memory use ThreadId
+from RattleThreads.Buffers use Holds, Patch, no_patch
+from RattleThreads.Kernel use Service, ends_thread, found_in
+from RattleThreads.Machine use
+    Host, Process, Task, absent, answered, entered, in_kernel, pages_from, ready
+from native.Bool use eqb
+from native.Decide use dec_lt
+from std.Bool use Bool, cond, false, true
+from std.Option use none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+mod _ {abi : Abi arm_chip} (host : Host (processor_of arm_chip abi)) where
+  -- What a thread, or Linux for it, does without an instruction that shows.
+  pub data Silent
+      : (task : Task (processor_of arm_chip abi)) (seen : Patch)
+          (next : Task (processor_of arm_chip abi)) (last : Patch)
+        → Type 0 where
+    computes : {before after : Cpu Registers} {flow : Flow} {seen : Patch}
+        → host.kernel.service_at before.registers ≡ none
+        → Does host.image before after flow none
+        → Silent (ready before.registers) seen (ready after.registers) seen
+    enters : {registers : Registers} {service found : Service} {seen : Patch}
+        → host.kernel.service_at registers ≡ some service
+        → ((bytes : ℕ → ℕ) → Holds bytes seen → found_in bytes service ≡ found)
+        → Silent (ready registers) seen (in_kernel registers found entered) seen
+    resumes : {before after : Registers} {service : Service} {result : ℤ} {seen : Patch}
+        → host.kernel.Resumes before result after
+        → ((address : ℕ) → pages_from service result address ≡ true → seen address ≡ some 0)
+        → Silent (in_kernel before service (answered result)) seen (ready after) no_patch
+    leaves : {registers : Registers} {seen : Patch}
+        → Silent (in_kernel registers ends_thread entered) seen absent seen
+
+  pub data Quietly
+      : (task : Task (processor_of arm_chip abi)) (seen : Patch)
+          (next : Task (processor_of arm_chip abi)) (last : Patch)
+        → Type 0 where
+    rests : {task : Task (processor_of arm_chip abi)} {seen : Patch} → Quietly task seen task seen
+    then_goes :
+        {task next last : Task (processor_of arm_chip abi)} {seen seen_then seen_last : Patch}
+        → Silent task seen next seen_then
+        → Quietly next seen_then last seen_last
+        → Quietly task seen last seen_last
+
+  pub quietly_then :
+      {one two three : Task (processor_of arm_chip abi)} {seen_one seen_two seen_three : Patch}
+      → Quietly one seen_one two seen_two
+      → Quietly two seen_two three seen_three
+      → Quietly one seen_one three seen_three
+  quietly_then rests after = after
+  quietly_then (then_goes step rest) after = then_goes step (quietly_then rest after)
+
+  abbrev pub GoesTo : (id : ThreadId) (now next : Threads host) → Type 0
+  GoesTo id now next =
+      Quietly (now.process.tasks id) (now.seen id) (next.process.tasks id) (next.seen id)
+
+pub same_of : {a b : ℕ} → eqb a b ≡ true → a ≡ b
+same_of same = grind_qf only same
+
+mod _ {abi : Abi arm_chip} (host : Host (processor_of arm_chip abi)) (x : Execution) where
+  -- Either it is silent, or its last instruction is the thread's.
+  pub data Ends (n : ℕ) (id : ThreadId) (task : Task (processor_of arm_chip abi)) (seen : Patch)
+      (later : ℕ) (next : Task (processor_of arm_chip abi)) (last : Patch) : Type 0 where
+    is_silent : later ≡ n → Silent host task seen next last → Ends n id task seen later next last
+    shows_last :
+        (m : ℕ) → n ≤ m → later ≡ suc m → x.thread m ≡ id → Ends n id task seen later next last
+
+mod _ {abi : Abi arm_chip} {host : Host (processor_of arm_chip abi)} {x : Execution} where
+  pub ends :
+      {n later : ℕ} {id : ThreadId} {task next : Task (processor_of arm_chip abi)}
+      {seen last : Patch}
+      → Own host x n id task seen later next last
+      → Ends host x n id task seen later next last
+  ends (computes asks does) = is_silent refl (Silent.computes asks does)
+  ends {n} (shows _ _ is_it) = shows_last n omega refl is_it.0
+  ends {n} (is_lost _ _ is_by) = shows_last n omega refl is_by
+  ends {n} (loads _ is_it) = shows_last n omega refl is_it.0
+  ends {n} (stores _ is_it) = shows_last n omega refl is_it.0
+  ends (enters asks found) = is_silent refl (Silent.enters asks found)
+  ends {n} (sleeps _ _ _ _ is_it) = shows_last (suc (suc n)) omega refl is_it.0
+  ends {n} (nearly_sleeps _ _ _ is_it _) = shows_last (suc n) omega refl is_it.0
+  ends {n} (pauses is_it) = shows_last n omega refl is_it.0
+  ends (resumes result zeros) = is_silent refl (Silent.resumes result zeros)
+  ends leaves = is_silent refl Silent.leaves
+
+mod _ {abi : Abi arm_chip} {host : Host (processor_of arm_chip abi)}
+    {first : Process (processor_of arm_chip abi)} {x : Execution} where
+  -- When `m` instructions are done, and the next comes next.
+  pub at : {n : ℕ} {now : Threads host} → Comes host x first n now → ℕ → Threads host
+  at begins _ = record { process = first; seen = λ _. no_patch }
+  at (goes_on {later = later} {next = next} _ before _) m = elim (dec_lt m later) [
+    | yes _ ↦ at before m
+    | no _ ↦ next
+  ]
+
+  -- Where the move begins that has the instruction `m`.
+  pub move_of : {n : ℕ} {now : Threads host} → Comes host x first n now → ℕ → ℕ
+  move_of begins _ = 0
+  move_of (goes_on {n} _ before _) m = elim (dec_lt m n) [ yes _ ↦ move_of before m | no _ ↦ n ]
+
+  pub at_end : {n : ℕ} {now : Threads host} (comes : Comes host x first n now) (m : ℕ)
+      → n ≤ m
+      → at comes m ≡ now
+  unfolding at
+  at_end begins _ _ = refl
+  at_end (goes_on {later = later} {next = next} _ before _) m past = by_order (dec_lt m later)
+    where
+      by_order : (it : Dec (m < later)) → elim it [ yes _ ↦ at before m | no _ ↦ next ] ≡ next
+      by_order (yes short) = absurd (omega (short, past))
+      by_order (no _) = refl
+
+  pub at_before :
+      {n later : ℕ} {id : ThreadId} {now next : Threads host} (comes : Comes host x first n now)
+      (move : Move host x n now id later next) (m : ℕ)
+      → m < later
+      → at (goes_on id comes move) m ≡ at comes m
+  unfolding at
+  at_before {later = later} {next = next} comes _ m short = by_order (dec_lt m later)
+    where
+      by_order : (it : Dec (m < later)) → elim it [ yes _ ↦ at comes m | no _ ↦ next ] ≡ at comes m
+      by_order (yes _) = refl
+      by_order (no far) = absurd (far short)
+
+  own_goes_up :
+      {n later : ℕ} {id : ThreadId} {task next : Task (processor_of arm_chip abi)}
+      {seen last : Patch}
+      → Ends host x n id task seen later next last
+      → n ≤ later
+  own_goes_up (is_silent same _) = omega same
+  own_goes_up (shows_last _ above is_next _) = omega (above, is_next)
+
+  pub goes_up : {n later : ℕ} {id : ThreadId} {now next : Threads host}
+      → Move host x n now id later next
+      → n ≤ later
+  goes_up (by_itself _ _ own) = own_goes_up (ends own)
+  goes_up (serves _ _ _ _ _) = omega
+
+  -- What holds at `m`, and stays so with each step that isn't one of the excluded, still holds at a later time.
+  pub along : (P : Threads host → Type 0) (Q : ℕ → Type 0) (m until : ℕ)
+      → ((n later : ℕ) (id : ThreadId) (now next : Threads host)
+          → Comes host x first n now
+          → Move host x n now id later next
+          → m < later
+          → later ≤ until
+          → ((k : ℕ) → n ≤ k → m ≤ k → k < later → Q k)
+          → P now
+          → P next)
+      → m ≤ until
+      → ((k : ℕ) → m ≤ k → k < until → Q k)
+      → {n : ℕ} {now : Threads host} (comes : Comes host x first n now) → P (at comes m)
+      → P (at comes until)
+  unfolding at
+  along _ _ _ _ _ _ _ begins = λ holds. holds
+  along P Q m until keeps above allowed (goes_on {n} {later} {now} {next} id before move) =
+      by_order (along P Q m until keeps above allowed before) (dec_lt m later) (dec_lt until later)
+    where
+      by_order :
+          (P (at before m) → P (at before until))
+          → (one : Dec (m < later)) (two : Dec (until < later))
+          → P (elim one [ yes _ ↦ at before m | no _ ↦ next ])
+          → P (elim two [ yes _ ↦ at before until | no _ ↦ next ])
+      by_order again (yes _) (yes _) holds = again holds
+      by_order again (yes short) (no far) holds =
+          keeps n later id now next before move short (omega far)
+            (λ k from_n from_m below. allowed k from_m (omega (below, far)))
+            (subst P (at_end before until (omega (goes_up move, far))) (again holds))
+      by_order _ (no far) (yes short) _ = absurd (omega (far, short, above))
+      by_order _ (no _) (no _) holds = holds
+
+  -- The state at any time is one that it comes to.
+  pub comes_at : {n : ℕ} {now : Threads host} (comes : Comes host x first n now) (m : ℕ)
+      → (k : ℕ) × (k ≤ m) × Comes host x first k (at comes m)
+  unfolding at
+  comes_at begins m = (0, omega, begins)
+  comes_at (goes_on {later = later} {next = next} id before move) m =
+      by_order (comes_at before m) (dec_lt m later)
+    where
+      by_order :
+          (k : ℕ) × (k ≤ m) × Comes host x first k (at before m)
+          → (it : Dec (m < later))
+          → (k : ℕ) × (k ≤ m) × Comes host x first k (elim it [ yes _ ↦ at before m | no _ ↦ next ])
+      by_order again (yes _) = again
+      by_order _ (no far) = (later, omega far, goes_on id before move)
+
+  -- What was done with the instruction `m`. A wait has three, and the thread sleeps after the last.
+  pub record Happens {n : ℕ} {now : Threads host} (comes : Comes host x first n now) (m : ℕ)
+      : Type 0 where
+    pub from : ℕ
+    pub until : ℕ
+    pub id : ThreadId
+    pub next : Threads host
+    pub starts : from ≤ m
+    pub ends_later : m < until
+    pub is_inside : until ≤ n
+    pub move : Move host x from (at comes m) id until next
+    pub is_one : (k : ℕ) → from ≤ k → k < until → at comes k ≡ at comes m
+    pub is_from : (k : ℕ) → from ≤ k → k < until → move_of comes k ≡ from
+    pub goes_on_to : (other : ThreadId) → GoesTo host other next (at comes until)
+    pub shares : shared_of next.process ≡ shared_of (at comes until).process
+
+  -- A move without an instruction.
+  pub silently : {n later : ℕ} {id : ThreadId} {now next : Threads host}
+      → Move host x n now id later next
+      → later ≡ n
+      → ((other : ThreadId) → GoesTo host other now next)
+        × (shared_of next.process ≡ shared_of now.process)
+  silently {n} {later} {id} {now} (by_itself {task} {next} {seen} {last} is_task is_seen own) same =
+      (λ other. by_id other (eqb other id) refl, refl)
+    where
+      goes :
+          Ends host x n id task seen later next last
+          → Quietly host (now.process.tasks id) (now.seen id) next last
+      goes (is_silent _ silent) = then_goes (rw (is_task, is_seen) silent) rests
+      goes (shows_last m above is_next _) = absurd (omega (above, is_next, same))
+
+      by_id : (other : ThreadId) (is_own : Bool)
+          → eqb other id ≡ is_own
+          → Quietly host
+              (now.process.tasks other)
+              (now.seen other)
+              (cond is_own next (now.process.tasks other))
+              (cond is_own last (now.seen other))
+      by_id other true is_it =
+          subst (λ other. Quietly host (now.process.tasks other) (now.seen other) next last)
+            (sym (same_of is_it)) (goes (ends own))
+      by_id _ false _ = rests
+  silently (serves _ _ _ _ _) never = absurd (omega never)
+
+  pub happens : {n : ℕ} {now : Threads host} (comes : Comes host x first n now) (m : ℕ)
+      → m < n
+      → Happens comes m
+  unfolding at move_of
+  happens begins _ never = absurd (omega never)
+  happens (goes_on {n} {later} {now} {next} id before move) m below =
+      by_order (λ short. happens before m short) (dec_lt m n)
+    where
+      after : ℕ → Threads host
+      after = at (goes_on id before move)
+
+      stays_there : (k : ℕ) → k < later → after k ≡ at before k
+      stays_there = at_before before move
+
+      extends : Happens before m → Happens (goes_on id before move) m
+      extends it =
+          let within : (k : ℕ) → k < it.until → k < later =
+            λ k short. omega (short, it.is_inside, goes_up move) in
+          let is_there : after m ≡ at before m = stays_there m (within m it.ends_later) in
+          let (goes, shares) = by_end it (dec_lt it.until later) in
+          record {
+            from = it.from;
+            until = it.until;
+            id = it.id;
+            next = it.next;
+            starts = it.starts;
+            ends_later = it.ends_later;
+            is_inside = omega (it.is_inside, goes_up move);
+            move =
+                subst (λ now. Move host x it.from now it.id it.until it.next) (sym is_there)
+                  it.move;
+            is_one = λ k above short.
+                stays_there k (within k short) ∙ it.is_one k above short ∙ sym is_there;
+            is_from = λ k above short.
+                by_start k (dec_lt k n) (omega (short, it.is_inside)) ∙ it.is_from k above short;
+            goes_on_to = goes;
+            shares = shares;
+          }
+        where
+          by_start : (k : ℕ) (it : Dec (k < n))
+              → k < n
+              → elim it [ yes _ ↦ move_of before k | no _ ↦ n ] ≡ move_of before k
+          by_start k (yes _) _ = refl
+          by_start k (no far) short = absurd (far short)
+
+          by_end : (it : Happens before m)
+              → Dec (it.until < later)
+              → ((other : ThreadId) → GoesTo host other it.next (after it.until))
+                × (shared_of it.next.process ≡ shared_of (after it.until).process)
+          by_end it (yes short) =
+              (λ other.
+                  subst (GoesTo host other it.next) (sym (stays_there it.until short))
+                    (it.goes_on_to other),
+                it.shares
+                  ∙ ap (λ (now : Threads host). shared_of now.process)
+                      (sym (stays_there it.until short)))
+          by_end it (no far) =
+              let is_silent : later ≡ n = omega (far, it.is_inside, goes_up move) in
+              let is_end : at before it.until ≡ now =
+                at_end before it.until (omega (far, goes_up move)) in
+              let is_last : after it.until ≡ next =
+                at_end (goes_on id before move) it.until (omega far) in
+              let (goes, shares) = silently move is_silent in
+              (λ other. subst (GoesTo host other it.next) (sym is_last) (
+                  quietly_then host (subst (GoesTo host other it.next) is_end (it.goes_on_to other))
+                    (goes other)),
+                it.shares
+                  ∙ ap (λ (now : Threads host). shared_of now.process) is_end
+                  ∙ sym shares
+                  ∙ ap (λ (now : Threads host). shared_of now.process) (sym is_last))
+
+      by_start :
+          (k : ℕ) (it : Dec (k < n)) → n ≤ k → elim it [ yes _ ↦ move_of before k | no _ ↦ n ] ≡ n
+      by_start k (yes short) above = absurd (omega (short, above))
+      by_start k (no _) _ = refl
+
+      by_order : (m < n → Happens before m) → Dec (m < n) → Happens (goes_on id before move) m
+      by_order again (yes short) = extends (again short)
+      by_order _ (no far) = record {
+        from = n;
+        until = later;
+        id = id;
+        next = next;
+        starts = omega far;
+        ends_later = below;
+        is_inside = omega;
+        move =
+            subst (λ now. Move host x n now id later next)
+              (sym (stays_there m below ∙ at_end before m (omega far))) move;
+        is_one = λ k above short.
+            stays_there k short
+            ∙ at_end before k above
+            ∙ sym (stays_there m below ∙ at_end before m (omega far));
+        is_from = λ k above _. by_start k (dec_lt k n) above;
+        goes_on_to = λ other.
+            subst (GoesTo host other next) (sym (at_end (goes_on id before move) later omega))
+              rests;
+        shares =
+            ap (λ (now : Threads host). shared_of now.process)
+              (sym (at_end (goes_on id before move) later omega));
+      }
+
+  -- Before the first instruction.
+  pub starts_there : {n : ℕ} {now : Threads host} (comes : Comes host x first n now)
+      → ((id : ThreadId)
+          → Quietly host
+              (first.tasks id)
+              no_patch
+              ((at comes 0).process.tasks id)
+              ((at comes 0).seen id))
+        × (shared_of (at comes 0).process ≡ shared_of first)
+  unfolding at
+  starts_there begins = (λ _. rests, refl)
+  starts_there (goes_on {n} {later} {now} {next} id before move) =
+      by_order (starts_there before) (dec_lt 0 later)
+    where
+      IsFirst : Threads host → Type 0
+      IsFirst now =
+          ((id : ThreadId)
+            → Quietly host (first.tasks id) no_patch (now.process.tasks id) (now.seen id))
+          × (shared_of now.process ≡ shared_of first)
+
+      by_order :
+          IsFirst (at before 0)
+          → (it : Dec (0 < later)) → IsFirst (elim it [ yes _ ↦ at before 0 | no _ ↦ next ])
+      by_order earlier (yes _) = earlier
+      by_order earlier (no far) =
+          let is_silent : later ≡ n = omega (far, goes_up move) in
+          let (goes, same) = silently move is_silent in
+          let (goes_first, same_first) =
+            subst IsFirst (at_end before 0 (omega (far, goes_up move))) earlier in
+          (λ other. quietly_then host (goes_first other) (goes other), same ∙ same_first)

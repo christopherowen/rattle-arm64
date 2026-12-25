@@ -1,0 +1,988 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- New for ARM64.
+
+-- The machine follows the run, one step at a time.
+
+from ArmMemory.Arm use Execution, dmb_ish
+from ArmMemory.Runs use MustFollow, action_of
+from Prim.Native.Nat use suc, ℕ, ◌<◌, ◌≤◌
+from Rattle.assembler.specs.Arm64.Processor use Registers, arm_chip
+from Rattle.assembler.specs.Running use Abi, processor_of
+from Rattle.linux.specs.Lemmas.Answers use answers_too
+from Rattle.linux.specs.Lemmas.Beside use IsRight, IsSameTask, Shared, shared_of
+from Rattle.linux.specs.Lemmas.Between use
+    IsAsleep, IsDown, NoFence, NoneOf, down_after, is_awake, is_task, keeps_shared, move_thread,
+    not_both, only_rests, own_thread, quietly_asleep, slept_already, up_or_down, within_wait
+from Rattle.linux.specs.Lemmas.Calls use
+    asleep_too, carried_then, catches_up, same_asleep, same_call, same_down, same_unless
+from Rattle.linux.specs.Lemmas.Carries use Carried, Reached
+from Rattle.linux.specs.Lemmas.Chain use
+    GoesTo, Quietly, at, happens, move_of, quietly_then, rests, same_of
+from Rattle.linux.specs.Lemmas.Fences use
+    AwaitsFence, IsFine, IsFineTask, holds_seen, moves_fine, stays_fine
+from Rattle.linux.specs.Lemmas.Goes use HasLooked, goes_here, is_awake_or, is_inside, is_over
+from Rattle.linux.specs.Lemmas.Lands use landed, lands_too
+from Rattle.linux.specs.Lemmas.Moves use Comes, Move, Own, Threads, by_itself, serves
+from Rattle.linux.specs.Lemmas.Places use
+    Placed, Stands, down_then, goes_to, goes_to_fence, is_fine_there, none_between, not_past,
+    still_runs, up_then
+from Rattle.linux.specs.Lemmas.Served use Touches, alike_by, is_asleep, leaves_be
+from Rattle.linux.specs.Lemmas.Stands use HasMemory, IsBeside, others_beside
+from Rattle.linux.specs.Lemmas.Touched use still_beside, touched, untouched
+from Rattle.linux.specs.Lemmas.Turns use at_other, at_own
+from Rattle.linux.specs.Parallel use IsAlike, just
+from RattleMemory.Memory use ThreadId
+from RattleThreads.Buffers use
+    Buffered, CanAct, Holds, Patch, Store, after_action, assigned, patched, seen_by
+from RattleThreads.Kernel use Service
+from RattleThreads.Machine use
+    Host, KernelStep, Phase, Process, Task, absent, answered, asleep, in_kernel, sleeps_at,
+    with_task
+from RattleThreads.Runs use is_answered, is_pinned
+from native.Bool use eqb
+from native.Decide use dec_lt, ℕ_discrete
+from std.Bool use Bool, false, true, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use none
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub subst2 : {A B : Type 0} (P : A → B → Type 0) {a c : A} {b d : B} → a ≡ c → b ≡ d → P a b → P c d
+subst2 P {c = c} {b = b} one two it = subst (P c) two (subst (λ a. P a b) one it)
+
+not_same : {a b : ℕ} → a < b → eqb a b ≡ false
+not_same {a} {b} short = by_test (eqb a b) refl
+  where
+    by_test : (test : Bool) → eqb a b ≡ test → test ≡ false
+    by_test true is_it = absurd (omega (short, same_of is_it))
+    by_test false _ = refl
+
+mod _ {abi : Abi arm_chip} where
+  either_asleep : (address : ℕ) (own task : Task (processor_of arm_chip abi))
+      → sleeps_at address own || sleeps_at address task ≡ true
+      → IsAsleep own ⊎ IsAsleep task
+  either_asleep address own task either_sleeps = by_test (sleeps_at address own) refl either_sleeps
+    where
+      sleeps_there :
+          (task : Task (processor_of arm_chip abi)) → sleeps_at address task ≡ true → IsAsleep task
+      sleeps_there task is_it = record {
+        registers = _;
+        service = _;
+        may_retry = _;
+        is_it = (is_asleep address task is_it).is_it;
+      }
+
+      by_test : (test : Bool)
+          → sleeps_at address own ≡ test
+          → test || sleeps_at address task ≡ true
+          → IsAsleep own ⊎ IsAsleep task
+      by_test true is_it _ = inl (sleeps_there own is_it)
+      by_test false _ is_it = inr (sleeps_there task is_it)
+
+  -- Linux has nothing more to do where it has answered.
+  pub not_answered :
+      {host : Host (processor_of arm_chip abi)} {now after : Process (processor_of arm_chip abi)}
+      {id : ThreadId} {registers : Registers} {service : Service} (phase : Phase) {into : Phase}
+      → KernelStep host now id registers service phase into after
+      → is_answered {processor = processor_of arm_chip abi} (in_kernel registers service phase)
+        ≡ false
+  not_answered (answered _) step = elim step [ ]
+  not_answered _ _ = refl
+
+mod _ {abi : Abi arm_chip} {host : Host (processor_of arm_chip abi)}
+    {first : Process (processor_of arm_chip abi)} (right : IsRight host first) {x : Execution}
+    {last : Threads host} (comes : Comes host x first x.count last) where
+  abbrev there : ℕ → Threads host
+  there = at comes
+
+  -- Something else has changed, and nothing of this thread.
+  pub stays :
+      {is_done done_then : ℕ → Bool} {mine later : Process (processor_of arm_chip abi)}
+      {theirs after : Buffered} {fence fence_then : ℕ} {id : ThreadId}
+      (its : Placed right comes is_done mine theirs fence id)
+      → ((m : ℕ) → x.thread m ≡ id → done_then m ≡ is_done m)
+      → fence ≤ fence_then
+      → (IsDown (there its.place) id
+          → NoFence x its.place fence_then × NoFence x fence_then its.place)
+      → later.tasks id ≡ mine.tasks id
+      → (theirs.buffers id ≡ [] → after.buffers id ≡ [])
+      → IsBeside host (later.tasks id) later.memory after id its.task its.seen
+      → Placed right comes done_then later after fence_then id
+  stays {id = id} its same_done up down_near same_task still_empty beside = record {
+    place = its.place;
+    is_within = its.is_within;
+    done_before = λ m short is_by. same_done m is_by ∙ its.done_before m short is_by;
+    not_yet = λ m above below is_by. same_done m is_by ∙ its.not_yet m above below is_by;
+    is_near = elim its.is_near [ inl near ↦ inl (omega (near, up)) | inr ahead ↦ inr ahead ];
+    task = its.task;
+    seen = its.seen;
+    is_fine = its.is_fine;
+    quiet = its.quiet;
+    beside = beside;
+    down_near = down_near;
+    beyond = its.beyond;
+    drained = λ e is_last is_by is_fence. still_empty (its.drained e is_last is_by is_fence);
+    looked = λ e is_last is_by.
+        subst (λ own. HasLooked ((there e).process.tasks id) own (x.does e)) (sym same_task)
+          (its.looked e is_last is_by);
+    within = λ sleeps_now. its.within (subst IsAsleep same_task sleeps_now);
+  }
+
+  -- ## A store lands
+
+  pub lands_along : {is_done : ℕ → Bool} {theirs : Buffered}
+      → Stands right comes is_done theirs
+      → (id : ThreadId) (oldest : Store) (rest : List Store) → theirs.buffers id ≡ oldest ∷ rest
+      → Stands right comes is_done (landed theirs id oldest rest)
+  lands_along {is_done} {theirs} now id oldest rest is_oldest =
+      let its = now.placed id in
+      let (one, same_tasks) =
+        lands_too right now.reached (still_runs right comes now) now.has id oldest rest is_oldest
+          its.beside in
+      let same_task : (other : ThreadId) → one.later.tasks other ≡ now.mine.tasks other = λ other.
+        ap (λ (tasks : ThreadId → Task (processor_of arm_chip abi)). tasks other) same_tasks in
+      let place_then : (other : ThreadId)
+          → Dec (other ≡ id)
+          → Placed right comes is_done one.later (landed theirs id oldest rest) now.fence other =
+        λ other which. elim which [
+          | yes is_own ↦
+              subst (Placed right comes is_done one.later (landed theirs id oldest rest) now.fence)
+                (sym is_own)
+                (stays its (λ _ _. refl) omega its.down_near (same_task id)
+                  (λ never. absurd (cc only (never, is_oldest))) one.beside)
+          | no apart ↦
+              let others = now.placed other in
+              stays others (λ _ _. refl) omega others.down_near (same_task other)
+                (λ empty. one.is_step.same_buffers other apart ∙ empty)
+                (others_beside one.is_step other apart others.beside)
+        ] in
+      record {
+        fence = now.fence;
+        is_within = now.is_within;
+        fences_done = now.fences_done;
+        fences_left = now.fences_left;
+        mine = one.later;
+        reached = one.reached;
+        same = one.same ∙ now.same;
+        has = one.has_memory;
+        placed = λ other. place_then other (ℕ_discrete other id);
+      }
+
+  -- ## An instruction
+
+  mod _ {is_done : ℕ → Bool} {theirs : Buffered} (now : Stands right comes is_done theirs) (n : ℕ)
+      (below : n < x.count) (undone : is_done n ≡ false)
+      (before : (m : ℕ) → m < x.count → MustFollow x m n → is_done m ≡ true)
+      (can : CanAct theirs (x.thread n) (action_of (x.does n))) where
+    abbrev id : ThreadId
+    id = x.thread n
+
+    abbrev its : Placed right comes is_done now.mine theirs now.fence id
+    its = now.placed id
+
+    own_before : (m : ℕ) → m < n → x.thread m ≡ id → is_done m ≡ true
+    own_before m short is_by = before m (omega (short, below)) (inl (is_by, short))
+
+    runs : now.mine.ended ≡ none
+    runs = still_runs right comes now
+
+    abbrev done_then : ℕ → Bool
+    done_then = assigned is_done n true
+
+    other_done : (m : ℕ) → ¬ (m ≡ n) → done_then m ≡ is_done m
+    other_done m apart = at_other is_done n true m apart
+
+    -- The machine's thread has caught up.
+    record Caught : Type 0 where
+      pub one :
+          Carried right id now.mine theirs theirs ((there n).process.tasks id) ((there n).seen id)
+      pub drained :
+          (e : ℕ) → n ≡ suc e → x.thread e ≡ id → x.does e ≡ dmb_ish → theirs.buffers id ≡ []
+      pub looked : (e : ℕ)
+          → n ≡ suc e
+          → x.thread e ≡ id
+          → HasLooked ((there e).process.tasks id) (one.later.tasks id) (x.does e)
+      pub within :
+          IsAsleep (one.later.tasks id)
+          → is_awake ((there n).process.tasks id) ≡ true
+          → suc (suc (move_of comes n)) ≡ n
+
+    -- Right behind another instruction of its own, it is there already.
+    is_right_there : (e : ℕ) → n ≡ suc e → x.thread e ≡ id → its.place ≡ n
+    is_right_there e is_last is_by = elim (dec_lt e its.place) [
+      | yes past ↦ omega (past, is_last, not_past right comes its n below refl undone own_before)
+      | no early ↦ absurd (
+          cc only (its.not_yet e (omega early) (omega (is_last, below)) is_by,
+            own_before e (omega is_last) is_by))
+    ]
+
+    catch :
+        GoesTo host id (there its.place) (there n)
+        → (AwaitsFence host ((there n).process.tasks id) → theirs.buffers id ≡ [])
+        → Caught
+    catch goes may =
+        let all = quietly_then host its.quiet goes in
+        let (one, still_asleep, slept) =
+          catches_up right x all now.reached runs now.has id its.beside may its.is_fine in
+        record {
+          one = one;
+          drained =
+              λ e is_last is_by. its.drained e (is_right_there e is_last is_by ∙ is_last) is_by;
+          looked = λ e is_last is_by registers address expected timeout bytes is_wait is_load.
+              still_asleep (
+                its.looked e (is_right_there e is_last is_by ∙ is_last) is_by registers address
+                  expected timeout bytes is_wait is_load);
+          within = λ sleeps_now awake. elim (is_awake_or its.task) [
+            | inr asleep_now ↦
+                let still : is_awake ((there n).process.tasks id) ≡ false =
+                  quietly_asleep {x = x} right.start right.runs all asleep_now in
+                absurd (cc only (awake, still))
+            | inl awake_first ↦
+                let (short, is_by, is_third) = its.within (slept sleeps_now) awake_first in
+                let is_there : its.place ≡ n = elim (dec_lt its.place n) [
+                  | yes early ↦ absurd (
+                      none_between right comes its n below refl undone own_before its.place omega
+                        early is_by)
+                  | no late ↦ omega (late, not_past right comes its n below refl undone own_before)
+                ] in
+                ap (λ place. suc (suc (move_of comes place))) (sym is_there) ∙ is_third ∙ is_there
+          ];
+        }
+
+    -- The thread itself, with the instruction done.
+    record OwnThere (later : Process (processor_of arm_chip abi)) (after : Buffered) : Type 0 where
+      pub task : Task (processor_of arm_chip abi)
+      pub seen : Patch
+      pub is_fine : IsFineTask host task
+      pub quiet :
+          Quietly host task seen ((there (suc n)).process.tasks id) ((there (suc n)).seen id)
+      pub beside : IsBeside host (later.tasks id) later.memory after id task seen
+      pub is_there : id < (there (suc n)).process.task_count
+      pub looked : HasLooked ((there n).process.tasks id) (later.tasks id) (x.does n)
+      pub within :
+          IsAsleep (later.tasks id)
+          → is_awake task ≡ true
+          → (suc n < x.count)
+            × (x.thread (suc n) ≡ id)
+            × (suc (suc (move_of comes (suc n))) ≡ suc n)
+
+    abbrev after_it : Buffered
+    after_it = after_action theirs id (action_of (x.does n))
+
+    -- With a move of its own.
+    record Went : Type 0 where
+      pub task : Task (processor_of arm_chip abi)
+      pub seen : Patch
+      pub carried : Carried right id now.mine theirs after_it task seen
+      pub own : OwnThere carried.later after_it
+      pub shares : shared_of (there (suc n)).process ≡ shared_of (there n).process
+      pub others : (other : ThreadId) → ¬ (other ≡ id) → GoesTo host other (there n) (there (suc n))
+
+    -- From where the move leaves the threads.
+    abbrev Reaches : Task (processor_of arm_chip abi) → Patch → (until : ℕ) → ThreadId → Type 0
+    Reaches next last until other =
+        Quietly host (assigned (there n).process.tasks id next other)
+          (assigned (there n).seen id last other) ((there until).process.tasks other)
+          ((there until).seen other)
+
+    goes_on :
+        (caught : Caught) {from until : ℕ} {task next : Task (processor_of arm_chip abi)}
+        {seen last : Patch}
+        → Own host x from id task seen until next last
+        → (there n).process.tasks id ≡ task
+        → (there n).seen id ≡ seen
+        → from ≤ n
+        → n < until
+        → until ≤ x.count
+        → move_of comes n ≡ from
+        → ((k : ℕ) → from ≤ k → k < until → (there k ≡ there n) × (move_of comes k ≡ from))
+        → ((other : ThreadId) → Reaches next last until other)
+        → shared_of (there until).process ≡ shared_of (there n).process
+        → Went
+    unfolding carried_then
+    goes_on caught {from} {until} {task} {next} {seen} {last} own is_at is_seen starts ends_later
+          short is_from is_one reaches shares =
+        let steps : Own host x from id ((there n).process.tasks id) ((there n).seen id) until next
+            last =
+          subst (λ task. Own host x from id task ((there n).seen id) until next last) (sym is_at)
+            (subst (λ seen. Own host x from id task seen until next last) (sym is_seen) own) in
+        let one = caught.one in
+        let runs_then : one.later.ended ≡ none = ap (λ (it : Shared). it.ended) one.same ∙ runs in
+        let was = is_fine_there right comes n in
+        let (is_fine_then, is_there) =
+          stays_fine {x = x} right.start right.runs steps (was.is_fine id) in
+        let is_up : id < (there n).process.task_count =
+          is_task {x = x} right.start right.runs was id is_there in
+        let by = own_thread {x = x} right.start right.runs steps in
+        let goes =
+          goes_here right one.reached runs_then one.has_memory id steps n starts ends_later
+            one.beside can
+            (λ is_second.
+              caught.drained from is_second (by from omega (omega (starts, ends_later))))
+            (λ is_third.
+              subst
+                (λ (now : Threads host).
+                  HasLooked (now.process.tasks id) (one.later.tasks id) (x.does (suc from)))
+                (is_one (suc from) omega (omega (is_third, ends_later))).0
+                (caught.looked (suc from) is_third
+                  (by (suc from) omega (omega (is_third, ends_later)))))
+            λ sleeps_now awake.
+              sym (caught.within sleeps_now awake) ∙ ap (λ from. suc (suc from)) is_from in
+        elim goes [
+          | is_inside more it sleeps ↦
+              let (same_there, same_from) = is_one (suc n) (omega starts) more in
+              let carried = carried_then right one it.carried in
+              record {
+                task = (there n).process.tasks id;
+                seen = (there n).seen id;
+                carried = carried;
+                own = record {
+                  task = (there n).process.tasks id;
+                  seen = (there n).seen id;
+                  is_fine = was.is_fine id;
+                  quiet = subst (GoesTo host id (there n)) (sym same_there) rests;
+                  beside = carried.beside;
+                  is_there =
+                      subst (λ (now : Threads host). id < now.process.task_count) (sym same_there)
+                        is_up;
+                  looked = it.has_looked;
+                  within = λ sleeps_now _. (omega (more, short), by (suc n) (omega starts) more,
+                      ap (λ from. suc (suc from)) same_from ∙ sym (sleeps sleeps_now));
+                };
+                shares = ap (λ (now : Threads host). shared_of now.process) same_there;
+                others = λ other _. subst (GoesTo host other (there n)) (sym same_there) rests;
+              }
+          | is_over is_last it sleeps ↦
+              let carried = carried_then right one it.carried in
+              let same_shared : shared_of (there (suc n)).process ≡ shared_of (there n).process =
+                ap (λ until. shared_of (there until).process) (sym is_last) ∙ shares in
+              record {
+                task = next;
+                seen = last;
+                carried = carried;
+                own = record {
+                  task = next;
+                  seen = last;
+                  is_fine = is_fine_then;
+                  quiet =
+                      subst2
+                        (λ task seen.
+                          Quietly host task seen ((there (suc n)).process.tasks id)
+                            ((there (suc n)).seen id))
+                        (at_own (there n).process.tasks id next) (at_own (there n).seen id last)
+                        (subst (λ until. Reaches next last until id) is_last (reaches id));
+                  beside = carried.beside;
+                  is_there =
+                      subst (λ count. id < count)
+                        (ap (λ (it : Shared). it.task_count) (sym same_shared)) is_up;
+                  looked = it.has_looked;
+                  within = λ sleeps_now awake. absurd (cc only (awake, sleeps sleeps_now));
+                };
+                shares = same_shared;
+                others = λ other apart.
+                    subst2
+                      (λ task seen.
+                        Quietly host task seen ((there (suc n)).process.tasks other)
+                          ((there (suc n)).seen other))
+                      (at_other (there n).process.tasks id next other apart)
+                      (at_other (there n).seen id last other apart)
+                      (subst (λ until. Reaches next last until other) is_last (reaches other));
+              }
+        ]
+
+    -- What its own place is then.
+    then_there :
+        {later : Process (processor_of arm_chip abi)} {after : Buffered}
+        (own : OwnThere later after) (fence : ℕ)
+        → (x.does n ≡ dmb_ish → after.buffers id ≡ [])
+        → (IsDown (there (suc n)) id → NoFence x (suc n) fence × NoFence x fence (suc n))
+        → Placed right comes done_then later after fence id
+    then_there {later = later} own fence drained down_near = record {
+      place = suc n;
+      is_within = below;
+      done_before = λ m short is_by. elim (ℕ_discrete m n) [
+        | yes is_it ↦ ap done_then is_it ∙ at_own is_done n true
+        | no apart ↦ other_done m apart ∙ own_before m (omega (short, apart)) is_by
+      ];
+      not_yet = λ m above short is_by.
+          other_done m (omega above)
+          ∙ its.not_yet m (omega (above, not_past right comes its n below refl undone own_before))
+              short is_by;
+      is_near = inr (n, refl, refl);
+      task = own.task;
+      seen = own.seen;
+      is_fine = own.is_fine;
+      quiet = own.quiet;
+      beside = own.beside;
+      down_near = down_near;
+      beyond = λ beyond. absurd (omega (beyond, own.is_there));
+      drained = λ e is_last _ is_fence. drained (ap x.does (omega is_last) ∙ is_fence);
+      looked = λ e is_last _.
+          subst (λ e. HasLooked ((there e).process.tasks id) (later.tasks id) (x.does e))
+            (omega is_last) own.looked;
+      within = own.within;
+    }
+
+    -- Or Linux answers.
+    record Served : Type 0 where
+      pub registers : Registers
+      pub service : Service
+      pub phase : Phase
+      pub next : Phase
+      pub after : Process (processor_of arm_chip abi)
+      pub is_at : (there n).process.tasks id ≡ in_kernel registers service phase
+      pub step : (bytes : ℕ → ℕ)
+          → Holds bytes ((there n).seen id)
+          → (memory : Buffered) × (into : Phase) × IsAlike service into next
+            × KernelStep host
+                (record (there n).process { memory = just bytes })
+                id registers service phase into
+                (record after { memory = memory })
+      pub goes_on : ¬ (next ≡ asleep true)
+      pub runs_on : after.ended ≡ none
+      pub is_fence : x.does n ≡ dmb_ish
+      pub is_first : move_of comes n ≡ n
+      pub goes : (other : ThreadId)
+          → Quietly host
+              (assigned after.tasks id (in_kernel registers service next) other)
+              ((there n).seen other)
+              ((there (suc n)).process.tasks other)
+              ((there (suc n)).seen other)
+      pub shares : shared_of (there (suc n)).process ≡ shared_of after
+
+    moves_on : Caught → Went ⊎ Served
+    moves_on caught =
+        let it = happens comes n below in
+        let is_own : it.id ≡ id =
+          sym (move_thread {x = x} right.start right.runs it.move n it.starts it.ends_later) in
+        by_steps (subst (λ own. Move host x it.from (there n) own it.until it.next) is_own it.move)
+          it.starts it.ends_later it.is_inside (it.is_from n it.starts it.ends_later)
+          (λ k above short. (it.is_one k above short, it.is_from k above short)) it.goes_on_to
+          it.shares
+      where
+        by_steps : {from until : ℕ} {next : Threads host}
+            → Move host x from (there n) id until next
+            → from ≤ n
+            → n < until
+            → until ≤ x.count
+            → move_of comes n ≡ from
+            → ((k : ℕ) → from ≤ k → k < until → (there k ≡ there n) × (move_of comes k ≡ from))
+            → ((other : ThreadId) → GoesTo host other next (there until))
+            → shared_of next.process ≡ shared_of (there until).process
+            → Went ⊎ Served
+        by_steps (by_itself is_at is_seen own) starts ends_later short is_from is_one goes shares =
+            inl (
+              goes_on caught own is_at is_seen starts ends_later short is_from is_one goes
+                (sym shares))
+        by_steps {from}
+              (serves {registers} {service} {phase} {next} {after} is_at step goes_on runs_on is_it)
+              starts ends_later _ is_from _ goes shares =
+            let is_there : from ≡ n = omega (starts, ends_later) in
+            inr (record {
+              registers = registers;
+              service = service;
+              phase = phase;
+              next = next;
+              after = after;
+              is_at = is_at;
+              step = step;
+              goes_on = goes_on;
+              runs_on = runs_on;
+              is_fence = ap x.does (sym is_there) ∙ is_it.1;
+              is_first = is_from ∙ is_there;
+              goes = λ other.
+                  subst
+                    (λ until.
+                      Quietly host
+                        (assigned after.tasks id (in_kernel registers service next) other)
+                        ((there n).seen other) ((there until).process.tasks other)
+                        ((there until).seen other))
+                    (ap suc is_there) (goes other);
+              shares =
+                  ap (λ until. shared_of (there until).process) (ap suc (sym is_there))
+                  ∙ sym shares;
+            })
+
+    -- ## No fence
+
+    mod _ (no_fence : ¬ (x.does n ≡ dmb_ish)) where
+      ordinary : Went
+      ordinary =
+          let (goes, awaits_not) =
+            goes_to right comes its n below refl undone own_before no_fence in
+          elim (moves_on (catch goes λ awaits. absurd (awaits_not awaits))) [
+            | inl went ↦ went
+            | inr served ↦ absurd (no_fence served.is_fence)
+          ]
+
+      pub acts_along : Stands right comes done_then after_it
+      acts_along =
+          let went = ordinary in
+          let one = went.carried in
+          let place_then : (other : ThreadId)
+              → Dec (other ≡ id)
+              → Placed right comes done_then one.later after_it now.fence other =
+            λ other which. elim which [
+              | yes is_own ↦
+                  subst (Placed right comes done_then one.later after_it now.fence) (sym is_own) (
+                    then_there went.own now.fence (λ is_fence. absurd (no_fence is_fence))
+                      sleeps_near)
+              | no apart ↦
+                  let others = now.placed other in
+                  stays others
+                    (λ m is_by. other_done m λ is_it. apart (sym is_by ∙ ap x.thread is_it)) omega
+                    others.down_near (one.is_step.same_tasks other apart)
+                    (λ empty. one.is_step.same_buffers other apart ∙ empty)
+                    (others_beside one.is_step other apart others.beside)
+            ] in
+          record {
+            fence = now.fence;
+            is_within = now.is_within;
+            fences_done = λ m short is_fence.
+                other_done m (λ is_it. no_fence (ap x.does (sym is_it) ∙ is_fence))
+                ∙ now.fences_done m short is_fence;
+            fences_left = λ m above short is_fence.
+                other_done m (λ is_it. no_fence (ap x.does (sym is_it) ∙ is_fence))
+                ∙ now.fences_left m above short is_fence;
+            mine = one.later;
+            reached = one.reached;
+            same = one.same ∙ now.same;
+            has = one.has_memory;
+            placed = λ other. place_then other (ℕ_discrete other id);
+          }
+        where
+          sleeps_near :
+              IsDown (there (suc n)) id → NoFence x (suc n) now.fence × NoFence x now.fence (suc n)
+          sleeps_near down =
+              let (e, is_last, is_by, is_fence, no_more) =
+                down_after right.start right.runs comes id n below refl no_fence down in
+              let near : e < now.fence = elim (dec_lt e now.fence) [
+                | yes short ↦ short
+                | no far ↦ absurd (
+                    cc only (now.fences_left e (omega far) (omega (is_last, below)) is_fence,
+                      own_before e (omega is_last) is_by))
+              ] in
+              (λ k above short. no_more k (omega above) (omega (short, now.is_within)),
+                λ k above short fence_too.
+                  no_fence (ap x.does (omega (above, short, near, is_last)) ∙ fence_too))
+
+    -- ## A fence
+
+    mod _ (is_fence : x.does n ≡ dmb_ish)
+        (in_order : (m n : ℕ)
+          → m < n
+          → n < x.count
+          → x.does m ≡ dmb_ish
+          → x.does n ≡ dmb_ish
+          → x.kernel_orders m n ≡ true) where
+      abbrev process_there : Process (processor_of arm_chip abi)
+      process_there = (there n).process
+
+      no_other : NoFence x now.fence n
+      no_other k above short fence_too =
+          cc only (now.fences_left k above (omega (short, below)) fence_too,
+            before k (omega (short, below))
+              (inr (fence_too, is_fence, in_order k n short below fence_too is_fence)))
+
+      reached : now.fence ≤ n
+      reached = elim (dec_lt n now.fence) [
+        | yes past ↦ absurd (cc only (now.fences_done n past is_fence, undone))
+        | no far ↦ omega far
+      ]
+
+      drained : theirs.buffers id ≡ []
+      drained = (subst (λ it. CanAct theirs id (action_of it)) is_fence can).is_drained tt
+
+      nothing_done : after_it ≡ theirs
+      nothing_done = ap (λ it. after_action theirs id (action_of it)) is_fence
+
+      not_its : {other : ThreadId} → ¬ (other ≡ id) → ¬ (x.thread n ≡ other)
+      not_its apart is_by = apart (sym is_by)
+
+      same_there : shared_of now.mine ≡ shared_of process_there
+      same_there =
+          now.same ∙ sym (keeps_shared right.start right.runs comes now.fence n reached no_other)
+
+      caught : Caught
+      caught =
+          catch (goes_to_fence right comes its n below refl undone own_before no_other) λ _. drained
+
+      -- ### The other threads
+
+      -- One that is down is there in the machine, too.
+      record DownThere (other : ThreadId) : Type 0 where
+        pub early : (now.placed other).place ≤ n
+        pub without : NoneOf x other (now.placed other).place n
+        pub same_own : now.mine.tasks other ≡ process_there.tasks other
+        pub is_down : (process_there.tasks other ≡ absent) ⊎ IsAsleep (process_there.tasks other)
+        pub beside :
+            IsBeside host
+              (now.mine.tasks other)
+              now.mine.memory theirs other
+              (process_there.tasks other)
+              ((there n).seen other)
+
+      down_there : (other : ThreadId) → ¬ (other ≡ id) → IsDown (there n) other → DownThere other
+      down_there other apart down_now =
+          let others = now.placed other in
+          let down : IsDown (there others.place) other =
+            elim (up_or_down (there others.place) other) [
+              | inr down ↦ down
+              | inl up ↦ absurd (
+                  not_both {now = there n}
+                    (up_then right comes others n below is_fence reached no_other now.fences_done
+                      now.fences_left up)
+                    down_now)
+            ] in
+          let (early, same_task, same_seen, _, without) =
+            down_then right comes others n below is_fence reached no_other now.fences_done
+              now.fences_left down in
+          let (task_then, seen_then) : _ = elim down [
+            | inl beyond ↦ only_rests others.quiet (inl (others.beyond beyond))
+            | inr asleep_now ↦ slept_already others.quiet asleep_now
+          ] in
+          let is_task : process_there.tasks other ≡ others.task = same_task ∙ task_then in
+          let is_seen : (there n).seen other ≡ others.seen = same_seen ∙ seen_then in
+          let is_down : (process_there.tasks other ≡ absent)
+              ⊎ IsAsleep (process_there.tasks other) =
+            elim down_now [
+              | inl beyond ↦ inl ((is_fine_there right comes n).is_absent other beyond).0
+              | inr asleep_now ↦ inr asleep_now
+            ] in
+          let beside =
+            subst2 (IsBeside host (now.mine.tasks other) now.mine.memory theirs other) (sym is_task)
+              (sym is_seen) others.beside in
+          record {
+            early = early;
+            without = without;
+            same_own = same_down beside.is_at is_down;
+            is_down = is_down;
+            beside = beside;
+          }
+
+      asleep_there : (other : ThreadId)
+          → ¬ (other ≡ id)
+          → IsAsleep (now.mine.tasks other)
+          → IsDown (there n) other
+      asleep_there other apart sleeps_now =
+          let others = now.placed other in
+          elim (asleep_too others.beside.is_at sleeps_now) [
+            | inl asleep_now ↦
+                let (task_then, _) = only_rests others.quiet (inr asleep_now) in
+                let (_, _, _, down_now, _) =
+                  down_then right comes others n below is_fence reached no_other now.fences_done
+                    now.fences_left (inr (subst IsAsleep (sym task_then) asleep_now)) in
+                down_now
+            | inr (_, _, _, _, is_wait) ↦
+                let (short, is_by, is_third) = others.within sleeps_now (ap is_awake is_wait) in
+                let (f, is_there, first_fence, second_fence, all) =
+                  within_wait right.start right.runs comes other others.place short is_by
+                    is_third in
+                let first_done =
+                  others.done_before f (omega is_there) (all f omega (omega is_there)) in
+                let early : f < now.fence = elim (dec_lt f now.fence) [
+                  | yes early ↦ early
+                  | no late ↦ absurd (
+                      cc only (first_done,
+                        now.fences_left f (omega late) (omega (is_there, short)) first_fence))
+                ] in
+                let late : now.fence ≤ others.place = elim (dec_lt others.place now.fence) [
+                  | no late ↦ omega late
+                  | yes early ↦ absurd (
+                      cc only (now.fences_done others.place early second_fence,
+                        others.not_yet others.place omega short is_by))
+                ] in
+                elim (dec_lt others.place n) [
+                  | yes before ↦ absurd (no_other others.place late before second_fence)
+                  | no behind ↦
+                      absurd (not_its apart (all n (omega (early, reached)) (omega behind)))
+                ]
+          ]
+
+      -- What the instruction does, for all threads.
+      record AtFence : Type 0 where
+        pub later : Process (processor_of arm_chip abi)
+        pub reached_then : Reached right later
+        pub same_then : shared_of later ≡ shared_of (there (suc n)).process
+        pub has_memory : HasMemory later.tasks later.memory theirs
+        pub own : OwnThere later theirs
+        pub between : ThreadId → Task (processor_of arm_chip abi)
+        pub touches : (other : ThreadId)
+            → ¬ (other ≡ id)
+            → Touches
+                (eqb other process_there.task_count)
+                (process_there.tasks other)
+                (between other)
+                (now.mine.tasks other)
+                (later.tasks other)
+        pub same_views : (other : ThreadId)
+            → ¬ (other ≡ id)
+            → (address : ℕ) → is_pinned (now.mine.tasks other) address ≡ true
+            → seen_by later.memory other address ≡ seen_by now.mine.memory other address
+        pub is_fine : (other : ThreadId) → ¬ (other ≡ id) → IsFineTask host (between other)
+        pub is_absent : (other : ThreadId)
+            → ¬ (other ≡ id)
+            → (there (suc n)).process.task_count ≤ other
+            → between other ≡ absent
+        pub goes : (other : ThreadId)
+            → ¬ (other ≡ id)
+            → Quietly host
+                (between other)
+                ((there n).seen other)
+                ((there (suc n)).process.tasks other)
+                ((there (suc n)).seen other)
+
+      by_itself_there : Went → AtFence
+      by_itself_there went =
+          let one = went.carried in
+          let was = is_fine_there right comes n in
+          record {
+            later = one.later;
+            reached_then = one.reached;
+            same_then = one.same ∙ same_there ∙ sym went.shares;
+            has_memory =
+                subst (HasMemory one.later.tasks one.later.memory) nothing_done one.has_memory;
+            own = subst (OwnThere one.later) nothing_done went.own;
+            between = process_there.tasks;
+            touches = λ other apart.
+                subst
+                  (Touches (eqb other process_there.task_count) (process_there.tasks other)
+                    (process_there.tasks other) (now.mine.tasks other))
+                  (sym (one.is_step.same_tasks other apart)) leaves_be;
+            same_views = one.is_step.same_views;
+            is_fine = λ other _. was.is_fine other;
+            is_absent = λ other _ beyond.
+                (was.is_absent other
+                  (omega (beyond, ap (λ (it : Shared). it.task_count) went.shares))).0;
+            goes = went.others;
+          }
+
+      serves_there : Served → AtFence
+      serves_there served =
+          let registers = served.registers in
+          let service = served.service in
+          let phase = served.phase in
+          let next = served.next in
+          let after = served.after in
+          let was = is_fine_there right comes n in
+          let one = caught.one in
+          let runs_then : one.later.ended ≡ none = ap (λ (it : Shared). it.ended) one.same ∙ runs in
+          let beside : IsBeside host (one.later.tasks id) one.later.memory theirs id
+              (in_kernel registers service phase) ((there n).seen id) =
+            subst
+              (λ task.
+                IsBeside host (one.later.tasks id) one.later.memory theirs id task
+                  ((there n).seen id))
+              served.is_at one.beside in
+          let same_own : IsSameTask (one.later.tasks id) (in_kernel registers service phase) =
+            same_unless beside.is_at λ sleeps_now awake.
+              omega
+                (caught.within sleeps_now (ap is_awake served.is_at ∙ awake), served.is_first) in
+          let own = same_call (one.later.tasks id) same_own in
+          let (_, _, _, a_step) = served.step (patched ((there n).seen id) λ _. 0) (holds_seen _) in
+          let waits_now : is_answered (one.later.tasks id) ≡ false =
+            ap is_answered own.is_it
+            ∙ alike_by
+                (λ phase.
+                  is_answered {processor = processor_of arm_chip abi}
+                    (in_kernel registers service phase))
+                (λ _ _ _ _. refl) service own.now phase own.is_alike
+            ∙ not_answered phase a_step in
+          let is_up : id < process_there.task_count =
+            is_task {x = x} right.start right.runs was id λ never. cc only (never, served.is_at) in
+          let fresh : one.later.tasks process_there.task_count ≡ absent =
+            let apart : ¬ (process_there.task_count ≡ id) = λ is_it. omega (is_it, is_up) in
+            one.is_step.same_tasks process_there.task_count apart
+            ∙ (down_there process_there.task_count apart (inl omega)).same_own
+            ∙ (was.is_absent process_there.task_count omega).0 in
+          let sleeping : (other : ThreadId) (address : ℕ)
+              → sleeps_at address (one.later.tasks other)
+                  || sleeps_at address (process_there.tasks other)
+                ≡ true
+              → one.later.tasks other ≡ process_there.tasks other =
+            λ other address either_sleeps.
+              let which =
+                either_asleep address (one.later.tasks other) (process_there.tasks other)
+                  either_sleeps in
+              elim (ℕ_discrete other id) [
+                | yes is_own ↦
+                    ap one.later.tasks is_own
+                    ∙ same_asleep (one.later.tasks id) (process_there.tasks id)
+                        (subst (IsSameTask (one.later.tasks id)) (sym served.is_at) same_own)
+                        (subst
+                          (λ other.
+                            IsAsleep (one.later.tasks other) ⊎ IsAsleep (process_there.tasks other))
+                          is_own which)
+                    ∙ ap process_there.tasks (sym is_own)
+                | no apart ↦
+                    let same_task = one.is_step.same_tasks other apart in
+                    let down : IsDown (there n) other = elim which [
+                      | inl it ↦ asleep_there other apart (subst IsAsleep same_task it)
+                      | inr it ↦ inr it
+                    ] in
+                    same_task ∙ (down_there other apart down).same_own
+              ] in
+          let answer =
+            answers_too right one.reached runs_then one.has_memory id {now = process_there}
+              {after = after} (one.same ∙ same_there) drained
+              (subst (IsFineTask host) served.is_at (was.is_fine id)) fresh sleeping served.step
+              served.goes_on served.runs_on own.is_it own.is_alike waits_now beside in
+          let is_next : Task (processor_of arm_chip abi) = in_kernel registers service next in
+          let fine_then : IsFine host (record (there n) { process = with_task after id is_next }) =
+            moves_fine {x = x} right.start right.runs was (
+              serves served.is_at served.step served.goes_on served.runs_on
+                (refl, served.is_fence)) in
+          let same_count : (there (suc n)).process.task_count ≡ after.task_count =
+            ap (λ (it : Shared). it.task_count) served.shares in
+          record {
+            later = answer.later;
+            reached_then = answer.reached_then;
+            same_then = answer.same_then ∙ sym served.shares;
+            has_memory = answer.has_memory;
+            own = record {
+              task = is_next;
+              seen = (there n).seen id;
+              is_fine =
+                  subst (IsFineTask host) (at_own after.tasks id is_next) (fine_then.is_fine id);
+              quiet =
+                  subst
+                    (λ task.
+                      Quietly host task ((there n).seen id) ((there (suc n)).process.tasks id)
+                        ((there (suc n)).seen id))
+                    (at_own after.tasks id is_next) (served.goes id);
+              beside = answer.beside;
+              is_there = elim (dec_lt id (there (suc n)).process.task_count) [
+                | yes short ↦ short
+                | no far ↦ absurd (
+                    cc only (
+                      sym (at_own after.tasks id is_next)
+                      ∙ (fine_then.is_absent id (omega (far, same_count))).0))
+              ];
+              looked = λ _ _ _ _ _ _ is_load. absurd (cc only (served.is_fence, is_load));
+              within = λ sleeps_now awake.
+                  absurd
+                    let same_task =
+                        same_asleep (answer.later.tasks id) is_next answer.same_task
+                          (inl sleeps_now) in
+                      cc only (awake, ap is_awake (sym same_task ∙ sleeps_now.is_it));
+            };
+            between = after.tasks;
+            touches = λ other apart.
+                subst
+                  (λ own.
+                    Touches (eqb other process_there.task_count) (process_there.tasks other)
+                      (after.tasks other) own (answer.later.tasks other))
+                  (one.is_step.same_tasks other apart) (answer.touches other apart);
+            same_views = λ other apart address pinned.
+                answer.same_views other apart address (
+                  ap (λ task. is_pinned task address) (one.is_step.same_tasks other apart) ∙ pinned)
+                ∙ one.is_step.same_views other apart address pinned;
+            is_fine = λ other apart.
+                subst (IsFineTask host) (at_other after.tasks id is_next other apart)
+                  (fine_then.is_fine other);
+            is_absent = λ other apart beyond.
+                sym (at_other after.tasks id is_next other apart)
+                ∙ (fine_then.is_absent other (omega (beyond, same_count))).0;
+            goes = λ other apart.
+                subst
+                  (λ task.
+                    Quietly host task ((there n).seen other) ((there (suc n)).process.tasks other)
+                      ((there (suc n)).seen other))
+                  (at_other after.tasks id is_next other apart) (served.goes other);
+          }
+
+      others_then : (it : AtFence) (other : ThreadId)
+          → ¬ (other ≡ id)
+          → Placed right comes done_then it.later theirs (suc n) other
+      others_then it other apart = elim (up_or_down (there n) other) [
+        | inl up ↦
+            let same_task = untouched (it.touches other apart) up.1 (not_same up.0) in
+            stays others same_done (omega reached)
+              (λ down.
+                let (_, _, _, down_now, _) =
+                  down_then right comes others n below is_fence reached no_other now.fences_done
+                    now.fences_left down in
+                absurd (not_both {now = there n} up down_now))
+              same_task (λ empty. empty)
+              (still_beside (it.same_views other apart) same_task others.beside)
+        | inr down ↦
+            let there_too = down_there other apart down in
+            let (beside, awake) =
+              touched (it.same_views other apart) (it.touches other apart) there_too.same_own
+                there_too.is_down
+                (λ is_next.
+                  ((is_fine_there right comes n).is_absent other (omega (same_of is_next))).0)
+                there_too.beside in
+            record {
+              place = suc n;
+              is_within = below;
+              done_before = λ m short is_by. same_done m is_by ∙ elim (dec_lt m others.place) [
+                | yes early ↦ others.done_before m early is_by
+                | no late ↦ absurd (elim (ℕ_discrete m n) [
+                  | yes is_it ↦ not_its apart (ap x.thread (sym is_it) ∙ is_by)
+                  | no behind ↦ there_too.without m (omega late) (omega (short, behind)) is_by
+                ])
+              ];
+              not_yet = λ m above short is_by.
+                  same_done m is_by ∙ others.not_yet m (omega (there_too.early, above)) short is_by;
+              is_near = inl omega;
+              task = it.between other;
+              seen = (there n).seen other;
+              is_fine = it.is_fine other apart;
+              quiet = it.goes other apart;
+              beside = beside;
+              down_near = λ _. (λ k above short. absurd (omega (above, short)),
+                  λ k above short. absurd (omega (above, short)));
+              beyond = it.is_absent other apart;
+              drained =
+                  λ e is_last is_by. absurd (not_its apart (ap x.thread (omega is_last) ∙ is_by));
+              looked =
+                  λ e is_last is_by. absurd (not_its apart (ap x.thread (omega is_last) ∙ is_by));
+              within = λ sleeps_now awake_now. absurd (awake sleeps_now awake_now);
+            }
+      ]
+        where
+          others : Placed right comes is_done now.mine theirs now.fence other
+          others = now.placed other
+
+          same_done : (m : ℕ) → x.thread m ≡ other → done_then m ≡ is_done m
+          same_done m is_by = other_done m λ is_it. apart (sym is_by ∙ ap x.thread is_it)
+
+      pub fence_along : Stands right comes done_then after_it
+      fence_along =
+          let it : AtFence = elim (moves_on caught) [
+            | inl went ↦ by_itself_there went
+            | inr served ↦ serves_there served
+          ] in
+          let place_then : (other : ThreadId)
+              → Dec (other ≡ id)
+              → Placed right comes done_then it.later theirs (suc n) other =
+            λ other which. elim which [
+              | yes is_own ↦
+                  subst (Placed right comes done_then it.later theirs (suc n)) (sym is_own) (
+                    then_there it.own (suc n) (λ _. drained)
+                      λ _. (λ k above short. absurd (omega (above, short)),
+                        λ k above short. absurd (omega (above, short))))
+              | no apart ↦ others_then it other apart
+            ] in
+          subst (Stands right comes done_then) (sym nothing_done) (record {
+            fence = suc n;
+            is_within = below;
+            fences_done = λ m short fence_too. elim (ℕ_discrete m n) [
+              | yes is_it ↦ ap done_then is_it ∙ at_own is_done n true
+              | no apart ↦ other_done m apart ∙ elim (dec_lt m now.fence) [
+                | yes early ↦ now.fences_done m early fence_too
+                | no late ↦ absurd (no_other m (omega late) (omega (short, apart)) fence_too)
+              ]
+            ];
+            fences_left = λ m above short fence_too.
+                other_done m (omega above)
+                ∙ now.fences_left m (omega (above, reached)) short fence_too;
+            mine = it.later;
+            reached = it.reached_then;
+            same = it.same_then;
+            has = it.has_memory;
+            placed = λ other. place_then other (ℕ_discrete other id);
+          })

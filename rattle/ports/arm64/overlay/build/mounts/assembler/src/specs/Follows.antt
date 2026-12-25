@@ -8,7 +8,7 @@
 from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌<◌, ◌^◌
 from Rattle.assembler.specs.Loaded use Linked, Text
 from Rattle.assembler.specs.Arm64.Atomics use
-    Atomic, access_by, encode_atomic, fits_atomic, performed
+    Atomic, access_by, encode_atomic, fits_atomic, has_tested, performed
 from Rattle.assembler.specs.Arm64.Machine use Core, Flags, byte_count, fetched, step
 from RattleFunction.Processor use Access, Cpu, Image, Rights, atomic, plain
 from RattleLanguage.Bytes use in_range
@@ -34,6 +34,7 @@ pub record Chip : Type 1 where
   pub Step : Image → Rights → (before after : Cpu Registers) → Type 0
   pub register : Registers → (r : ℕ) → ℕ
   pub flags : Registers → Flags
+  pub last : Registers → ℕ  -- the word of the instruction that the thread did last
 
 mod _ (chip : Chip) where
   abbrev pub core_of : Cpu chip.Registers → Core
@@ -64,6 +65,13 @@ mod _ (chip : Chip) where
           × ((next : Cpu chip.Registers)
               → chip.Step image (plain readable writable) cpu next
               → Shows next.registers after t × (next.bytes ≡ t.bytes))
+    pub shows_last :
+        (image : Image) (text : Text) (rights : Rights) (before after : Cpu chip.Registers)
+        (word : ℕ)
+        → HasText image text
+        → fetched text 4 (chip.program_counter before.registers) ≡ some word
+        → chip.Step image rights before after
+        → chip.last after.registers ≡ word
     pub exchanges :
         (image : Image) (text : Text) (i : Atomic) (access : Access) (registers : chip.Registers)
         (pc : ℕ) (s : Core)
@@ -73,6 +81,7 @@ mod _ (chip : Chip) where
         → fetched text 4 pc ≡ some (encode_atomic i)
         → access ≡ access_by i s.register
         → s.register i.rn % byte_count i.size ≡ 0
+        → has_tested i (chip.last registers) ≡ true
         → let cpu : Cpu chip.Registers = record { registers = registers; bytes = s.bytes } in
           chip.MayRun image (atomic access) cpu
           × ((next : Cpu chip.Registers)

@@ -1,0 +1,218 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- New for ARM64.
+
+-- What one instruction does where other threads can see it.
+--
+-- Trusted. `Processor.antt` says what an instruction does to its own thread, from the bytes that it finds. This says
+-- which instruction of `ArmMemory.Arm` it is then, and that model says which bytes it can find. It also says which
+-- loads a store waits for.
+
+use ArmMemory.Arm as Arm
+from ArmMemory.Arm use Span, casal_fails, dmb_ish, ldr, str, swaps, written_by
+from ArmMemory.Runs use is_plain
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌^◌
+from Rattle.assembler.specs.Arm64.Atomics use Atomic, access_by, casal, gets_old, ldar
+from Rattle.assembler.specs.Arm64.Instructions use
+    Instruction, Three, adc, adcs, add_imm, adds, call, call_to, cbnz, cbz, cmp, cset, dmb, fcmp,
+    fcvt, float, fmov_from, fmov_to, jump_if, jump_to, ldapr, load, load_under, movk, movz, msub,
+    ret, sbc, sbcs, stlr, store, store_under, sub_imm, subs, three, two
+from Rattle.assembler.specs.Arm64.Machine use Core, at_under, at_units, byte_count, fetch, in_float
+from Rattle.assembler.specs.Arm64.Processor use
+    IsNext, Registers, Step, around, core_in, counter_in, register_in
+from Rattle.assembler.specs.Words use load as number_at
+from RattleFunction.Processor use Cpu, Image, atomic, plain
+from RattleLanguage.Options use any, is_some
+from RattleThreads.Kernel use bytes_in
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+-- ## Which instruction it is
+
+abbrev pub span_of : (bytes : ℕ → ℕ) (start count : ℕ) → Span
+span_of bytes start count = record { start = start; bytes = bytes_in bytes start count }
+
+-- Most do nothing to memory.
+abbrev pub done_by : Instruction → (before after : Core) → Option Arm.Instruction
+done_by (load size _ rn units) s _ =
+    some (ldr (span_of s.bytes (at_units size rn units s) (byte_count size)))
+done_by (load_under _ rn under) s _ = some (ldr (span_of s.bytes (at_under rn under s) 8))
+done_by (ldapr size _ rn) s _ = some (Arm.ldapr (span_of s.bytes (s.register rn) (byte_count size)))
+done_by (store size _ rn units) s t =
+    some (str (span_of t.bytes (at_units size rn units s) (byte_count size)))
+done_by (store_under _ rn under) s t = some (str (span_of t.bytes (at_under rn under s) 8))
+done_by (stlr size _ rn) s t = some (Arm.stlr (span_of t.bytes (s.register rn) (byte_count size)))
+done_by dmb _ _ = some dmb_ish
+done_by _ _ _ = none
+
+-- A `casal` that fails may store what it read, or nothing.
+abbrev pub IsDoneBy : Atomic → (before after : Core) → Arm.Instruction → Type 0
+IsDoneBy i s t it =
+    let (count, start) : ℕ × ℕ = (byte_count i.size, s.register i.rn) in
+    let (old, new) : Span × Span = (span_of s.bytes start count, span_of t.bytes start count) in
+    let fails = not (eqb (number_at count start s.bytes) (s.register i.rs % 256 ^ count)) in
+    elim i.does [
+      | ldar ↦ it ≡ Arm.ldar old
+      | casal ↦ (it ≡ swaps old new) ⊎ ((fails ≡ true) × (it ≡ casal_fails old))
+      | _ ↦ it ≡ swaps old new
+    ]
+
+-- ## What comes from what
+
+abbrev pub flags : ℕ  -- where they stand, after the registers that `Core` has
+flags = 64
+
+-- By the numbers of registers.
+pub record Flow : Type 0 where
+  pub taken : List ℕ
+  pub given : List ℕ  -- which it computes from those, or loads
+  pub stored : List ℕ
+  pub steers : List ℕ  -- which say where it goes next, or its address
+
+abbrev pub computes : (taken given : List ℕ) → Flow
+computes taken given = record { taken = taken; given = given; stored = []; steers = [] }
+
+abbrev pub loads_at : (rn rt : ℕ) → Flow
+loads_at rn rt = record { taken = []; given = [ rt ]; stored = []; steers = [ rn ] }
+
+abbrev pub stores_at : (rn rt : ℕ) → Flow
+stores_at rn rt = record { taken = []; given = []; stored = [ rt ]; steers = [ rn ] }
+
+abbrev pub goes_by : ℕ → Flow
+goes_by r = record { taken = []; given = []; stored = []; steers = [ r ] }
+
+abbrev pub takes_carry : Three → Bool
+takes_carry adc = true
+takes_carry adcs = true
+takes_carry sbc = true
+takes_carry sbcs = true
+takes_carry _ = false
+
+abbrev pub gives_flags : Three → Bool
+gives_flags adds = true
+gives_flags subs = true
+gives_flags adcs = true
+gives_flags sbcs = true
+gives_flags _ = false
+
+abbrev pub flow_of : Instruction → Flow
+flow_of (three op rd rn rm) =
+    computes (rn ∷ rm ∷ cond (takes_carry op) [ flags ] [])
+      (rd ∷ cond (gives_flags op) [ flags ] [])
+flow_of (two _ rd rn) = computes [ rn ] [ rd ]
+flow_of (msub rd rn rm ra) = computes [ rn, rm, ra ] [ rd ]
+flow_of (cmp rn rm) = computes [ rn, rm ] [ flags ]
+flow_of (cset _ rd) = computes [ flags ] [ rd ]
+flow_of (movz rd _ _) = computes [] [ rd ]
+flow_of (movk rd _ _) = computes [ rd ] [ rd ]
+flow_of (add_imm rd rn _) = computes [ rn ] [ rd ]
+flow_of (sub_imm rd rn _) = computes [ rn ] [ rd ]
+flow_of (float _ _ vd vn vm) = computes [ in_float vn, in_float vm ] [ in_float vd ]
+flow_of (fcmp _ vn vm) = computes [ in_float vn, in_float vm ] [ flags ]
+flow_of (fcvt _ vd vn) = computes [ in_float vn ] [ in_float vd ]
+flow_of (fmov_to vd rn) = computes [ rn ] [ in_float vd ]
+flow_of (fmov_from rd vn) = computes [ in_float vn ] [ rd ]
+flow_of (call _) = computes [] [ 30 ]
+flow_of (load _ rt rn _) = loads_at rn rt
+flow_of (load_under rt rn _) = loads_at rn rt
+flow_of (ldapr _ rt rn) = loads_at rn rt
+flow_of (store _ rt rn _) = stores_at rn rt
+flow_of (store_under rt rn _) = stores_at rn rt
+flow_of (stlr _ rt rn) = stores_at rn rt
+flow_of (jump_if _ _) = goes_by flags
+flow_of (cbz rt _) = goes_by rt
+flow_of (cbnz rt _) = goes_by rt
+flow_of (jump_to rn) = goes_by rn
+flow_of (call_to rn) = record (goes_by rn) { given = [ 30 ] }
+flow_of (ret rn) = goes_by rn
+flow_of _ = computes [] []
+
+-- Arm says nothing here of what a `casal` compares with, so this doesn't.
+abbrev pub flow_by : Atomic → Flow
+flow_by i = record {
+  taken = [];
+  given = [ gets_old i ];
+  stored = elim i.does [ ldar ↦ [] | casal ↦ [ i.rt ] | _ ↦ [ i.rs ] ];
+  steers = [ i.rn ];
+}
+
+-- ## One instruction
+
+abbrev pub anywhere : (address : ℕ) → Bool
+anywhere _ = true
+
+-- With any rights: that it needs no more than it has is for the theorem to say.
+pub data Does (image : Image) (before after : Cpu Registers)
+    : Flow → Option Arm.Instruction → Type 0 where
+  plainly : (i : Instruction)
+      → fetch (around image anywhere anywhere) (counter_in before.registers) ≡ some i
+      → Step image (plain anywhere anywhere) before after
+      → Does image before after (flow_of i) (done_by i (core_in before) (core_in after))
+  atomically : (i : Atomic) (it : Arm.Instruction)
+      → IsNext image i before.registers
+      → register_in before.registers i.rn % byte_count i.size ≡ 0
+      → Step image (atomic (access_by i (register_in before.registers))) before after
+      → IsDoneBy i (core_in before) (core_in after) it
+      → Does image before after (flow_by i) (some it)
+
+-- ## The loads that a store waits for
+
+abbrev pub Loads : Type 0
+Loads = (m : ℕ) → Bool
+
+-- What a thread has, and the loads that it comes from.
+pub record Sources : Type 0 where
+  pub register : (r : ℕ) → Loads
+  pub memory : (address : ℕ) → Loads  -- what the thread stored there last
+  pub way : Loads  -- each branch so far, and each address
+
+abbrev pub no_sources : Sources
+no_sources = record { register = λ _ _. false; memory = λ _ _. false; way = λ _. false }
+
+abbrev pub places_from : (start : ℕ) (bytes : List ℕ) → List ℕ
+places_from _ [] = []
+places_from start (_ ∷ rest) = start ∷ places_from (start + 1) rest
+
+abbrev pub read_places : Arm.Instruction → List ℕ
+read_places (ldr old) = places_from old.start old.bytes
+read_places (Arm.ldapr old) = places_from old.start old.bytes
+read_places (Arm.ldar old) = places_from old.start old.bytes
+read_places (swaps old _) = places_from old.start old.bytes
+read_places (casal_fails old) = places_from old.start old.bytes
+read_places _ = []
+
+abbrev pub all_of : (table : ℕ → Loads) → List ℕ → Loads
+all_of table places m = any (λ place. table place m) places
+
+-- The next instruction. If other threads can see it, it is the `n`-th that they can.
+mod _ (n : ℕ) (flow : Flow) (it : Option Arm.Instruction) (was : Sources) where
+  -- Arm counts what the thread stored there last, even if the load gets another thread's byte.
+  abbrev pub loaded : Loads
+  loaded m = elim it [ none ↦ false | some i ↦ eqb m n || all_of was.memory (read_places i) m ]
+
+  abbrev pub stored : Loads
+  stored = all_of was.register flow.stored
+
+  -- What an ordered load gets from its own thread's store counts for each later store (`pick-lob`).
+  abbrev pub sources_after : Sources
+  sources_after = record {
+    register = λ r.
+        cond (any (eqb r) flow.given) (λ m. all_of was.register flow.taken m || loaded m)
+          (was.register r);
+    memory = λ address.
+        cond (elim it [ none ↦ false | some i ↦ is_some (written_by i address) ]) stored
+          (was.memory address);
+    way = λ m.
+        was.way m
+        || all_of was.register flow.steers m
+        || elim it [ none ↦ false | some i ↦ not (is_plain i) ] && loaded m;
+  }
+
+  -- `data`, `addr`, `ctrl`, `addr; [M]; po`, and the same with `pick-`.
+  abbrev pub waited_for : Loads
+  waited_for m = sources_after.way m || stored m

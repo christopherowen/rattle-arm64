@@ -5,6 +5,7 @@
 
 pub mod Atomics
 pub mod Decoding
+pub mod Floats
 pub mod Instructions
 pub mod Machine
 pub mod Processor

@@ -15,7 +15,7 @@ from Rattle.assembler.specs.Arm64.Instructions use dmb, movz, sub, sub_imm, thre
 use Rattle.assembler.specs.Arm64.Instructions as A64
 from Rattle.assembler.specs.Instructions use Bits8, Width
 from Rattle.assembler.specs.Lemmas.Bytes use load-one
-from Rattle.assembler.specs.Lemmas.Running use Goal, assume_words, same_address
+from Rattle.assembler.specs.Lemmas.Running use From, Goal, World, assume_words
 from Rattle.assembler.specs.Loaded use Linked
 from Rattle.assembler.specs.Machine use Core
 from Rattle.assembler.specs.Arm64.Machine use execute, set_register
@@ -63,7 +63,8 @@ from RattleMiniProof.Control.Atomics.Locked use
 from RattleMiniProof.Control.Atomics.Spelling use
     IsPlain, IsTotal, Spells, atomic_is_plain, decodes, encodes, fetched_holds, small_fits,
     spelled_number
-from RattleMiniProof.Control.Atomics.Synchronizing use MatchesAtomic, go_atomic
+from RattleMiniProof.Control.Atomics.Synchronizing use
+    FromTested, MatchesAtomic, go_atomic, needs_no_test, tests_first
 from RattleMiniProof.Control.Claims use GoesOn, IsAt, IsRunBy
 from RattleMiniProof.Control.Passing use FitsWord, keeps_result, puts_word
 from RattleMiniProof.Control.Running use still_has_registers
@@ -212,26 +213,31 @@ mod _ {linked : Linked} (this : Activation linked) (scope : Scope this) (target 
         → HasOperands (Encodes (Described this) later) (byte_count w) s.register o)
       (goes_on : GoesOn this goal scope
         (past (emit_atomic (atomic_instruction o w) ++ keep_result home) from)
-        rest) where
+        rest)
+      -- What comes right before it.
+      (before : ℕ)
+      (enters : (world : World (runner_of this.host))
+        → FromTested goal world (atomic_instruction o w) from s
+        → From goal world before s) where
     acting : (result : AtomicAnswer o → Option Value)
         → ((old : Bytes) (memory : Memory) (word : ℕ) (value : Value)
             → (has_answer o ≡ true
                 → Spells (Encodes (Described this) memory) (byte_count w) old word)
             → result (atomic_answer o old) ≡ some value
             → Has memory value word × FitsWord value)
-        → Acts (atomically this.context order layout pointer o result) from s
+        → Acts (atomically this.context order layout pointer o result) before s
     acting result answers = assuming λ _ words.
         performing next (on_world (Request.atomic order o pointer layout.size)) result (
           let (_, is_there, is_public) =
             represents_of_holds this.context.declarations is_for_arm64 (Described this) h.memory _
               (ptr pointer) _ refl (words.register 1) has_pointer in
-          run_atomic h ready order o pointer layout.size w _ facts.has_size (first_of code)
+          enters _ (run_atomic h ready order o pointer layout.size w _ facts.has_size (first_of code)
             (is_there, is_public)
             has_operands
             λ old after t still spells. unless_fault (result (atomic_answer o old)) λ value found.
               let (held, fits) = answers old after.memory (t.register 0) value spells found in
               keeps_result target home value rest is_home (rest_of code) still held fits
-                (rw (← past-join _ _ from) goes_on))
+                (rw (← past-join _ _ from) goes_on)))
 
   gives_old : {own : Concrete} {layout : Layout} {w : Width}
       → IsPlain this.context.declarations own layout w
@@ -322,7 +328,8 @@ mod _ {linked : Linked} (this : Activation linked) (scope : Scope this) (target 
         λ _ layout w later pc t facts is_later there still held goes.
           let same = some-injective _ later is_later in
           acting order Operations.atomic_load pointer layout w facts pc t (rw same there) still held
-            (λ _ _. tt) (rw same goes) layout.decode (gives_old facts)
+            (λ _ _. tt) (rw same goes) _ (λ _. needs_no_test λ _. refl) layout.decode
+            (gives_old facts)
   loads _ _ _ _ _ _ _ _ _ _ _ _ = no_action next
 
   -- An operation whose other operand goes in `rax`.
@@ -368,7 +375,7 @@ mod _ {linked : Linked} (this : Activation linked) (scope : Scope this) (target 
               (λ later grows.
                 encodes is_for_arm64 (Described this) later facts _ value new
                   (still_has grows has_value) is_new)
-              goes (λ _. some unit)
+              goes _ (λ _. needs_no_test λ _. refl) (λ _. some unit)
               λ _ memory word it _ found.
                 subst (λ v. Has memory v word × FitsWord v) (some-injective unit it found)
                   (holds_unit this.context.declarations is_for_arm64 (Described this) memory _, refl)
@@ -385,7 +392,7 @@ mod _ {linked : Linked} (this : Activation linked) (scope : Scope this) (target 
               (λ later grows.
                 encodes is_for_arm64 (Described this) later facts _ value new
                   (still_has grows has_value) is_new)
-              goes layout.decode (gives_old facts)
+              goes _ (λ _. needs_no_test λ _. refl) layout.decode (gives_old facts)
   swaps _ _ _ _ _ _ _ _ _ _ _ _ _ = no_action next
 
   abbrev change_of : BinaryOp → Layout → Value → (old : Bytes) → Option Bytes
@@ -421,7 +428,7 @@ mod _ {linked : Linked} (this : Activation linked) (scope : Scope this) (target 
             (λ later grows old word is_low spells.
               spells_change op value y later old word _ facts (still_has grows has_value)
                 (sums word) is_low spells _ refl)
-            goes layout.decode (gives_old facts)
+            goes _ (λ _. needs_no_test λ _. refl) layout.decode (gives_old facts)
 
   adds : (order : Ordering) (ty : Ty) (a b : Operand) (values : List Value)
       → Operates (fetch (plus wrapping) order ty) [ a, b ] values
@@ -491,7 +498,7 @@ mod _ {linked : Linked} (this : Activation linked) (scope : Scope this) (target 
                               (sym is_for_arm64)
                           ∙ is_number) in
                     acting order (Operations.compare_exchange expected new) pointer layout w facts _
-                      (set_register 2 y (set_register 0 x t)) last
+                      (set_register 2 y (set_register 0 x t)) (rest_of last)
                       (again _ still
                         (λ r saved.
                           low_kept 2 y (set_register 0 x t) omega r saved
@@ -501,8 +508,8 @@ mod _ {linked : Linked} (this : Activation linked) (scope : Scope this) (target 
                       (λ memory grows. (has_expected,
                         encodes is_for_arm64 (Described this) memory facts (wrap y) new_value new
                           (still_has grows has_new) is_new))
-                      (rw (← past-join _ _ _, ← past-join _ _ pc, same) goes) layout.decode
-                      (gives_old facts)
+                      (rw (← past-join _ _ _, ← past-join _ _ _, ← past-join _ _ pc, same) goes)
+                      _ (λ _. tests_first (first_of last)) layout.decode (gives_old facts)
   exchanges _ _ _ _ _ _ _ _ _ _ _ _ _ _ = no_action next
 
   -- It adds zero to a byte below the frame.
@@ -533,7 +540,7 @@ mod _ {linked : Linked} (this : Activation linked) (scope : Scope this) (target 
               run (movz 0 0 0) (first_of (rest_of own)) refl refl (
                 run (sub_imm 1 A64.sp 8) (first_of (rest_of (rest_of own))) refl refl (then_mir (
                   (performing {this = this} next (on_world Request.fence) (λ _. some unit)
-                    (go_atomic h {s = t} still.frame last _ (updates (range address 1))
+                    (needs_no_test (λ _. refl) (go_atomic h {s = t} still.frame last _ (updates (range address 1))
                       (is_fence (
                         is_unreachable ready.frame.is_laid_out well_formed address
                           (inr (inl limits))))
@@ -568,7 +575,7 @@ mod _ {linked : Linked} (this : Activation linked) (scope : Scope this) (target 
                                     (holds_unit this.context.declarations is_for_arm64
                                       (Described this) after _)
                                     refl (rw (← ends, ← past-join _ _ from, same) goes_on))).from;
-                          }))).from)))));
+                          })))).from)))));
       }
   fences _ _ _ _ _ _ _ _ _ = no_action next
 

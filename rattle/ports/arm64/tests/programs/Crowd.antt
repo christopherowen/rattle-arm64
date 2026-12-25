@@ -1,0 +1,82 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- More threads than Linux lets start. `tests/run_programs.sh` runs this twice with little memory, once
+-- where Linux also refuses each thread.
+
+from Build.Small use plain, with_main, word
+from Build.Threads use
+    adds, cell, entry, gate, idle, if, leaves, maps, n32, nothing, on, others, own, place, running,
+    seen, starts, stops, times, waits_until_none, waits_while, wakes_all
+from Prim.Native.Nat use ℕ
+from RattleLanguage.Syntax use
+    Body, add, assign, atomic_store, binary, block, constant, copy, exit, function,
+    function_pointer, int, intrinsic, load, loop, map_pages, operand, raw_pointer, return, seq_cst,
+    skip, store, strict, u32, u64, u8, unit, unmap_pages, usize, wait, ◌⨾◌
+from RattleMini.Source use Source
+from native.Bool use eqb
+from std.Bool use false, true
+from std.List use [], ◌++◌, ◌∷◌
+from std.Option use some
+
+-- The stacks of so many threads would take about three times the memory that the process may have.
+abbrev pub attempts : ℕ
+attempts = 1000
+
+-- Half of that memory. If a round can't have it before its threads end, and has it later, some of their
+-- stacks came back.
+abbrev pub half : ℕ
+half = 0x200_0000
+
+abbrev pub asks_for_half : (given refused : Body) → Body → Body
+asks_for_half given refused rest =
+    assign place (intrinsic map_pages [ constant usize half ])
+    ⨾ if raw_pointer place 0 refused
+        (assign nothing (intrinsic unmap_pages [ copy place, constant usize half ]) ⨾ given) rest
+
+-- A thread gives its stack back after it has left, so this may take some tries.
+abbrev pub gets_half : Body → Body
+gets_half rest =
+    block (
+      loop (
+        asks_for_half (exit 1 ⨾ skip)
+          (on idle (
+            assign nothing (intrinsic wait [ copy place, n32 0, constant (int u64) 1_000_000 ])
+            ⨾ skip))
+          skip)
+      ⨾ skip)
+    ⨾ rest
+
+-- `own` counts the rounds with threads. In such a round Linux also has to refuse some, for want of memory.
+-- No thread ends before the last start, and all that started have to end.
+abbrev pub round : Body → Body
+round rest =
+    store (cell gate) (n32 0)
+    ⨾ times attempts (starts 0x1_0000 (on running (assign seen (adds 1) ⨾ skip)) skip) (
+        assign seen (load (cell running))
+        ⨾ if (int u32) seen 0 skip
+            (if (int u32) seen attempts stops skip (
+              asks_for_half (return (constant (int u8) 9) ⨾ skip) skip
+                (assign own (binary (add strict) word (copy own) (constant word 1)) ⨾ skip)))
+            (on gate (
+              assign nothing (intrinsic (atomic_store seq_cst (int u32)) [ copy place, n32 1 ])
+              ⨾ wakes_all
+              ⨾ waits_until_none (gets_half rest))))
+
+-- The status is 7 if each round had threads, 8 if none had any, and 9 if there were too few to fill the
+-- memory.
+abbrev pub crowd : Source
+crowd = record (with_main skip) {
+  functions = λ id. elim (eqb id 0) [
+    | true ↦ some (
+        plain [] ([ raw_pointer, word, word ] ++ others) (int u8) (
+          maps (
+            assign entry (function_pointer (function 1 []))
+            ⨾ assign own (operand (constant word 0))
+            ⨾ round (round (round (
+                if word own 3 (return (constant (int u8) 7) ⨾ skip) skip
+                  (if word own 0 (return (constant (int u8) 8) ⨾ skip) stops skip)))))))
+    | false ↦
+        some (plain [ raw_pointer ] ([ word, word ] ++ others) unit (waits_while gate 0 leaves))
+  ];
+}

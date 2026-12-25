@@ -1,0 +1,176 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A store buffer as the stores that wait, among the first instructions of an execution.
+
+from ArmMemory.Arm use Instruction, written_by
+from ArmMemory.Proofs.Decisions use either
+from Prim.Native.Nat use suc, zero, ℕ, ◌<◌
+from RattleThreads.Buffers use Store, patched, through
+from RattleThreads.Proofs.Landing.Facts use none_or_some
+from native.Decide use ℕ_discrete
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], append-nil, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+unfoldable pub store_of : Instruction → Store
+store_of i = record { patch = written_by i; is_unordered = false }
+
+mod _ (does : ℕ → Instruction) where
+  -- Oldest first.
+  pub pending : (waits : ℕ → Bool) (limit : ℕ) → List Store
+  pending waits zero = []
+  pending waits (suc n) = pending waits n ++ cond (waits n) [ store_of (does n) ] []
+
+  pub pending_same : {before after : ℕ → Bool} (limit : ℕ)
+      → ((n : ℕ) → n < limit → before n ≡ after n)
+      → pending before limit ≡ pending after limit
+  unfolding pending
+  pending_same zero h = refl
+  pending_same (suc n) h = rw (h n omega, pending_same n λ m k. h m omega) refl
+
+  pub pending_none : {waits : ℕ → Bool} (limit : ℕ)
+      → ((n : ℕ) → n < limit → waits n ≡ false)
+      → pending waits limit ≡ []
+  unfolding pending
+  pending_none zero h = refl
+  pending_none (suc n) h = rw (h n omega, pending_none n λ m k. h m omega) refl
+
+  pub pending_last : {before after : ℕ → Bool} (limit n : ℕ)
+      → n < limit
+      → before n ≡ false
+      → after n ≡ true
+      → ((m : ℕ) → m < limit → ¬ (m ≡ n) → before m ≡ after m)
+      → ((m : ℕ) → n < m → m < limit → before m ≡ false)
+      → pending after limit ≡ pending before limit ++ [ store_of (does n) ]
+  unfolding pending
+  pending_last zero n h p q same none_later = absurd omega
+  pending_last {before} {after} (suc last) n h p q same none_later = elim (ℕ_discrete n last) [
+    | yes e ↦
+        rw (subst (λ it. after it ≡ true) e q, subst (λ it. before it ≡ false) e p, ap does e,
+            pending_same {before = after} {after = before} last
+              λ m k. sym (same m omega (omega (k, e))),
+            append-nil (pending before last))
+          refl
+    | no f ↦
+        let waits_no_more = none_later last (omega (h, f)) omega in
+        rw (waits_no_more, sym (same last omega λ e. f (sym e)) ∙ waits_no_more,
+            append-nil (pending before last), append-nil (pending after last),
+            pending_last last n (omega (h, f)) p q (λ m k. same m omega)
+              λ m k l. none_later m k omega)
+          refl
+  ]
+
+  pub pending_first : {before after : ℕ → Bool} (limit n : ℕ)
+      → n < limit
+      → before n ≡ true
+      → after n ≡ false
+      → ((m : ℕ) → m < limit → ¬ (m ≡ n) → before m ≡ after m)
+      → ((m : ℕ) → m < n → before m ≡ false)
+      → pending before limit ≡ store_of (does n) ∷ pending after limit
+  unfolding pending
+  pending_first zero n h p q same none_earlier = absurd omega
+  pending_first {before} {after} (suc last) n h p q same none_earlier = elim (ℕ_discrete n last) [
+    | yes e ↦
+        rw (subst (λ it. before it ≡ true) e p, subst (λ it. after it ≡ false) e q, ap does e,
+            pending_none {waits = before} last λ m k. none_earlier m (omega (k, e)),
+            pending_none {waits = after} last
+              λ m k. sym (same m omega (omega (k, e))) ∙ none_earlier m (omega (k, e)))
+          refl
+    | no f ↦
+        rw (same last omega λ e. f (sym e),
+            pending_first {before = before} {after = after} last n (omega (h, f)) p q
+              (λ m k. same m omega) none_earlier)
+          refl
+  ]
+
+  through_one : (stores : List Store) (last : Store) (ram : ℕ → ℕ) (address : ℕ)
+      → through (stores ++ [ last ]) ram address ≡ patched last.patch (through stores ram) address
+  through_one [] last ram address = refl
+  through_one (first ∷ rest) last ram address =
+      through_one rest last (patched first.patch ram) address
+
+  -- What a thread sees at a byte is the last store there that waits, or else what memory has.
+  pub record IsFromStore (waits : ℕ → Bool) (limit address : ℕ) (ram : ℕ → ℕ) : Type 0 where
+    pub n : ℕ
+    pub is_below : n < limit
+    pub does_wait : waits n ≡ true
+    pub is_last : (m value : ℕ)
+        → n < m
+        → m < limit
+        → waits m ≡ true
+        → ¬ (written_by (does m) address ≡ some value)
+    pub stores : written_by (does n) address ≡ some (through (pending waits limit) ram address)
+
+  pub record IsFromMemory (waits : ℕ → Bool) (limit address : ℕ) (ram : ℕ → ℕ) : Type 0 where
+    pub none_wait :
+        (m value : ℕ) → m < limit → waits m ≡ true → ¬ (written_by (does m) address ≡ some value)
+    pub is_memory : through (pending waits limit) ram address ≡ ram address
+
+  pub what_is_seen : (waits : ℕ → Bool) (limit address : ℕ) (ram : ℕ → ℕ)
+      → IsFromStore waits limit address ram ⊎ IsFromMemory waits limit address ram
+  unfolding pending store_of
+  what_is_seen waits zero address ram =
+      inr (record { none_wait = λ m value h. absurd omega; is_memory = refl })
+  what_is_seen waits (suc last) address ram =
+      by_last (what_is_seen waits last address ram) (either (waits last))
+        (none_or_some (written_by (does last) address))
+    where
+      -- If the last one says nothing about this byte, the others decide.
+      as_before :
+          (is_quiet : (value : ℕ)
+            → waits last ≡ true
+            → ¬ (written_by (does last) address ≡ some value))
+          → through (pending waits (suc last)) ram address
+            ≡ through (pending waits last) ram address
+          → IsFromStore waits last address ram ⊎ IsFromMemory waits last address ram
+          → IsFromStore waits (suc last) address ram ⊎ IsFromMemory waits (suc last) address ram
+      as_before is_quiet same (inl it) = inl (record {
+        n = it.n;
+        is_below = omega it.is_below;
+        does_wait = it.does_wait;
+        is_last = λ m value h k w. elim (ℕ_discrete m last) [
+          | yes e ↦ λ stored.
+              is_quiet value (subst (λ it. waits it ≡ true) e w)
+                (subst (λ it. written_by (does it) address ≡ some value) e stored)
+          | no f ↦ it.is_last m value h (omega (k, f)) w
+        ];
+        stores = it.stores ∙ ap some (sym same);
+      })
+      as_before is_quiet same (inr it) = inr (record {
+        none_wait = λ m value k w. elim (ℕ_discrete m last) [
+          | yes e ↦ λ stored.
+              is_quiet value (subst (λ it. waits it ≡ true) e w)
+                (subst (λ it. written_by (does it) address ≡ some value) e stored)
+          | no f ↦ it.none_wait m value (omega (k, f)) w
+        ];
+        is_memory = same ∙ it.is_memory;
+      })
+
+      by_last :
+          IsFromStore waits last address ram ⊎ IsFromMemory waits last address ram
+          → (waits last ≡ true) ⊎ (waits last ≡ false)
+          → (written_by (does last) address ≡ none)
+            ⊎ ((value : ℕ) × (written_by (does last) address ≡ some value))
+          → IsFromStore waits (suc last) address ram ⊎ IsFromMemory waits (suc last) address ram
+      by_last rest (inr f) _ =
+          as_before (λ value w. absurd grind) (rw (f, append-nil (pending waits last)) refl) rest
+      by_last rest (inl w) (inl e) =
+          as_before (λ value _ stored. grind)
+            (rw w (through_one (pending waits last) (store_of (does last)) ram address ∙ rw e refl))
+            rest
+      by_last _ (inl w) (inr (value, e)) = inl (record {
+        n = last;
+        is_below = omega;
+        does_wait = w;
+        is_last = λ m value h k. absurd (omega (h, k));
+        stores =
+            e
+            ∙ ap some (
+                sym (
+                  rw w (
+                    through_one (pending waits last) (store_of (does last)) ram address
+                    ∙ rw e refl)));
+      })

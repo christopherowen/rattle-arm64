@@ -1,0 +1,242 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What ARM64's memory may do when several threads use it, for the few instructions that our code has for that.
+--
+-- Trusted. This is Arm's own model, section B2.3 of its manual, as `aarch64.cat` has it, whose names stand on the right.
+-- It has no steps. It says which executions are allowed, given which store each byte that was read came from.
+--
+-- What is left out would only forbid more: loads whose address depends on a load, `lmws`, `lmrs` and `Exp-haz-ob`.
+-- Two things are written another way than Arm does, or added:
+-- - a fence is an effect of its own. Arm orders what is before it and what is after it, and that is what comes out here;
+-- - `kernel_orders` is no rule of Arm's. It is an assumption about the kernel. It puts all that is before one fence
+--   before all that is after a fence of another thread.
+--
+-- The model is about Normal memory, Inner and Outer Write-Back, that all threads share within what `ish` reaches, as
+-- Linux gives it to a process. And it is about instructions that keep what they read. With `xzr` for it, Arm drops the
+-- acquire of `ldar`, `ldapr`, `swpal`, `ldaddal` and `casal`.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌-◌, ◌<◌
+from RattleMemory.Memory use ThreadId
+from RattleThreads.Buffers use Patch, no_patch
+from native.Bool use eqb, leb, ltb
+from native.List use get_elem?, length
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+-- Some bytes in a row.
+pub record Span : Type 0 where
+  pub start : ℕ
+  pub bytes : List ℕ
+
+abbrev pub patch_of : Span → Patch
+patch_of it address = cond (leb it.start address) (get_elem? it.bytes (address - it.start)) none
+
+-- What an instruction did, with the bytes that it read and wrote.
+pub data Instruction : Type 0 where
+  ldr ldapr ldar : (old : Span) → Instruction
+  str stlr : (new : Span) → Instruction
+  -- `swpal`, `ldaddal`, or a `casal` that stores. One that fails may still store what it read.
+  swaps : (old new : Span) → Instruction
+  casal_fails : (old : Span) → Instruction
+  dmb_ish : Instruction
+
+abbrev pub read_by : Instruction → Patch
+read_by (ldr old) = patch_of old
+read_by (ldapr old) = patch_of old
+read_by (ldar old) = patch_of old
+read_by (swaps old _) = patch_of old
+read_by (casal_fails old) = patch_of old
+read_by _ = no_patch
+
+abbrev pub written_by : Instruction → Patch
+written_by (str new) = patch_of new
+written_by (stlr new) = patch_of new
+written_by (swaps _ new) = patch_of new
+written_by _ = no_patch
+
+abbrev pub are_bytes : List ℕ → Bool
+are_bytes [] = true
+are_bytes (first ∷ rest) = ltb first 256 && are_bytes rest
+
+-- Arm takes an access as one if it has one of these sizes and is aligned to it. The model has no others.
+abbrev pub is_single : Span → Bool
+is_single it =
+    let size = length it.bytes in
+    (eqb size 1 || eqb size 2 || eqb size 4 || eqb size 8)
+    && eqb (it.start % size) 0
+    && are_bytes it.bytes
+
+abbrev pub is_one_access : Instruction → Bool
+is_one_access (ldr old) = is_single old
+is_one_access (ldapr old) = is_single old
+is_one_access (ldar old) = is_single old
+is_one_access (str new) = is_single new
+is_one_access (stlr new) = is_single new
+is_one_access (swaps old new) =
+    is_single old
+    && is_single new
+    && eqb old.start new.start
+    && eqb (length old.bytes) (length new.bytes)
+is_one_access (casal_fails old) = is_single old
+is_one_access dmb_ish = true
+
+pub record Execution : Type 0 where
+  pub start : (address : ℕ) → ℕ  -- memory at first
+  -- The instructions are numbered from 0. Those of one thread are in the order of its program.
+  pub count : ℕ
+  pub thread : (n : ℕ) → ThreadId
+  pub does : (n : ℕ) → Instruction
+  -- The instruction that stored the byte that `n` reads there, or none if it was there at first: rf
+  pub source : (n address : ℕ) → Option ℕ
+  -- Where the store of `n` comes among all stores to that byte: co
+  pub place : (address n : ℕ) → ℕ
+  -- Whether the store of `n` needs what `m` loaded: for its address, for its value, for whether it is done at all, or for
+  -- the address of an access before it. That can go by way of registers, `csel`, and memory that the thread wrote and
+  -- read again. Or whether an ordered load before it read back a store that needs it. In `dob`, `pob` and `pick-lob`:
+  -- addr | data | ctrl; [W] | addr; [M]; po; [W] | pick-dep; lob; [W]
+  pub needs : (n m : ℕ) → Bool
+  -- Fences of two threads that the kernel puts in order, as when one starts the other. Arm says nothing of these.
+  pub kernel_orders : (before after : ℕ) → Bool
+
+-- An instruction that reads and writes has an effect for each.
+pub data Effect : Type 0 where
+  read write fence : (n : ℕ) → Effect
+
+abbrev pub number : Effect → ℕ
+number (read n) = n
+number (write n) = n
+number (fence n) = n
+
+-- ## The kinds of effects
+
+abbrev pub is_kind : Effect → Instruction → Bool
+is_kind (read _) (ldr _) = true
+is_kind (read _) (ldapr _) = true
+is_kind (read _) (ldar _) = true
+is_kind (read _) (swaps _ _) = true
+is_kind (read _) (casal_fails _) = true
+is_kind (write _) (str _) = true
+is_kind (write _) (stlr _) = true
+is_kind (write _) (swaps _ _) = true
+is_kind (fence _) dmb_ish = true
+is_kind _ _ = false
+
+abbrev pub is_acquire : Effect → Instruction → Bool  -- A
+is_acquire (read _) (ldar _) = true
+is_acquire (read _) (swaps _ _) = true
+is_acquire (read _) (casal_fails _) = true
+is_acquire _ _ = false
+
+abbrev pub is_acquire_pc : Effect → Instruction → Bool  -- Q
+is_acquire_pc (read _) (ldapr _) = true
+is_acquire_pc _ _ = false
+
+abbrev pub is_release : Effect → Instruction → Bool  -- L
+is_release (write _) (stlr _) = true
+is_release (write _) (swaps _ _) = true
+is_release _ _ = false
+
+abbrev pub is_write_of_swap : Effect → Instruction → Bool  -- range([A]; amo; [L])
+is_write_of_swap (write _) (swaps _ _) = true
+is_write_of_swap _ _ = false
+
+abbrev pub is_fence : Effect → Bool  -- dmb.full
+is_fence (fence _) = true
+is_fence _ = false
+
+-- What its thread's program does first stays first, for effects of these kinds.
+abbrev pub keeps_order : (a : Effect) → Instruction → (b : Effect) → Instruction → Bool  -- bob
+keeps_order a i b j =
+    is_fence a
+    || is_fence b  -- [M]; po; [dmb.full]; po; [M]
+    || is_acquire a i
+    || is_acquire_pc a i  -- [A | Q]; po; [M]
+    || is_release b j  -- [M]; po; [L]
+    || is_release a i && is_acquire b j  -- [L]; po; [A]
+    || is_write_of_swap a i  -- [range([A]; amo; [L])]; po; [M]
+
+mod _ (x : Execution) where
+  abbrev pub Reads : (n address value : ℕ) → Type 0
+  Reads n address value = n < x.count × (read_by (x.does n) address ≡ some value)
+
+  abbrev pub Writes : (n address value : ℕ) → Type 0
+  Writes n address value = n < x.count × (written_by (x.does n) address ≡ some value)
+
+  abbrev pub Exists : Effect → Type 0
+  Exists e = number e < x.count × (is_kind e (x.does (number e)) ≡ true)
+
+  abbrev pub thread_of : Effect → ThreadId
+  thread_of e = x.thread (number e)
+
+  abbrev pub InOrder : (a b : Effect) → Type 0  -- po
+  InOrder a b = (thread_of a ≡ thread_of b) × number a < number b
+
+  -- `w` stores the byte after `source` did.
+  abbrev pub IsAfter : (address : ℕ) (source : Option ℕ) (w : ℕ) → Type 0
+  IsAfter address source w =
+      ((value : ℕ) × Writes w address value)
+      × elim source [ none ↦ Unit | some v ↦ x.place address v < x.place address w ]
+
+  abbrev pub ReadsFrom : (address w r : ℕ) → Type 0  -- rf
+  ReadsFrom address w r = ((value : ℕ) × Reads r address value) × (x.source r address ≡ some w)
+
+  -- `w` stores the byte after `a` has read or stored it.
+  abbrev pub IsBefore : (address : ℕ) (a : Effect) (w : ℕ) → Type 0  -- ca, which is fr | co
+  IsBefore address (read r) w =
+      ((value : ℕ) × Reads r address value) × IsAfter address (x.source r address) w
+  IsBefore address (write v) w = ((value : ℕ) × Writes v address value) × IsAfter address (some v) w
+  IsBefore _ (fence _) _ = ⊥
+
+  abbrev pub Meets : (a b : Effect) → Type 0  -- rf | ca
+  Meets (write w) (read r) = (address : ℕ) × ReadsFrom address w r
+  Meets a (write w) = (address : ℕ) × IsBefore address a w
+  Meets _ _ = ⊥
+
+  abbrev pub Needs : (a b : Effect) → Type 0
+  Needs (read m) (write n) = x.needs n m ≡ true
+  Needs _ _ = ⊥
+
+  abbrev pub IsSwap : (a b : Effect) → Type 0  -- rmw
+  IsSwap (read m) (write n) = m ≡ n
+  IsSwap _ _ = ⊥
+
+  abbrev pub KernelOrders : (a b : Effect) → Type 0
+  KernelOrders (fence m) (fence n) = x.kernel_orders m n ≡ true
+  KernelOrders _ _ = ⊥
+
+  pub data Directly (a b : Effect) : Type 0 where
+    by_thread :  -- bob
+        InOrder a b → keeps_order a (x.does (number a)) b (x.does (number b)) ≡ true → Directly a b
+    by_need : InOrder a b → Needs a b → Directly a b  -- dob | pob | pick-lob
+    by_swap : IsSwap a b → Directly a b  -- aob
+    by_memory : ¬ (thread_of a ≡ thread_of b) → Meets a b → Directly a b  -- Exp-obs
+    by_kernel : KernelOrders a b → Directly a b
+
+  pub data Before : (a b : Effect) → Type 0 where  -- ob
+    at_once : {a b : Effect} → Exists a → Exists b → Directly a b → Before a b
+    through : {a b c : Effect} → Exists a → Directly a b → Before b c → Before a c
+
+  pub record IsAllowed : Type 0 where
+    pub has_accesses : (n : ℕ) → n < x.count → is_one_access (x.does n) ≡ true
+    -- What a read gives is what its source stored, or what was there at first.
+    pub gives : (n address value : ℕ) → Reads n address value → elim (x.source n address) [
+      | none ↦ x.start address ≡ value
+      | some w ↦ Writes w address value
+    ]
+    -- The stores to a byte come one after the other.
+    pub one_by_one : (address m n v w : ℕ)
+        → Writes m address v
+        → Writes n address w
+        → x.place address m ≡ x.place address n
+        → m ≡ n
+    pub external : (e : Effect) → ¬ Before e e
+    -- No read is from a later store of its thread, or from its own.
+    pub coRW : (address w r : ℕ) → ReadsFrom address w r → x.thread w ≡ x.thread r → w < r
+    -- No read or store finds an earlier store of its thread still to come.
+    pub coWM : (address w : ℕ) (e : Effect) → InOrder (write w) e → ¬ IsBefore address e w
+    -- No store comes between what a swap reads and what it stores. Arm lets one of the same thread do so, but
+    -- `coWM` doesn't.
+    pub atomic : (address n w : ℕ) → IsBefore address (read n) w → ¬ IsBefore address (write w) n

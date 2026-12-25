@@ -10,12 +10,15 @@
 
 from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌
 from Rattle.assembler.specs.Arm64.Instructions use
-    Condition, Instruction, Size, Three, Two, adc, adcs, add, add_imm, adds, and, asr, jump, jump_if, call,
-    call_to, jump_to, bits8, cbnz, cbz, clz, cmp, code_of, cset, bits64, dmb, encode, eor, eq, fits, ge, gt, bits16,
-    hi, hs, le, lo, load, load_under, ls, lsl, lsr, lt, mi, movk, movz, msub, mul, ne, opposite_of,
-    orr, pl, rbit, ret, sbc, sbcs, store, store_top, store_under, sub, sub_imm, subs, svc, sxtb,
+    Arithmetic, Condition, Instruction, Size, Three, Two, adc, adcs, add, add_imm, adds, and, asr, jump, jump_if, call,
+    call_to, jump_to, bits8, cbnz, cbz, clz, cmp, code_of, cset, bits64, dmb, encode, eor, eq, fadd, fcmp, fcvt,
+    fcvt_mid, fdiv, fits, float, float_mid, float_top, fmov_from, fmov_to, fmul, fsub, ge, gt, bits16,
+    hi, hs, ldapr, le, lo, load, load_under, ls, lsl, lsr, lt, mi, movk, movz, msub, mul, ne, opposite_of,
+    orr, pl, rbit, ret, sbc, sbcs, stlr, store, store_top, store_under, sub, sub_imm, subs, svc, sxtb,
     sxth, sxtw, three, three_mid, three_top, two, two_mid, two_top, udiv, umulh, uxtb, uxth, uxtw,
     vc, vs, bits32
+from Rattle.assembler.specs.Instructions use Double, Precision, Single
+from Rattle.assembler.specs.Words use other_precision
 from native.Bool use eqb, leb
 from std.Bool use Bool, false, true, ◌&&◌
 from std.List use List, [], ◌∷◌
@@ -57,6 +60,22 @@ size_with top =
     let is : Size → Bool × Size = λ size. (eqb top (store_top size), size) in
     pick [ is bits8, is bits16, is bits32, is bits64 ] none
 
+unfoldable pub float_with : (top mid : ℕ) → Option (Arithmetic × Precision)
+float_with top mid =
+    let is : Arithmetic → Precision → Bool × (Arithmetic × Precision) =
+      λ op p. (eqb top (float_top p) && eqb mid (float_mid op), (op, p)) in
+    pick [ is fadd Single, is fsub Single, is fmul Single, is fdiv Single, is fadd Double, is fsub Double,
+        is fmul Double, is fdiv Double ] none
+
+unfoldable pub other_float : (top rm mid rn rd : ℕ) → Option Instruction
+other_float top rm mid rn rd =
+    let compares : Precision → Bool × Instruction =
+      λ p. (eqb top (float_top p) && eqb mid 8, fcmp p rn rm) in
+    let converts : Precision → Bool × Instruction =
+      λ to. (eqb top (float_top (other_precision to)) && eqb mid (fcvt_mid to), fcvt to rd rn) in
+    pick [ compares Single, compares Double, converts Single, converts Double,
+        (eqb top 0x4F3 && eqb rm 7, fmov_to rd rn), (eqb top 0x4F3, fmov_from rd rn) ] none
+
 -- The ones that are found by their bits 21 to 31.
 unfoldable pub by_top : (top rm mid rn rd : ℕ) → Option Instruction
 by_top top rm mid rn rd =
@@ -72,8 +91,14 @@ by_top top rm mid rn rd =
         | false ↦
             or_else (mapped (λ size. store size rd rn imm) (size_with top))
               (or_else (mapped (λ size. load size rd rn imm) (size_with (top - 2)))
-                (or_else (mapped (λ op. two op rd rn) (two_with top mid))
-                  (mapped (λ op. three op rd rn rm) (three_with top mid))))
+                (or_else (mapped (λ size. ldapr size rd rn) (size_with (top + 3)))
+                  (or_else (mapped (λ size. stlr size rd rn) (size_with (top + 0x184)))
+                    (or_else (mapped (λ op. two op rd rn) (two_with top mid))
+                      (or_else (mapped (λ op. three op rd rn rm) (three_with top mid))
+                        (or_else
+                          (mapped (λ (it : Arithmetic × Precision). float it.0 it.1 rd rn rm)
+                            (float_with top mid))
+                          (other_float top rm mid rn rd)))))))
       ])
 
 unfoldable pub from_fields : (top rm mid rn rd : ℕ) → Option Instruction

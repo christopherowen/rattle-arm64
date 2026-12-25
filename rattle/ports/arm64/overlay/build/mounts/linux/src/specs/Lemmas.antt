@@ -3,16 +3,92 @@
 --
 -- New for ARM64, and in part follows Rattle's code and proofs for x86-64.
 
--- What a system call's registers stand for.
+-- An order of reading, by the parts of the theorem. What these files rest on isn't named here.
+--
+-- What a system call's registers stand for, and the claim for `RattleThreads.Machine`: `Operands`, `SystemCalls`,
+-- `Claim`.
+-- That `Parallel.antt` says what it should: `Turns`, `Accepted`, `Refused`.
+-- Each execution follows a program, and is settled if no two threads clash there: `Walk`, `Enough`, `Called`, `Settled`.
+-- Then the machine gets to where the threads of the execution are: `Moves`, `Stands`, `Whole`.
+-- It also gets to where a part of the execution ends: `Inside`, `Walks`, `Partly`.
+-- So the process runs well on ARM64: `Sound`, `HandsOver`, `NeverClash`, and last `OnArm`.
+
+pub mod Accepted
+pub mod Acts
+pub mod Ahead
+pub mod Alone
+pub mod Along
+pub mod Answers
+pub mod Asked
+pub mod Asking
+pub mod AtFence
+pub mod Beside
+pub mod Between
+pub mod Bytes
+pub mod Called
+pub mod Calls
+pub mod Carries
+pub mod Chain
 pub mod Claim
+pub mod Clash
+pub mod Close
+pub mod Complete
+pub mod Covered
+pub mod Disturbed
+pub mod Elsewhere
+pub mod Enough
+pub mod Fences
+pub mod Following
+pub mod Found
+pub mod Goes
+pub mod HandsOver
+pub mod Held
+pub mod InOrder
+pub mod Inside
 pub mod Kernel
+pub mod Lands
 pub mod Listed
 pub mod Meaning
 pub mod Messages
-pub mod Reports
+pub mod Moves
+pub mod NeverClash
+pub mod OnArm
+pub mod OnBuffers
+pub mod OneStep
+pub mod Onward
 pub mod Operands
+pub mod Others
+pub mod Owned
+pub mod Partly
+pub mod Parts
+pub mod Passed
+pub mod Pinned
+pub mod Places
+pub mod Refused
+pub mod Reloaded
+pub mod Reports
+pub mod Served
+pub mod Serves
+pub mod Settled
+pub mod Small
+pub mod Sound
+pub mod Stands
+pub mod Steered
+pub mod Story
+pub mod Stretch
 pub mod SystemCalls
+pub mod Taken
+pub mod Tasks
+pub mod Tested
+pub mod Touched
 pub mod Traces
 pub mod Transfers
+pub mod Turn
+pub mod Turns
 pub mod Vectored
+pub mod Waiting
+pub mod Walk
+pub mod Walks
+pub mod Whole
+pub mod Within
 pub mod Words

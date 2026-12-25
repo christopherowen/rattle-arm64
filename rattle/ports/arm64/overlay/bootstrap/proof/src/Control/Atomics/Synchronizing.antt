@@ -5,10 +5,14 @@
 
 -- One instruction that MIR matches with an atomic step.
 
-from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌+◌
-from Rattle.assembler.specs.Arm64.Atomics use Atomic, access_by, performed
+from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌+◌, ◌≤◌
+from Rattle.assembler.specs.Arm64.Atomics use
+    Atomic, Sharing, access_by, casal, has_tested, performed
+from Rattle.assembler.specs.Arm64.Instructions use cbz, encode
 from Rattle.assembler.specs.Arm64.Machine use Core, byte_count
-from Rattle.assembler.specs.Lemmas.Running use From, Goal, assume_valid, state_of, the_processor
+from Rattle.assembler.specs.Follows use Shows
+from Rattle.assembler.specs.Lemmas.Running use
+    From, Goal, Runner, World, state_of, the_processor
 from Rattle.assembler.specs.Loaded use Linked
 from RattleDenotation.Expressions use Locals
 from RattleFunction.Agreement use Agree, IsWellFormed
@@ -17,18 +21,61 @@ from RattleFunction.Operations use IsAtomic, perform_atomic
 from RattleFunction.Processor use Access, atomic
 from RattleFunction.Proofs.Frame use Grows
 from RattleFunction.Simulation use
-    Executes, InSync, Reaches, Synchronizes, after_instruction, after_step, by_atomic
+    Executes, InSync, Reaches, Synchronizes, after_instruction, after_step, assumes, by_atomic
 from RattleMachine.Thread use Thread
 from RattleMemory.Memory use Memory
 from RattleMemory.Result use done
-from RattleMini.Arm64.Code use emit_atomic
+from RattleMini.Arm64.Code use ahead_if_zero, emit_atomic
 from RattleMiniProof.Activation.Accesses use IsHidden, afresh, is_hidden, synchronizing
 from RattleMiniProof.Activation.Trees use world_on
-from RattleMiniProof.Arm64.Running use atomic_emitted
+from RattleMiniProof.Arm64.Jumps use is_next_branch
+from RattleMiniProof.Arm64.Running use atomic_emitted, emitted, steps_to
+from RattleMiniProof.Arm64.Worlds use by_one_known
 from RattleMiniProof.Host use runner_of
 from RattleMiniProof.Invariant use Activation, Described, Heap, IsFrame, Scope
 from RattleMiniProof.Machine.Placed use At, past
-from std.Path use ap, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+from std.Bool use true
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+mod _ {linked : Linked} {runner : Runner linked} where
+  -- As `From`, if the thread has tested what this instruction compares with.
+  pub record FromTested (goal : Goal runner) (w : World runner) (i : Atomic) (pc : ℕ) (s : Core)
+      : Type 0 where
+    pub reaches : (registers : runner.chip.Registers) (steps count : ℕ)
+        → Shows runner.chip registers pc s
+        → has_tested i (runner.chip.last registers) ≡ true
+        → (goal.steps ≤ steps) × (goal.instructions ≤ count)
+        → Reaches (the_processor runner) runner.setting goal.Holds
+            (state_of w registers s.bytes steps count)
+
+  mod _ {goal : Goal runner} {w : World runner} {i : Atomic} {pc : ℕ} {s : Core} where
+    pub needs_no_test :
+        ((last : ℕ) → has_tested i last ≡ true) → FromTested goal w i pc s → From goal w pc s
+    needs_no_test free rest = record {
+      reaches = λ registers steps count shows. rest.reaches registers steps count shows (free _);
+    }
+
+    pub tests_first : At linked.text (ahead_if_zero i.rs 0) pc
+        → FromTested goal w i (past (ahead_if_zero i.rs 0) pc) s
+        → From goal w pc s
+    tests_first at rest = record {
+      reaches = λ registers steps count shows.
+          let is_whole : pc % 4 ≡ 0 =
+            subst (λ (n : ℕ). n % 4 ≡ 0) shows.is_at (runner.follows.is_whole registers) in
+          let (own, is_next, still_whole) = is_next_branch i.rs s at is_whole in
+          let (_, _, found) = emitted (cbz i.rs 1) own in
+          (by_one_known goal w (steps_to (cbz i.rs 1) own refl is_next is_whole) still_whole
+              λ after steps count shows is_last counts.
+              rest.reaches after steps count shows
+                (by_sharing i.does (is_last (encode (cbz i.rs 1)) found)) (omega only counts)).reaches
+            registers steps count shows;
+    }
+      where
+        by_sharing : (does : Sharing) {last : ℕ}
+            → last ≡ encode (cbz i.rs 1)
+            → has_tested (record i { does = does }) last ≡ true
+        by_sharing casal is_last = grind only is_last
+        by_sharing _ _ = refl
 
 mod _ {linked : Linked} {this : Activation linked} (goal : Goal (runner_of this.host))
     (scope : Scope this) (locals : Locals) (i : Atomic) (to : ℕ) (access : Access) where
@@ -63,15 +110,17 @@ mod _ {linked : Linked} {this : Activation linked} {goal : Goal (runner_of this.
               access
               (record s { bytes = bytes })
               next memory)
-      → From goal (world_on this scope.frames thread h) from s
+      → FromTested goal (world_on this scope.frames thread h) i from s
   go_atomic thread access is_one_access same_frames matches =
-      assume_valid {runner = runner_of this.host} λ valid. record {
-        reaches = λ registers steps count shows counts.
+      record {
+        reaches = λ registers steps count shows tested counts. assumes λ (well_formed, _, _).
             let processor = the_processor (runner_of this.host) in
-            let hidden = is_hidden frame.is_laid_out valid.well_formed in
+            let hidden = is_hidden frame.is_laid_out well_formed in
             let (fits, has_size, found) = atomic_emitted i code in
             let executes =
-              λ (bytes : ℕ → ℕ).
+              λ (bytes : ℕ → ℕ)
+                  (is_access : access ≡ access_by i s.register)
+                  (is_aligned : s.register i.rn % byte_count i.size ≡ 0).
                 this.host.follows.exchanges this.host.setting.image linked.text i access registers
                   from (record s { bytes = bytes }) this.host.has_code
                   (record {
@@ -79,7 +128,7 @@ mod _ {linked : Linked} {this : Activation linked} {goal : Goal (runner_of this.
                     register = shows.register;
                     flags = shows.flags;
                   })
-                  fits found in
+                  fits found is_access is_aligned tested in
             by_atomic is_one_access frame.is_laid_out.in_frame.agree
               (λ state next memory synchronized.
                 synchronizing

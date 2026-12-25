@@ -1,0 +1,450 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- New for ARM64.
+
+-- The first that a thread does after a call, or when it is new, is a `dmb ish`.
+
+use ArmMemory.Arm as Arm
+from ArmMemory.Arm use Execution
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.assembler.specs.Arm64.Decoding use decode
+from Rattle.assembler.specs.Arm64.Instructions use dmb
+from Rattle.assembler.specs.Arm64.Machine use fetch, fetched
+from Rattle.assembler.specs.Arm64.Processor use Registers, arm_chip, code_text, core_in, counter_in
+from Rattle.assembler.specs.Lemmas.Atomics use is_no_atomic
+from Rattle.assembler.specs.Running use Abi, processor_of
+from Rattle.linux.specs.Effects use Does, Flow, atomically, done_by, plainly
+from Rattle.linux.specs.Kernel use Resumed, called_at, dmb_word, linux_for
+from Rattle.linux.specs.Lemmas.Chain use Silent, same_of
+from Rattle.linux.specs.Lemmas.Covered use IsCovered, is_covered
+from Rattle.linux.specs.Lemmas.Kernel use decodes_dmb
+use Rattle.linux.specs.Lemmas.Moves as Moves
+from Rattle.linux.specs.Lemmas.Moves use
+    Comes, IsAtFence, Move, Own, Threads, begins, by_itself, computes, enters, goes_on, is_lost,
+    leaves, loads, nearly_sleeps, pauses, resumes, serves, shows, stores
+from Rattle.linux.specs.Lemmas.Served use
+    Affects, affects, alike_by, begins_one, is_asleep, is_granting, nobody, still_granting,
+    wakes_them
+from Rattle.linux.specs.Lemmas.Tasks use has_return
+from Rattle.linux.specs.Lemmas.Turns use IsStart, at_other
+from Rattle.linux.specs.Parallel use IsAlike, MayLoad, MayStore
+from RattleBehavior.Behavior use Status
+from RattleFunction.Processor use Cpu
+from RattleIntegers.Integer use pos, ℤ
+from RattleLists.Cases use same_some
+from RattleMemory.Memory use ThreadId
+from RattleThreads.Buffers use Holds, Patch, no_patch, patched
+from RattleThreads.Kernel use
+    Kernel, Service, Transfer, ends_process, finds_transfer, found_in, maps, transfers
+from RattleThreads.Machine use
+    Host, KernelStep, Phase, Process, Task, absent, answered, asleep, entered, executing, in_kernel,
+    pages_from, ready, sleeps_at, woken_up
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, true
+from std.List use []
+from std.Logic use inl, inr, ◌⊎◌
+use std.Option
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+mod _ {abi : Abi arm_chip} {host : Host (processor_of arm_chip abi)}
+    (is_linux : host.kernel ≡ linux_for abi host.image) where
+  pub same_calls :
+      (registers : Registers) → host.kernel.service_at registers ≡ called_at host.image registers
+  same_calls registers =
+      ap (λ (it : Kernel (processor_of arm_chip abi)). it.service_at registers) is_linux
+
+  pub asks_not : {registers : Registers}
+      → IsAtFence host (counter_in registers)
+      → host.kernel.service_at registers ≡ none
+  asks_not {registers} is_fence = same_calls registers ∙ rw is_fence refl
+
+  pub shows_fence : {before after : Cpu Registers} {flow : Flow} {it : Option Arm.Instruction}
+      → IsAtFence host (counter_in before.registers)
+      → Does host.image before after flow it
+      → it ≡ some Arm.dmb_ish
+  unfolding fetch
+  shows_fence {before} {after} is_fence (plainly i is_it _) =
+      by_whole (eqb (counter_in before.registers % 4) 0) (rw is_fence at is_it)
+    where
+      by_whole : (whole : Bool)
+          → elim whole [ false ↦ none | true ↦ decode dmb_word ] ≡ some i
+          → done_by i (core_in before) (core_in after) ≡ some Arm.dmb_ish
+      by_whole true is_it =
+          ap (λ i. done_by i (core_in before) (core_in after)) (same_some (sym is_it ∙ decodes_dmb))
+      by_whole false never = absurd (cc only never)
+  shows_fence is_fence (atomically i _ is_next _ _ _) =
+      absurd (is_no_atomic dmb i refl is_next.fits (same_some (sym is_next.is_word ∙ is_fence)))
+
+-- ## The calls of an execution
+
+pub holds_seen : (seen : Patch) → Holds (patched seen λ _. 0) seen
+holds_seen seen address n is_it = rw is_it refl
+
+mod _ {abi : Abi arm_chip} (host : Host (processor_of arm_chip abi)) where
+  pub record Called (registers : Registers) (service : Service) (phase : Phase) : Type 0 where
+    pub asked : Service
+    pub asks : host.kernel.service_at registers ≡ some asked
+    pub is_covered : IsCovered service
+    pub comes_back_to :
+        ((status : Status) × (service ≡ ends_process status) × (phase ≡ entered))
+        ⊎ IsAtFence host (counter_in registers + 4)
+    pub grants : (size : ℕ) → service ≡ maps size → is_granting phase ≡ true
+
+  abbrev pub IsFineTask : Task (processor_of arm_chip abi) → Type 0
+  IsFineTask (in_kernel registers service phase) = Called registers service phase
+  IsFineTask (executing _ _) = ⊥
+  IsFineTask _ = Unit
+
+  pub record IsFine (now : Threads host) : Type 0 where
+    pub is_fine : (id : ThreadId) → IsFineTask (now.process.tasks id)
+    pub is_absent : (id : ThreadId)
+        → now.process.task_count ≤ id
+        → (now.process.tasks id ≡ absent) × (now.seen id ≡ no_patch)
+    pub runs : now.process.ended ≡ none
+
+  -- Its next instruction is a fence.
+  pub data AwaitsFence : Task (processor_of arm_chip abi) → Type 0 where
+    is_sleeping : {registers : Registers} {service : Service} {may_retry : Bool}
+        → AwaitsFence (in_kernel registers service (asleep may_retry))
+    was_woken : {registers : Registers} {service : Service} {result : ℤ}
+        → ((address : ℕ) → pages_from service result address ≡ false)
+        → AwaitsFence (in_kernel registers service (answered result))
+    meets_fence : {registers : Registers}
+        → IsAtFence host (counter_in registers)
+        → AwaitsFence (ready registers)
+
+  abbrev pub Awaits : (now : Threads host) (id : ThreadId) → Type 0
+  Awaits now id = (now.process.task_count ≤ id) ⊎ AwaitsFence (now.process.tasks id)
+
+pub resumed_awaits :
+    {abi : Abi arm_chip} {host : Host (processor_of arm_chip abi)} {before after : Registers}
+    {service : Service} {result : ℤ}
+    → host.kernel ≡ linux_for abi host.image
+    → Called host before service (answered result)
+    → host.kernel.Resumes before result after
+    → AwaitsFence host (ready after)
+resumed_awaits {host = host} {before} {after} {result = result} is_linux called goes =
+    let resumed : Resumed before result after =
+      subst (λ (kernel : Kernel (processor_of arm_chip _)). kernel.Resumes before result after)
+        is_linux goes in
+    elim called.comes_back_to [
+      | inl (_, _, never) ↦ absurd (cc only never)
+      | inr is_fence ↦
+          meets_fence (ap (fetched (code_text host.image) 4) resumed.is_next ∙ is_fence)
+    ]
+
+mod _ {abi : Abi arm_chip} {host : Host (processor_of arm_chip abi)}
+    {first : Process (processor_of arm_chip abi)} {x : Execution} (start : IsStart host first)
+    (runs_first : first.ended ≡ none) where
+  is_linux : host.kernel ≡ linux_for abi host.image
+  is_linux = start.is_linux
+
+  -- What a thread finds is as well covered as what it asks for.
+  found_covered :
+      (asked : Service) (bytes : ℕ → ℕ) → IsCovered asked → IsCovered (found_in bytes asked)
+  found_covered (finds_transfer find) bytes covered = by_found (find bytes) refl
+    where
+      by_found : (it : Option Transfer)
+          → find bytes ≡ it
+          → IsCovered (transfers (
+              Option.get_or it (record {
+                name = "";
+                arguments = [];
+                sent = [];
+                unshown = 0;
+                filled = [];
+                lent = none;
+              })))
+      by_found none _ = refl
+      by_found (some it) is_it = covered bytes it is_it
+  found_covered _ _ covered = covered
+
+  enters_fine : {registers : Registers} {service found : Service} {seen : Patch}
+      → host.kernel.service_at registers ≡ some service
+      → ((bytes : ℕ → ℕ) → Holds bytes seen → found_in bytes service ≡ found)
+      → Called host registers found entered
+  enters_fine {registers} {service} {found} {seen} asks finds =
+      let bytes = patched seen λ _. 0 in
+      let is_found = finds bytes (holds_seen seen) in
+      record {
+        asked = service;
+        asks = asks;
+        is_covered = subst IsCovered is_found (
+            found_covered service bytes (
+              is_covered host.image registers service
+                (sym (same_calls {host = host} is_linux registers) ∙ asks)));
+        comes_back_to =
+            elim (has_return host.image registers bytes
+              (sym (same_calls {host = host} is_linux registers) ∙ asks)) [
+                | inl is_fence ↦ inr is_fence
+                | inr (status, ends, first) ↦ inl (status, sym is_found ∙ ends, first)
+              ];
+        grants = λ _ _. refl;
+      }
+
+  -- The same call later on.
+  goes_on_fine : {registers : Registers} {service : Service} {phase : Phase} (next : Phase)
+      → ¬ ((status : Status) × (service ≡ ends_process status) × (phase ≡ entered))
+      → ((size : ℕ) → service ≡ maps size → is_granting next ≡ true)
+      → Called host registers service phase
+      → Called host registers service next
+  goes_on_fine next goes grants it = record {
+    asked = it.asked;
+    asks = it.asks;
+    is_covered = it.is_covered;
+    comes_back_to = elim it.comes_back_to [
+      | inl ends ↦ absurd (goes ends)
+      | inr is_fence ↦ inr is_fence
+    ];
+    grants = grants;
+  }
+
+  pub stays_fine :
+      {n later : ℕ} {id : ThreadId} {task next : Task (processor_of arm_chip abi)}
+      {seen last : Patch}
+      → Own host x n id task seen later next last
+      → IsFineTask host task
+      → IsFineTask host next × ¬ (task ≡ absent)
+  stays_fine (loads {seen = seen} {address = address} may _) fine =
+      (fine, λ never. subst (λ task. MayLoad host seen task address) never may)
+  stays_fine (stores {address = address} {value = value} may _) fine =
+      (fine, λ never. subst (λ task. MayStore host task address value) never may)
+  stays_fine (enters asks finds) _ = (enters_fine asks finds, λ never. cc only never)
+  stays_fine (Moves.sleeps _ _ _ _ _) fine =
+      (goes_on_fine (asleep true) (λ (_, never, _). cc only never)
+          (λ _ never. absurd (cc only never)) fine,
+        λ never. cc only never)
+  stays_fine (nearly_sleeps _ _ _ _ _) fine =
+      (goes_on_fine (asleep true) (λ (_, never, _). cc only never)
+          (λ _ never. absurd (cc only never)) fine,
+        λ never. cc only never)
+  stays_fine (pauses _) fine = (fine, λ never. cc only never)
+  stays_fine _ _ = (tt, λ never. cc only never)
+
+  ends_only :
+      {now : Process (processor_of arm_chip abi)} {id : ThreadId} {registers : Registers}
+      {status : Status} {next : Phase} {after : Process (processor_of arm_chip abi)}
+      → KernelStep host now id registers (ends_process status) entered next after
+      → after.ended ≡ some status
+  ends_only KernelStep.ends = refl
+
+  pub served_fine :
+      {now : Process (processor_of arm_chip abi)} {id : ThreadId} {registers : Registers}
+      {service : Service} {phase next : Phase} {after : Process (processor_of arm_chip abi)}
+      → KernelStep host now id registers service phase next after
+      → after.ended ≡ none
+      → Called host registers service phase
+      → (later : Phase) → ((size : ℕ) → service ≡ maps size → is_granting later ≡ true)
+      → Called host registers service later
+  served_fine {now} {id} {registers} {next = next} {after} step runs called later grants =
+      goes_on_fine later
+        (λ (status, is_end, is_first).
+          let ends_it : after.ended ≡ some status = ends_only (
+            subst (λ phase. KernelStep host now id registers (ends_process status) phase next after)
+              is_first
+              (subst (λ service. KernelStep host now id registers service _ next after) is_end
+                step)) in
+          absurd (cc only (runs, ends_it)))
+        grants called
+
+  -- A request for pages stays one.
+  still_grants :
+      {now : Process (processor_of arm_chip abi)} {id : ThreadId} {registers : Registers}
+      {service : Service} {phase into next : Phase} {after : Process (processor_of arm_chip abi)}
+      → KernelStep host now id registers service phase into after
+      → Called host registers service phase
+      → IsAlike service into next
+      → (size : ℕ) → service ≡ maps size
+      → is_granting next ≡ true
+  still_grants {now} {id} {registers} {service} {phase} {into} {next} {after} step called alike size
+        is_it =
+      sym (alike_by is_granting (λ _ _ _ _. refl) service into next alike)
+      ∙ still_granting
+          (subst (λ service. KernelStep host now id registers service phase into after) is_it step)
+          (called.grants size is_it)
+
+  woken_fine : (address : ℕ) (task : Task (processor_of arm_chip abi))
+      → sleeps_at address task ≡ true
+      → IsFineTask host task
+      → IsFineTask host (woken_up task)
+  woken_fine address task is_woken was =
+      let it = is_asleep address task is_woken in
+      subst (λ task. IsFineTask host (woken_up task)) (sym it.is_it)
+        (goes_on_fine (answered (pos 0)) (λ (_, _, never). cc only never) (λ _ _. refl)
+          (subst (IsFineTask host) it.is_it was))
+
+  others_fine :
+      {now : Process (processor_of arm_chip abi)} {registers : Registers}
+      {after : Process (processor_of arm_chip abi)}
+      → Affects host registers now after
+      → (other : ThreadId) → IsFineTask host (now.tasks other)
+      → IsFineTask host (after.tasks other)
+  others_fine {now} (nobody same _) other was =
+      subst (λ (tasks : ThreadId → Task (processor_of arm_chip abi)). IsFineTask host (tasks other))
+        (sym same) was
+  others_fine {now} (wakes_them address is_woken sleep same _) other was =
+      subst (λ (tasks : ThreadId → Task (processor_of arm_chip abi)). IsFineTask host (tasks other))
+        (sym same) (by_test (is_woken other) (sleep other))
+    where
+      by_test : (test : Bool)
+          → (test ≡ true → sleeps_at address (now.tasks other) ≡ true)
+          → IsFineTask host (cond test (woken_up (now.tasks other)) (now.tasks other))
+      by_test true sleeps_now = woken_fine address (now.tasks other) (sleeps_now refl) was
+      by_test false _ = was
+  others_fine {now} (begins_one child _ same _) other was =
+      subst (λ (tasks : ThreadId → Task (processor_of arm_chip abi)). IsFineTask host (tasks other))
+        (sym same) (by_test (eqb other now.task_count))
+    where
+      by_test : (test : Bool) → IsFineTask host (cond test (ready child) (now.tasks other))
+      by_test true = tt
+      by_test false = was
+
+  pub others_absent :
+      {now : Process (processor_of arm_chip abi)} {registers : Registers}
+      {after : Process (processor_of arm_chip abi)}
+      → Affects host registers now after
+      → (other : ThreadId) → after.task_count ≤ other
+      → (now.task_count ≤ other) × (now.tasks other ≡ absent → after.tasks other ≡ absent)
+  others_absent {now} (nobody same count) other beyond = (omega (count, beyond),
+      λ was. ap (λ (tasks : ThreadId → Task (processor_of arm_chip abi)). tasks other) same ∙ was)
+  others_absent {now} (wakes_them _ is_woken _ same count) other beyond = (omega (count, beyond),
+      λ was.
+        ap (λ (tasks : ThreadId → Task (processor_of arm_chip abi)). tasks other) same
+        ∙ rw was (by_test (is_woken other)))
+    where
+      by_test : (test : Bool)
+          → cond test (woken_up {processor = processor_of arm_chip abi} absent) absent ≡ absent
+      by_test true = refl
+      by_test false = refl
+  others_absent {now} (begins_one child _ same count) other beyond = (omega (count, beyond),
+      λ was.
+        ap (λ (tasks : ThreadId → Task (processor_of arm_chip abi)). tasks other) same
+        ∙ at_other now.tasks now.task_count (ready child) other
+            (λ is_it. omega (is_it, count, beyond))
+        ∙ was)
+
+  pub moves_fine : {n later : ℕ} {id : ThreadId} {now next : Threads host}
+      → IsFine host now
+      → Move host x n now id later next
+      → IsFine host next
+  moves_fine {id = id} {now = now} was (by_itself {task} {next} {seen} {last} is_task is_seen own) =
+      let (is_next, is_there) = stays_fine own (subst (IsFineTask host) is_task (was.is_fine id)) in
+      record {
+        is_fine = λ other. is_fine_too other (was.is_fine other) is_next (eqb other id);
+        is_absent = λ other beyond.
+            is_absent_too other (was.is_absent other beyond) is_there (eqb other id) refl;
+        runs = was.runs;
+      }
+    where
+      is_fine_too : (other : ThreadId)
+          → IsFineTask host (now.process.tasks other)
+          → IsFineTask host next
+          → (is_own : Bool) → IsFineTask host (cond is_own next (now.process.tasks other))
+      is_fine_too _ _ is_next true = is_next
+      is_fine_too _ was _ false = was
+
+      is_absent_too : (other : ThreadId)
+          → (now.process.tasks other ≡ absent) × (now.seen other ≡ no_patch)
+          → ¬ (task ≡ absent)
+          → (is_own : Bool) → eqb other id ≡ is_own
+          → (cond is_own next (now.process.tasks other) ≡ absent)
+            × (cond is_own last (now.seen other) ≡ no_patch)
+      is_absent_too other was is_there true is_it =
+          absurd (is_there (sym is_task ∙ ap now.process.tasks (sym (same_of is_it)) ∙ was.0))
+      is_absent_too _ was _ false _ = was
+  moves_fine {id = id} {now = now} was
+        (serves {registers} {service} {phase} {next} {after} is_at step _ runs _) =
+      let (_, into, is_alike, does) =
+        step (patched (now.seen id) λ _. 0) (holds_seen (now.seen id)) in
+      let called : Called host registers service phase =
+        subst (IsFineTask host) is_at (was.is_fine id) in
+      let affected = affects does in
+      record {
+        is_fine = λ other.
+            by_id other (others_fine affected other (was.is_fine other))
+              (served_fine does runs called next (still_grants does called is_alike))
+              (eqb other id);
+        is_absent = λ other beyond.
+            let (was_beyond, still) = others_absent affected other beyond in
+            (absent_too other (was.is_absent other was_beyond).0 still (eqb other id) refl,
+              (was.is_absent other was_beyond).1);
+        runs = runs;
+      }
+    where
+      by_id : (other : ThreadId)
+          → IsFineTask host (after.tasks other)
+          → Called host registers service next
+          → (is_own : Bool)
+          → IsFineTask host (cond is_own (in_kernel registers service next) (after.tasks other))
+      by_id _ _ called true = called
+      by_id _ fine _ false = fine
+
+      absent_too : (other : ThreadId)
+          → now.process.tasks other ≡ absent
+          → (now.process.tasks other ≡ absent → after.tasks other ≡ absent)
+          → (is_own : Bool) → eqb other id ≡ is_own
+          → cond is_own (in_kernel registers service next) (after.tasks other) ≡ absent
+      absent_too other was _ true is_it =
+          absurd (cc only (sym is_at ∙ ap now.process.tasks (sym (same_of is_it)) ∙ was))
+      absent_too _ was still false _ = still was
+
+  pub fine : {n : ℕ} {now : Threads host} → Comes host x first n now → IsFine host now
+  fine begins = record {
+    is_fine = λ id. begins_fine (first.tasks id) (start.is_ready id);
+    is_absent = λ id beyond. (start.is_absent id beyond, refl);
+    runs = runs_first;
+  }
+    where
+      begins_fine : (task : Task (processor_of arm_chip abi))
+          → elim task [ ready _ ↦ Unit | absent ↦ Unit | _ ↦ ⊥ ]
+          → IsFineTask host task
+      begins_fine (ready _) _ = tt
+      begins_fine RattleThreads.Machine.absent _ = tt
+      begins_fine (executing _ _) never = never
+      begins_fine (in_kernel _ _ _) never = absurd never
+  fine (goes_on _ before move) = moves_fine (fine before) move
+
+  -- ## Until its next instruction
+
+  pub silent_awaits : {task next : Task (processor_of arm_chip abi)} {seen last : Patch}
+      → IsFineTask host task
+      → AwaitsFence host task
+      → Silent host task seen next last
+      → AwaitsFence host next
+  silent_awaits _ (meets_fence is_fence) (Silent.computes _ does) =
+      absurd (cc only (shows_fence {host = host} is_linux is_fence does))
+  silent_awaits _ (meets_fence is_fence) (Silent.enters asks _) =
+      absurd (cc only (asks, asks_not {host = host} is_linux is_fence))
+  silent_awaits called (was_woken _) (Silent.resumes goes _) = resumed_awaits is_linux called goes
+  silent_awaits _ is_sleeping silent = elim silent [ ]
+
+  pub fence_next :
+      {n later : ℕ} {id : ThreadId} {task next : Task (processor_of arm_chip abi)}
+      {seen last : Patch}
+      → AwaitsFence host task
+      → Own host x n id task seen later next last
+      → (m : ℕ) → n ≤ m
+      → m < later
+      → x.does m ≡ Arm.dmb_ish
+  fence_next (meets_fence is_fence) (shows _ does is_it) m above below =
+      ap x.does (omega (above, below))
+      ∙ is_it.1
+      ∙ same_some (shows_fence {host = host} is_linux is_fence does)
+  fence_next (meets_fence is_fence) (is_lost _ never _) _ _ _ = absurd (never is_fence)
+  fence_next (meets_fence is_fence) (loads (_, asks, _) _) _ _ _ =
+      absurd (cc only (asks, asks_not {host = host} is_linux is_fence))
+  fence_next is_sleeping (loads (never, _) _) _ _ _ = absurd (cc only never)
+  fence_next (was_woken _) (loads (never, _) _) _ _ _ = absurd (cc only never)
+  fence_next (meets_fence _) (stores never _) _ _ _ = absurd never
+  fence_next is_sleeping (stores never _) _ _ _ = absurd never
+  fence_next (was_woken none_new) (stores {address = address} (is_new, _) _) _ _ _ =
+      absurd (cc only (is_new, none_new address))
+  fence_next _ (pauses is_it) m above below = ap x.does (omega (above, below)) ∙ is_it.1
+  fence_next _ (computes _ _) _ above below = absurd (omega (above, below))
+  fence_next _ (enters _ _) _ above below = absurd (omega (above, below))
+  fence_next _ (resumes _ _) _ above below = absurd (omega (above, below))
+  fence_next awaits (Moves.sleeps _ _ _ _ _) _ _ _ = elim awaits [ ]
+  fence_next awaits (nearly_sleeps _ _ _ _ _) _ _ _ = elim awaits [ ]
+  fence_next awaits leaves _ _ _ = elim awaits [ ]

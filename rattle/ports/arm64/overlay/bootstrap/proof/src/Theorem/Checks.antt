@@ -8,6 +8,7 @@
 
 from Prim.Native.Nat use ℕ, ◌+◌
 from Rattle.link.specs.Internal.Elf use load_address
+from Rattle.link.specs.Internal.Sections use in_pages
 from Rattle.object.specs.Object use Definition
 from Rattle.object.types use IgnoreAction, Settings
 from Rattle.runtime_theory.specs.Lemmas.Memory.Statics use AreDistinct, Each
@@ -26,7 +27,7 @@ from RattleMini.Program use
     Ids, address_of, are_distinct, as_contents, code_for, define, has_id, has_static, ids_around, if_distinct,
     is_among, is_an_input, is_complete, is_like_main, main_callee, may_keep, no_ids, runtime, runtime_or_nothing,
     statics_with, tree_of, usual_config, with_id
-from RattleMini.Runtime use map_code, region_for, runtime_definitions, start_code
+from RattleMini.Runtime use map_code, region_for, runtime_definitions, spawn_code, start_code
 from RattleMini.Source use Source
 from native.Bool use eqb, ltb
 from native.List use length
@@ -194,7 +195,7 @@ mod _ (source : Source) (all_ids : List StaticId) (known : Places) where
         ap (λ it. bind it λ made. some (as_contents made)) found)
   code_is_defined _ _ _ = λ never. absurd (cc only never)
 
-  pub record HasRuntime (locals : ℕ) : Type 0 where
+  pub record HasRuntime (locals first : ℕ) : Type 0 where
     pub main : ℕ
     pub slots : ℕ
     pub action : ℕ
@@ -210,16 +211,20 @@ mod _ (source : Source) (all_ids : List StaticId) (known : Places) where
         × (is_valid
               (map_code (load_address + slots) (region_for usual_config.stack_size locals))
             ≡ true)
+        × (is_valid
+              (spawn_code (load_address + slots) (region_for usual_config.stack_size locals)
+                (in_pages locals) first)
+            ≡ true)
     pub is_made :
-        runtime_or_nothing source all_ids known locals tt
+        runtime_or_nothing source all_ids known locals first tt
         ≡ runtime_definitions (load_address + bounds) (load_address + action) (load_address + slots)
-            (load_address + main) (region_for usual_config.stack_size locals)
+            (load_address + main) (region_for usual_config.stack_size locals) (in_pages locals) first
 
-  pub has_runtime : (locals : ℕ)
-      → is_some (runtime source all_ids known locals) ≡ true
-      → HasRuntime locals
-  has_runtime locals passes =
-      let (all, found) = found_some (runtime source all_ids known locals) passes in
+  pub has_runtime : (locals first : ℕ)
+      → is_some (runtime source all_ids known locals first) ≡ true
+      → HasRuntime locals first
+  has_runtime locals first passes =
+      let (all, found) = found_some (runtime source all_ids known locals first) passes in
       let (_, is_main, a) =
         bind_found (address_of source all_ids known (function_item (main_callee source))) _ found in
       let (_, are_slots, b) =
@@ -249,7 +254,7 @@ mod _ (source : Source) (all_ids : List StaticId) (known : Places) where
         has_slots = has_slots;
         has_action = has_action;
         has_bounds = has_bounds;
-        are_valid = (grind_qf only valid, grind_qf only valid);
+        are_valid = (grind_qf only valid, grind_qf only valid, grind_qf only valid);
         is_made =
             ap {B = List Definition}
               (λ (it : Option (List Definition)).
@@ -266,7 +271,7 @@ mod _ (source : Source) (all_ids : List StaticId) (known : Places) where
     main_fits f found = like_main f (grind_qf only (rw found at complete))
 
     pub rest_passes :
-        (is_some (runtime source all_ids known 0) ≡ true)
+        (is_some (runtime source all_ids known 0 0) ≡ true)
         × AllKept all_ids
         × (are_distinct all_ids ≡ true)
     unfolding is_complete

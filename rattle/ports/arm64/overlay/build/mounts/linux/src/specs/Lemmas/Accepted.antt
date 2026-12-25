@@ -1,0 +1,717 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- New for ARM64.
+
+-- A small process that does as it should. `Parallel.antt` accepts it, so it doesn't refuse everything.
+
+use ArmMemory.Arm as Arm
+from ArmMemory.Arm use Effect, Execution, Meets, fence, read, read_by, write, written_by
+from Prim.Native.Nat use suc, ℕ, ◌<◌
+from Rattle.assembler.specs.Arm64.Atomics use
+    Atomic, Sharing, casal, encode_atomic, fits_atomic, ldar
+from Rattle.assembler.specs.Arm64.Instructions use
+    Instruction, Size, bits16, bits32, bits64, bits8, dmb
+from Rattle.assembler.specs.Arm64.Machine use Core, fetch, fetched, step
+from Rattle.assembler.specs.Arm64.Processor use
+    IsNext, Registers, arm_chip, around, code_text, core_in, counter_in, register_in
+from Rattle.assembler.specs.Running use Abi, processor_of
+from Rattle.linux.specs.Claim use KeepsClaim, MayShow, snapshot
+from Rattle.linux.specs.Effects use Does, Flow, anywhere, atomically, done_by, plainly
+from Rattle.linux.specs.Kernel use called_at, dmb_word, svc_word
+from Rattle.linux.specs.Lemmas.Small use
+    IsNoAtomic, at, decoding, first, host, image_of, is_start, nowhere, small, these
+from Rattle.linux.specs.Lemmas.Turns use at_other, at_own
+use Rattle.linux.specs.Parallel as Parallel
+from Rattle.linux.specs.Parallel use
+    Disturbs, IsAlike, MayLoad, MayStore, Reaches, RunsWellOnArm, Shows, State, Step, begins, begun,
+    enters, goes_on, just, leaves, loads, resumes, runs, serves, sleeps, stores
+from RattleBehavior.Behavior use Ledger, Source, Status, exited, running
+from RattleDenotation.Platform use Event
+from RattleFunction.Processor use Cpu, Rights, plain
+from RattleGuarantees.Guarantee use Claim
+from RattleLanguage.Bytes use in_range
+from RattleLanguage.Options use is_some
+from RattleLists.Cases use same_some
+from RattleThreads.Buffers use
+    Holds, Log, Patch, assigned, lets_read, lets_write, patched, replayed, seen_by
+from RattleThreads.Kernel use
+    Service, Transfer, changes_pages, claims_stack, ends_process, found_in, kernel_reads,
+    kernel_writes, transfers
+from RattleThreads.Machine use
+    Host, KernelStep, MayBeAlone, Phase, Process, Task, absent, ends, entered, executing, in_kernel,
+    is_new, ready, with_task
+from RattleThreads.Runs use
+    IsDelivered, IsSound, MayRead, MayWrite, is_being_filled, is_leaving, is_pinned, is_unmapping,
+    is_update, is_waiting_on, service_of
+from native.Bool use eqb
+from native.Decide use ℕ_discrete
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- `exit_group(3)`
+pub exit_code : List ℕ
+exit_code = [ dmb_word, svc_word, dmb_word ]
+
+pub exit_registers : List ℕ
+exit_registers = [ 3, 0, 0, 0, 0, 0, 0, 0, 94 ]
+
+-- What shows of registers.
+abbrev IsLike : (n last : ℕ) → Registers → Type 0
+IsLike n last registers =
+    let own = at n last (these exit_registers) in
+    (counter_in registers ≡ counter_in own)
+    × (register_in registers ≡ register_in own)
+    × (registers.last ≡ last)
+
+none_is_fence : IsNoAtomic dmb_word
+none_is_fence i = by_does i.size i.does
+  where
+    by_does : (size : Size) (does : Sharing)
+        → let own = record i { size = size; does = does } in
+          fits_atomic own ≡ true → ¬ (encode_atomic own ≡ dmb_word)
+    by_does bits8 ldar fits same = grind only (fits, same)
+    by_does bits16 ldar fits same = grind only (fits, same)
+    by_does bits32 ldar fits same = grind only (fits, same)
+    by_does bits64 ldar fits same = grind only (fits, same)
+    by_does _ _ fits same = grind only (fits, same)
+
+none_is_call : IsNoAtomic svc_word
+none_is_call i = by_does i.size i.does
+  where
+    by_does : (size : Size) (does : Sharing)
+        → let own = record i { size = size; does = does } in
+          fits_atomic own ≡ true → ¬ (encode_atomic own ≡ svc_word)
+    by_does bits64 casal fits same = grind only (fits, same)
+    by_does _ _ fits same = grind only (fits, same)
+
+is_not : ¬ (false ≡ true)
+is_not never = cc only never
+
+is_no_pair : (a : Bool) {b : Bool} → b ≡ false → ¬ (a && b ≡ true)
+is_no_pair true same never = cc only (same, never)
+is_no_pair false _ never = cc only never
+
+is_inside_if :
+    (inside : Bool) (byte : Option ℕ) → is_some (cond inside byte none) ≡ true → inside ≡ true
+is_inside_if true _ _ = refl
+is_inside_if false _ never = never
+
+is_byte_if : (inside : Bool) (byte : Option ℕ) {n : ℕ}
+    → cond inside byte none ≡ some n
+    → elim byte [ some n ↦ n | none ↦ 0 ] ≡ n
+is_byte_if true (some _) same = same_some same
+is_byte_if true none never = absurd (cc only never)
+is_byte_if false _ never = absurd (cc only never)
+
+-- Some memory that has these bytes.
+filling : Patch → (address : ℕ) → ℕ
+filling seen = patched seen λ _. 0
+
+is_filling : (seen : Patch) → Holds (filling seen) seen
+unfolding filling
+is_filling _ _ _ found = rw found refl
+
+-- It exits with 3, and does nothing else.
+pub exits_3 : Claim {0, 0}
+exits_3 = record {
+  always = λ trace. trace ≡ [];
+  ensures = λ status _. status ≡ 3;
+  may_panic = false;
+  total = none;
+  detaches = false;
+  limit = none;
+}
+
+fence_steps : (readable writable : ℕ → Bool) (s : Core) (pc : ℕ)
+    → pc ≡ counter_in (at 0 0 (these exit_registers))
+    → step (around (image_of exit_code) readable writable) pc s ≡ some (65540, s)
+unfolding step fetch small decoding exit_code
+fence_steps _ _ _ pc same = rw same refl
+
+is_fence : (pc : ℕ)
+    → pc ≡ counter_in (at 0 0 (these exit_registers))
+    → fetched (code_text (image_of exit_code)) 4 pc ≡ some dmb_word
+unfolding small exit_code
+is_fence pc same = rw same refl
+
+is_call : (pc : ℕ)
+    → pc ≡ counter_in (at 1 dmb_word (these exit_registers))
+    → fetched (code_text (image_of exit_code)) 4 pc ≡ some svc_word
+unfolding small exit_code
+is_call pc same = rw same refl
+
+goes_past : {before after : Cpu Registers} {flow : Flow} {it : Option Arm.Instruction}
+    → IsLike 0 0 before.registers
+    → Does (image_of exit_code) before after flow it
+    → IsLike 1 dmb_word after.registers
+unfolding at
+goes_past {before} {after} (place, general, _) (plainly i _ (next, t, goes, is_after, is_last)) =
+    let same : (65540, core_in before) ≡ (next, t) = same_some (
+      sym (fence_steps anywhere anywhere (core_in before) (counter_in before.registers) place)
+      ∙ goes) in
+    (is_after.is_at ∙ sym (ap (λ (it : ℕ × Core). it.0) same),
+      is_after.register ∙ sym (ap (λ (it : ℕ × Core). it.1.register) same) ∙ general,
+      same_some (sym is_last ∙ is_fence (counter_in before.registers) place))
+goes_past {before} (place, _, _) (atomically i _ is_next _ _ _) = absurd (
+    none_is_fence i is_next.fits
+      (same_some (sym is_next.is_word ∙ is_fence (counter_in before.registers) place)))
+
+is_fenced_off : (pc : ℕ)
+    → pc ≡ counter_in (at 0 0 (these exit_registers))
+    → fetch (around (image_of exit_code) anywhere anywhere) pc ≡ some dmb
+unfolding fetch small decoding exit_code
+is_fenced_off pc same = rw same refl
+
+shows_fence : {before after : Cpu Registers} {flow : Flow} {it : Option Arm.Instruction}
+    → IsLike 0 0 before.registers
+    → Does (image_of exit_code) before after flow it
+    → it ≡ some Arm.dmb_ish
+shows_fence {before} {after} (place, _, _) (plainly i is_fetched _) =
+    ap (λ (i : Instruction). done_by i (core_in before) (core_in after))
+      (same_some (sym is_fetched ∙ is_fenced_off (counter_in before.registers) place))
+shows_fence {before} (place, _, _) (atomically i _ is_next _ _ _) = absurd (
+    none_is_fence i is_next.fits
+      (same_some (sym is_next.is_word ∙ is_fence (counter_in before.registers) place)))
+
+mod _ {abi : Abi arm_chip} where
+  abbrev its_host : Host (processor_of arm_chip abi)
+  its_host = host exit_code
+
+  abbrev start : Process (processor_of arm_chip abi)
+  start = first exit_code exit_registers
+
+  -- ## What it asks for
+
+  asks_as : (n last : ℕ) (registers : Registers) {it : Option Service}
+      → IsLike n last registers
+      → its_host.kernel.service_at registers ≡ it
+      → called_at (image_of exit_code) (at n last (these exit_registers)) ≡ it
+  unfolding host at
+  asks_as n last registers (place, general, is_last) asks = rw (place, general, is_last) at asks
+
+  asks_nothing : called_at (image_of exit_code) (at 0 0 (these exit_registers)) ≡ none
+  unfolding small exit_code exit_registers
+  asks_nothing = refl
+
+  asks_to_end :
+      called_at (image_of exit_code) (at 1 dmb_word (these exit_registers))
+      ≡ some (ends_process (exited 3))
+  unfolding small exit_code exit_registers
+  asks_to_end = refl
+
+  -- ## How far it is
+
+  abbrev IsAt : Task (processor_of arm_chip abi) → Type 0
+  IsAt (ready registers) = IsLike 0 0 registers ⊎ IsLike 1 dmb_word registers
+  IsAt (in_kernel _ service phase) = (service ≡ ends_process (exited 3)) × (phase ≡ entered)
+  IsAt _ = ⊥
+
+  abbrev is_here : Task (processor_of arm_chip abi) → Bool
+  is_here absent = false
+  is_here _ = true
+
+  abbrev HasEnded : Option Status → Type 0
+  HasEnded none = Unit
+  HasEnded (some status) = status ≡ exited 3
+
+  mod _ (x : Execution) where
+    abbrev HasOnlyFences : (n : ℕ) → Type 0
+    HasOnlyFences n = (m : ℕ) → m < n → x.does m ≡ Arm.dmb_ish
+
+    one_more : {n : ℕ} → HasOnlyFences n → x.does n ≡ Arm.dmb_ish → HasOnlyFences (suc n)
+    one_more {n} before is_one m less = elim (ℕ_discrete m n) [
+      | yes same ↦ ap x.does same ∙ is_one
+      | no other ↦ before m (omega only (less, other))
+    ]
+
+    record IsFine (n : ℕ) (now : Process (processor_of arm_chip abi)) : Type 0 where
+      is_at : IsAt (now.tasks 0)
+      others : (id : ℕ) → ¬ (id ≡ 0) → now.tasks id ≡ absent
+      trace : now.trace ≡ []
+      ledger : now.ledger ≡ start.ledger
+      ended : HasEnded now.ended
+      only_fences : HasOnlyFences n
+
+    mod _ {n : ℕ} {now : Process (processor_of arm_chip abi)} (fine : IsFine n now) {id : ℕ}
+        {task : Task (processor_of arm_chip abi)} (is_there : now.tasks id ≡ task)
+        (lives : is_here task ≡ true) where
+      is_first : id ≡ 0
+      is_first = elim (ℕ_discrete id 0) [
+        | yes same ↦ same
+        | no other ↦ absurd (cc only (fine.others id other, is_there, lives))
+      ]
+
+      stands : IsAt task
+      stands = subst IsAt (ap now.tasks (sym is_first) ∙ is_there) fine.is_at
+
+      moves :
+          {later : ℕ} {after : Process (processor_of arm_chip abi)}
+          (next : Task (processor_of arm_chip abi))
+          → after.tasks ≡ now.tasks
+          → after.trace ≡ now.trace
+          → after.ledger ≡ now.ledger
+          → HasEnded after.ended
+          → HasOnlyFences later
+          → IsAt next
+          → IsFine later (with_task after id next)
+      moves {after} next same_tasks same_trace same_ledger ended only_fences is_at = record {
+        is_at = subst IsAt (sym (ap (λ (own : ℕ). assigned after.tasks own next 0) is_first)) is_at;
+        others = λ other apart.
+            at_other after.tasks id next other (λ same. apart (same ∙ is_first))
+            ∙ ap (λ (tasks : ℕ → Task (processor_of arm_chip abi)). tasks other) same_tasks
+            ∙ fine.others other apart;
+        trace = same_trace ∙ fine.trace;
+        ledger = same_ledger ∙ fine.ledger;
+        ended = ended;
+        only_fences = only_fences;
+      }
+
+    -- ## Each step
+
+    no_loads :
+        {n : ℕ} {now : Process (processor_of arm_chip abi)} {id : ℕ} {seen : Patch} {address : ℕ}
+        (task : Task (processor_of arm_chip abi))
+        → IsFine n now
+        → now.tasks id ≡ task
+        → ¬ MayLoad its_host seen task address
+    no_loads {address} (ready registers) fine is_there (_, asks, _) =
+        elim (stands fine is_there refl) [
+          | inl at_first ↦ absurd (cc only (asks_as 0 0 registers at_first asks, asks_nothing))
+          | inr past ↦ absurd (cc only (asks_as 1 dmb_word registers past asks, asks_to_end))
+        ]
+    no_loads {address} (in_kernel _ _ _) fine is_there (_, uses) =
+        let used =
+          subst (λ (it : Service). kernel_reads it address || kernel_writes it address ≡ true)
+            (stands fine is_there refl).0 uses in
+        absurd (cc only used)
+    no_loads _ _ _ never = never
+
+    no_stores :
+        {n : ℕ} {now : Process (processor_of arm_chip abi)} {id address value : ℕ}
+        (task : Task (processor_of arm_chip abi))
+        → IsFine n now
+        → now.tasks id ≡ task
+        → ¬ MayStore its_host task address value
+    no_stores (in_kernel _ _ entered) _ _ never = never
+    no_stores (in_kernel _ _ _) fine is_there _ = absurd (cc only (stands fine is_there refl).1)
+    no_stores _ _ _ never = never
+
+    -- All that Linux can do.
+    ends_so :
+        {now : Process (processor_of arm_chip abi)} {id : ℕ}
+        {after : Process (processor_of arm_chip abi)} {registers : Registers} {service : Service}
+        {phase next : Phase}
+        → service ≡ ends_process (exited 3)
+        → phase ≡ entered
+        → KernelStep its_host now id registers service phase next after
+        → (entered ≡ next)
+          × (after.tasks ≡ now.tasks)
+          × (after.trace ≡ now.trace)
+          × (after.ledger ≡ now.ledger)
+          × (after.ended ≡ some (exited 3))
+    ends_so asked _ ends = (refl, refl, refl, refl, cc only asked)
+    ends_so asked is_entered _ = absurd (cc only (asked, is_entered))
+
+    still : {n : ℕ} {now : State its_host} {id later : ℕ} {next : State its_host}
+        → IsFine n now.process
+        → Step its_host x n now id later next
+        → IsFine later next.process
+    unfolding image_of host
+    still {n} {now} {id} fine
+          (Parallel.runs {before} {after} {flow} {it} is_ready none_asked does_ shows) =
+        elim (stands fine is_ready refl) [
+          | inl at_first ↦
+              moves fine is_ready refl (ready after.registers) refl refl refl fine.ended
+                (by_it it (shows_fence {before = before} {after = after} at_first does_) shows)
+                (inr (goes_past {before = before} {after = after} at_first does_))
+          | inr past ↦
+              absurd (cc only (asks_as 1 dmb_word before.registers past none_asked, asks_to_end))
+        ]
+      where
+        by_it : (it : Option Arm.Instruction)
+            → it ≡ some Arm.dmb_ish
+            → Shows its_host x id n flow it (now.sources id)
+            → HasOnlyFences (elim it [ none ↦ n | some _ ↦ suc n ])
+        by_it none never _ = absurd (cc only never)
+        by_it (some _) is_it ((_, does_it), _) =
+            one_more fine.only_fences (does_it ∙ same_some is_it)
+    still fine (loads {task} is_there may _) = absurd (no_loads task fine is_there may)
+    still fine (stores {task} is_there may _) = absurd (no_stores task fine is_there may)
+    still {now} {id} fine (enters {registers} {service} {found} is_ready asks is_found) =
+        elim (stands fine is_ready refl) [
+          | inl at_first ↦ absurd (cc only (asks_as 0 0 registers at_first asks, asks_nothing))
+          | inr past ↦
+              let is_end : service ≡ ends_process (exited 3) =
+                same_some (sym (asks_as 1 dmb_word registers past asks) ∙ asks_to_end) in
+              let bytes = filling (now.seen id) in
+              moves fine is_ready refl (in_kernel registers found entered) refl refl refl fine.ended
+                fine.only_fences
+                (sym (is_found bytes (is_filling (now.seen id))) ∙ ap (found_in bytes) is_end, refl)
+        ]
+    still {now} {id} fine
+          (serves {registers} {service} {phase} {next} {after} is_there step _ (_, does_it)) =
+        let (is_end, is_entered) = stands fine is_there refl in
+        let (_, into, alike, its_step) = step (filling (now.seen id)) (is_filling (now.seen id)) in
+        let (same, same_tasks, same_trace, same_ledger, has_ended) =
+          ends_so is_end is_entered its_step in
+        moves fine is_there refl {after = after} (in_kernel registers service next) same_tasks
+          same_trace same_ledger (subst HasEnded (sym has_ended) refl)
+          (one_more fine.only_fences does_it)
+          (is_end, sym (subst (λ (into : Phase). IsAlike service into next) (sym same) alike))
+    still fine (sleeps _ is_there _ _ _ _) = absurd (cc only (stands fine is_there refl).0)
+    still fine (resumes is_there _ _) = absurd (cc only (stands fine is_there refl).1)
+    still fine (leaves is_there) = absurd (cc only (stands fine is_there refl).0)
+
+    all_fine :
+        {n : ℕ} {now : State its_host} → Reaches its_host x start n now → IsFine n now.process
+    unfolding first host at
+    all_fine begins = record {
+      is_at = inl (refl, refl, refl);
+      others = λ id other. let is_other : eqb id 0 ≡ false = grind only other in rw is_other refl;
+      trace = refl;
+      ledger = refl;
+      ended = tt;
+      only_fences = λ _ never. absurd (omega only never);
+    }
+    all_fine (goes_on _ before _ step) = still (all_fine before) step
+
+  -- ## It is accepted
+
+  -- Linux uses no memory for it.
+  record IsQuiet (task : Task (processor_of arm_chip abi)) : Type 0 where
+    asks_only : (registers : Registers) (service : Service) (phase : Phase)
+        → task ≡ in_kernel registers service phase
+        → service ≡ ends_process (exited 3)
+    no_transfer : (it : Transfer) → ¬ (service_of task ≡ transfers it)
+    no_claim : (probe : ℕ) → ¬ (service_of task ≡ claims_stack probe)
+    no_pages : changes_pages (service_of task) ≡ false
+    pins : (address : ℕ) → is_pinned task address ≡ false
+    fills : (address : ℕ) → is_being_filled task address ≡ false
+    gives : (address : ℕ) → is_new task address ≡ false
+    waits_on : (address : ℕ) → is_waiting_on task address ≡ false
+    unmaps_it : (address : ℕ) → is_unmapping task address ≡ false
+
+  abbrev is_outside : Task (processor_of arm_chip abi) → Bool
+  is_outside (in_kernel _ _ _) = false
+  is_outside _ = true
+
+  outside : (task : Task (processor_of arm_chip abi)) → is_outside task ≡ true → IsQuiet task
+  outside (in_kernel _ _ _) never = absurd (cc only never)
+  outside _ _ = record {
+    asks_only = λ _ _ _ never. absurd (cc only never);
+    no_transfer = λ _ never. cc only never;
+    no_claim = λ _ never. cc only never;
+    no_pages = refl;
+    pins = λ _. refl;
+    fills = λ _. refl;
+    gives = λ _. refl;
+    waits_on = λ _. refl;
+    unmaps_it = λ _. refl;
+  }
+
+  -- `begun` for a thread that is ready.
+  abbrev as_asked : Option Service → Registers → Task (processor_of arm_chip abi)
+  as_asked asks registers = elim asks [ none ↦ executing registers [] | some _ ↦ ready registers ]
+
+  -- That is so before its next instruction has begun, and after.
+  is_quiet : (task : Task (processor_of arm_chip abi))
+      → IsAt task
+      → IsQuiet task × IsQuiet (begun its_host task)
+  is_quiet (ready registers) _ =
+      (outside (ready registers) refl, by_test (its_host.kernel.service_at registers))
+    where
+      by_test : (asks : Option Service) → IsQuiet (as_asked asks registers)
+      by_test none = outside (executing registers []) refl
+      by_test (some _) = outside (ready registers) refl
+  is_quiet (in_kernel registers service phase) (is_end, is_entered) = (it_ends, it_ends)
+    where
+      it_ends : IsQuiet (in_kernel registers service phase)
+      it_ends =
+          subst (λ (it : Service). IsQuiet (in_kernel registers it phase)) (sym is_end)
+            (subst (λ (it : Phase). IsQuiet (in_kernel registers (ends_process (exited 3)) it))
+              (sym is_entered)
+              (record {
+                asks_only = λ _ _ _ same. cc only same;
+                no_transfer = λ _ never. cc only never;
+                no_claim = λ _ never. cc only never;
+                no_pages = refl;
+                pins = λ _. refl;
+                fills = λ _. refl;
+                gives = λ _. refl;
+                waits_on = λ _. refl;
+                unmaps_it = λ _. refl;
+              }))
+  is_quiet (executing _ _) never = absurd never
+  is_quiet absent never = absurd never
+
+  all_quiet : (x : Execution) {n : ℕ} {now : Process (processor_of arm_chip abi)}
+      → IsFine x n now
+      → (id : ℕ) → IsQuiet (now.tasks id) × IsQuiet (begun its_host (now.tasks id))
+  all_quiet x {now} fine id = elim (ℕ_discrete id 0) [
+    | yes same ↦ subst AreQuiet (ap now.tasks (sym same)) (is_quiet (now.tasks 0) fine.is_at)
+    | no other ↦
+        subst AreQuiet (sym (fine.others id other)) (outside absent refl, outside absent refl)
+  ]
+    where
+      AreQuiet : Task (processor_of arm_chip abi) → Type 0
+      AreQuiet task = IsQuiet task × IsQuiet (begun its_host task)
+
+  no_atomic : (x : Execution) {n : ℕ} {now : Process (processor_of arm_chip abi)}
+      → IsFine x n now
+      → (id : ℕ) {registers : Registers} (i : Atomic) → now.tasks id ≡ ready registers
+      → ¬ IsNext its_host.image i registers
+  unfolding host
+  no_atomic x {now} fine id {registers} i there is_next = elim (ℕ_discrete id 0) [
+    | yes same ↦ by_place (subst IsAt (ap now.tasks (sym same) ∙ there) fine.is_at)
+    | no other ↦ cc only (there, fine.others id other)
+  ]
+    where
+      by_place : ¬ IsAt (ready registers)
+      by_place (inl (place, _, _)) =
+          none_is_fence i is_next.fits
+            (same_some (sym is_next.is_word ∙ is_fence (counter_in registers) place))
+      by_place (inr (place, _, _)) =
+          none_is_call i is_next.fits
+            (same_some (sym is_next.is_word ∙ is_call (counter_in registers) place))
+
+  -- `IsSound.instruction`, which has no name of its own.
+  abbrev CanGoOn : (now : Process (processor_of arm_chip abi)) (id : ℕ) → Registers → Log → Type 0
+  CanGoOn now id start log =
+      (rights : Rights) × (bytes : ℕ → ℕ) × MayBeAlone its_host (now.stable id) start log rights
+        bytes
+      × ((address : ℕ) → lets_read rights address ≡ true → MayRead its_host now id address)
+      × ((address : ℕ)
+          → lets_write rights address ≡ true
+          → is_update rights ≡ false
+          → MayWrite its_host now id address)
+      × ((address : ℕ)
+          → lets_read rights address ≡ true
+          → replayed log bytes address ≡ seen_by now.memory id address)
+      × ((address : ℕ)
+          → lets_read rights address || lets_write rights address ≡ true
+          → IsDelivered its_host now id address)
+
+  mod _ (now : Process (processor_of arm_chip abi)) (bytes : ℕ → ℕ) (id : ℕ)
+      (quiet : (id : ℕ) → IsQuiet (now.tasks id)) where
+    abbrev its : Process (processor_of arm_chip abi)
+    its = record now { memory = just bytes }
+
+    is_sound_if :
+        (id ≡ 0 → is_leaving (now.tasks id) ≡ false)
+        → ((start : Registers) (log : Log)
+            → now.tasks id ≡ executing start log
+            → CanGoOn its id start log)
+        → IsSound its_host its id
+    is_sound_if main_stays goes = record {
+      instruction = goes;
+      update = λ _ _ _ _ new _ _ _ other address never.
+          absurd (is_no_pair (is_some (new address)) ((quiet other).pins address) never);
+      is_set_up = λ it never. absurd (own.no_transfer it never);
+      has_stack = λ never. absurd (cc only (never, own.no_pages));
+      claims_once = λ registers _ there. absurd (cc only (own.asks_only registers _ _ there));
+      main_stays = main_stays;
+      buffer = λ _ never. absurd (is_not never);
+      pins = λ address never. absurd (cc only (never, own.pins address));
+      fills = λ address never. absurd (cc only (never, own.fills address));
+      is_found = λ registers _ _ there. absurd (cc only (own.asks_only registers _ _ there));
+      lends = λ registers _ there. absurd (cc only (own.asks_only registers _ _ there));
+      gathered = λ registers _ _ there. absurd (cc only (own.asks_only registers _ _ there));
+      futex = λ address never. absurd (cc only (never, own.waits_on address));
+      unmapping = λ address never. absurd (cc only (never, own.unmaps_it address));
+      discarding = λ registers _ _ there. absurd (cc only (own.asks_only registers _ _ there));
+      still_leaving = λ registers _ _ there. absurd (cc only (own.asks_only registers _ _ there));
+      remapping = λ registers _ _ there. absurd (cc only (own.asks_only registers _ _ there));
+      uses_delivered =
+          λ address _ other never. absurd (cc only (never, (quiet other).gives address));
+      claims_alone = λ probe _ never. absurd (own.no_claim probe never);
+    }
+      where
+        own : IsQuiet (now.tasks id)
+        own = quiet id
+
+    -- Its fence can run, and reads only its code.
+    fence_goes : {registers : Registers}
+        → IsLike 0 0 registers
+        → ((address : ℕ) → bytes address ≡ start.memory.ram address)
+        → CanGoOn its id registers []
+    unfolding host first nowhere image_of
+    fence_goes {registers} (place, _, _) same = (plain its_host.is_loaded nowhere, bytes,
+        record {
+          may_run = (_, _, fence_steps _ _ _ (counter_in registers) place, refl);
+          can_read =
+              λ address reads. ap (λ (is_code : Bool). is_code || now.stable id address) reads;
+          can_write = λ _ never. absurd (is_not never);
+          reads_enough = λ address _ is_there.
+              is_inside_if (in_range its_host.image.code address) (its_host.image.bytes address)
+                is_there;
+          has_bytes = λ address.
+              subst (λ (byte : ℕ). byte < 256) (sym (same address))
+                ((is_start {abi = abi} exit_code exit_registers).are address);
+          has_image = λ address byte is_there.
+              same address
+              ∙ is_byte_if (in_range its_host.image.code address) (its_host.image.bytes address)
+                  is_there;
+          replays = tt;
+        },
+        λ address reads. record {
+          is_mapped = ap (λ (is_code : Bool). is_code || now.mapped address) reads;
+          no_race = λ other never. absurd (cc only (never, (quiet other).fills address));
+        },
+        λ _ never. absurd (is_not never), λ _ _. refl,
+        λ address _ other never. absurd (cc only (never, (quiet other).gives address)))
+
+  no_disturbance : (x : Execution) {task : Task (processor_of arm_chip abi)} (e : Effect)
+      → IsQuiet task
+      → ¬ Disturbs its_host x task e
+  no_disturbance _ (write _) quiet (address, _, pinned, _, _) = cc only (pinned, quiet.pins address)
+  no_disturbance _ (read _) quiet (address, _, filled, _) = cc only (filled, quiet.fills address)
+  no_disturbance _ (fence _) _ never = never
+
+  nobody_meets : (x : Execution) → HasOnlyFences x x.count → (a b : Effect) → ¬ Meets x a b
+  nobody_meets x only (write _) (read r) (address, ((_, (less, reads)), _)) =
+      cc only (ap (λ (it : Arm.Instruction). read_by it address) (only r less), reads)
+  nobody_meets x only (read _) (write w) (address, (_, ((_, (less, writes)), _))) =
+      cc only (ap (λ (it : Arm.Instruction). written_by it address) (only w less), writes)
+  nobody_meets x only (write _) (write w) (address, (_, ((_, (less, writes)), _))) =
+      cc only (ap (λ (it : Arm.Instruction). written_by it address) (only w less), writes)
+  nobody_meets _ _ (fence _) (write _) (_, never) = never
+  nobody_meets _ _ _ _ never = never
+
+  -- An instruction that has begun is its fence.
+  its_fence : (task : Task (processor_of arm_chip abi)) {registers : Registers} {log : Log}
+      → IsAt task
+      → begun its_host task ≡ executing registers log
+      → IsLike 0 0 registers × (log ≡ [])
+  its_fence (ready registers) {registers = later} {log} is_at has_begun =
+      by_test (its_host.kernel.service_at registers) refl has_begun
+    where
+      by_test : (asks : Option Service)
+          → its_host.kernel.service_at registers ≡ asks
+          → as_asked asks registers ≡ executing later log
+          → IsLike 0 0 later × (log ≡ [])
+      by_test none asks same = elim is_at [
+        | inl at_first ↦
+            (subst (IsLike 0 0) {x = registers} {y = later} (cc only same) at_first, cc only same)
+        | inr past ↦ absurd (cc only (asks_as 1 dmb_word registers past asks, asks_to_end))
+      ]
+      by_test (some _) _ never = absurd (cc only never)
+  its_fence (in_kernel _ _ _) _ never = absurd (cc only never)
+  its_fence (executing _ _) never _ = absurd never
+  its_fence absent never _ = absurd never
+
+  stays : (task : Task (processor_of arm_chip abi))
+      → IsAt task
+      → is_leaving (begun its_host task) ≡ false
+  stays (ready registers) _ = by_test (its_host.kernel.service_at registers)
+    where
+      by_test : (asks : Option Service) → is_leaving (as_asked asks registers) ≡ false
+      by_test none = refl
+      by_test (some _) = refl
+  stays (in_kernel registers service phase) (is_end, _) =
+      subst
+        (λ (it : Service).
+          is_leaving {processor = processor_of arm_chip abi} (in_kernel registers it phase) ≡ false)
+        (sym is_end) refl
+  stays (executing _ _) never = absurd never
+  stays absent never = absurd never
+
+  sound_at : (x : Execution) {n : ℕ} (now : Process (processor_of arm_chip abi)) (bytes : ℕ → ℕ)
+      → IsFine x n now
+      → ((address : ℕ) → bytes address ≡ start.memory.ram address)
+      → (id : ℕ)
+      → IsSound its_host
+          (record now {
+            tasks = assigned now.tasks id (begun its_host (now.tasks id));
+            stable = assigned now.stable id now.mapped;
+            memory = just bytes;
+          })
+          id
+  sound_at x now bytes fine same id =
+      is_sound_if later bytes id quiet
+        (λ is_first.
+          ap is_leaving (at_own now.tasks id _)
+          ∙ ap (λ (it : ℕ). is_leaving (begun its_host (now.tasks it))) is_first
+          ∙ stays (now.tasks 0) fine.is_at)
+        λ registers log there. elim (ℕ_discrete id 0) [
+          | yes is_first ↦
+              let (alike, is_new) = its_fence (now.tasks 0) fine.is_at (
+                ap (λ (it : ℕ). begun its_host (now.tasks it)) (sym is_first)
+                ∙ sym (at_own now.tasks id _)
+                ∙ there) in
+              subst (CanGoOn _ id registers) (sym is_new)
+                (fence_goes later bytes id quiet alike same)
+          | no other ↦ absurd (
+              cc only (at_own now.tasks id (begun its_host (now.tasks id)), there,
+                ap (begun its_host) (fine.others id other)))
+        ]
+    where
+      later : Process (processor_of arm_chip abi)
+      later = record now {
+        tasks = assigned now.tasks id (begun its_host (now.tasks id));
+        stable = assigned now.stable id now.mapped;
+      }
+
+      quiet : (other : ℕ) → IsQuiet (later.tasks other)
+      quiet other = elim (ℕ_discrete other id) [
+        | yes same ↦
+            subst IsQuiet (sym (ap later.tasks same ∙ at_own now.tasks id _))
+              (all_quiet x fine id).1
+        | no apart ↦
+            subst IsQuiet (sym (at_other now.tasks id _ other apart)) (all_quiet x fine other).0
+      ]
+
+  keeps_it : (ended : Option Status) {trace : List Event} {ledger : Ledger}
+      → HasEnded ended
+      → trace ≡ []
+      → KeepsClaim exits_3 (record {
+        status = elim ended [ none ↦ running | some status ↦ status ];
+        trace = trace;
+        ledger = ledger;
+      })
+  unfolding exits_3
+  keeps_it none _ is_empty = record {
+    has_not_crashed = λ never. cc only never;
+    may_panic = λ never. absurd (cc only never);
+    always = ∣ is_empty ∣₁;
+    ensures = λ _ never. absurd (cc only never);
+    limit = tt;
+  }
+  keeps_it (some _) is_3 is_empty = record {
+    has_not_crashed = λ never. cc only (is_3, never);
+    may_panic = λ never. absurd (cc only (is_3, never));
+    always = ∣ is_empty ∣₁;
+    ensures = λ code same. ∣ cc only (is_3, same) ∣₁;
+    limit = tt;
+  }
+
+  -- Its source has to allow a process that shows nothing.
+  pub ends_well : {source : Source}
+      → MayShow source (snapshot start)
+      → RunsWellOnArm its_host source exits_3 start
+  unfolding first
+  ends_well may = record {
+    is_sound = λ x now run _ id bytes is_end.
+        let fine = all_fine x run.reaches in
+        sound_at x now.process bytes fine
+          (λ address.
+            is_end.has_others address (λ m value (less, stores_it). absurd (
+              cc only (
+                subst (λ (it : Arm.Instruction). written_by it address ≡ some value)
+                  (fine.only_fences m less) stores_it)))
+            ∙ run.has_memory address)
+          id;
+    hands_over = λ x now run id e _ disturbs.
+        absurd (no_disturbance x e (all_quiet x (all_fine x run.reaches) id).0 disturbs);
+    steers_first = λ x now run id i is_there is_next _ _ _.
+        absurd (no_atomic x (all_fine x run.reaches) id i is_there is_next);
+    is_settled = λ x now run a b _ meets _.
+        absurd (nobody_meets x (all_fine x run.reaches).only_fences a b meets);
+    keeps = λ x now run.
+        let fine = all_fine x run.reaches in keeps_it now.process.ended fine.ended fine.trace;
+    may_show = λ x now run goes.
+        let fine = all_fine x run.reaches in rw (goes, fine.trace, fine.ledger) may;
+  }

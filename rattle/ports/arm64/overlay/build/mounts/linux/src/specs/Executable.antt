@@ -8,7 +8,7 @@
 -- describes, on Linux's calls in `Kernel.antt`, on how it loads a file in `Loading.antt`, and on where
 -- it leaves the arguments and the environment in `Inputs.antt`.
 
-from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌-◌
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌
 from Rattle.assembler.specs.Arm64.Processor use Registers, arm_chip, counter_in, register_in
 from Rattle.assembler.specs.Running use Abi, processor_of
 from Rattle.base.specs.Text use Bytes

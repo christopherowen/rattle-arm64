@@ -1,0 +1,759 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- New for ARM64.
+
+-- A step of Linux doesn't depend on what the other threads do, but for those that sleep. So it can come sooner or
+-- later than theirs, and `RattleThreads.Machine` can do it where its own threads are.
+
+from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌<◌
+from Rattle.assembler.specs.Arm64.Processor use Registers, arm_chip
+from Rattle.assembler.specs.Running use Abi, processor_of
+from Rattle.linux.specs.Lemmas.Beside use Shared, shared_of
+from Rattle.linux.specs.Lemmas.Covered use IsCovered
+from Rattle.linux.specs.Lemmas.Turns use at_other, at_own
+from Rattle.linux.specs.Parallel use IsAlike
+from RattleBehavior.Budget use bytes_for
+from RattleDenotation.Platform use replied, requested
+from RattleIntegers.Integer use negsuc, pos, ℤ
+from RattleLanguage.Bytes use Range, in_range, range
+from RattleLemmas.Proofs.Tests use or_of_left
+from RattleMemory.Memory use ThreadId
+from RattleThreads.Buffers use Buffered, assigned, seen_by
+from RattleThreads.Kernel use
+    IsEnough, Service, advises, filled_with, kernel_fills, maps, reads_size, remaps, request_for,
+    sent_from, starts_thread, unmaps, waits, whole_pages
+from RattleThreads.Machine use
+    Host, IsAnswer, KernelStep, Label, Phase, Process, Task, abandons, answered, asking, asleep,
+    by_kernel, charged, clobbers, clobbers_early, copies, copying, count_below, ends, entered,
+    gathers, grants_pages, grants_stack, grants_thread, has_advised, has_copied, has_discarded,
+    has_set_up, has_told, has_yielded, holding, in_kernel, is_new, keeps_pages, moves_pages,
+    other_step, ready, refuses_move, refuses_pages, refuses_stack, refuses_thread, removes_pages,
+    replies, reserves_pages, retries, sends, set_up, settles, skips_sleep, sleeps, sleeps_at,
+    stack_above, starts_discard, stops_sleeping, takes_advice, tells_size, uses_stack, wakes_some,
+    with_task, withdraws, woken_up, working
+from RattleThreads.Runs use ProcessSteps, stays, then_steps
+from native.Bool use eqb, ltb
+from native.Decide use ℕ_discrete
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev pub IsAwake : {abi : Abi arm_chip} → Task (processor_of arm_chip abi) → Type 0
+IsAwake task = (address : ℕ) → sleeps_at address task ≡ false
+
+pub record Sleeps {abi : Abi arm_chip} (task : Task (processor_of arm_chip abi)) : Type 0 where
+  pub registers : Registers
+  pub start : ℕ
+  pub expected : ℕ
+  pub timeout : Option Range
+  pub may_retry : Bool
+  pub is_it : task ≡ in_kernel registers (waits start expected timeout) (asleep may_retry)
+
+pub is_asleep : {abi : Abi arm_chip} (address : ℕ) (task : Task (processor_of arm_chip abi))
+    → sleeps_at address task ≡ true
+    → Sleeps task
+is_asleep _ (in_kernel registers (waits start expected timeout) (asleep may_retry)) _ = record {
+  registers = registers;
+  start = start;
+  expected = expected;
+  timeout = timeout;
+  may_retry = may_retry;
+  is_it = refl;
+}
+is_asleep _ _ never = absurd (cc only never)
+
+-- What a step does to the other threads.
+pub data Affects {abi : Abi arm_chip} (host : Host (processor_of arm_chip abi))
+    (registers : Registers) (now after : Process (processor_of arm_chip abi)) : Type 0 where
+  nobody :
+      after.tasks ≡ now.tasks → after.task_count ≡ now.task_count → Affects host registers now after
+  wakes_them : (address : ℕ) (is_woken : ThreadId → Bool)
+      → ((other : ThreadId) → is_woken other ≡ true → sleeps_at address (now.tasks other) ≡ true)
+      → after.tasks ≡ (λ other.
+        cond (is_woken other) (woken_up (now.tasks other)) (now.tasks other))
+      → after.task_count ≡ now.task_count
+      → Affects host registers now after
+  begins_one : (child : Registers)
+      → host.kernel.Forks registers child
+      → after.tasks ≡ assigned now.tasks now.task_count (ready child)
+      → after.task_count ≡ suc now.task_count
+      → Affects host registers now after
+
+pub affects :
+    {abi : Abi arm_chip} {host : Host (processor_of arm_chip abi)}
+    {now : Process (processor_of arm_chip abi)} {id : ThreadId} {registers : Registers}
+    {service : Service} {phase next : Phase} {after : Process (processor_of arm_chip abi)}
+    → KernelStep host now id registers service phase next after
+    → Affects host registers now after
+affects (wakes_some {address} is_woken _ _ sleep _) = wakes_them address is_woken sleep refl refl
+affects (grants_thread child _ _ forks) = begins_one child forks refl refl
+affects _ = nobody refl refl
+
+mod _ {abi : Abi arm_chip} {host : Host (processor_of arm_chip abi)}
+    {now : Process (processor_of arm_chip abi)} {id : ThreadId} {registers : Registers} where
+  abbrev Tasks : Type 0
+  Tasks = ThreadId → Task (processor_of arm_chip abi)
+
+  -- The thread is awake, wherever it is.
+  abbrev pub IsApart : (tasks : ThreadId → Task (processor_of arm_chip abi)) → ThreadId → Type 0
+  IsApart tasks other =
+      ¬ (other ≡ now.task_count) × IsAwake (now.tasks other) × IsAwake (tasks other)
+
+  -- Other threads that are awake can be at any other tasks.
+  pub record Retasked (service : Service) (phase next : Phase) (tasks : Tasks)
+      (after : Process (processor_of arm_chip abi)) : Type 0 where
+    pub after_tasks : Tasks
+    pub step :
+        KernelStep host
+          (record now { tasks = tasks })
+          id registers service phase next
+          (record after { tasks = after_tasks })
+    pub same :
+        (other : ThreadId) → tasks other ≡ now.tasks other → after_tasks other ≡ after.tasks other
+    pub apart : (other : ThreadId)
+        → IsApart tasks other
+        → (after_tasks other ≡ tasks other) × (after.tasks other ≡ now.tasks other)
+
+  changes_none :
+      {service : Service} {phase next : Phase} {after : Process (processor_of arm_chip abi)}
+      {tasks : Tasks}
+      → after.tasks ≡ now.tasks
+      → KernelStep host
+          (record now { tasks = tasks })
+          id registers service phase next
+          (record after { tasks = tasks })
+      → Retasked service phase next tasks after
+  changes_none {tasks = tasks} same_tasks step = record {
+    after_tasks = tasks;
+    step = step;
+    same = λ other is_it. is_it ∙ ap (λ (tasks : Tasks). tasks other) (sym same_tasks);
+    apart = λ other _. (refl, ap (λ (tasks : Tasks). tasks other) same_tasks);
+  }
+
+  pub retasks :
+      {service : Service} {phase next : Phase} {after : Process (processor_of arm_chip abi)}
+      (tasks : Tasks)
+      → ((other : ThreadId) → (tasks other ≡ now.tasks other) ⊎ IsApart tasks other)
+      → KernelStep host now id registers service phase next after
+      → Retasked service phase next tasks after
+  retasks tasks each (wakes_some {address} is_woken result drained sleep enough) = record {
+    after_tasks = λ own. cond (is_woken own) (woken_up (tasks own)) (tasks own);
+    step =
+        wakes_some is_woken result drained
+          (λ own woken. elim (each own) [
+            | inl same ↦ ap (sleeps_at address) same ∙ sleep own woken
+            | inr (_, was, _) ↦ absurd (cc only (was address, sleep own woken))
+          ])
+          (elim enough [
+            | inl few ↦ inl few
+            | inr all ↦ inr λ own. elim (each own) [
+              | inl same ↦ all own ∙ ap (sleeps_at address) (sym same)
+              | inr (_, was, is) ↦ all own ∙ was address ∙ sym (is address)
+            ]
+          ]);
+    same = λ own is_it.
+        ap (λ (task : Task (processor_of arm_chip abi)). cond (is_woken own) (woken_up task) task)
+          is_it;
+    apart = λ own (_, was, _).
+        let stays = not_woken (is_woken own) (sleep own) (was address) in
+        (rw stays refl, rw stays refl);
+  }
+    where
+      not_woken : {task : Task (processor_of arm_chip abi)} (test : Bool)
+          → (test ≡ true → sleeps_at address task ≡ true)
+          → sleeps_at address task ≡ false
+          → test ≡ false
+      not_woken false _ _ = refl
+      not_woken true sleeps_now was = absurd (cc only (sleeps_now refl, was))
+  retasks tasks each (grants_thread child number drained forks) = record {
+    after_tasks = assigned tasks now.task_count (ready child);
+    step = grants_thread child number drained forks;
+    same = λ own is_it. elim (ℕ_discrete own now.task_count) [
+      | yes is_new ↦
+          subst
+            (λ own.
+              assigned tasks now.task_count (ready child) own
+              ≡ assigned now.tasks now.task_count (ready child) own)
+            (sym is_new)
+            (at_own tasks now.task_count (ready child)
+              ∙ sym (at_own now.tasks now.task_count (ready child)))
+      | no old ↦
+          at_other tasks now.task_count (ready child) own old
+          ∙ is_it
+          ∙ sym (at_other now.tasks now.task_count (ready child) own old)
+    ];
+    apart = λ own (old, _, _). (at_other tasks now.task_count (ready child) own old,
+        at_other now.tasks now.task_count (ready child) own old);
+  }
+  retasks _ _ reserves_pages = changes_none refl reserves_pages
+  retasks _ _ (grants_pages start whole low fits free) =
+      changes_none refl (grants_pages start whole low fits free)
+  retasks _ _ (refuses_pages error) = changes_none refl (refuses_pages error)
+  retasks _ _ (removes_pages result drained) = changes_none refl (removes_pages result drained)
+  retasks _ _ (keeps_pages result drained) = changes_none refl (keeps_pages result drained)
+  retasks _ _ (moves_pages start whole low fits free) =
+      changes_none refl (moves_pages start whole low fits free)
+  retasks _ _ (refuses_move error) = changes_none refl (refuses_move error)
+  retasks _ _ takes_advice = changes_none refl takes_advice
+  retasks _ _ (has_advised result) = changes_none refl (has_advised result)
+  retasks _ _ (starts_discard drained) = changes_none refl (starts_discard drained)
+  retasks _ _ (has_discarded result) = changes_none refl (has_discarded result)
+  retasks _ _ (refuses_thread error) = changes_none refl (refuses_thread error)
+  retasks _ _ set_up = changes_none refl set_up
+  retasks _ _ (has_set_up drained) = changes_none refl (has_set_up drained)
+  retasks _ _ (tells_size wanted answers) = changes_none refl (tells_size wanted answers)
+  retasks _ _ (has_told answers) = changes_none refl (has_told answers)
+  retasks _ _ (grants_stack bytes is_there) = changes_none refl (grants_stack bytes is_there)
+  retasks _ _ refuses_stack = changes_none refl refuses_stack
+  retasks _ _ ends = changes_none refl ends
+  retasks _ _ (sleeps drained is_word) = changes_none refl (sleeps drained is_word)
+  retasks _ _ retries = changes_none refl retries
+  retasks _ _ settles = changes_none refl settles
+  retasks _ _ (skips_sleep result) = changes_none refl (skips_sleep result)
+  retasks _ _ (stops_sleeping result) = changes_none refl (stops_sleeping result)
+  retasks _ _ (has_yielded result) = changes_none refl (has_yielded result)
+  retasks _ _ gathers = changes_none refl gathers
+  retasks _ _ (uses_stack piece can inside) = changes_none refl (uses_stack piece can inside)
+  retasks _ _ sends = changes_none refl sends
+  retasks _ _ (replies row received result event is_it has_row allows fits fills) =
+      changes_none refl (replies row received result event is_it has_row allows fits fills)
+  retasks _ _ (copies piece can inside) = changes_none refl (copies piece can inside)
+  retasks _ _ (has_copied copied) = changes_none refl (has_copied copied)
+  retasks _ _ abandons = changes_none refl abandons
+  retasks _ _ (clobbers piece can inside) = changes_none refl (clobbers piece can inside)
+  retasks _ _ withdraws = changes_none refl withdraws
+  retasks _ _ (clobbers_early piece can inside) =
+      changes_none refl (clobbers_early piece can inside)
+
+-- ## In the machine
+
+-- What the step does to another thread, there and here.
+pub data Touches {abi : Abi arm_chip} (is_next : Bool)
+    : (theirs after mine later : Task (processor_of arm_chip abi)) → Type 0 where
+  leaves_be :
+      {theirs mine : Task (processor_of arm_chip abi)} → Touches is_next theirs theirs mine mine
+  wakes_it : {task : Task (processor_of arm_chip abi)} (address : ℕ)
+      → sleeps_at address task ≡ true
+      → Touches is_next task (woken_up task) task (woken_up task)
+  begins_it : {theirs mine : Task (processor_of arm_chip abi)} {child : Registers}
+      → is_next ≡ true
+      → Touches is_next theirs (ready child) mine (ready child)
+
+abbrev pub is_copying : Phase → Bool
+is_copying (copying _ _) = true
+is_copying _ = false
+
+pub same_phase : (service : Service) (phase next : Phase)
+    → is_copying phase ≡ false ⊎ is_copying next ≡ false
+    → IsAlike service phase next
+    → phase ≡ next
+same_phase _ (copying _ _) (copying _ _) (inl never) _ = absurd (cc only never)
+same_phase _ (copying _ _) (copying _ _) (inr never) _ = absurd (cc only never)
+same_phase _ (copying _ _) _ _ never = absurd never
+same_phase _ _ _ _ same = same
+
+-- Of an answer that isn't stored yet.
+pub record Copies (service : Service) (phase : Phase) (wanted : ℕ → ℕ) (result : ℤ) : Type 0 where
+  pub own : ℕ → ℕ
+  pub is_it : phase ≡ copying own result
+  pub same : (address : ℕ) → kernel_fills service address ≡ true → own address ≡ wanted address
+
+pub copies_too : (service : Service) (phase : Phase) (wanted : ℕ → ℕ) (result : ℤ)
+    → IsAlike service phase (copying wanted result)
+    → Copies service phase wanted result
+copies_too _ (copying own _) _ _ (same, is_it) = record {
+  own = own;
+  is_it = ap (copying own) is_it;
+  same = same;
+}
+copies_too _ _ _ _ never = absurd (cc only never)
+
+pub alike_again : (service : Service) (phase : Phase) → IsAlike service phase phase
+alike_again _ (copying _ _) = (λ _ _. refl, refl)
+alike_again _ _ = refl
+
+pub alike_then : (service : Service) (one two three : Phase)
+    → IsAlike service one two
+    → IsAlike service two three
+    → IsAlike service one three
+alike_then _ (copying _ _) (copying _ _) (copying _ _) (same, is_it) = λ (same_too, is_it_too).
+    (λ address fills. same address fills ∙ same_too address fills, is_it ∙ is_it_too)
+alike_then _ (copying _ _) (copying _ _) _ _ = λ never. absurd never
+alike_then _ (copying _ _) _ _ never = absurd never
+alike_then service _ _ three same = subst (λ one. IsAlike service one three) (sym same)
+
+-- ## New pages
+
+-- Where a call can be that asks for pages.
+abbrev pub is_granting : Phase → Bool
+is_granting entered = true
+is_granting working = true
+is_granting (answered _) = true
+is_granting _ = false
+
+-- What doesn't depend on what is about to be stored is the same.
+pub alike_by : (f : Phase → Bool)
+    → ((own other : ℕ → ℕ) (result next : ℤ) → f (copying own result) ≡ f (copying other next))
+    → (service : Service) (one two : Phase) → IsAlike service one two
+    → f one ≡ f two
+alike_by _ alike _ (copying _ _) (copying _ _) _ = alike _ _ _ _
+alike_by _ _ _ (copying _ _) _ never = absurd never
+alike_by f _ _ _ _ same = ap f same
+
+mod _ {abi : Abi arm_chip} {host : Host (processor_of arm_chip abi)}
+    {now : Process (processor_of arm_chip abi)} {id : ThreadId} {registers : Registers} where
+  pub still_granting : {size : ℕ} {phase next : Phase} {after : Process (processor_of arm_chip abi)}
+      → KernelStep host now id registers (maps size) phase next after
+      → is_granting phase ≡ true
+      → is_granting next ≡ true
+  still_granting reserves_pages _ = refl
+  still_granting (grants_pages _ _ _ _ _) _ = refl
+  still_granting (refuses_pages _) _ = refl
+  still_granting _ never = absurd (cc only never)
+
+  gives : {size : ℕ} {phase : Phase} {start : ℕ} {after : Process (processor_of arm_chip abi)}
+      → KernelStep host now id registers (maps size) phase (answered (pos start)) after
+      → is_granting phase ≡ true
+      → (address : ℕ) → in_range (whole_pages (range start size)) address ≡ true
+      → (after.memory.ram address ≡ 0) × (host.is_loaded address || now.mapped address ≡ false)
+  gives (grants_pages _ _ _ _ free) _ address inside = (rw inside refl,
+      first_two (host.is_loaded address) (now.mapped address) _ (free address inside))
+    where
+      first_two : (one two three : Bool) → one || two || three ≡ false → one || two ≡ false
+      first_two false false _ _ = refl
+      first_two false true _ never = never
+      first_two true _ _ never = never
+  gives (stops_sleeping _) never _ _ = absurd (cc only never)
+  gives (has_copied _) never _ _ = absurd (cc only never)
+
+  -- Nobody had them, and they are 0.
+  gives_zeros :
+      (service : Service) (into : Phase) {phase : Phase}
+      {after : Process (processor_of arm_chip abi)}
+      → KernelStep host now id registers service phase into after
+      → IsCovered service
+      → ((size : ℕ) → service ≡ maps size → is_granting phase ≡ true)
+      → (address : ℕ)
+      → is_new {processor = processor_of arm_chip abi} (in_kernel registers service into) address
+        ≡ true
+      → (after.memory.ram address ≡ 0) × (host.is_loaded address || now.mapped address ≡ false)
+  gives_zeros _ entered _ _ _ _ never = absurd (cc only never)
+  gives_zeros (maps size) (answered (pos _)) step _ grants address new =
+      gives step (grants size refl) address new
+  gives_zeros (maps _) (answered (negsuc _)) _ _ _ _ never = absurd (cc only never)
+  gives_zeros (remaps _ _) (answered _) _ never _ _ _ = absurd never
+  gives_zeros _ _ _ _ _ _ never = absurd (cc only never)
+
+mod _ {abi : Abi arm_chip} {host : Host (processor_of arm_chip abi)}
+    {theirs : Process (processor_of arm_chip abi)} (mine : Process (processor_of arm_chip abi))
+    {id : ThreadId} {registers : Registers} where
+  -- The machine may take the same step, or none if it only is about what Linux stores. New pages are 0 at once.
+  pub record Serves (service : Service) (next : Phase) (after : Process (processor_of arm_chip abi))
+      : Type 0 where
+    pub into : Phase
+    pub is_alike : IsAlike service into next
+    pub labels : List Label
+    pub later : Process (processor_of arm_chip abi)
+    pub steps : ProcessSteps host mine labels later
+    pub is_there : later.tasks id ≡ in_kernel registers service into
+    pub same : shared_of later ≡ shared_of after
+    pub touches : (other : ThreadId)
+        → ¬ (other ≡ id)
+        → Touches
+            (eqb other theirs.task_count)
+            (theirs.tasks other)
+            (after.tasks other)
+            (mine.tasks other)
+            (later.tasks other)
+    pub same_buffers : later.memory.buffers ≡ mine.memory.buffers
+    pub same_ram : (address : ℕ)
+        → (later.memory.ram address ≡ mine.memory.ram address)
+          ⊎ (is_new {processor = processor_of arm_chip abi}
+                (in_kernel registers service into)
+                address
+              ≡ true)
+    pub gives_zero : (address : ℕ)
+        → is_new {processor = processor_of arm_chip abi} (in_kernel registers service into) address
+          ≡ true
+        → (later.memory.ram address ≡ 0) × (host.is_loaded address || mine.mapped address ≡ false)
+
+  mod _ (same : shared_of mine ≡ shared_of theirs) (runs : mine.ended ≡ none)
+      (is_drained : mine.memory.buffers id ≡ [])
+      (same_bytes : seen_by mine.memory id ≡ seen_by theirs.memory id)
+      (are : (address : ℕ) → mine.memory.ram address < 256)
+      (sleeping : (other : ThreadId) (address : ℕ)
+        → sleeps_at address (mine.tasks other) || sleeps_at address (theirs.tasks other) ≡ true
+        → mine.tasks other ≡ theirs.tasks other)
+      (waits_now : (service : Service) (result : ℤ)
+        → ¬ (mine.tasks id ≡ in_kernel registers service (answered result)))
+      (is_covered : (service : Service) (now : Phase)
+        → mine.tasks id ≡ in_kernel registers service now
+        → IsCovered service)
+      (grants : (size : ℕ) (now : Phase)
+        → mine.tasks id ≡ in_kernel registers (maps size) now
+        → is_granting now ≡ true) where
+    directly :
+        {service : Service} {now into next : Phase}
+        {after own : Process (processor_of arm_chip abi)}
+        → mine.tasks id ≡ in_kernel registers service now
+        → KernelStep host mine id registers service now into own
+        → IsAlike service into next
+        → shared_of own ≡ shared_of after
+        → ((other : ThreadId)
+            → Touches
+                (eqb other theirs.task_count)
+                (theirs.tasks other)
+                (after.tasks other)
+                (mine.tasks other)
+                (own.tasks other))
+        → own.memory.buffers ≡ mine.memory.buffers
+        → ((address : ℕ)
+            → (own.memory.ram address ≡ mine.memory.ram address)
+              ⊎ (is_new {processor = processor_of arm_chip abi}
+                    (in_kernel registers service into)
+                    address
+                  ≡ true))
+        → Serves service next after
+    directly {service} {now} {into} {after = after} {own = own} is_at step is_alike same_after
+          touched buffers ram =
+        record {
+          into = into;
+          is_alike = is_alike;
+          labels = [ other_step ];
+          later = with_task own id (in_kernel registers service into);
+          steps = then_steps id runs (by_kernel is_at step) stays;
+          is_there = at_own own.tasks id _;
+          same = same_after;
+          touches = λ other apart.
+              subst
+                (Touches (eqb other theirs.task_count) (theirs.tasks other) (after.tasks other)
+                  (mine.tasks other))
+                (sym (at_other own.tasks id _ other apart)) (touched other);
+          same_buffers = buffers;
+          same_ram = ram;
+          gives_zero = gives_zeros service into step (is_covered service now is_at) λ size is_it.
+              grants size now (is_at ∙ ap (λ service. in_kernel registers service now) is_it);
+        }
+
+    -- It changes no other task and no memory.
+    simply :
+        {service : Service} {now into next : Phase}
+        {after own : Process (processor_of arm_chip abi)}
+        → mine.tasks id ≡ in_kernel registers service now
+        → KernelStep host mine id registers service now into own
+        → IsAlike service into next
+        → shared_of own ≡ shared_of after
+        → own.tasks ≡ mine.tasks
+        → after.tasks ≡ theirs.tasks
+        → own.memory ≡ mine.memory
+        → Serves service next after
+    simply {after = after} {own = own} is_at step is_alike same_after mine_stay theirs_stay
+          same_memory =
+        directly is_at step is_alike same_after
+          (λ other.
+            rw (ap (λ (tasks : ThreadId → Task (processor_of arm_chip abi)). tasks other) mine_stay,
+                ap (λ (tasks : ThreadId → Task (processor_of arm_chip abi)). tasks other)
+                  theirs_stay)
+              leaves_be)
+          (ap (λ (memory : Buffered). memory.buffers) same_memory)
+          λ address. inl (ap (λ (memory : Buffered). memory.ram address) same_memory)
+
+    -- The machine is there already.
+    not_at_all :
+        {service : Service} {now next : Phase} {after : Process (processor_of arm_chip abi)}
+        → mine.tasks id ≡ in_kernel registers service now
+        → IsAlike service now next
+        → shared_of theirs ≡ shared_of after
+        → after.tasks ≡ theirs.tasks
+        → Serves service next after
+    not_at_all {service} {now} is_at is_alike same_after theirs_stay = record {
+      into = now;
+      is_alike = is_alike;
+      labels = [];
+      later = mine;
+      steps = stays;
+      is_there = is_at;
+      same = same ∙ same_after;
+      touches = λ other _.
+          subst
+            (λ (task : Task (processor_of arm_chip abi)).
+              Touches (eqb other theirs.task_count) (theirs.tasks other) task (mine.tasks other)
+                (mine.tasks other))
+            (ap (λ (tasks : ThreadId → Task (processor_of arm_chip abi)). tasks other)
+              (sym theirs_stay))
+            leaves_be;
+      same_buffers = refl;
+      same_ram = λ _. inl refl;
+      gives_zero = λ address new. absurd (by_phase now is_at address new);
+    }
+      where
+        by_phase : (now : Phase)
+            → mine.tasks id ≡ in_kernel registers service now
+            → (address : ℕ)
+            → is_new {processor = processor_of arm_chip abi}
+                (in_kernel registers service now)
+                address
+              ≡ true
+            → ⊥
+        by_phase (answered result) is_at _ _ = waits_now service result is_at
+        by_phase _ _ _ never = cc only never
+
+    same_sleep : (address : ℕ) (other : ThreadId)
+        → sleeps_at address (theirs.tasks other) ≡ sleeps_at address (mine.tasks other)
+    same_sleep address other =
+        by_either (sleeps_at address (mine.tasks other)) (sleeps_at address (theirs.tasks other))
+          refl refl
+      where
+        by_either : (here there : Bool)
+            → sleeps_at address (mine.tasks other) ≡ here
+            → sleeps_at address (theirs.tasks other) ≡ there
+            → there ≡ here
+        by_either false false _ _ = refl
+        by_either true true _ _ = refl
+        by_either true false here there =
+            sym there ∙ ap (sleeps_at address) (sym (sleeping other address (rw here refl))) ∙ here
+        by_either false true here there =
+            sym there
+            ∙ ap (sleeps_at address) (sym (sleeping other address (rw (here, there) refl)))
+            ∙ here
+
+    unused : (address : ℕ)
+        → host.is_loaded address || theirs.mapped address || theirs.leaving address ≡ false
+        → host.is_loaded address || mine.mapped address || mine.leaving address ≡ false
+    unused address free =
+        ap (λ (it : Shared). host.is_loaded address || it.mapped address || it.leaving address) same
+        ∙ free
+
+    after_both : (change : Shared → Shared) → change (shared_of mine) ≡ change (shared_of theirs)
+    after_both change = ap change same
+
+    abbrev charging : Service → Shared → Shared
+    charging service it = record it { ledger = charged it.ledger service }
+
+    abbrev only_from : (part : Range) → (ℕ → Bool) → ℕ → Bool
+    only_from part area address = not (in_range (whole_pages part) address) && area address
+
+    from_there : {service : Service} {now : Phase} (phase : Phase)
+        → is_copying phase ≡ false
+        → mine.tasks id ≡ in_kernel registers service now
+        → IsAlike service now phase
+        → mine.tasks id ≡ in_kernel registers service phase
+    from_there {service} {now} phase plain is_at alike =
+        is_at ∙ ap (in_kernel registers service) (same_phase service now phase (inr plain) alike)
+
+    pub serves_here :
+        {service : Service} {now phase next : Phase} {after : Process (processor_of arm_chip abi)}
+        → mine.tasks id ≡ in_kernel registers service now
+        → IsAlike service now phase
+        → IsCovered service
+        → KernelStep host theirs id registers service phase next after
+        → after.ended ≡ none
+        → ¬ (next ≡ asleep true)
+        → Serves service next after
+    serves_here is_at alike _ (reserves_pages {size}) _ _ =
+        simply (from_there entered refl is_at alike) reserves_pages refl
+          (after_both (charging (maps size))) refl refl refl
+    serves_here is_at alike _ (grants_pages {size} start whole low fits free) _ _ =
+        directly (from_there working refl is_at alike)
+          (grants_pages start whole low fits λ address inside. unused address (free address inside))
+          refl
+          (after_both λ it. record it {
+            mapped =
+                λ address. in_range (whole_pages (range start size)) address || it.mapped address;
+          })
+          (λ _. leaves_be) refl
+          λ address. by_place address (in_range (whole_pages (range start size)) address)
+      where
+        by_place : (address : ℕ) (inside : Bool)
+            → (cond inside 0 (mine.memory.ram address) ≡ mine.memory.ram address) ⊎ (inside ≡ true)
+        by_place _ false = inl refl
+        by_place _ true = inr refl
+    serves_here is_at alike _ (refuses_pages {size} error) _ _ =
+        simply (from_there entered refl is_at alike) (refuses_pages error) refl
+          (after_both λ it. record it {
+            ledger = record (charged it.ledger (maps size)) {
+              refused_maps = λ has_size.
+                  it.ledger.refused_maps has_size
+                  + cond (ltb 0 (bytes_for size) && has_size (bytes_for size)) 1 0;
+            };
+          })
+          refl refl refl
+    serves_here is_at alike _ (removes_pages {part} result drained) _ _ =
+        simply (from_there entered refl is_at alike) (removes_pages result is_drained) refl
+          (after_both λ it. record it {
+            ledger = charged it.ledger (unmaps part);
+            mapped = only_from part it.mapped;
+            leaving = only_from part it.leaving;
+          })
+          refl refl refl
+    serves_here is_at alike _ (keeps_pages {part} result drained) _ _ =
+        simply (from_there entered refl is_at alike) (keeps_pages result is_drained) refl
+          (after_both (charging (unmaps part))) refl refl refl
+    serves_here _ _ never (moves_pages _ _ _ _ _) _ _ = absurd never
+    serves_here _ _ never (refuses_move _) _ _ = absurd never
+    serves_here is_at alike _ (takes_advice {part}) _ _ =
+        simply (from_there entered refl is_at alike) takes_advice refl
+          (after_both (charging (advises part))) refl refl refl
+    serves_here is_at alike _ (has_advised result) _ _ =
+        simply (from_there working refl is_at alike) (has_advised result) refl same refl refl refl
+    serves_here is_at alike _ (starts_discard {part} drained) _ _ =
+        simply (from_there entered refl is_at alike) (starts_discard is_drained) refl
+          (after_both λ it. record it {
+            mapped = only_from part it.mapped;
+            leaving = λ address. in_range (whole_pages part) address || it.leaving address;
+          })
+          refl refl refl
+    serves_here is_at alike _ (has_discarded result) _ _ =
+        simply (from_there working refl is_at alike) (has_discarded result) refl same refl refl refl
+    serves_here is_at alike _ (grants_thread child number drained forks) _ _ =
+        directly (from_there entered refl is_at alike) (grants_thread child number is_drained forks)
+          refl
+          (after_both λ it. record it {
+            task_count = suc it.task_count;
+            ledger = charged it.ledger starts_thread;
+          })
+          (λ other. begun_too other (eqb other theirs.task_count) refl) refl λ _. inl refl
+      where
+        begun_too : (other : ThreadId) (is_next : Bool)
+            → eqb other theirs.task_count ≡ is_next
+            → Touches is_next
+                (theirs.tasks other)
+                (cond is_next (ready child) (theirs.tasks other))
+                (mine.tasks other)
+                (assigned mine.tasks mine.task_count (ready child) other)
+        begun_too other is_next is_it =
+            subst
+              (λ number.
+                Touches is_next (theirs.tasks other)
+                  (cond is_next (ready child) (theirs.tasks other)) (mine.tasks other)
+                  (assigned mine.tasks number (ready child) other))
+              (ap (λ (it : Shared). it.task_count) (sym same)) (by_place is_next is_it)
+          where
+            by_place : (here : Bool)
+                → eqb other theirs.task_count ≡ here
+                → Touches here
+                    (theirs.tasks other)
+                    (cond here (ready child) (theirs.tasks other))
+                    (mine.tasks other)
+                    (assigned mine.tasks theirs.task_count (ready child) other)
+            by_place true here = rw here (begins_it refl)
+            by_place false here = rw here leaves_be
+    serves_here is_at alike _ (refuses_thread error) _ _ =
+        simply (from_there entered refl is_at alike) (refuses_thread error) refl
+          (after_both λ it. record it {
+            ledger = record (charged it.ledger starts_thread) {
+              refused_threads = suc it.ledger.refused_threads;
+            };
+          })
+          refl refl refl
+    serves_here is_at alike _ set_up _ _ =
+        simply (from_there entered refl is_at alike) set_up refl
+          (after_both λ it. record it { is_set_up = true }) refl refl refl
+    serves_here is_at alike _ (has_set_up drained) _ _ =
+        simply (from_there working refl is_at alike) (has_set_up is_drained) refl same refl refl
+          refl
+    serves_here is_at alike _ (tells_size wanted answers) _ _ =
+        simply (from_there entered refl is_at alike) (tells_size wanted answers) (λ _ _. refl, refl)
+          same refl refl refl
+    serves_here {now = now} is_at alike _ (has_told {size} {place} {wanted} {result} answers) _ _ =
+        let it = copies_too (reads_size size place) now wanted result alike in
+        simply (is_at ∙ ap (in_kernel registers (reads_size size place)) it.is_it)
+          (has_told (subst (IsAnswer host size place) (sym same_bytes) answers)) refl same refl refl
+          refl
+    serves_here is_at alike _ (grants_stack {probe} bytes is_there) _ _ =
+        directly (from_there entered refl is_at alike)
+          (grants_stack mine.memory.ram
+            λ address inside. ((is_there address inside).0, are address))
+          refl
+          (after_both λ it. record it {
+            mapped = in_range (stack_above host probe);
+            has_stack = true;
+            main_stack = stack_above host probe;
+          })
+          (λ _. leaves_be) refl
+          λ address. inl (by_cases (in_range (stack_above host probe) address))
+      where
+        by_cases : (inside : Bool) {n : ℕ} → cond inside n n ≡ n
+        by_cases true = refl
+        by_cases false = refl
+    serves_here is_at alike _ refuses_stack _ _ =
+        simply (from_there entered refl is_at alike) refuses_stack refl same refl refl refl
+    serves_here _ _ _ ends never _ = absurd (cc only never)
+    serves_here _ _ _ (sleeps _ _) _ never = absurd (never refl)
+    serves_here is_at alike _ retries _ _ =
+        simply (from_there (asleep true) refl is_at alike) retries refl same refl refl refl
+    serves_here is_at alike _ settles _ _ =
+        simply (from_there (asleep true) refl is_at alike) settles refl same refl refl refl
+    serves_here is_at alike _ (skips_sleep result) _ _ =
+        simply (from_there entered refl is_at alike) (skips_sleep result) refl same refl refl refl
+    serves_here is_at alike _ (stops_sleeping {may_retry = may_retry} result) _ _ =
+        simply (from_there (asleep may_retry) refl is_at alike) (stops_sleeping result) refl same
+          refl refl refl
+    serves_here is_at alike _ (has_yielded result) _ _ =
+        simply (from_there entered refl is_at alike) (has_yielded result) refl same refl refl refl
+    serves_here is_at alike _ (wakes_some {address} {count} is_woken result drained sleep enough) _
+          _ =
+        directly (from_there entered refl is_at alike)
+          (wakes_some is_woken result (λ _ _. is_drained)
+            (λ other woken. sym (same_sleep address other) ∙ sleep other woken)
+            (elim enough [
+              | inl few ↦ inl (
+                  subst (λ count_now. IsEnough count (some (count_below count_now is_woken)))
+                    (ap (λ (it : Shared). it.task_count) (sym same)) few)
+              | inr all ↦ inr λ other. all other ∙ same_sleep address other
+            ]))
+          refl same (λ other. woken other (is_woken other) refl) refl λ _. inl refl
+      where
+        woken : (other : ThreadId) (test : Bool)
+            → is_woken other ≡ test
+            → Touches
+                (eqb other theirs.task_count)
+                (theirs.tasks other)
+                (cond test (woken_up (theirs.tasks other)) (theirs.tasks other))
+                (mine.tasks other)
+                (cond test (woken_up (mine.tasks other)) (mine.tasks other))
+        woken _ false _ = leaves_be
+        woken other true is_it =
+            let sleeps_now = sleep other is_it in
+            let is_same : mine.tasks other ≡ theirs.tasks other =
+              sleeping other address
+                (or_of_left _ _ (sym (same_sleep address other) ∙ sleeps_now)) in
+            subst
+              (λ (task : Task (processor_of arm_chip abi)).
+                Touches (eqb other theirs.task_count) (theirs.tasks other)
+                  (woken_up (theirs.tasks other)) task (woken_up task))
+              (sym is_same) (wakes_it address sleeps_now)
+    serves_here is_at alike _ (gathers {it}) _ _ =
+        simply (from_there entered refl is_at alike) gathers
+          (ap (λ bytes. holding (sent_from bytes it)) same_bytes) same refl refl refl
+    serves_here is_at alike _ (sends {it} {sent}) _ _ =
+        simply (from_there (holding sent) refl is_at alike) sends refl
+          (after_both
+            λ all. record all { trace = all.trace ++ [ requested id (request_for it sent) ] })
+          refl refl refl
+    serves_here is_at alike _
+          (replies {it} {sent} row received result event is_it has_row allows fits fills) _ _ =
+        simply (from_there (asking sent) refl is_at alike)
+          (replies row received result event is_it has_row
+            (subst (λ trace. row.allows trace event ≡ true)
+              (ap (λ (it : Shared). it.trace) (sym same)) allows)
+            fits fills)
+          (λ address _. ap (λ bytes. filled_with it.filled received bytes address) same_bytes, refl)
+          (after_both λ all. record all { trace = all.trace ++ [ replied id event ] }) refl refl
+          refl
+    serves_here {now = now} is_at alike _ (has_copied {service} {wanted} {result} copied) _ _ =
+        let it = copies_too service now wanted result alike in
+        simply (is_at ∙ ap (in_kernel registers service) it.is_it)
+          (has_copied λ address fills.
+            ap (λ (bytes : ℕ → ℕ). bytes address) same_bytes
+            ∙ copied address fills
+            ∙ sym (it.same address fills))
+          refl same refl refl refl
+    serves_here is_at alike _ (abandons {sent = sent}) _ _ =
+        simply (from_there (asking sent) refl is_at alike) abandons refl same refl refl refl
+    serves_here is_at alike _ (withdraws {sent = sent}) _ _ =
+        simply (from_there (holding sent) refl is_at alike) withdraws refl same refl refl refl
+    serves_here is_at alike _ _ _ _ = not_at_all is_at alike refl refl

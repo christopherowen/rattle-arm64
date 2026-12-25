@@ -1,0 +1,376 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- New for ARM64.
+
+-- Where one thread is about to do an `ldr` or `str`, and another to use the same bytes, the machine of the proofs gets
+-- to a state that isn't sound, or where the two threads don't stay apart. So that never happens.
+
+from ArmMemory.Program use IsAt, Request, fences, is_plain_one, loads_pc, stores_release
+from Prim.Native.Nat use ℕ
+from Rattle.assembler.specs.Arm64.Processor use Registers, arm_chip, counter_in
+from Rattle.assembler.specs.Running use Abi, processor_of
+from Rattle.linux.specs.Lemmas.Beside use IsRight, IsThere
+from Rattle.linux.specs.Lemmas.Calls use same_call, same_ready
+from Rattle.linux.specs.Lemmas.Carries use Reached, reach
+from Rattle.linux.specs.Lemmas.Moves use Threads
+from Rattle.linux.specs.Lemmas.Owned use lets_use
+from Rattle.linux.specs.Lemmas.Passed use IsStuck
+from Rattle.linux.specs.Lemmas.Served use alike_by, same_phase
+from Rattle.linux.specs.Lemmas.Turn use Turn, asked, own_of, turn_at
+from Rattle.linux.specs.Lemmas.Turns use at_other, at_own
+from Rattle.linux.specs.Parallel use IsAlike, MayLoad, MayStore, is_looking
+from RattleFunction.Processor use Rights, atomic, plain
+from RattleLanguage.Bytes use Range
+from RattleMemory.Memory use ThreadId
+from RattleThreads.Apart use StaysApart, may_touch
+from RattleThreads.Buffers use Buffered, Holds, IsPlain, Patch, assigned, seen_by
+from RattleThreads.Kernel use Transfer, finds_transfer, found_in, in_ranges, kernel_writes, waits
+from RattleThreads.Machine use
+    Host, Phase, Process, Task, UserStep, abandoned, absent, answered, begins, by_user, copying,
+    entered, executing, in_kernel, is_new, ready, with_task, withdrawn
+from RattleThreads.Runs use is_answered, is_pinned, is_update, is_waiting_on
+from std.Bool use false, true
+from std.List use [], ◌∷◌
+from std.Logic use inl, inr
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- One request is where the other is, and `ldr` or `str` too if that is.
+pub record IsLike (r s : Request) : Type 0 where
+  pub same_place : (address : ℕ) → IsAt r address → IsAt s address
+  pub same_kind : is_plain_one r ≡ true → is_plain_one s ≡ true
+
+mod _ {abi : Abi arm_chip} (host : Host (processor_of arm_chip abi)) where
+  -- What a thread is about to do, if its program asks for `r` next.
+  pub data IsAbout (task : Task (processor_of arm_chip abi)) (seen : Patch) (r : Request)
+      : Type 0 where
+    goes_by_itself : {registers : Registers} {turn : Turn} {s : Request}
+        → task ≡ ready registers
+        → host.kernel.service_at registers ≡ none
+        → turn_at host.image (counter_in registers) ≡ some turn
+        → asked turn (own_of registers) ≡ some s
+        → IsLike r s
+        → IsAbout task seen r
+    cannot_go : {registers : Registers}
+        → task ≡ ready registers
+        → host.kernel.service_at registers ≡ none
+        → IsStuck host.image registers
+        → IsAbout task seen r
+    loads_for_it : {address : ℕ}
+        → MayLoad host seen task address
+        → r ≡ loads_pc address 1
+        → IsAbout task seen r
+    stores_for_it : {address value : ℕ}
+        → MayStore host task address value
+        → r ≡ stores_release (record { start = address; bytes = [ value ] })
+        → IsAbout task seen r
+    looks_at_it : {registers : Registers} {address expected : ℕ} {timeout : Option Range}
+        → task ≡ in_kernel registers (waits address expected timeout) entered
+        → r ≡ loads_pc address 4
+        → IsAbout task seen r
+    is_at_fence : r ≡ fences → IsAbout task seen r
+
+  -- How a thread of the machine uses an address.
+  data Uses (task : Task (processor_of arm_chip abi)) (address : ℕ) : Type 0 where
+    runs_it : {registers : Registers} {turn : Turn} {s : Request}
+        → task ≡ executing registers []
+        → turn_at host.image (counter_in registers) ≡ some turn
+        → asked turn (own_of registers) ≡ some s
+        → IsAt s address
+        → Uses task address
+    holds_it : is_pinned task address ≡ true → Uses task address
+    got_it : is_new task address ≡ true → Uses task address
+    waits_on_it : is_waiting_on task address ≡ true → Uses task address
+
+  mod _ {first : Process (processor_of arm_chip abi)} (right : IsRight host first)
+      (apart : StaysApart host first) where
+    -- ## A step before it
+
+    record IsThereToo (mine : Process (processor_of arm_chip abi)) (id : ThreadId) (address : ℕ)
+        : Type 0 where
+      later : Process (processor_of arm_chip abi)
+      reached : Reached right later
+      runs : later.ended ≡ none
+      same : (other : ThreadId) → ¬ (other ≡ id) → later.tasks other ≡ mine.tasks other
+      uses : Uses (later.tasks id) address
+
+    abbrev begun : (mine : Process (processor_of arm_chip abi)) (id : ThreadId)
+        → Registers
+        → Process (processor_of arm_chip abi)
+    begun mine id registers = record (with_task mine id (executing registers [])) {
+      stable = assigned mine.stable id mine.mapped;
+    }
+
+    mod _ {mine : Process (processor_of arm_chip abi)} (reached : Reached right mine)
+        (runs : mine.ended ≡ none) (id : ThreadId) where
+      goes_there : {registers : Registers}
+          → mine.tasks id ≡ ready registers
+          → host.kernel.service_at registers ≡ none
+          → Reached right (begun mine id registers)
+      goes_there is_ready nothing = reach right reached runs (by_user is_ready (begins nothing))
+
+      never_stuck : {registers : Registers}
+          → mine.tasks id ≡ ready registers
+          → host.kernel.service_at registers ≡ none
+          → ¬ IsStuck host.image registers
+      never_stuck {registers} is_ready nothing stuck =
+          let (labels, steps) = goes_there is_ready nothing in
+          let (bytes, alone) =
+            (apart labels (begun mine id registers) steps runs).can_run id registers []
+              (at_own mine.tasks id (executing registers [])) in
+          stuck.cannot_run _ bytes alone.may_run
+
+    mod _ {now : Threads host} {memory : Buffered} {mine : Process (processor_of arm_chip abi)}
+        (reached : Reached right mine) (runs : mine.ended ≡ none)
+        (there : IsThere host now memory mine) (id : ThreadId) where
+      ready_too : {registers : Registers}
+          → now.process.tasks id ≡ ready registers
+          → host.kernel.service_at registers ≡ none
+          → mine.tasks id ≡ ready registers
+      ready_too is_ready nothing = elim (there.same_tasks id) [
+        | inl same ↦ same_ready (mine.tasks id) (rw is_ready at same)
+        | inr early ↦ absurd (cc only (is_ready, early.is_ready, nothing, early.asks))
+      ]
+
+      -- With no step.
+      as_it_is : {address : ℕ} → Uses (mine.tasks id) address → IsThereToo mine id address
+      as_it_is uses = record {
+        later = mine;
+        reached = reached;
+        runs = runs;
+        same = λ _ _. refl;
+        uses = uses;
+      }
+
+      -- Of a request that Linux has begun to read.
+      reads_it :
+          {later : Process (processor_of arm_chip abi)} {registers : Registers} {bytes : ℕ → ℕ}
+          {find : (ℕ → ℕ) → Option Transfer} {address : ℕ}
+          → Reached right later
+          → later.ended ≡ none
+          → later.tasks id ≡ in_kernel registers (found_in bytes (finds_transfer find)) entered
+          → host.kernel.service_at registers ≡ some (finds_transfer find)
+          → Holds (seen_by later.memory id) (now.seen id)
+          → ((bytes : ℕ → ℕ) (it : Transfer)
+              → Holds bytes (now.seen id)
+              → find bytes ≡ some it
+              → in_ranges it.sent address ≡ true)
+          → Uses (later.tasks id) address
+      reads_it {later} {registers} {address = address} (labels, steps) runs is_there asks holds
+            sends =
+          let is_found =
+            (right.is_sound labels later steps runs id).is_found registers _ _ is_there asks in
+          let is_sent = sends (seen_by later.memory id) _ holds (is_found _ λ _ _. refl) in
+          holds_it (rw (is_there, is_sent) refl)
+
+      loads_there : {address : ℕ} (task : Task (processor_of arm_chip abi))
+          → now.process.tasks id ≡ task
+          → MayLoad host (now.seen id) task address
+          → IsThereToo mine id address
+      loads_there (in_kernel registers service phase) is_task (looks, uses) =
+          elim (there.same_tasks id) [
+            | inl same ↦
+                let it = same_call (mine.tasks id) (rw is_task at same) in
+                let looks_too : is_looking host it.now ≡ true =
+                  alike_by (is_looking host) (λ _ _ _ _. refl) service it.now phase it.is_alike
+                  ∙ looks in
+                as_it_is (holds_it (rw (it.is_it, not_answered it.now looks_too, uses) refl))
+            | inr early ↦ absurd (cc only (is_task, early.is_ready))
+          ]
+        where
+          not_answered : (phase : Phase)
+              → is_looking host phase ≡ true
+              → is_answered {processor = processor_of arm_chip abi}
+                  (in_kernel registers service phase)
+                ≡ false
+          not_answered (answered _) never = absurd (cc only never)
+          not_answered _ _ = refl
+      loads_there {address} (ready registers) is_task (find, asks, sends) =
+          elim (there.same_tasks id) [
+            | inl same ↦
+                let is_ready : mine.tasks id ≡ ready registers =
+                  same_ready (mine.tasks id) (rw is_task at same) in
+                let found = found_in (seen_by mine.memory id) (finds_transfer find) in
+                let entered_it : Process (processor_of arm_chip abi) =
+                  with_task mine id (in_kernel registers found entered) in
+                let goes : Reached right entered_it =
+                  reach right reached runs (by_user is_ready (UserStep.enters asks)) in
+                record {
+                  later = entered_it;
+                  reached = goes;
+                  runs = runs;
+                  same = at_other mine.tasks id (in_kernel registers found entered);
+                  uses =
+                      reads_it goes runs (at_own mine.tasks id (in_kernel registers found entered))
+                        asks (still_holds (rw is_ready refl)) sends;
+                }
+            | inr early ↦
+                let same : registers ≡ early.registers = cc only (is_task, early.is_ready) in
+                let its : early.service ≡ finds_transfer find = cc only (same, early.asks, asks) in
+                as_it_is (
+                  reads_it reached runs
+                    (early.is_it
+                      ∙ ap
+                          (λ service.
+                            in_kernel early.registers (found_in early.bytes service) entered)
+                          its)
+                    (rw same at asks) (still_holds (rw early.is_it refl)) sends)
+          ]
+        where
+          still_holds :
+              is_answered (mine.tasks id) ≡ false → Holds (seen_by mine.memory id) (now.seen id)
+          still_holds waits_now place value is_it = (there.keeps id place value is_it waits_now).1
+      loads_there (executing _ _) _ never = absurd never
+      loads_there absent _ never = absurd never
+
+      stores_there : {address value : ℕ} (task : Task (processor_of arm_chip abi))
+          → now.process.tasks id ≡ task
+          → MayStore host task address value
+          → IsThereToo mine id address
+      stores_there {address} {value} (in_kernel registers service phase) is_task may =
+          elim (there.same_tasks id) [
+            | inl same ↦
+                let it = same_call (mine.tasks id) (rw is_task at same) in
+                as_it_is (rw it.is_it (by_phase it.now phase it.is_alike may))
+            | inr early ↦ absurd (cc only (is_task, early.is_ready))
+          ]
+        where
+          writes_it : (own phase : Phase)
+              → IsAlike service own phase
+              → is_answered {processor = processor_of arm_chip abi}
+                  (in_kernel registers service phase)
+                ≡ false
+              → kernel_writes service address ≡ true
+              → Uses (in_kernel registers service own) address
+          writes_it own phase alike waits_now writes =
+              let waits_too =
+                alike_by
+                  (λ phase.
+                    is_answered {processor = processor_of arm_chip abi}
+                      (in_kernel registers service phase))
+                  (λ _ _ _ _. refl) service own phase alike
+                ∙ waits_now in
+              holds_it (rw waits_too (grind_qf only writes))
+
+          by_phase : (own phase : Phase)
+              → IsAlike service own phase
+              → MayStore host (in_kernel registers service phase) address value
+              → Uses (in_kernel registers service own) address
+          by_phase own (answered result) alike (is_page, _) =
+              let same = same_phase service own (answered result) (inr refl) alike in
+              got_it (rw (same, is_page) refl)
+          by_phase own (copying wanted result) alike writes =
+              writes_it own (copying wanted result) alike refl writes
+          by_phase own abandoned alike writes = writes_it own abandoned alike refl writes
+          by_phase own withdrawn alike writes = writes_it own withdrawn alike refl writes
+          by_phase _ _ _ never = absurd never
+      stores_there (ready _) _ never = absurd never
+      stores_there (executing _ _) _ never = absurd never
+      stores_there absent _ never = absurd never
+
+      -- In the machine, maybe a step later, it uses the address.
+      uses_there : {r : Request} {address : ℕ}
+          → IsAbout (now.process.tasks id) (now.seen id) r
+          → IsAt r address
+          → IsThereToo mine id address
+      uses_there {address = address}
+            (goes_by_itself {registers} is_ready nothing is_there is_s like) at =
+          let ready_now = ready_too is_ready nothing in
+          record {
+            later = begun mine id registers;
+            reached = goes_there reached runs id ready_now nothing;
+            runs = runs;
+            same = at_other mine.tasks id (executing registers []);
+            uses =
+                runs_it (at_own mine.tasks id (executing registers [])) is_there is_s
+                  (like.same_place address at);
+          }
+      uses_there (cannot_go is_ready nothing stuck) _ =
+          absurd (never_stuck reached runs id (ready_too is_ready nothing) nothing stuck)
+      uses_there {address = place} (loads_for_it may is_r) at =
+          let its = subst (λ r. IsAt r place) is_r at in
+          subst (IsThereToo mine id) (omega its) (loads_there (now.process.tasks id) refl may)
+      uses_there {address = place} (stores_for_it may is_r) at =
+          let its = subst (λ r. IsAt r place) is_r at in
+          subst (IsThereToo mine id) (omega its) (stores_there (now.process.tasks id) refl may)
+      uses_there {address = place}
+            (looks_at_it {registers} {address} {expected} {timeout} is_there is_r) at =
+          let (low, high) = subst (λ r. IsAt r place) is_r at in
+          elim (there.same_tasks id) [
+            | inl same ↦
+                let it = same_call (mine.tasks id) (rw is_there at same) in
+                let first =
+                  same_phase (waits address expected timeout) it.now entered (inr refl)
+                    it.is_alike in
+                as_it_is (waits_on_it (rw (it.is_it, first) (grind_qf only (low, high))))
+            | inr early ↦ absurd (cc only (is_there, early.is_ready))
+          ]
+      uses_there {address = place} (is_at_fence is_r) at =
+          absurd (subst (λ r. IsAt r place) is_r at)
+
+    waits_touch : (task : Task (processor_of arm_chip abi)) (rights : Rights) {address : ℕ}
+        → is_waiting_on task address ≡ true
+        → may_touch task rights address ≡ true
+    waits_touch (executing _ _) _ never = absurd (cc only never)
+    waits_touch (ready _) _ it = it
+    waits_touch (in_kernel _ _ _) _ it = it
+    waits_touch absent _ it = it
+
+    no_update : (rights : Rights) → IsPlain rights → is_update rights ≡ false
+    no_update (plain _ _) _ = refl
+    no_update (atomic _) never = absurd never
+
+    -- Where `t` is about to do an `ldr` or `str`, no other thread is about to use its bytes.
+    pub never_meet :
+        {now : Threads host} {memory : Buffered} {mine : Process (processor_of arm_chip abi)}
+        {t u : ThreadId} {r s : Request} {address : ℕ}
+        → Reached right mine
+        → mine.ended ≡ none
+        → IsThere host now memory mine
+        → ¬ (u ≡ t)
+        → IsAbout (now.process.tasks t) (now.seen t) r
+        → IsAbout (now.process.tasks u) (now.seen u) s
+        → IsAt r address
+        → IsAt s address
+        → ¬ (is_plain_one r ≡ true)
+    never_meet {t = t} {u = u} {address = address} reached runs there differ
+          (goes_by_itself {registers} is_ready nothing is_there is_r like) other at_r at_s
+          is_plain =
+        let it = uses_there reached runs there u other at_s in
+        let ready_now : it.later.tasks t ≡ ready registers =
+          it.same t (λ same. differ (sym same)) ∙ ready_too reached runs there t is_ready nothing in
+        let last = begun it.later t registers in
+        let (labels, steps) = goes_there it.reached it.runs t ready_now nothing in
+        let is_running : last.tasks t ≡ executing registers [] =
+          at_own it.later.tasks t (executing registers []) in
+        let still : last.tasks u ≡ it.later.tasks u =
+          at_other it.later.tasks t (executing registers []) u differ in
+        let place = like.same_place address at_r in
+        let apart_there = apart labels last steps it.runs in
+        let (_, alone) = apart_there.can_run t registers [] is_running in
+        let (is_own, writes) =
+          (lets_use host.image _ _ alone.may_run is_there is_r place).owns
+            (like.same_kind is_plain) in
+        let its =
+          (right.is_sound labels last steps it.runs t).instruction registers [] is_running in
+        let lets = lets_use host.image _ _ its.2.may_run is_there is_r place in
+        let (is_own_too, writes_too) = lets.owns (like.same_kind is_plain) in
+        differ (elim it.uses [
+          | runs_it is_run there_too is_s at ↦
+              let (_, alone_too) = apart_there.can_run u _ [] (still ∙ is_run) in
+              let uses = (lets_use host.image _ _ alone_too.may_run there_too is_s at).uses in
+              apart_there.is_alone t u address is_own writes (rw (still, is_run) uses)
+          | waits_on_it waits_now ↦
+              apart_there.is_alone t u address is_own writes
+                (waits_touch (last.tasks u) (apart_there.rights u) (rw still waits_now))
+          | holds_it is_held ↦
+              (its.4 address writes_too (no_update its.0 is_own_too)).no_race u (rw still is_held)
+          | got_it is_got ↦ its.6 address lets.uses u (rw still is_got)
+        ])
+    never_meet {t = t} reached runs there _ (cannot_go is_ready nothing stuck) _ _ _ _ =
+        never_stuck reached runs t (ready_too reached runs there t is_ready nothing) nothing stuck
+    never_meet _ _ _ _ (loads_for_it _ is_r) _ _ _ is_plain = cc only (rw is_r at is_plain)
+    never_meet _ _ _ _ (stores_for_it _ is_r) _ _ _ is_plain = cc only (rw is_r at is_plain)
+    never_meet _ _ _ _ (looks_at_it _ is_r) _ _ _ is_plain = cc only (rw is_r at is_plain)
+    never_meet _ _ _ _ (is_at_fence is_r) _ _ _ is_plain = cc only (rw is_r at is_plain)

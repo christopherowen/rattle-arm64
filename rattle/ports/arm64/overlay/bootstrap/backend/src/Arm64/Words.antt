@@ -8,12 +8,17 @@
 --
 -- A word's value ends in `x0`. The code may change the registers that `is_working` lists, and
 -- temporaries below `sp`: no signal handler runs, so nothing else writes there.
+--
+-- Another thread can reach any memory but the locals' homes and what a function keeps beside them.
+-- So all else is read with `ldapr` and written with `stlr`. Both want a multiple of the access's size,
+-- so it goes byte by byte where the address isn't one.
 
-from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌^◌
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
 from Rattle.assembler.specs.Instructions use Bits16, Bits32, Bits64, Bits8, Width
-from RattleMini.Arm64.Code use ahead, ahead_if, ahead_if_zero, emit, until_zero
+from Rattle.assembler.specs.Words use byte_count
+from RattleMini.Arm64.Code use ahead, ahead_if, ahead_if_zero, emit, if_zero, until_zero
 from Rattle.assembler.specs.Arm64.Instructions use
-    Size, adcs, add_imm, adds, asr, bits16, bits32, bits64, bits8, clz, cmp, cset, eor, eq, lo,
+    Size, adcs, add_imm, adds, asr, bits16, bits32, bits64, bits8, clz, cmp, cset, eor, eq, ldapr, lo,
     load_under, lsl, lsr, lt, movk, movz, msub, mul, orr, rbit, sbcs, store_under, sub_imm, subs,
     sxtb, sxth, sxtw, three, two, udiv, umulh, uxtb, uxth, uxtw
 use Rattle.assembler.specs.Arm64.Instructions as A64
@@ -27,7 +32,7 @@ from RattleMini.Words use
     shift_right_signed, sign_extend_from, subtract, thread_pointer, trailing_zeros, unary, xor,
     zero_extend
 from native.Bool use eqb, leb, ltb
-from std.Bool use Bool, false, true, ◌||◌
+from std.Bool use Bool, false, true, ◌&&◌, ◌||◌
 from std.Option use none, some
 
 -- ---- Registers
@@ -78,13 +83,45 @@ over_frame r offset = elim (ltb offset 2048) [
   | false ↦ put r offset ++ emit (three A64.add r frame_register r)
 ]
 
--- ---- Operators
+-- ---- Memory
 
 abbrev pub size_for : Width → Size
 size_for Bits8 = bits8
 size_for Bits16 = bits16
 size_for Bits32 = bits32
 size_for Bits64 = bits64
+
+-- These bytes are in the locals' homes, at a multiple of the width.
+unfoldable pub is_home : (size : ℕ) → Width → Word → Bool
+is_home size w (below offset) = leb size offset && eqb (offset % byte_count w) 0
+is_home _ _ _ = false
+
+-- What the address in `rn` has above a multiple of the width, in `r`.
+unfoldable pub excess : (r rn : ℕ) → Width → Code
+excess r rn w = emit (movz r (byte_count w - 1) 0) ++ emit (three A64.and r rn r)
+
+-- Reads at `x0`, from the last byte to the first.
+abbrev pub load_byte : Code
+load_byte =
+    emit (sub_imm 1 1 1)
+    ++ emit (ldapr bits8 3 1)
+    ++ emit (three mul 0 0 4)
+    ++ emit (three A64.add 0 0 3)
+    ++ emit (sub_imm 2 2 1)
+
+unfoldable pub load_bytes : Width → Code
+load_bytes w =
+    emit (add_imm 1 0 (byte_count w))
+    ++ emit (movz 2 (byte_count w) 0)
+    ++ emit (movz 0 0 0)
+    ++ emit (movz 4 256 0)
+    ++ until_zero 2 load_byte
+
+unfoldable pub load_ordered : Width → Code
+load_ordered Bits8 = emit (ldapr bits8 0 0)
+load_ordered w = excess 1 0 w ++ if_zero 1 (emit (ldapr (size_for w) 0 0)) (load_bytes w)
+
+-- ---- Operators
 
 -- Moves the lowest bit of `x0` into a sum, until no bit is left.
 abbrev pub count_step : Code
@@ -180,8 +217,8 @@ unfoldable pub comparison_step : Code
 comparison_step =
     let unless_above = ahead_if A64.hi (size_of next_byte + 4) ++ next_byte in
     let unless_below = emit (movz 0 1 0) ++ unless_above in
-    emit (A64.load bits8 2 4 0)
-    ++ emit (A64.load bits8 5 3 0)
+    emit (ldapr bits8 2 4)
+    ++ emit (ldapr bits8 5 3)
     ++ emit (cmp 2 5)
     ++ put 0 (0xFFFF_FFFF_FFFF_FFFF)
     ++ ahead_if lo (size_of unless_below + 4)
@@ -199,7 +236,7 @@ is_leaf (number _) = true
 is_leaf (below _) = true
 is_leaf (above _) = true
 is_leaf thread_pointer = true
-is_leaf (load _ address) = is_leaf address
+is_leaf (load w address) = is_home (byte_count w) w address
 is_leaf _ = false
 
 unfoldable pub leaf_code : Word → (r : ℕ) → Code
@@ -227,7 +264,10 @@ mod _ (places : Places) where
   into (above offset) _ = leaf_code (above offset) 0
   into thread_pointer _ = leaf_code thread_pointer 0
   into (address_of item) _ = item_address item
-  into (load w address) depth = into address depth ++ emit (A64.load (size_for w) 0 0 0)
+  into (load w address) depth = elim (is_home (byte_count w) w address) [
+    | true ↦ leaf_code (load w address) 0
+    | false ↦ into address depth ++ load_ordered w
+  ]
   into (unary op a) depth = into a depth ++ unary_code op
   into (binary op a b) depth = elim (is_leaf b) [
     | true ↦ into a depth ++ leaf_code b 16 ++ binary_code op 16

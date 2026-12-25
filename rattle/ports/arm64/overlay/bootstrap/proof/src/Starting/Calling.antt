@@ -5,14 +5,13 @@
 
 -- The rest of the start code belongs to the run. It calls `main`, and ends the process with its result.
 
-from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
-from Rattle.assembler.specs.Arm64.Instructions use add_imm, movz, three
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Arm64.Instructions use add_imm, dmb, movz, three
 use Rattle.assembler.specs.Arm64.Instructions as A64
 from Rattle.assembler.specs.Arm64.Machine use Around, Core, execute
-from Rattle.assembler.specs.Arm64.Processor use Registers, arm_chip, core_in, counter_in
+from Rattle.assembler.specs.Arm64.Processor use Registers, arm_chip, core_in
 from Rattle.assembler.specs.Follows use Shows
 from Rattle.assembler.specs.Running use processor_of
-from Rattle.x64_refinement.specs.Convention use reserved_stack
 use RattleDenotation.Operations as Operations
 from RattleFunction.Processor use Cpu, function
 from RattleIntegers.Integer use pos
@@ -23,7 +22,7 @@ from RattleLanguage.Types use scalar
 from RattleLanguage.Value use Callee, Value, int
 from RattleMini.Arm64.Code use ahead_if_zero, emit, image_start
 from RattleMini.Arm64.Words use put
-from RattleMini.Code use size_of, ◌++◌
+from RattleMini.Code use size_of
 from RattleMini.Item use Places
 from RattleMini.Runtime use call_main, exit_code, need_zero, overflow_code, reserve, set_limits
 from RattleMiniProof.Arm64.Jumps use jumps_if_zero
@@ -31,22 +30,22 @@ from RattleMiniProof.Arm64.Leaves use put_runs
 from RattleMiniProof.Arm64.Running use From, Goal, emitted, run, same_place, step_to
 from RattleMiniProof.Host use Describes, mini_abi
 from RattleMiniProof.Machine.Placed use At, first_of, past, past-join, rest_of
-from RattleMiniProof.Runtime.Running use Here, IsForLinux, gets, running, stops, text
+from RattleMiniProof.Runtime.Running use IsForLinux, gets, running, stops, text
 from RattleMiniProof.Runtime.Simple use runs_exit
 from RattleMiniProof.Runtime.Values use read_u8
 from RattleBehavior.Behavior use exited
 from RattleThreads.Build use Build, Region, setting_of
 from RattleThreads.Kernel use ends_process
 from RattleThreads.Stubs use
-    Begins, Condition, Knowledge, Requests, RunsWithin, encoding_in, stack_below
+    Begins, Condition, Knowledge, Requests, encoding_in, stack_below
 from native.List use length
-from std.Bool use Bool, false, true
+from std.Bool use Bool
 from std.List use []
 from std.Option use some
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
 -- Instructions are only run at whole words.
-assume_whole : {around : Around} {goal : Goal around} {pc : ℕ} {s : Core}
+pub assume_whole : {around : Around} {goal : Goal around} {pc : ℕ} {s : Core}
     → (pc % 4 ≡ 0 → From goal pc s)
     → From goal pc s
 assume_whole rest = record { reaches = λ words bytes whole. (rest whole).reaches words bytes whole }
@@ -147,8 +146,9 @@ mod _ {places : Places} {build : Build (processor_of arm_chip (mini_abi arm_chip
           (record { is_at = returned.is_back.0 ∙ returns_there; register = refl; flags = refl }))
 
   -- `main` has no parameters, so only a few registers matter to it.
+  -- The run starts at the `dmb` after the last thing asked of Linux.
   pub begins : (region : Region) (callee : Callee) (known : Knowledge build)
-      (registers : Registers) (u : Core) (probe main pc : ℕ)
+      (registers : Registers) (u : Core) (probe main pc fence : ℕ)
       → build.source.program.declarations.target ≡ aarch64
       → callee.generic_args ≡ []
       → build.host.image.entry (function callee (scalar (Ty.int u8)) 1) ≡ some main
@@ -158,15 +158,17 @@ mod _ {places : Places} {build : Build (processor_of arm_chip (mini_abi arm_chip
       → probe + 65536 < 2 ^ 48
       → (region.stack.start + reserve ≤ u.register 31) × (end_of region.stack ≡ u.register 31)
         × (u.register 31 % 16 ≡ 0)
+      → At (text build) (emit dmb) fence
+      → past (emit dmb) fence ≡ pc
       → At (text build) (call_main main) pc
-      → Shows arm_chip registers pc u
+      → Shows arm_chip registers fence u
       → u.register 0 ≡ 0
       → u.register 19 ≡ probe
       → Begins build 0 region known (Operations.call callee [] (scalar (Ty.int u8)))
           (record { registers = registers; bytes = u.bytes })
   unfolding call_main need_zero
-  begins region callee known registers u probe main pc is_for_arm64 is_plain is_entry is_main
-      is_region is_low is_stack at shows is_zero is_probe _ _ =
+  begins region callee known registers u probe main pc fence is_for_arm64 is_plain is_entry is_main
+        is_region is_low is_stack fenced ends at shows is_zero is_probe _ _ =
       let body = rest_of at in
       let limits = first_of body in
       let after = rest_of body in
@@ -174,7 +176,7 @@ mod _ {places : Places} {build : Build (processor_of arm_chip (mini_abi arm_chip
       let call = rest_of after in
       let exits = rest_of call in
       gets build {s = u}
-        (λ _ words readable writable.
+        (λ _ words readable writable. run dmb fenced refl refl (same_place (sym ends) (
           jumps_if_zero 0 _ (first_of (first_of at))
             (λ _.
               same_place
@@ -221,5 +223,5 @@ mod _ {places : Places} {build : Build (processor_of arm_chip (mini_abi arm_chip
                                       (setting_of build region) (encoding_in build later)
                                       (function callee (scalar (Ty.int u8)) 1) [] start value last)
                                   is_code returned))))))
-            λ is_not. absurd (is_not is_zero))
+            λ is_not. absurd (is_not is_zero))))
         registers shows

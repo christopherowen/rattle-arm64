@@ -1,0 +1,394 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A part of an execution in which all is as it was, with what each load got. If the threads never clash, any part that
+-- has all that is past for what it has can be one.
+
+from ArmMemory.Arm use
+    Before, Directly, Effect, Execution, Exists, IsAfter, IsAllowed, IsBefore, Reads, ReadsFrom,
+    Writes, at_once, by_kernel, by_memory, by_need, by_swap, by_thread, fence, read, write,
+    written_by
+use ArmMemory.Needs as Needs
+from ArmMemory.Needs use HasNeeds, IsEnough, NeedsRead, ReadsOwn, Use, Uses, UsesAt, directly
+from ArmMemory.Program use Follows, IsPart, Program, history
+from ArmMemory.Proofs.Alike use alike_refl
+from ArmMemory.Proofs.Cut use
+    IsAllowedIn, at, at_below, at_grows, at_is, cut, cut_follows, cut_is_allowed, cut_is_part,
+    history_if_stopped, history_of_kept, is_new_number, is_old, new, part_join, reads_from_moved,
+    redone, stays
+from ArmMemory.Proofs.Decisions use dec_has, dec_true, either
+from ArmMemory.Proofs.First use loose_if_stale
+from ArmMemory.Proofs.Histories use is_longer, length_grows, same_history
+from ArmMemory.Proofs.Needed use is_earlier_load, own_is_older
+from ArmMemory.Proofs.Order use dec_before, rank, rank_grows
+from ArmMemory.Proofs.Past use IsPast, dec_handed, from_other, in_thread, past_if_follows
+from ArmMemory.Proofs.Stop use if_yes, is_yes, yes_if
+from ArmMemory.Proofs.Unordered use IsReady, never_loose
+from ArmMemory.Runs use IsEnd
+from Prim.Native.Nat use suc, zero, ℕ, ◌<◌, ◌≤◌
+from RattleMemory.Memory use ThreadId
+from RattleThreads.Buffers use Buffered
+from native.Decide use dec_lt, ℕ_discrete
+from native.List use length
+from std.Bool use Bool, false, true
+from std.Logic use inl, inr, ◌⊎◌
+from std.Logic.Dec use and
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- The one with the largest value, if there is any.
+largest_one : {P : ℕ → Type 0} (value : ℕ → ℕ)
+    → ((n : ℕ) → Dec (P n))
+    → (limit : ℕ)
+    → ((n : ℕ) → n < limit → ¬ P n)
+      ⊎ ((n : ℕ) × (n < limit) × P n × ((m : ℕ) → m < limit → P m → value m ≤ value n))
+largest_one _ _ zero = inl λ _ never. absurd (omega never)
+largest_one {P} value decide (suc last) = elim (largest_one value decide last) [
+  | inl none_yet ↦ elim (decide last) [
+    | no f ↦ inl λ n less it. by_place n less it f none_yet
+    | yes it ↦ inr (last, omega, it,
+        λ m less p. elim (ℕ_discrete m last) [
+          | yes same ↦ omega (ap value same)
+          | no other ↦ absurd (none_yet m (omega (less, other)) p)
+        ])
+  ]
+  | inr (n, less, it, most) ↦ elim (decide last) [
+    | no f ↦ inr (n, omega less, it,
+        λ m below p. elim (ℕ_discrete m last) [
+          | yes same ↦ absurd (f (subst P same p))
+          | no other ↦ most m (omega (below, other)) p
+        ])
+    | yes p ↦ elim (dec_lt (value n) (value last)) [
+      | yes more ↦ inr (last, omega, p,
+          λ m below q. elim (ℕ_discrete m last) [
+            | yes same ↦ omega (ap value same)
+            | no other ↦ omega (most m (omega (below, other)) q, more)
+          ])
+      | no f ↦ inr (n, omega less, it,
+          λ m below q. elim (ℕ_discrete m last) [
+            | yes same ↦ omega (ap value same, f)
+            | no other ↦ most m (omega (below, other)) q
+          ])
+    ]
+  ]
+]
+  where
+    by_place : (n : ℕ) → n < suc last → P n → ¬ P last → ((n : ℕ) → n < last → ¬ P n) → ⊥
+    by_place n less it not_last none_yet = elim (ℕ_discrete n last) [
+      | yes same ↦ not_last (subst P same it)
+      | no other ↦ none_yet n (omega (less, other)) it
+    ]
+
+-- Memory is the same whenever an execution is done.
+pub same_end : {x : Execution} {one other : ℕ → Bool} {now then : Buffered}
+    → IsEnd x one now
+    → IsEnd x other then
+    → (address : ℕ) → now.ram address ≡ then.ram address
+same_end {x} first second address =
+    elim (largest_one (x.place address)
+      (λ w. dec_has (written_by (x.does w) address) (dec_lt w x.count)) x.count) [
+        | inl none_there ↦
+            let nowhere : (n value : ℕ) → ¬ Writes x n address value =
+              λ n value it. none_there n it.0 (value, it) in
+            first.has_others address nowhere ∙ sym (second.has_others address nowhere)
+        | inr (w, _, (value, it), most) ↦
+            let is_last : (n : ℕ) → ¬ IsBefore x address (write w) n =
+              λ n (_, after). omega (most n after.0.1.0 after.0, after.1) in
+            first.has_last w address value it is_last
+            ∙ sym (second.has_last w address value it is_last)
+      ]
+
+mod _ {program : Program} {uses : Uses} (enough : IsEnough program uses) {x : Execution}
+    (ready : IsReady program uses x) where
+  -- What stored the bytes that a load got.
+  pub source_is_past : {address w r : ℕ} → ReadsFrom x address w r → IsPast x w r
+  source_is_past {address} {w} {r} it = elim (ℕ_discrete (x.thread w) (x.thread r)) [
+    | yes same ↦ in_thread same (ready.allowed.coRW address w r it same)
+    | no differ ↦ elim (dec_handed x w r) [
+      | yes handed ↦ from_other handed
+      | no f ↦ absurd (
+          never_loose enough ready (write w) (read r) (
+            loose_if_stale x ready.allowed (record {
+              address = address;
+              store = w;
+              reads = it;
+              differ = differ;
+              not_handed = f;
+            })))
+    ]
+  ]
+
+mod _ {program : Program} {uses : Uses} (enough : IsEnough program uses) {x : Execution}
+    (ready : IsReady program uses x) (keep : ℕ → Bool)
+    (closed : (m n : ℕ) → IsPast x m n → keep n ≡ true → keep m ≡ true) where
+  -- Each store waits for all loads of its thread that come before it anyway.
+  pub waits : (n m : ℕ) → Bool
+  waits n m = is_yes (dec_before x (read m) (write n))
+
+  abbrev waiting : Execution
+  waiting = redone x x.does x.source waits
+
+  unfoldable pub kept_part : Execution
+  kept_part = cut waiting keep
+
+  pub source_stays : {address w r : ℕ} → keep r ≡ true → ReadsFrom x address w r → keep w ≡ true
+  source_stays {w} {r} kept it = closed w r (source_is_past enough ready it) kept
+
+  before_too : (a b : Effect) → Exists x a → Exists x b → Directly waiting a b → Before x a b
+  before_too a b h k (by_thread it e) = at_once h k (by_thread it e)
+  before_too (read m) (write n) _ _ (by_need _ needs) =
+      unfold waits in if_yes (dec_before x (read m) (write n)) needs
+  before_too (read _) (read _) _ _ (by_need _ never) = absurd never
+  before_too (read _) (fence _) _ _ (by_need _ never) = absurd never
+  before_too (write _) _ _ _ (by_need _ never) = absurd never
+  before_too (fence _) _ _ _ (by_need _ never) = absurd never
+  before_too a b h k (by_swap it) = at_once h k (by_swap it)
+  before_too a b h k (by_memory differ it) = at_once h k (by_memory differ it)
+  before_too a b h k (by_kernel it) = at_once h k (by_kernel it)
+
+  fine : IsAllowedIn waiting keep (rank x)
+  fine = record {
+    has_accesses = λ n h _. ready.allowed.has_accesses n h;
+    gives = λ n address value reads kept.
+        given n address value reads kept (x.source n address) refl
+          (ready.allowed.gives n address value reads);
+    one_by_one = λ address m n v w first second _ _ same.
+        ready.allowed.one_by_one address m n v w first second same;
+    grows = λ a b h k _ _ it. rank_grows x ready.allowed.external (before_too a b h k it);
+    coRW = λ address w r _. ready.allowed.coRW address w r;
+    coWM = λ address w e _ _. ready.allowed.coWM address w e;
+    atomic = λ address n w _ _. ready.allowed.atomic address n w;
+  }
+    where
+      given :
+          (n address value : ℕ)
+          → Reads x n address value
+          → keep n ≡ true
+          → (source : Option ℕ) → x.source n address ≡ source
+          → elim source [ none ↦ x.start address ≡ value | some w ↦ Writes x w address value ]
+          → elim source [
+            | none ↦ x.start address ≡ value
+            | some w ↦ (Writes x w address value) × (keep w ≡ true)
+          ]
+      given n address value reads kept none _ it = it
+      given n address value reads kept (some w) e it = (it, source_stays kept ((value, reads), e))
+
+  is_allowed : IsAllowed kept_part
+  unfolding kept_part
+  is_allowed = cut_is_allowed waiting keep fine
+
+  same_past : (t : ThreadId) (n : ℕ) → history waiting t n ≡ history x t n
+  same_past t n = same_history waiting x (λ _. refl) t n λ _ _ _. refl
+
+  is_whole : {n : ℕ} → keep n ≡ true → (m : ℕ) → m < n → x.thread m ≡ x.thread n → keep m ≡ true
+  is_whole {n} kept m less same = closed m n (in_thread same less) kept
+
+  abbrev pub in_whole : ℕ → ℕ
+  in_whole = at keep x.count
+
+  pub same_did : {n : ℕ}
+      → n < kept_part.count
+      → history kept_part (x.thread (in_whole n)) n ≡ history x (x.thread (in_whole n)) (in_whole n)
+  unfolding kept_part
+  same_did {n} h =
+      history_of_kept waiting keep h (is_whole (stays waiting keep h))
+      ∙ same_past (x.thread (in_whole n)) (in_whole n)
+
+  follows : Follows program kept_part
+  unfolding kept_part
+  follows = cut_follows waiting keep program λ n h kept.
+      let (r, is_r, becomes) = ready.follows n h in
+      (is_whole kept, (r, ap (program (x.thread n)) (same_past (x.thread n) n) ∙ is_r, becomes))
+
+  pub is_part : IsPart kept_part x
+  unfolding kept_part
+  is_part =
+      cut_is_part x x.does x.source waits keep (λ n _ _. alike_refl (x.does n))
+        (λ _ _ _ _ _ _ _. refl) λ m n h k kept first. closed m n (past_if_follows x h k first) kept
+
+  -- ## What a store needs
+
+  used_too : {why : Use} {n m : ℕ}
+      → n < kept_part.count
+      → UsesAt uses kept_part why n m
+      → UsesAt uses x why (in_whole n) (in_whole m)
+  unfolding kept_part
+  used_too {why} {n} {m} h (same, less, used) = (same, at_grows keep {limit = x.count} less h,
+      rw (sym (same_did h), sym (same_did {n = m} (omega (less, h)))) used)
+
+  own_too : {m w : ℕ} → ReadsOwn kept_part m w → ReadsOwn x (in_whole m) (in_whole w)
+  unfolding kept_part
+  own_too (same, (address, it)) = (same, (address, reads_from_moved waiting keep fine it))
+
+  needed_too : {why : Use} {n m : ℕ}
+      → n < kept_part.count
+      → NeedsRead uses kept_part why n m
+      → NeedsRead uses x why (in_whole n) (in_whole m)
+  unfolding kept_part
+  needed_too h (directly it) = directly (used_too h it)
+  needed_too h (Needs.by_memory {m} {w} first own second) =
+      let less = is_allowed.coRW own.1.0 w m own.1.1 own.0 in
+      Needs.by_memory (needed_too h first) (own_too own)
+        (needed_too (omega (less, own.1.1.0.1.0)) second)
+
+  has_needs : HasNeeds uses kept_part
+  unfolding kept_part waits
+  has_needs = record {
+    waits = λ why n m new is_store h k it. at_once h k (
+        by_need (is_earlier_load kept_part is_allowed it) (
+          yes_if (dec_before x (read (in_whole m)) (write (in_whole n))) (
+            ready.needs.waits why (in_whole n) (in_whole m) new is_store
+              (is_old waiting keep h.0, h.1) (is_old waiting keep k.0, k.1) (needed_too k.0 it))));
+    waits_after = λ n l w m new is_store h k same less is_ordered own it.
+        let (own_too_, earlier) = is_earlier_load kept_part is_allowed it in
+        let older = own_is_older kept_part is_allowed own in
+        at_once h k (
+          by_need (own_too_ ∙ own.0 ∙ same, omega (earlier, older, less))
+            (yes_if (dec_before x (read (in_whole m)) (write (in_whole n))) (
+              ready.needs.waits_after (in_whole n) (in_whole l) (in_whole w) (in_whole m) new
+                is_store (is_old waiting keep h.0, h.1) (is_old waiting keep k.0, k.1) same
+                (at_grows keep {limit = x.count} less k.0) is_ordered (own_too own)
+                (needed_too (omega (older, less, k.0)) it))));
+  }
+
+  pub is_ready : IsReady program uses kept_part
+  unfolding kept_part
+  is_ready = record {
+    allowed = is_allowed;
+    follows = follows;
+    needs = has_needs;
+    never = λ y is_done now smaller. ready.never y is_done now (part_join smaller is_part);
+    starts_small = ready.starts_small;
+  }
+
+  pub is_as_it_was : (n : ℕ) → kept_part.does n ≡ x.does (is_part.place n)
+  unfolding kept_part is_part
+  is_as_it_was _ = refl
+
+  -- ## Where a thread stops
+
+  if_stopped : (id : ThreadId) (n : ℕ)
+      → n ≤ x.count
+      → ((m : ℕ) → m < n → x.thread m ≡ id → keep m ≡ true)
+      → ((m : ℕ) → n ≤ m → m < x.count → x.thread m ≡ id → keep m ≡ false)
+      → history kept_part id kept_part.count ≡ history x id n
+  unfolding kept_part
+  if_stopped id n low are_kept none_kept =
+      history_if_stopped waiting keep id low are_kept none_kept ∙ same_past id n
+
+  record StopsAt (id : ThreadId) : Type 0 where
+    pub n : ℕ
+    pub are_kept : (m : ℕ) → m < n → x.thread m ≡ id → keep m ≡ true
+    pub none_kept : (m : ℕ) → n ≤ m → m < x.count → x.thread m ≡ id → keep m ≡ false
+    pub same_did : history kept_part id kept_part.count ≡ history x id n
+
+  stops_at : (id : ThreadId) → StopsAt id
+  stops_at id =
+      let (n, low, are_kept, none_kept) = below x.count omega in
+      record {
+        n = n;
+        are_kept = are_kept;
+        none_kept = none_kept;
+        same_did = if_stopped id n low are_kept none_kept;
+      }
+    where
+      below : (limit : ℕ)
+          → limit ≤ x.count
+          → (n : ℕ) × (n ≤ limit)
+            × ((m : ℕ) → m < n → x.thread m ≡ id → keep m ≡ true)
+            × ((m : ℕ) → n ≤ m → m < limit → x.thread m ≡ id → keep m ≡ false)
+      below zero _ = (0, omega, λ _ never. absurd (omega never), λ _ _ never. absurd (omega never))
+      below (suc last) h =
+          let (n, low, are_kept, none_kept) = below last omega in
+          elim (and (ℕ_discrete (x.thread last) id) (dec_true (keep last))) [
+            | yes (own, kept) ↦ (suc last, omega,
+                λ m less same. elim (ℕ_discrete m last) [
+                  | yes is_last ↦ subst (λ m. keep m ≡ true) (sym is_last) kept
+                  | no f ↦ closed m last (in_thread (same ∙ sym own) (omega (less, f))) kept
+                ],
+                λ m high low _. absurd (omega (high, low)))
+            | no out ↦ (n, omega low, are_kept,
+                λ m high less same. elim (ℕ_discrete m last) [
+                  | yes is_last ↦ elim (either (keep last)) [
+                    | inl kept ↦ absurd (out (subst (λ m. x.thread m ≡ id) is_last same, kept))
+                    | inr not_kept ↦ subst (λ m. keep m ≡ false) (sym is_last) not_kept
+                  ]
+                  | no f ↦ none_kept m high (omega (less, f)) same
+                ])
+          ]
+
+  -- If a thread did as many instructions in the part as in the first `n` of all, they are those.
+  pub are_first : (id : ThreadId) {n : ℕ}
+      → n ≤ x.count
+      → length (history kept_part id kept_part.count) ≡ length (history x id n)
+      → (m : ℕ) → m < x.count
+      → x.thread m ≡ id
+      → (keep m ≡ true → m < n) × (m < n → keep m ≡ true)
+  are_first id {n} low as_many m inside own =
+      let its = stops_at id in
+      let same : length (history x id its.n) ≡ length (history x id n) =
+        sym (ap length its.same_did) ∙ as_many in
+      (λ kept. elim (dec_lt m n) [
+        | yes less ↦ less
+        | no late ↦ elim (dec_lt m its.n) [
+          | yes early ↦
+              absurd (omega (length_grows x id n m (omega late), is_longer x id own early, same))
+          | no out ↦ absurd (cc only (its.none_kept m (omega out) inside own, kept))
+        ]
+      ],
+        λ less. elim (dec_lt m its.n) [
+          | yes early ↦ its.are_kept m early own
+          | no out ↦
+              absurd (omega (length_grows x id its.n m (omega out), is_longer x id own less, same))
+        ])
+
+  -- ## What it leaves in memory
+
+  -- The last store to a byte, if there is one.
+  pub record LastStore (address value : ℕ) : Type 0 where
+    pub last : Option ℕ
+    pub is_it : elim last [
+      | none ↦ x.start address ≡ value
+      | some w ↦ (keep w ≡ true) × Writes x w address value
+    ]
+    pub none_later : (w : ℕ) → keep w ≡ true → ¬ IsAfter x address last w
+
+  mod _ (address : ℕ) where
+    IsKeptStore : ℕ → Type 0
+    IsKeptStore w = (keep w ≡ true) × ((value : ℕ) × Writes x w address value)
+
+    dec_store : (w : ℕ) → Dec (IsKeptStore w)
+    unfolding IsKeptStore
+    dec_store w =
+        and (dec_true (keep w)) (dec_has (written_by (x.does w) address) (dec_lt w x.count))
+
+    pub what_is_left : {is_done : ℕ → Bool} {now : Buffered}
+        → IsEnd kept_part is_done now
+        → LastStore address (now.ram address)
+    unfolding kept_part IsKeptStore
+    what_is_left {now} end = elim (largest_one (x.place address) dec_store x.count) [
+      | inl none_there ↦ record {
+        last = none;
+        is_it = sym (
+            end.has_others address λ n value (less, it).
+              let (there, kept, _) = at_is keep x.count less in
+              none_there (in_whole n) there (kept, (value, (there, it))));
+        none_later = λ w kept after. none_there w after.0.1.0 (kept, after.0);
+      }
+      | inr (w, less, (kept, (value, it)), most) ↦
+          let same : in_whole (new waiting keep w) ≡ w = at_below keep less kept in
+          let leaves : now.ram address ≡ value =
+            end.has_last (new waiting keep w) address value (is_new_number keep less kept,
+                subst (λ n. written_by (x.does n) address ≡ some value) (sym same) it.1)
+              λ n before.
+                let ((later, (inside, stores)), more) = before.1 in
+                let (there, stays, _) = at_is keep x.count inside in
+                omega (most (in_whole n) there (stays, (later, (there, stores))),
+                  ap (x.place address) same, more) in
+          record {
+            last = some w;
+            is_it = (kept, subst (λ value. Writes x w address value) (sym leaves) it);
+            none_later =
+                λ n kept_too after. omega (most n after.0.1.0 (kept_too, after.0), after.1);
+          }
+    ]

@@ -1,0 +1,591 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- New for ARM64.
+
+-- Nine small processes that go wrong, all but the last after Linux has answered a call. `Parallel.antt` refuses them
+-- all.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌^◌
+from Rattle.assembler.specs.Arm64.Atomics use Sharing, casal, encode_atomic, fits_atomic, ldar
+from Rattle.assembler.specs.Arm64.Decoding use decode
+from Rattle.assembler.specs.Arm64.Instructions use
+    Instruction, Size, bits8, cbz, dmb, load, movz, stlr, store
+from Rattle.assembler.specs.Arm64.Machine use Around, Core, all_from, at_units, may_run
+from Rattle.assembler.specs.Arm64.Processor use IsWord, Registers, arm_chip, around, core_in
+from Rattle.assembler.specs.Running use Abi, processor_of
+use Rattle.assembler.specs.Words as Words
+from Rattle.assembler.specs.Words use stored
+from Rattle.linux.specs.Claim use MayShow, snapshot
+from Rattle.linux.specs.Effects use anywhere
+from Rattle.linux.specs.Kernel use Forked, called_at, dmb_word, svc_word
+from Rattle.linux.specs.Lemmas.Alone use are_stored, does_its_access
+from Rattle.linux.specs.Lemmas.Small use
+    After, IsNoAtomic, answers, at, calls, decoding, does, fences, first, has_begun, host, image_of,
+    is_start, keeps_rest, must_run, nowhere, page, returns, runs_plainly, serves, sets_one,
+    shows_it, small, these
+from Rattle.linux.specs.Lemmas.Turns use
+    by_kernel, is_not_handed_over, is_not_loaded, is_not_steered, keeps_claim, shows_then, then_
+from Rattle.linux.specs.Parallel use RunsWellOnArm
+from RattleBehavior.Behavior use Snapshot, Source, exited
+from RattleDenotation.Platform use Event
+from RattleFunction.Processor use Cpu
+from RattleGuarantees.Guarantee use Claim
+from RattleIntegers.Integer use pos
+from RattleLanguage.Options use only_if
+from RattleLinux.Proofs use call_table
+from RattleLists.Cases use same_some
+from RattleMemory.Memory use ThreadId
+from RattleThreads.Buffers use Store, lets_read, lets_write, no_patch, patched
+from RattleThreads.Kernel use ends_process
+from RattleThreads.Machine use Task, answered, ends, grants_thread, in_kernel, ready, removes_pages
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, true
+from std.HLevel use ⊥_prop
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ∥∥₁_elim
+from std.Option use none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- `udf #1` is no instruction, and the port doesn't use it for a panic.
+means_nothing : decode 1 ≡ none
+unfolding decoding
+means_nothing = refl
+
+none_is_1 : IsNoAtomic 1
+none_is_1 i _ = by_does i.size i.does
+  where
+    by_does : (size : Size) (does : Sharing)
+        → ¬ (encode_atomic (record i { size = size; does = does }) ≡ 1)
+    by_does _ ldar same = omega only same
+    by_does _ _ same = omega only same
+
+-- ## It traps after a `write` has returned
+
+-- `write(1, 131072, 1)`, and then `last`
+abbrev writing : (last : ℕ) → List ℕ
+writing last = [ dmb_word, svc_word, dmb_word, last ]
+
+pub trap_code : List ℕ
+trap_code = writing 1
+
+pub trap_registers : List ℕ
+trap_registers = [ 1, 131072, 1, 0, 0, 0, 0, 0, 64 ]
+
+mod _ {abi : Abi arm_chip} where
+  has_written : (last : ℕ)
+      → After {abi = abi}
+          (writing last)
+          trap_registers 0
+          (ready (at 3 dmb_word (these trap_registers)))
+          (first {abi = abi} (writing last) trap_registers).memory.ram
+          page
+  unfolding small call_table trap_registers
+  has_written last =
+      let registers = these trap_registers in
+      let nothing : Store = record { patch = no_patch; is_unordered = false } in
+      let asked =
+        calls (fences 0 registers (has_begun (writing last) trap_registers) refl refl) refl refl in
+      let answered_ =
+        answers [] (pos 1) nothing asked refl (λ _. refl) refl refl
+          (record {
+            finds = λ _ _ never. absurd (cc only never);
+            writes_bytes = λ _ _ never. absurd (cc only never);
+            is_drained = λ never. absurd never;
+          })
+          (λ _ never. absurd (cc only never)) λ _ never. absurd (cc only never) in
+      let back =
+        returns {after = at 2 svc_word registers} answered_
+          (record { is_next = refl; has_result = refl; keeps = λ _ _. refl }) in
+      fences 2 registers back refl refl
+
+  pub traps_after_a_write {κ μ} : {source : Source} {claim : Claim {κ, μ}}
+      → ¬ RunsWellOnArm (host trap_code) source claim (first {abi = abi} trap_code trap_registers)
+  unfolding small trap_code trap_registers
+  traps_after_a_write well =
+      let (rights, _, may, _) =
+        must_run (is_start trap_code trap_registers) well (has_written 1) refl in
+      let (_, is_it, _) = runs_plainly (image_of trap_code) rights _ 1 refl none_is_1 may in
+      absurd (cc only (is_it, means_nothing))
+
+-- ## It shows what its source can't
+
+-- The same call, and then `b .`. Its source is assumed to show no system call.
+pub shown_code : List ℕ
+shown_code = writing 0x1400_0000
+
+mod _ {abi : Abi arm_chip} where
+  pub shows_too_much {κ μ} : {source : Source} {claim : Claim {κ, μ}}
+      → ((seen : Snapshot) → MayShow source seen → seen.trace ≡ [])
+      → ¬ RunsWellOnArm (host shown_code) source claim (first {abi = abi} shown_code trap_registers)
+  unfolding small call_table shown_code trap_registers answers serves has_written fences does
+      returns calls has_begun
+  shows_too_much shows_none well =
+      let it = has_written 0x1400_0000 in
+      let shown =
+        shows_then (host shown_code) (first shown_code trap_registers)
+          (is_start shown_code trap_registers) well it.turns it.runs in
+      let is_empty : it.now.trace ≡ [] = shows_none (snapshot it.now) shown in
+      absurd (cc only is_empty)
+
+-- ## It uses a page after `munmap`
+
+-- `munmap(131072, 4096)` and `ldrb w3, [x2]`
+pub page_code : List ℕ
+page_code = [ dmb_word, svc_word, dmb_word, 0x3940_0043 ]
+
+pub page_registers : List ℕ
+page_registers = [ 131072, 4096, 131072, 0, 0, 0, 0, 0, 215 ]
+
+page_registers_after : List ℕ
+page_registers_after = [ 0, 4096, 131072, 0, 0, 0, 0, 0, 215 ]
+
+none_is_load : IsNoAtomic 0x3940_0043
+none_is_load i = by_does i.size i.does
+  where
+    by_does : (size : Size) (does : Sharing)
+        → let own = record i { size = size; does = does } in
+          fits_atomic own ≡ true → ¬ (encode_atomic own ≡ 0x3940_0043)
+    by_does bits8 _ fits same = grind only (fits, same)
+    by_does _ _ _ same = omega only same
+
+needs_its_byte : (near : Around) (s : Core) (i : Instruction)
+    → decode 0x3940_0043 ≡ some i
+    → may_run near i s ≡ true
+    → s.register 2 ≡ 131072
+    → near.may_read 131072 ≡ true
+unfolding all_from decoding
+needs_its_byte near s i is_it may is_there =
+    let may_load : may_run near (load bits8 3 2 0) s ≡ true =
+      subst (λ (i : Instruction). may_run near i s ≡ true) (same_some (sym is_it)) may in
+    let place : at_units bits8 2 0 s ≡ 131072 = rw is_there refl in
+    grind_qf only (rw place at may_load)
+
+mod _ {abi : Abi arm_chip} where
+  has_unmapped :
+      (mapped : ℕ → Bool) × (mapped 131072 ≡ false)
+      × After {abi = abi} page_code page_registers 0
+          (ready (at 3 dmb_word (these page_registers_after)))
+          (first {abi = abi} page_code page_registers).memory.ram
+          mapped
+  unfolding small page_code page_registers page_registers_after
+  has_unmapped =
+      let registers = these page_registers in
+      let asked =
+        calls (fences 0 registers (has_begun page_code page_registers) refl refl) refl refl in
+      let answered_ = serves asked (removes_pages (pos 0) refl) refl tt refl asked.runs in
+      let back = returns {after = at 2 svc_word (these page_registers_after)} answered_ (record {
+        is_next = refl;
+        has_result = refl;
+        keeps = keeps_rest 0 131072 [ 4096, 131072, 0, 0, 0, 0, 0, 215 ];
+      }) in
+      (_, refl, fences 2 (these page_registers_after) back refl refl)
+
+  pub uses_an_old_page {κ μ} : {source : Source} {claim : Claim {κ, μ}}
+      → ¬ RunsWellOnArm (host page_code) source claim (first {abi = abi} page_code page_registers)
+  unfolding small page_code page_registers page_registers_after
+  uses_an_old_page well =
+      let (_, is_gone, gets) = has_unmapped in
+      let (rights, _, may, needs) = must_run (is_start page_code page_registers) well gets refl in
+      let (_, is_it, may_load) =
+        runs_plainly (image_of page_code) rights _ 0x3940_0043 refl none_is_load may in
+      let near = around (image_of page_code) (lets_read rights) (lets_write rights) in
+      absurd (cc only (needs 131072 (needs_its_byte near _ _ is_it may_load refl), is_gone))
+
+-- ## It breaks its claim after a `read`
+
+-- `read(0, 131072, 1)`, `ldrb w0, [x1]`, `mov x8, #94` and `svc #0`, which is `exit_group`. So it exits with the byte
+-- that it got, which is 7.
+pub claim_code : List ℕ
+claim_code =
+    [ dmb_word, svc_word, dmb_word, 0x3940_0020, 0xD280_0BC8, dmb_word, svc_word, dmb_word ]
+
+pub claim_registers : List ℕ
+claim_registers = [ 0, 131072, 1, 0, 0, 0, 0, 0, 63 ]
+
+seven : Store
+seven = record { patch = λ address. only_if (eqb address 131072) 7; is_unordered = false }
+
+mod _ {abi : Abi arm_chip} where
+  abbrev AfterRead : (n last : ℕ) (registers : List ℕ) → Type 0
+  AfterRead n last registers =
+      After {abi = abi} claim_code claim_registers 0 (ready (at n last (these registers)))
+        (patched seven.patch (first {abi = abi} claim_code claim_registers).memory.ram) page
+
+  has_read : AfterRead 3 dmb_word [ 1, 131072, 1, 0, 0, 0, 0, 0, 63 ]
+  unfolding small call_table claim_code claim_registers seven
+  has_read =
+      let asked =
+        calls (fences 0 (these claim_registers) (has_begun claim_code claim_registers) refl refl)
+          refl refl in
+      let answered_ =
+        answers [ [ 7 ] ] (pos 1) seven asked refl (λ _. refl) refl refl
+          (record {
+            finds = λ _ _ never. absurd (cc only never);
+            writes_bytes = λ _ _ new. grind only new;
+            is_drained = λ never. absurd never;
+          })
+          (λ _ inside. grind only inside) λ _ inside. grind only inside in
+      let rest : List ℕ = [ 131072, 1, 0, 0, 0, 0, 0, 63 ] in
+      let back =
+        returns {after = at 2 svc_word (these (1 ∷ rest))} answered_
+          (record { is_next = refl; has_result = refl; keeps = keeps_rest 1 0 rest }) in
+      fences 2 (these (1 ∷ rest)) back refl refl
+
+  has_loaded : AfterRead 6 dmb_word [ 7, 131072, 1, 0, 0, 0, 0, 0, 94 ]
+  unfolding small decoding all_from Words.load claim_code claim_registers seven
+  has_loaded =
+      let rest : List ℕ = [ 131072, 1, 0, 0, 0, 0, 0, 63 ] in
+      let loaded : AfterRead 4 0x3940_0020 (7 ∷ rest) =
+        does (load bits8 0 1 0) 0x3940_0020 anywhere anywhere has_read refl refl refl refl refl refl
+          (record {
+            is_at = refl;
+            register = λ k r. sets_one [] 7 1 rest r k;
+            flags = refl;
+            bytes = refl;
+          }) in
+      let numbered : AfterRead 5 0xD280_0BC8 [ 7, 131072, 1, 0, 0, 0, 0, 0, 94 ] =
+        does (movz 8 94 0) 0xD280_0BC8 nowhere nowhere loaded refl refl refl refl refl refl
+          (record {
+            is_at = refl;
+            register = λ k r. sets_one [ 7, 131072, 1, 0, 0, 0, 0, 0 ] 94 63 [] r k;
+            flags = refl;
+            bytes = refl;
+          }) in
+      fences 5 _ numbered refl refl
+
+  pub breaks_its_claim {κ μ} : {source : Source} {claim : Claim {κ, μ}}
+      → ((trace : List Event) → ¬ claim.ensures 7 trace)
+      → ¬ RunsWellOnArm
+          (host claim_code)
+          source claim
+          (first {abi = abi} claim_code claim_registers)
+  unfolding small claim_code
+  breaks_its_claim never well =
+      let asked = calls {found = ends_process (exited 7)} has_loaded refl refl in
+      let turns = then_ 0 asked.turns asked.runs (by_kernel asked.is_there ends tt) in
+      let keeps =
+        keeps_claim (host claim_code) (first claim_code claim_registers)
+          (is_start claim_code claim_registers) well turns in
+      ∥∥₁_elim (keeps.ensures 7 refl) ⊥_prop (never _)
+
+-- ## Its second thread traps
+
+-- `clone`, whose stack ends at 135,152. After `cbz x0`, the first thread stays at `b .`, and the new one gets to
+-- `udf #1`.
+pub clone_code : List ℕ
+clone_code = [ dmb_word, svc_word, dmb_word, 0xB400_0040, 0x1400_0000, 1 ]
+
+pub clone_registers : List ℕ
+clone_registers = [ 0x5_0F00, 135152, 1, 0, 0, 0, 0, 0, 220 ]
+
+child : (r : ℕ) → ℕ
+child r = cond (eqb r 31) 135152 (these [ 0, 135152, 1, 0, 0, 0, 0, 0, 220 ] r)
+
+-- A byte that is 0 changes nothing in `x3`.
+keeps_third : (r : ℕ) → child r % 2 ^ 64 ≡ cond (eqb r 3) 0 (child r % 2 ^ 64)
+unfolding child these
+keeps_third (suc (suc (suc zero))) = refl
+keeps_third _ = grind
+
+child_follows : Forked (at 1 dmb_word (these clone_registers)) (at 2 svc_word child)
+unfolding small clone_registers child
+child_follows = record {
+  is_next = refl;
+  has_result = refl;
+  has_stack = refl;
+  keeps = λ r keep.
+      let other : eqb r 31 ≡ false = grind_qf only keep in
+      rw other (keeps_rest 0 0x5_0F00 [ 135152, 1, 0, 0, 0, 0, 0, 220 ] r (grind_qf only keep));
+}
+
+mod _ {abi : Abi arm_chip} where
+  abbrev AfterClone : (n last : ℕ) → Type 0
+  AfterClone n last =
+      After {abi = abi} clone_code clone_registers 1 (ready (at n last child))
+        (first {abi = abi} clone_code clone_registers).memory.ram page
+
+  has_forked : AfterClone 5 0xB400_0040
+  unfolding small decoding does fences calls has_begun clone_code clone_registers child
+  has_forked =
+      let asked =
+        calls (fences 0 (these clone_registers) (has_begun clone_code clone_registers) refl refl)
+          refl refl in
+      let forked : AfterClone 2 svc_word = record {
+        now = _;
+        turns = then_ 0 asked.turns asked.runs (
+            by_kernel asked.is_there (grants_thread (at 2 svc_word child) 1 refl child_follows) tt);
+        is_there = refl;
+        is_mapped = refl;
+        runs = refl;
+      } in
+      does (cbz 0 2) 0xB400_0040 nowhere nowhere (fences 2 child forked refl refl) refl refl refl
+        refl refl refl (record { is_at = refl; register = refl; flags = refl; bytes = refl })
+
+  pub second_thread_traps {κ μ} : {source : Source} {claim : Claim {κ, μ}}
+      → ¬ RunsWellOnArm
+          (host clone_code)
+          source claim
+          (first {abi = abi} clone_code clone_registers)
+  unfolding small clone_code clone_registers child
+  second_thread_traps well =
+      let (rights, _, may, _) =
+        must_run (is_start clone_code clone_registers) well has_forked refl in
+      let (_, is_it, _) = runs_plainly (image_of clone_code) rights _ 1 refl none_is_1 may in
+      absurd (cc only (is_it, means_nothing))
+
+-- ## Its two threads meet too soon
+
+-- `clone` as before. After `cbz x0`, the first thread goes on at `a`, and the new one does `f` and stays at `b .`. In
+-- both, `x1` is 135,152.
+abbrev forking : (a b c d e f : ℕ) → List ℕ
+forking a b c d e f = [ dmb_word, svc_word, dmb_word, 0xB400_00C0, a, b, c, d, e, f, 0x1400_0000 ]
+
+parent_registers : List ℕ
+parent_registers = [ 2, 135152, 1, 0, 0, 0, 0, 0, 220 ]
+
+-- The first one does `mov x8, #number` and calls Linux with that.
+abbrev number_word : (number : ℕ) → ℕ
+number_word number = 0xD280_0008 + 32 * number
+
+abbrev calling : (number f : ℕ) → List ℕ
+calling number f = forking (number_word number) dmb_word svc_word dmb_word 0x1400_0000 f
+
+call_registers : (number : ℕ) → List ℕ
+call_registers number = [ 2, 135152, 1, 0, 0, 0, 0, 0, number ]
+
+-- It calls `write(2, 135152, 1)`, while the new one stores to that byte with `strb`. No fence lies between.
+pub hasty_code : List ℕ
+hasty_code = calling 64 0x3900_0023
+
+-- It calls `read(2, 135152, 1)`, while the new one loads that byte with `ldrb`.
+pub filling_code : List ℕ
+filling_code = calling 63 0x3940_0023
+
+-- The first one loads that byte with `ldrb` and exits, while the new one stores it with `stlrb`.
+pub racing_code : List ℕ
+racing_code = forking 0x3940_0023 0xD280_0BC8 dmb_word svc_word dmb_word 0x089F_FC22
+
+mod _ {abi : Abi arm_chip} where
+  abbrev AfterFork : (code : List ℕ) → ThreadId → Task (processor_of arm_chip abi) → Type 0
+  AfterFork code id task =
+      After {abi = abi} code clone_registers id task
+        (first {abi = abi} code clone_registers).memory.ram page
+
+  mod _ (a b c d e f : ℕ) where
+    child_goes_on : AfterFork (forking a b c d e f) 1 (ready (at 9 0xB400_00C0 child))
+    unfolding small decoding does fences calls has_begun clone_registers child
+    child_goes_on =
+        let asked =
+          calls
+            (fences 0 (these clone_registers) (has_begun (forking a b c d e f) clone_registers) refl
+              refl)
+            refl refl in
+        let forked : AfterFork (forking a b c d e f) 1 (ready (at 2 svc_word child)) = record {
+          now = _;
+          turns = then_ 0 asked.turns asked.runs (
+              by_kernel asked.is_there (grants_thread (at 2 svc_word child) 1 refl child_follows)
+                tt);
+          is_there = refl;
+          is_mapped = refl;
+          runs = refl;
+        } in
+        does (cbz 0 6) 0xB400_00C0 nowhere nowhere (fences 2 child forked refl refl) refl refl refl
+          refl refl refl (record { is_at = refl; register = refl; flags = refl; bytes = refl })
+
+    parent_goes_on :
+        AfterFork (forking a b c d e f) 0 (ready (at 4 0xB400_00C0 (these parent_registers)))
+    unfolding small decoding does fences calls has_begun child_goes_on clone_registers child
+        parent_registers
+    parent_goes_on =
+        let is_in : AfterFork (forking a b c d e f) 0
+            (in_kernel (at 1 dmb_word (these clone_registers)) _ (answered (pos 2))) =
+          record {
+            now = child_goes_on.now;
+            turns = child_goes_on.turns;
+            is_there = refl;
+            is_mapped = refl;
+            runs = refl;
+          } in
+        let back = returns {after = at 2 svc_word (these parent_registers)} is_in (record {
+          is_next = refl;
+          has_result = refl;
+          keeps = keeps_rest 2 0x5_0F00 [ 135152, 1, 0, 0, 0, 0, 0, 220 ];
+        }) in
+        does (cbz 0 6) 0xB400_00C0 nowhere nowhere
+          (fences 2 (these parent_registers) back refl refl) refl refl refl refl refl refl
+          (record { is_at = refl; register = refl; flags = refl; bytes = refl })
+
+  is_about_to_call : (number f : ℕ)
+      → (let begun = at 4 0xB400_00C0 (these parent_registers) in
+          (called_at (image_of (calling number f)) begun ≡ none)
+          × IsWord (image_of (calling number f)) (number_word number) begun)
+      → decode (number_word number) ≡ some (movz 8 number 0)
+      → AfterFork
+          (calling number f)
+          0
+          (ready (at 5 (number_word number) (these (call_registers number))))
+  unfolding small does returns fences calls has_begun child_goes_on parent_goes_on clone_registers
+      child parent_registers call_registers
+  is_about_to_call number f (is_no_call, is_word) is_it =
+      let once : number ≡ number * 1 = omega in
+      does (movz 8 number 0) (number_word number) nowhere nowhere
+        (parent_goes_on (number_word number) dmb_word svc_word dmb_word 0x1400_0000 f) is_no_call
+        is_word is_it refl refl refl
+        (record {
+          is_at = refl;
+          register = λ k r.
+              (sets_one [ 2, 135152, 1, 0, 0, 0, 0, 0 ] number 220 [] r
+                  ∙ ap (λ n. cond (eqb r 8) (n % 2 ^ 64) (these parent_registers r % 2 ^ 64)) once)
+                k;
+          flags = refl;
+          bytes = refl;
+        })
+
+  pub calls_too_soon {κ μ} : {source : Source} {claim : Claim {κ, μ}}
+      → ¬ RunsWellOnArm
+          (host hasty_code)
+          source claim
+          (first {abi = abi} hasty_code clone_registers)
+  unfolding small decoding all_from does returns fences calls has_begun child_goes_on parent_goes_on
+      is_about_to_call hasty_code clone_registers child parent_registers call_registers
+  calls_too_soon well =
+      let begins = is_start {abi = abi} hasty_code clone_registers in
+      let asks = is_about_to_call 64 0x3900_0023 (refl, refl) refl in
+      let before : Cpu Registers = record {
+        registers = at 9 0xB400_00C0 child;
+        bytes = (first {abi = abi} hasty_code clone_registers).memory.ram;
+      } in
+      let after : Cpu Registers = record {
+        registers = at 10 0x3900_0023 child;
+        bytes = stored 1 135152 0 before.bytes;
+      } in
+      is_not_handed_over (host hasty_code) (first hasty_code clone_registers) begins well asks.turns
+        asks.runs {id = 0} {other = 1} (λ same. cc only same) refl refl
+        (shows_it {before = before} {after = after} (store bits8 3 1 0) 0x3900_0023 refl refl refl
+          refl (record { is_at = refl; register = refl; flags = refl; bytes = refl }))
+        (does_its_access (image_of hasty_code) anywhere anywhere 65572 (core_in before) begins.are
+          (core_in after) (store bits8 3 1 0) refl refl)
+        refl refl
+        (shows_it
+          {after = record {
+            registers = at 6 dmb_word (these (call_registers 64));
+            bytes = after.bytes;
+          }}
+          dmb dmb_word refl refl refl refl
+          (record { is_at = refl; register = refl; flags = refl; bytes = refl }))
+        refl (λ _. refl) 135152 _ (inl (refl, refl, refl))
+
+  pub fills_too_soon {κ μ} : {source : Source} {claim : Claim {κ, μ}}
+      → ¬ RunsWellOnArm
+          (host filling_code)
+          source claim
+          (first {abi = abi} filling_code clone_registers)
+  unfolding small decoding all_from does returns fences calls has_begun child_goes_on parent_goes_on
+      is_about_to_call filling_code clone_registers child parent_registers call_registers Words.load
+  fills_too_soon well =
+      let begins = is_start {abi = abi} filling_code clone_registers in
+      let asks = is_about_to_call 63 0x3940_0023 (refl, refl) refl in
+      let bytes = (first {abi = abi} filling_code clone_registers).memory.ram in
+      let before : Cpu Registers = record { registers = at 9 0xB400_00C0 child; bytes = bytes } in
+      let after : Cpu Registers = record { registers = at 10 0x3940_0023 child; bytes = bytes } in
+      is_not_handed_over (host filling_code) (first filling_code clone_registers) begins well
+        asks.turns asks.runs {id = 0} {other = 1} (λ same. cc only same) refl refl
+        (shows_it {before = before} {after = after} (load bits8 3 1 0) 0x3940_0023 refl refl refl
+          refl
+          (record { is_at = refl; register = λ k r. keeps_third r k; flags = refl; bytes = refl }))
+        (does_its_access (image_of filling_code) anywhere anywhere 65572 (core_in before) begins.are
+          (core_in after) (load bits8 3 1 0) refl refl)
+        refl refl
+        (shows_it
+          {after = record { registers = at 6 dmb_word (these (call_registers 63)); bytes = bytes }}
+          dmb dmb_word refl refl refl refl
+          (record { is_at = refl; register = refl; flags = refl; bytes = refl }))
+        refl (λ _. refl) 135152 _ (inr (refl, refl))
+
+  pub reads_too_soon {κ μ} : {source : Source} {claim : Claim {κ, μ}}
+      → ¬ RunsWellOnArm
+          (host racing_code)
+          source claim
+          (first {abi = abi} racing_code clone_registers)
+  unfolding small decoding all_from does returns fences calls has_begun child_goes_on parent_goes_on
+      racing_code clone_registers child parent_registers Words.load stored
+  reads_too_soon well =
+      let image = image_of racing_code in
+      let begins = is_start {abi = abi} racing_code clone_registers in
+      let goes = parent_goes_on 0x3940_0023 0xD280_0BC8 dmb_word svc_word dmb_word 0x089F_FC22 in
+      let before : Cpu Registers = record {
+        registers = at 9 0xB400_00C0 child;
+        bytes = (first {abi = abi} racing_code clone_registers).memory.ram;
+      } in
+      let after : Cpu Registers = record {
+        registers = at 10 0x089F_FC22 child;
+        bytes = stored 1 135152 1 before.bytes;
+      } in
+      let own : Cpu Registers = record {
+        registers = at 4 0xB400_00C0 (these parent_registers);
+        bytes = after.bytes;
+      } in
+      let loaded : Cpu Registers = record {
+        registers = at 5 0x3940_0023 (these [ 2, 135152, 1, 1, 0, 0, 0, 0, 220 ]);
+        bytes = after.bytes;
+      } in
+      is_not_loaded (host racing_code) (first racing_code clone_registers) begins well goes.turns
+        goes.runs {id = 0} {other = 1} (λ same. cc only same) refl refl
+        (shows_it {before = before} {after = after} (stlr bits8 2 1) 0x089F_FC22 refl refl refl refl
+          (record { is_at = refl; register = refl; flags = refl; bytes = refl }))
+        (does_its_access image anywhere anywhere 65572 (core_in before) begins.are (core_in after)
+          (stlr bits8 2 1) refl refl)
+        refl refl
+        (shows_it {before = own} {after = loaded} (load bits8 3 1 0) 0x3940_0023 refl refl refl refl
+          (record {
+            is_at = refl;
+            register = λ k r. sets_one [ 2, 135152, 1 ] 1 0 [ 0, 0, 0, 0, 220 ] r k;
+            flags = refl;
+            bytes = refl;
+          }))
+        (does_its_access image anywhere anywhere 65552 (core_in own)
+          (are_stored 1 135152 1 before.bytes begins.are) (core_in loaded) (load bits8 3 1 0) refl
+          refl)
+        135152 1 refl refl
+
+-- ## It compares too soon
+
+-- `ldrb w0, [x1]`, `casalb w0, w2, [x1]` and `b .`. No branch lies between the first two.
+pub comparing_code : List ℕ
+comparing_code = [ 0x3940_0020, 0x08E0_FC22, 0x1400_0000 ]
+
+pub comparing_registers : List ℕ
+comparing_registers = [ 0, 131072, 1 ]
+
+mod _ {abi : Abi arm_chip} where
+  pub compares_too_soon {κ μ} : {source : Source} {claim : Claim {κ, μ}}
+      → ¬ RunsWellOnArm
+          (host comparing_code)
+          source claim
+          (first {abi = abi} comparing_code comparing_registers)
+  unfolding small decoding all_from Words.load comparing_code comparing_registers
+  compares_too_soon well =
+      let begins = is_start {abi = abi} comparing_code comparing_registers in
+      let before : Cpu Registers = record {
+        registers = at 0 0 (these comparing_registers);
+        bytes = (first {abi = abi} comparing_code comparing_registers).memory.ram;
+      } in
+      let after : Cpu Registers = record {
+        registers = at 1 0x3940_0020 (these comparing_registers);
+        bytes = before.bytes;
+      } in
+      is_not_steered (host comparing_code) (first comparing_code comparing_registers) begins well
+        refl {id = 0} refl refl
+        (shows_it {before = before} {after = after} (load bits8 0 1 0) 0x3940_0020 refl refl refl
+          refl
+          (record {
+            is_at = refl;
+            register = λ k r. sets_one [] 0 0 [ 131072, 1 ] r k;
+            flags = refl;
+            bytes = refl;
+          }))
+        (does_its_access (image_of comparing_code) anywhere anywhere 65536 (core_in before)
+          begins.are (core_in after) (load bits8 0 1 0) refl refl)
+        (record { does = casal; size = bits8; rs = 0; rt = 2; rn = 1 })
+        (record { fits = refl; is_word = refl }) refl refl refl

@@ -14,7 +14,7 @@ from Rattle.link.specs.Loading use HasBytes, ProcessImage, Rights, executable, r
 from Rattle.link.specs.Placement use
     AreTogether, FitsEachCopy, HasBounds, IsInRange, Labels, end_of_item, start_of_item
 from Rattle.object.specs.Code use has_near, relocate
-from Rattle.object.specs.Contents use align_of, pointers_of, relocations_of, size_of
+from Rattle.object.specs.Contents use align_of, relocations_of, size_of
 from Rattle.object.specs.Object use Definition, Object, symbol_of
 from Rattle.object.specs.Types.Contents use Contents
 from Rattle.object.types use

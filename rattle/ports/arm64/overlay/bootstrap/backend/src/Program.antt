@@ -7,6 +7,8 @@
 
 from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌
 from Rattle.link.specs.Internal.Elf use load_address
+from Rattle.link.specs.Internal.Sections use in_pages
+from Rattle.link.types use ThreadLocals
 from Rattle.object.specs.Object use Definition
 from Rattle.object.specs.Types.Contents use Contents
 from Rattle.object.types use IgnoreAction, Settings, contents-Contents as Kinds
@@ -23,8 +25,9 @@ from RattleMini.Data use descriptor_datum, local_contents, static_datum, table_d
 from RattleMini.Item use
     Item, Places, descriptor_item, function_item, local_item, routine_item, static_item, table_item
 use RattleMini.Linker
-from RattleMini.Linker.Directory use Hints, places
-from RattleMini.Runtime use map_code, region_for, reserve, runtime_definitions, start_code
+from RattleMini.Linker.Directory use Hints, places, start_of
+from RattleMini.Runtime use
+    map_code, region_for, reserve, runtime_definitions, spawn_code, start_code
 from RattleMini.Source use Source, program_with
 from native.Bool use eqb, ltb
 from native.List use length
@@ -40,6 +43,9 @@ usual_config = record {
   table_space = 0;
   inputs = none;
 }
+
+abbrev pub first_local : Hints → ℕ
+first_local hints = load_address + start_of hints.sizes ThreadLocals
 
 abbrev pub as_contents : Code → Contents
 as_contents code = Kinds.Code (record { bytes = bytes_of code; relocations = [] })
@@ -145,31 +151,35 @@ mod _ (source : Source) (ids : List StaticId) where
     abbrev pub address_of : Item → Option ℕ
     address_of item = bind (known item) λ offset. some (load_address + offset)
 
-    -- `locals` is the size of the thread locals.
-    abbrev pub runtime : (locals : ℕ) → Option (List Definition)
-    runtime locals =
+    -- `locals` is the size of the thread locals, and `first` the address of the first in the executable.
+    abbrev pub runtime : (locals first : ℕ) → Option (List Definition)
+    runtime locals first =
         let region = region_for usual_config.stack_size locals in
         bind (address_of (function_item (main_callee source)))
           λ main. bind (address_of (routine_item Settings))
             λ slots. bind (address_of (routine_item IgnoreAction))
               λ action. bind (address_of (static_item 2001))
                 λ bounds.
-                  only_if (is_valid (start_code bounds action main) && is_valid (map_code slots region))
-                    (runtime_definitions bounds action slots main region)
+                  only_if
+                    (is_valid (start_code bounds action main)
+                    && (is_valid (map_code slots region)
+                      && is_valid (spawn_code slots region (in_pages locals) first)))
+                    (runtime_definitions bounds action slots main region (in_pages locals) first)
 
-    abbrev pub runtime_or_nothing : (locals : ℕ) → Unit {0} → List Definition
-    runtime_or_nothing locals _ = elim (runtime locals) [ some it ↦ it | none ↦ [] ]
+    abbrev pub runtime_or_nothing : (locals first : ℕ) → Unit {0} → List Definition
+    runtime_or_nothing locals first _ = elim (runtime locals first) [ some it ↦ it | none ↦ [] ]
 
     unfoldable pub is_complete : Bool
     is_complete =
         elim (source.functions source.main) [ some f ↦ is_like_main f | none ↦ false ]
-        && (is_some (runtime 0) && (all has_static ids && are_distinct ids))
+        && (is_some (runtime 0 0) && (all has_static ids && are_distinct ids))
 
   mod _ (hints : Hints) where
     abbrev pub linked_piece : (index : ℕ) → Option (List ℕ)
     linked_piece =
-        Linker.piece hints (runtime_or_nothing (places hints) hints.sizes.locals) (define (places hints))
-          (code_for (places hints))
+        Linker.piece hints
+          (runtime_or_nothing (places hints) hints.sizes.locals (first_local hints))
+          (define (places hints)) (code_for (places hints))
 
     -- The executable is the pieces below `Linker.piece_count`, if all of them have a value.
     unfoldable pub piece : (index : ℕ) → Option (List ℕ)

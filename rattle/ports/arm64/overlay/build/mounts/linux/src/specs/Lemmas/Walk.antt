@@ -1,0 +1,100 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- New for ARM64.
+
+-- What a thread does by itself, by its registers and by what it loads. It goes on until its next call, or until a
+-- `casal` without its `cbz`. `Story.antt` says how it goes on from there.
+
+use ArmMemory.Arm as Arm
+from ArmMemory.Arm use Execution
+from ArmMemory.Needs use Use, for_value, for_way
+from ArmMemory.Program use Request
+from Prim.Native.Nat use suc, zero, ℕ
+from Rattle.assembler.specs.Arm64.Processor use Registers
+from Rattle.linux.specs.Effects use
+    Does, Flow, Loads, Sources, all_of, no_sources, sources_after, waited_for
+from Rattle.linux.specs.Lemmas.Turn use Own, Turn, asked, flow_at, next_turn, went_with
+from RattleFunction.Processor use Cpu, Image
+from RattleMemory.Memory use ThreadId
+from std.Bool use false, true, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+-- ## The program
+
+-- The loads are numbered as the thread does them, each with all else that other threads can see.
+pub record Thread : Type 0 where
+  pub own : Own
+  pub sources : Sources
+
+-- No register that a thread starts with comes from a load. After a call that isn't so, but there it doesn't matter.
+abbrev pub begun : Own → Thread
+begun own = record { own = own; sources = no_sources }
+
+abbrev pub moved : (n : ℕ) → Turn → Option Arm.Instruction → Thread → Thread
+moved n turn it now = record {
+  own = went_with turn now.own it;
+  sources = sources_after n (flow_at turn) it now.sources;
+}
+
+pub data End : Type 0 where
+  asks : Turn → Request → Thread → End  -- it is about to ask for this
+  -- It does nothing more by itself, and `rest` is what comes then.
+  stops : Thread → (n : ℕ) (rest : List Arm.Instruction) → End
+  tires : End  -- it has done as many instructions as it may
+
+-- It goes on until it has done all of these, and is about to do one more that other threads can see.
+unfoldable pub walk : Image → (fuel : ℕ) → Thread → (n : ℕ) → List Arm.Instruction → End
+walk _ zero _ _ _ = tires
+walk image (suc fuel) now n done = elim (next_turn image now.own) [
+  | none ↦ stops now n done
+  | some turn ↦ elim (asked turn now.own) [
+    | none ↦ walk image fuel (moved n turn none now) n done
+    | some r ↦ elim done [
+      | [] ↦ asks turn r now
+      | it ∷ rest ↦ walk image fuel (moved n turn (some it) now) (suc n) rest
+    ]
+  ]
+]
+
+-- What its next instruction needs: for where the thread goes up to there, and for what it stores.
+abbrev pub way_at : Turn → Sources → Loads
+way_at turn was m = was.way m || all_of was.register (flow_at turn).steers m
+
+abbrev pub value_at : Turn → Sources → Loads
+value_at turn was = all_of was.register (flow_at turn).stored
+
+abbrev pub used_at : End → Use → Loads
+used_at (asks turn _ now) for_way = way_at turn now.sources
+used_at (asks turn _ now) for_value = value_at turn now.sources
+used_at (stops now _ _) for_way = now.sources.way
+used_at (stops _ _ _) for_value = λ _. false
+used_at tires _ = λ _. true  -- nothing is known of where it is
+
+-- ## In an execution
+
+-- What thread `id` does by itself, from the `first`-th instruction of the execution on, up to the `n`-th. It is as in
+-- `Parallel.antt`, with a count of all that it did. `Does` lets it do any `casal`.
+mod _ (image : Image) (x : Execution) (id : ThreadId) (first : ℕ) (start : Registers)
+    (sources : Sources) where
+  pub data Goes : (n count : ℕ) → Registers → Sources → Type 0 where
+    begins : Goes first 0 start sources
+    others : {n count : ℕ} {now : Registers} {was : Sources}
+        → Goes n count now was
+        → ¬ (x.thread n ≡ id)
+        → Goes (suc n) count now was
+    works : {n count : ℕ} {before after : Cpu Registers} {flow : Flow} {was : Sources}
+        → Goes n count before.registers was
+        → Does image before after flow none
+        → Goes n (suc count) after.registers (sources_after n flow none was)
+    shows :
+        {n count : ℕ} {before after : Cpu Registers} {flow : Flow} {was : Sources}
+        {it : Arm.Instruction}
+        → Goes n count before.registers was
+        → Does image before after flow (some it)
+        → x.thread n ≡ id
+        → x.does n ≡ it
+        → ((m : ℕ) → waited_for n flow (some it) was m ≡ true → x.needs n m ≡ true)
+        → Goes (suc n) (suc count) after.registers (sources_after n flow (some it) was)

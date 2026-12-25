@@ -1,0 +1,225 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- New for ARM64.
+
+-- Each step that Linux has for a call in Rattle's machine is one of `Parallel.antt` too, if no store is in a buffer and
+-- Linux has seen what the call uses.
+
+from ArmMemory.Arm use Execution, dmb_ish, ldapr
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌
+from Rattle.assembler.specs.Arm64.Processor use Registers, arm_chip
+from Rattle.assembler.specs.Running use Abi, processor_of
+from Rattle.linux.specs.Effects use span_of
+from Rattle.linux.specs.Lemmas.Covered use IsCovered
+use Rattle.linux.specs.Parallel as Parallel
+from Rattle.linux.specs.Parallel use IsAlike, IsBy, State, Step, just, serves
+from RattleLanguage.Bytes use Range, in_range, range
+from RattleMemory.Memory use ThreadId
+from RattleThreads.Buffers use Buffered, CanAct, Store, seen_by, stores
+from RattleThreads.Kernel use
+    Service, Size, answer_at, bytes_in, kernel_reads, kernel_writes, memory_size, stack_limit, waits
+use RattleThreads.Machine as Machine
+from RattleThreads.Machine use
+    Host, IsAnswer, KernelStep, Phase, Process, abandoned, abandons, answered, asleep, clobbers,
+    clobbers_early, copies, copying, ends, entered, gathers, grants_pages, grants_stack,
+    grants_thread, has_advised, has_copied, has_discarded, has_set_up, has_told, has_yielded,
+    holding, in_kernel, keeps_pages, moves_pages, refuses_move, refuses_pages, refuses_stack,
+    refuses_thread, removes_pages, replies, reserves_pages, retries, sends, set_up, settles,
+    skips_sleep, starts_discard, stops_sleeping, takes_advice, tells_size, uses_stack, wakes_some,
+    with_task, withdrawn, withdraws, word_at
+from RattleThreads.Proofs.Lending use filled_is_written
+from RattleThreads.Proofs.Protocol use same_sent
+from RattleThreads.Proofs.Steps.Veil use same_filled
+from std.Bool use Bool, false, true, ◌||◌
+from std.Option use Option, some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- What the next step of a call needs to know of memory, at most. While Linux stores the answer, it needs only that.
+abbrev pub is_used : Service → Phase → (address : ℕ) → Bool
+is_used service phase address = elim phase [
+  | copying _ _ ↦ kernel_writes service address
+  | asleep _ ↦ false
+  | abandoned ↦ false
+  | withdrawn ↦ false
+  | answered _ ↦ false
+  | _ ↦ kernel_reads service address || kernel_writes service address
+]
+
+mod _ (a b : ℕ → ℕ) where
+  abbrev AgreeAt : (tests : ℕ → Bool) → Type 0
+  AgreeAt tests = (address : ℕ) → tests address ≡ true → a address ≡ b address
+
+  pub same_bytes : (start size : ℕ)
+      → AgreeAt (in_range (range start size))
+      → bytes_in a start size ≡ bytes_in b start size
+  same_bytes _ zero _ = refl
+  same_bytes start (suc size) same =
+      let first : a start ≡ b start = same start grind in
+      let rest = same_bytes (suc start) size λ address inside. same address (grind only inside) in
+      cc only (first, rest)
+
+  same_word : (at : ℕ) → AgreeAt (in_range (range at 4)) → word_at a at ≡ word_at b at
+  same_word at same =
+      cc only (same at grind, same (at + 1) grind, same (at + 2) grind, same (at + 3) grind)
+
+-- What it stores doesn't depend on memory.
+stores_too : {memory : Buffered} (other : ℕ → ℕ) {id : ThreadId} (piece : Store)
+    → CanAct memory id (stores piece)
+    → CanAct (just other) id (stores piece)
+stores_too _ _ can = record {
+  finds = λ _ _ never. absurd (cc only never);
+  writes_bytes = can.writes_bytes;
+  is_drained = λ never. absurd never;
+}
+
+mod _ {abi : Abi arm_chip} (host : Host (processor_of arm_chip abi))
+    (now : Process (processor_of arm_chip abi)) (id : ThreadId) (registers : Registers) where
+  abbrev From : (bytes : ℕ → ℕ)
+      → Service
+      → (phase next : Phase) → Process (processor_of arm_chip abi)
+      → Type 0
+  From bytes = KernelStep host (record now { memory = just bytes }) id registers
+
+  abbrev Goes : (bytes : ℕ → ℕ)
+      → Service
+      → (phase next : Phase) → Process (processor_of arm_chip abi)
+      → Type 0
+  Goes bytes service phase next after =
+      (memory : Buffered) × (into : Phase) × IsAlike service into next
+      × From bytes service phase into (record after { memory = memory })
+
+  same_answer : (size : Size) (place : ℕ) (a b : ℕ → ℕ)
+      → AgreeAt a b (in_range (answer_at size place))
+      → IsAnswer host size place a
+      → IsAnswer host size place b
+  same_answer memory_size _ _ _ _ _ = tt
+  same_answer stack_limit place a b same answers = cc only (answers,
+      same_word a b place λ address inside. same address (grind only inside),
+      same_word a b (place + 4) λ address inside. same address (grind only inside))
+
+  -- The same step, whatever is in the bytes that the call doesn't use now.
+  same_step :
+      (a b : ℕ → ℕ) {service : Service} {phase next : Phase}
+      {after : Process (processor_of arm_chip abi)}
+      → IsCovered service
+      → ((address : ℕ)
+          → is_used service phase address ≡ true
+          → seen_by after.memory id address ≡ b address)
+      → ¬ (next ≡ asleep true)
+      → From a service phase next after
+      → Goes b service phase next after
+  same_step _ _ _ _ _ reserves_pages = (_, _, refl, reserves_pages)
+  same_step _ _ _ _ _ (grants_pages start is_whole is_low fits is_free) =
+      (_, _, refl, grants_pages start is_whole is_low fits is_free)
+  same_step _ _ _ _ _ (refuses_pages error) = (_, _, refl, refuses_pages error)
+  same_step _ _ _ _ _ (removes_pages result _) = (_, _, refl, removes_pages result refl)
+  same_step _ _ _ _ _ (keeps_pages result _) = (_, _, refl, keeps_pages result refl)
+  same_step _ _ never _ _ (moves_pages _ _ _ _ _) = absurd never
+  same_step _ _ never _ _ (refuses_move _) = absurd never
+  same_step _ _ _ _ _ takes_advice = (_, _, refl, takes_advice)
+  same_step _ _ _ _ _ (has_advised result) = (_, _, refl, has_advised result)
+  same_step _ _ _ _ _ (starts_discard _) = (_, _, refl, starts_discard refl)
+  same_step _ _ _ _ _ (has_discarded result) = (_, _, refl, has_discarded result)
+  same_step _ _ _ _ _ (grants_thread child number _ forks) =
+      (_, _, refl, grants_thread child number refl forks)
+  same_step _ _ _ _ _ (refuses_thread error) = (_, _, refl, refuses_thread error)
+  same_step _ _ _ _ _ set_up = (_, _, refl, set_up)
+  same_step _ _ _ _ _ (has_set_up _) = (_, _, refl, has_set_up refl)
+  same_step _ _ _ _ _ (tells_size wanted answers) =
+      (_, _, (λ _ _. refl, refl), tells_size wanted answers)
+  same_step a b _ same _ (has_told {size} {place} answers) =
+      (_, _, refl, has_told (same_answer size place a b same answers))
+  same_step _ _ _ _ _ (grants_stack bytes is_there) = (_, _, refl, grants_stack bytes is_there)
+  same_step _ _ _ _ _ refuses_stack = (_, _, refl, refuses_stack)
+  same_step _ _ _ _ _ ends = (_, _, refl, ends)
+  same_step _ _ _ _ never (Machine.sleeps _ _) = absurd (never refl)
+  same_step _ _ _ _ _ retries = (_, _, refl, retries)
+  same_step _ _ _ _ _ settles = (_, _, refl, settles)
+  same_step _ _ _ _ _ (skips_sleep result) = (_, _, refl, skips_sleep result)
+  same_step _ _ _ _ _ (stops_sleeping result) = (_, _, refl, stops_sleeping result)
+  same_step _ _ _ _ _ (has_yielded result) = (_, _, refl, has_yielded result)
+  same_step _ _ _ _ _ (wakes_some is_woken result _ sleep enough) =
+      (_, _, refl, wakes_some is_woken result (λ _ _. refl) sleep enough)
+  same_step a b _ same _ (gathers {it}) = (_, _,
+      ap holding (sym (same_sent a b it.sent λ address is_sent. same address (rw is_sent refl))),
+      gathers)
+  same_step _ b _ _ _ (uses_stack piece can inside) =
+      (_, _, refl, uses_stack piece (stores_too b piece can) inside)
+  same_step _ _ _ _ _ sends = (_, _, refl, sends)
+  same_step a b _ same _ (replies {it} row received result event is_it has_row allows fits fills) =
+      (_, _,
+        (λ address is_filled.
+            same_filled it.filled received b a address (sym (same address (grind only is_filled))),
+          refl),
+        replies row received result event is_it has_row allows fits fills)
+  same_step _ b _ _ _ (copies piece can inside) =
+      (_, _, (λ _ _. refl, refl), copies piece (stores_too b piece can) inside)
+  same_step a b {service} _ same _ (has_copied copied) = (_, _, refl,
+      has_copied λ address is_filled.
+        sym (same address (filled_is_written service address is_filled)) ∙ copied address is_filled)
+  same_step _ _ _ _ _ abandons = (_, _, refl, abandons)
+  same_step _ b _ _ _ (clobbers piece can inside) =
+      (_, _, refl, clobbers piece (stores_too b piece can) inside)
+  same_step _ _ _ _ _ withdraws = (_, _, refl, withdraws)
+  same_step _ b _ _ _ (clobbers_early piece can inside) =
+      (_, _, refl, clobbers_early piece (stores_too b piece can) inside)
+
+mod _ {abi : Abi arm_chip} (host : Host (processor_of arm_chip abi)) (x : Execution) {n : ℕ}
+    {now : State host} {id : ThreadId} {registers : Registers} where
+  -- Linux has seen what memory has, where the call uses it.
+  abbrev pub HasSeen : Service → Phase → (bytes : ℕ → ℕ) → Type 0
+  HasSeen service phase bytes =
+      (address : ℕ)
+      → is_used service phase address ≡ true
+      → now.seen id address ≡ some (bytes address)
+
+  pub is_served :
+      {service : Service} {phase next : Phase} {bytes : ℕ → ℕ}
+      {after : Process (processor_of arm_chip abi)}
+      → now.process.tasks id ≡ in_kernel registers service phase
+      → IsCovered service
+      → KernelStep host
+          (record now.process { memory = just bytes })
+          id registers service phase next after
+      → HasSeen service phase (seen_by after.memory id)
+      → ¬ (next ≡ asleep true)
+      → IsBy host x id n dmb_ish
+      → Step host x n now id (suc n) (record now {
+        process =
+            with_task
+              (record after { memory = now.process.memory })
+              id
+              (in_kernel registers service next);
+      })
+  is_served {bytes} {after} is_there covered step has_seen is_awake is_by =
+      serves {after = record after { memory = now.process.memory }} is_there
+        (λ other holds.
+          same_step host now.process id registers bytes other covered
+            (λ address used. sym (holds address _ (has_seen address used))) is_awake step)
+        is_awake is_by
+
+  -- Arm has this load only at a multiple of 4, and at any other address Linux gives EINVAL.
+  pub falls_asleep :
+      {address expected : ℕ} {timeout : Option Range} {bytes : ℕ → ℕ}
+      {after : Process (processor_of arm_chip abi)}
+      → now.process.tasks id ≡ in_kernel registers (waits address expected timeout) entered
+      → KernelStep host
+          (record now.process { memory = just bytes })
+          id registers
+          (waits address expected timeout)
+          entered
+          (asleep true)
+          after
+      → IsBy host x id n dmb_ish
+      → IsBy host x id (suc n) (ldapr (span_of bytes address 4))
+      → IsBy host x id (suc (suc n)) dmb_ish
+      → Step host x n now id (suc (suc (suc n))) (record now {
+        process =
+            with_task
+              (record after { memory = now.process.memory })
+              id
+              (in_kernel registers (waits address expected timeout) (asleep true));
+      })
+  falls_asleep {bytes} is_there (Machine.sleeps _ is_expected) =
+      Parallel.sleeps bytes is_there is_expected

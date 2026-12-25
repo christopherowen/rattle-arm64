@@ -3,35 +3,38 @@
 --
 -- New for ARM64, and in part follows Rattle's code and proofs for x86-64.
 
--- A routine's code on the small machine, as the theorem about whole programs sees it. No routine
--- writes memory by an ordinary instruction.
+-- A routine's code on the small machine, as the theorem about whole programs sees it. An ordinary
+-- instruction of a routine writes only below the stack pointer.
 
 from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌<◌, ◌^◌
-from Rattle.assembler.specs.Arm64.Instructions use movz, ret, svc
+from Rattle.assembler.specs.Arm64.Instructions use Instruction, dmb, encode, movz, ret, svc
 from Rattle.assembler.specs.Arm64.Machine use Core, fetched, set_register
 from Rattle.assembler.specs.Arm64.Processor use
-    Registers, arm_chip, around, code_text, core_in, register_in
+    IsWord, MayRun, Registers, Step, arm_chip, around, code_text, core_in, register_in
 from Rattle.assembler.specs.Follows use HasText, Shows
 from Rattle.assembler.specs.Lemmas.Chip use arm_follows
 from Rattle.assembler.specs.Running use Abi, processor_of
-from Rattle.linux.specs.Kernel use Resumed, linux_for, service_of, svc_word, usual_answer
-from RattleFunction.Processor use Image, plain
+from Rattle.linux.specs.Kernel use
+    Resumed, dmb_word, is_fenced, linux_for, may_change, service_of, svc_word, usual_answer
+from RattleFunction.Processor use Cpu, Image, plain
 from RattleIntegers.Integer use ℤ
 from RattleLanguage.Bytes use in_range
+from RattleLanguage.Options use is_some, only_if
 from RattleLanguage.Syntax use i64
 from RattleLanguage.Value use from_bits
 from RattleMini.Arm64.Code use emit
-from RattleMini.Code use size_of, ◌++◌
 from RattleMini.Runtime use ask, back
-from RattleMiniProof.Arm64.Running use AreWords, From, Goal, emitted, run, step_to
+from RattleMiniProof.Arm64.Running use
+    AreWords, From, Goal, emitted, run, same_place, step_to, steps_to
 from RattleMiniProof.Machine.Placed use At, first_of, past, past-join, rest_of
 from RattleThreads.Build use Build
 from RattleThreads.Kernel use Kernel, Service
+from RattleThreads.Machine use Host
 from RattleThreads.Stubs use
     Condition, HasImage, OnResult, RunsTo, RunsWithin, has_run, knows_image, runs_one
-from native.Bool use eqb, leb
-from std.Bool use Bool, cond, false, true
-from std.Option use Option, none, some
+from native.Bool use leb, ltb
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.Option use Option, none, some, some-injective
 from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
 
 -- The image's own code is in the image.
@@ -45,10 +48,14 @@ is_code image address n = by_place (in_range image.code address) refl
     by_place true is_inside found = (found, is_inside)
     by_place false _ never = absurd (cc only never)
 
+-- The general registers that no routine writes.
+abbrev pub is_untouched : (r : ℕ) → Bool
+is_untouched r = leb 18 r && ltb r 32
+
 -- The thread after a call. Only the scratch bytes are known to be as before.
 pub record Answered (result : ℤ) (s u : Core) : Type 0 where
   pub has_result : from_bits i64 (usual_answer s.register (u.register 0)) ≡ result
-  pub keeps : (r : ℕ) → eqb r 0 ≡ false → u.register r ≡ s.register r
+  pub keeps : (r : ℕ) → may_change r ≡ false → u.register r ≡ s.register r
 
 pub shown_answer : {before after : Registers} {result : ℤ} {pc : ℕ} {s : Core}
     → Shows arm_chip before pc s
@@ -62,6 +69,103 @@ shown_answer {after = after} shows resumed =
 -- The state in which `ask number` asks.
 abbrev pub asking : (number : ℕ) → Core → Core
 asking number = set_register 8 (number * 2 ^ (16 * 0))
+
+-- Where its `svc` is, and the `dmb` after it, which the thread runs once Linux has answered.
+abbrev pub asking_at : (number pc : ℕ) → ℕ
+asking_at number pc = past (emit dmb) (past (emit (movz 8 number 0)) pc)
+
+abbrev pub answered_at : (number pc : ℕ) → ℕ
+answered_at number pc = past (emit svc) (asking_at number pc)
+
+pub ends_asking : (number pc : ℕ) → past (ask number) pc ≡ past (emit dmb) (answered_at number pc)
+unfolding ask
+ends_asking number pc =
+    past-join (emit (movz 8 number 0)) _ pc
+    ∙ past-join (emit dmb) _ _
+    ∙ past-join (emit svc) (emit dmb) _
+
+pub is_between : {text : (address : ℕ) → Option ℕ} (number : ℕ) {pc : ℕ}
+    → At text (ask number) pc
+    → is_fenced dmb_word (some svc_word) (fetched text 4 (asking_at number pc + 4)) ≡ true
+unfolding ask
+is_between number {pc} at =
+    let own = rest_of at in
+    let (_, next, _) = emitted svc (first_of (rest_of own)) in
+    let (_, _, after) = emitted dmb (rest_of (rest_of own)) in
+    let is_last : asking_at number pc + 4 ≡ answered_at number pc = omega only next in
+    rw (is_last, after) refl
+
+-- Once a thread has done an instruction, its registers show which.
+pub was_last : (image : Image) {before : Registers} {last pc : ℕ} {s : Core} (i : Instruction)
+    → At (code_text image) (emit i) pc
+    → Shows arm_chip before pc s
+    → IsWord image last before
+    → last ≡ encode i
+was_last image i at shows is_word =
+    some-injective _ _
+      (sym is_word ∙ ap (fetched (code_text image) 4) shows.is_at ∙ (emitted i at).2)
+
+-- A thread can do a `dmb`, whatever it may touch.
+pub fences : (image : Image) (readable writable : ℕ → Bool) {registers : Registers} {pc : ℕ}
+    {s : Core}
+    → At (code_text image) (emit dmb) pc
+    → Shows arm_chip registers pc s
+    → let start : Cpu Registers = record { registers = registers; bytes = s.bytes } in
+      MayRun image (plain readable writable) start
+      × ((next : Cpu Registers)
+          → Step image (plain readable writable) start next
+          → Shows arm_chip next.registers (past (emit dmb) pc) s
+            × (next.bytes ≡ s.bytes)
+            × (next.registers.last ≡ dmb_word))
+fences image readable writable {registers} {pc} {s} at shows =
+    let (_, size, _) = emitted dmb at in
+    let is_whole : pc % 4 ≡ 0 =
+      subst (λ (n : ℕ). n % 4 ≡ 0) shows.is_at (arm_follows.is_whole registers) in
+    let (may, went) =
+      arm_follows.steps image (code_text image) readable writable registers pc (past (emit dmb) pc) s s
+        (is_code image) shows (steps_to dmb at refl (omega only size) is_whole)
+        (omega only (is_whole, size)) in
+    (may, λ next steps.
+      let (shown, same) = went next steps in
+      (shown, same, was_last image dmb at shows steps.4))
+
+-- Its memory may be new.
+pub is_answered : {text : (address : ℕ) → Option ℕ} {before after : Registers} {result : ℤ} {pc : ℕ}
+    {s : Core} (number : ℕ) (bytes : ℕ → ℕ)
+    → At text (ask number) pc
+    → Shows arm_chip before (asking_at number pc) s
+    → Resumed before result after
+    → let u = core_in (record { registers = after; bytes = bytes }) in
+      Shows arm_chip after (answered_at number pc) u × Answered result s u
+unfolding ask
+is_answered number _ at shows resumed =
+    let (_, size, _) = emitted svc (first_of (rest_of (rest_of at))) in
+    (record {
+      is_at = resumed.is_next ∙ rw shows.is_at (omega only size);
+      register = refl;
+      flags = refl;
+    },
+      record {
+        has_result = shown_answer shows resumed;
+        keeps = λ r other.
+            resumed.keeps r other ∙ ap (λ (register : ℕ → ℕ). register r) shows.register;
+      })
+
+-- The word here says what the kernel does.
+pub serves : {abi : Abi arm_chip} (host : Host (processor_of arm_chip abi)) {word pc : ℕ} {s : Core}
+    {service : Service} {registers : Registers}
+    → host.kernel ≡ linux_for abi host.image
+    → let word_at = fetched (code_text host.image) 4 in
+      word_at pc ≡ some word
+      → is_fenced registers.last (some word) (word_at (pc + 4)) ≡ true
+      → service_of host.image (some word) s.register ≡ some service
+      → Shows arm_chip registers pc s
+      → host.kernel.service_at registers ≡ some service
+serves {abi} _ {service = service} {registers} is_linux is_word fenced found shows =
+    subst⁻¹
+      (λ (kernel : Kernel (processor_of arm_chip abi)). kernel.service_at registers ≡ some service)
+      is_linux
+      (rw (shows.is_at, shows.register, is_word, found) (ap (λ b. only_if b service) fenced))
 
 mod _ {abi : Abi arm_chip} (build : Build (processor_of arm_chip abi)) where
   abbrev pub text : (address : ℕ) → Option ℕ
@@ -113,17 +217,6 @@ mod _ {abi : Abi arm_chip} (build : Build (processor_of arm_chip abi)) where
   abbrev pub SameBytes : (old new : ℕ → ℕ) → Type 0
   SameBytes old new = (address : ℕ) → new address ≡ old address
 
-  -- The same where scratch bytes have changed.
-  pub stops_within : {scratch readable writable : ℕ → Bool} {bytes : ℕ → ℕ} {Then : Condition build}
-      {pc : ℕ} {s : Core}
-      → ((address : ℕ) → scratch address ≡ false → s.bytes address ≡ bytes address)
-      → Here Then pc s
-      → From (running readable writable (Within scratch bytes Then)) pc s
-  unfolding running
-  stops_within same done = record {
-    reaches = λ _ _ _ registers shows. has_run (same, done registers shows);
-  }
-
   pub stops : {scratch readable writable : ℕ → Bool} {bytes : ℕ → ℕ} {Then : Condition build}
       {pc : ℕ} {s : Core}
       → SameBytes bytes s.bytes
@@ -164,41 +257,27 @@ mod _ {abi : Abi arm_chip} (build : Build (processor_of arm_chip abi)) where
       (runs words readable writable may).reaches words has_image.0
         (subst (λ (n : ℕ). n % 4 ≡ 0) shows.is_at (arm_follows.is_whole registers)) registers shows
 
+  -- The same for code that reads the image.
+  pub gets_from_image : {scratch also : ℕ → Bool} {Then : Condition build} {pc : ℕ} {s : Core}
+      → (HasImage build s.bytes
+          → (readable writable : ℕ → Bool)
+          → ((address : ℕ)
+              → is_some (build.host.image.bytes address) ≡ true
+              → readable address ≡ true)
+          → From (running readable writable (Within scratch s.bytes Then)) pc s)
+      → Here (RunsWithin build scratch also Then) pc s
+  unfolding running
+  gets_from_image runs registers shows readable writable _ may = knows_image λ has_image.
+      let may_read = λ (address : ℕ)
+          (found : is_some (build.host.image.bytes address) ≡ true).
+        may address (rw found grind_qf) in
+      (runs has_image readable writable may_read).reaches (shown_words shows) has_image.0
+        (subst (λ (n : ℕ). n % 4 ≡ 0) shows.is_at (arm_follows.is_whole registers)) registers shows
+
   -- ## Asking
 
   abbrev pub Serves : Service → Condition build
   Serves service cpu = build.host.kernel.service_at cpu.registers ≡ some service
-
-  -- The word here says what the kernel does.
-  pub serves : {word pc : ℕ} {s : Core} {service : Service}
-      → IsForLinux
-      → fetched text 4 pc ≡ some word
-      → service_of build.host.image (some word) s.register ≡ some service
-      → Here (Serves service) pc s
-  serves {word} {service = service} for_linux is_word found registers shows =
-      subst⁻¹
-        (λ (kernel : Kernel (processor_of arm_chip abi)).
-          kernel.service_at registers ≡ some service)
-        for_linux.is_linux
-        (rw (shows.is_at, shows.register, is_word) found)
-
-  pub asks : {scratch readable writable : ℕ → Bool} {bytes : ℕ → ℕ} {Done : Condition build}
-      {pc : ℕ} {s : Core} {service : Service} (number : ℕ)
-      → IsForLinux
-      → At text (ask number) pc
-      → service_of build.host.image (some svc_word) (asking number s).register ≡ some service
-      → SameBytes bytes s.bytes
-      → Here Done (past (emit (movz 8 number 0)) pc) (asking number s)
-      → From
-          (running readable writable (
-            Within scratch bytes λ cpu. Serves service cpu × Done cpu))
-          pc s
-  unfolding ask
-  asks {pc} {s} number for_linux at found same done =
-      let (_, _, is_word) = emitted svc (rest_of at) in
-      run (movz 8 number 0) (first_of at) refl refl (
-        stops same λ registers shows.
-          (serves for_linux is_word found registers shows, done registers shows))
 
   pub asks_within : {scratch readable writable : ℕ → Bool} {bytes : ℕ → ℕ} {Done : Condition build}
       {pc : ℕ} {s : Core} {service : Service} (number : ℕ)
@@ -206,52 +285,92 @@ mod _ {abi : Abi arm_chip} (build : Build (processor_of arm_chip abi)) where
       → At text (ask number) pc
       → service_of build.host.image (some svc_word) (asking number s).register ≡ some service
       → ((address : ℕ) → scratch address ≡ false → s.bytes address ≡ bytes address)
-      → Here Done (past (emit (movz 8 number 0)) pc) (asking number s)
+      → Here Done (asking_at number pc) (asking number s)
       → From
           (running readable writable (
             Within scratch bytes λ cpu. Serves service cpu × Done cpu))
           pc s
-  unfolding ask
+  unfolding ask running
   asks_within {pc} {s} number for_linux at found same done =
-      let (_, _, is_word) = emitted svc (rest_of at) in
-      run (movz 8 number 0) (first_of at) refl refl (
-        stops_within same λ registers shows.
-          (serves for_linux is_word found registers shows, done registers shows))
+      let own = rest_of at in
+      let (_, _, is_word) = emitted svc (first_of (rest_of own)) in
+      run (movz 8 number 0) (first_of at) refl refl (record {
+        reaches = λ _ _ _ registers shows.
+            let (may, went) = fences build.host.image _ _ (first_of own) shows in
+            runs_one may λ next steps.
+              let (shown, bytes, is_last) = went next steps in
+              subst
+                (λ bytes. RunsTo build _ _ (record { registers = next.registers; bytes = bytes }))
+                (sym bytes)
+                (has_run
+                  (same,
+                    (serves build.host for_linux.is_linux is_word
+                      (rw is_last (is_between number at)) found shown,
+                      done next.registers shown)));
+      })
 
-  pub answers : {scratch : ℕ → Bool} {result : ℤ} {Done : Condition build} {pc : ℕ} {s : Core}
+  pub asks : {scratch readable writable : ℕ → Bool} {bytes : ℕ → ℕ} {Done : Condition build}
+      {pc : ℕ} {s : Core} {service : Service} (number : ℕ)
+      → IsForLinux
+      → At text (ask number) pc
+      → service_of build.host.image (some svc_word) (asking number s).register ≡ some service
+      → SameBytes bytes s.bytes
+      → Here Done (asking_at number pc) (asking number s)
+      → From
+          (running readable writable (
+            Within scratch bytes λ cpu. Serves service cpu × Done cpu))
+          pc s
+  asks number for_linux at found same done =
+      asks_within number for_linux at found (λ address _. same address) done
+
+  pub has_resumed : {before after : Registers} {result : ℤ}
+      → IsForLinux
+      → build.host.kernel.Resumes before result after
+      → Resumed before result after
+  has_resumed {before} {after} {result} for_linux =
+      subst
+        (λ (kernel : Kernel (processor_of arm_chip abi)). kernel.Resumes before result after)
+        for_linux.is_linux
+
+  -- Once Linux has answered, the thread runs the `dmb` and goes on.
+  pub fenced : {scratch also : ℕ → Bool} {Then : Condition build} {pc : ℕ} {s : Core} (number : ℕ)
+      → At text (ask number) pc
+      → Here (RunsWithin build scratch also Then) (past (ask number) pc) s
+      → Here (RunsWithin build scratch also Then) (answered_at number pc) s
+  unfolding running ask
+  fenced {scratch} {Then = Then} {pc} {s} number at then registers shows readable writable may can =
+      knows_image λ has_image.
+        (run {goal = running readable writable (Within scratch s.bytes Then)} dmb
+            (rest_of (rest_of (rest_of at))) refl refl (
+              same_place (ends_asking number pc) (record {
+                reaches = λ _ _ _ registers shows. then registers shows readable writable may can;
+              }))).reaches
+          (shown_words shows) has_image.0
+          (subst (λ (n : ℕ). n % 4 ≡ 0) shows.is_at (arm_follows.is_whole registers)) registers
+          shows
+
+  pub answers :
+      {scratch also : ℕ → Bool} {result : ℤ} {Done : Condition build} {pc : ℕ} {s : Core}
       (number : ℕ)
       → IsForLinux
       → At text (ask number) pc
-      → ((u : Core) → Answered result s u → Here Done (past (ask number) pc) u)
-      → Here (OnResult build scratch result Done) (past (emit (movz 8 number 0)) pc) s
-  unfolding ask
-  answers {result = result} {pc = pc} {s = s} number for_linux at then registers shows after resumes _ =
-      let (_, size, _) = emitted svc (rest_of at) in
-      let resumed : Resumed registers result after.registers =
-        subst
-          (λ (kernel : Kernel (processor_of arm_chip abi)).
-            kernel.Resumes registers result after.registers)
-          for_linux.is_linux resumes in
-      then (core_in after)
-        (record {
-          has_result = shown_answer shows resumed;
-          keeps = λ r other.
-              resumed.keeps r other ∙ ap (λ (register : ℕ → ℕ). register r) shows.register;
-        })
-        after.registers
-        (record {
-          is_at =
-              resumed.is_next ∙ rw shows.is_at (
-                  omega only (size, past-join (emit (movz 8 number 0)) (emit svc) pc));
-          register = refl;
-          flags = refl;
-        })
+      → ((u : Core)
+          → Answered result s u
+          → Here (RunsWithin build scratch also Done) (past (ask number) pc) u)
+      → Here
+          (OnResult build scratch result (RunsWithin build scratch also Done))
+          (asking_at number pc)
+          s
+  answers number for_linux at then registers shows after resumes _ =
+      let (shown, answered) =
+        is_answered number after.bytes at shows (has_resumed for_linux resumes) in
+      fenced number at (then (core_in after) answered) after.registers shown
 
   -- ## Returning
 
-  -- A routine writes only the first 18 registers.
+  -- Of the general registers, a routine writes only the first 18.
   abbrev pub Keeps : (start s : Core) → Type 0
-  Keeps start s = (r : ℕ) → leb 18 r ≡ true → s.register r ≡ start.register r
+  Keeps start s = (r : ℕ) → is_untouched r ≡ true → s.register r ≡ start.register r
 
   pub goes_back : {scratch readable writable : ℕ → Bool} {bytes : ℕ → ℕ} {Done : Condition build}
       {pc : ℕ} {start s : Core}

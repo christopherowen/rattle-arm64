@@ -1,0 +1,593 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- New for ARM64.
+
+-- `sources_after` misses nothing that a store needs, however often a value went through the thread's own memory.
+
+use ArmMemory.Arm as Arm
+from ArmMemory.Arm use
+    Before, Execution, Exists, IsAllowed, ReadsFrom, Span, Writes, at_once, by_need, by_thread,
+    casal_fails, dmb_ish, fence, ldapr, ldar, ldr, patch_of, read, read_by, swaps, through, write,
+    written_by
+from ArmMemory.Needs use
+    NeedsRead, ReadsOwn, Use, Uses, UsesAt, by_memory, directly, for_value, for_way
+from ArmMemory.Program use history
+from ArmMemory.Proofs.First use is_read
+from ArmMemory.Proofs.Needed use is_earlier_load, own_is_older
+from ArmMemory.Runs use is_plain
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.linux.specs.Effects use
+    Flow, Loads, Sources, all_of, loaded, no_sources, places_from, read_places, sources_after,
+    waited_for
+from RattleLanguage.Options use any, is_some
+from RattleLists.Cases use either_true, either_way, is_there
+from RattleMemory.Memory use ThreadId
+from native.Bool use eqb, eqb-eq-true_iff, leb, leb-eq-true_iff
+from native.Decide use dec_lt, ℕ_discrete
+from native.List use get_elem?, length
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- Where a value can be, and the way.
+pub data Place : Type 0 where
+  register memory : ℕ → Place
+  way : Place
+
+abbrev pub sources_of : Sources → Place → Loads
+sources_of it (register r) = it.register r
+sources_of it (memory address) = it.memory address
+sources_of it way = it.way
+
+-- What holds for the loads before an instruction, and for those that it brings, holds for all after it.
+mod _ (P : Loads → Type 0) (none_has : P λ _. false)
+    (either_has : (one other : Loads) → P one → P other → P λ m. one m || other m) where
+  all_has :
+      (table : ℕ → Loads) → ((r : ℕ) → P (table r)) → (places : List ℕ) → P (all_of table places)
+  all_has table has [] = none_has
+  all_has table has (first ∷ rest) = either_has _ _ (has first) (all_has table has rest)
+
+  after_has : (n : ℕ) (flow : Flow) (it : Option Arm.Instruction) (was : Sources)
+      → ((at : Place) → P (sources_of was at))
+      → P (loaded n flow it was)
+      → (at : Place) → P (sources_of (sources_after n flow it was) at)
+  after_has n flow it was has brings (register r) =
+      either_way P (any (eqb r) flow.given) _ _
+        (either_has _ _ (all_has was.register (λ r. has (register r)) flow.taken) brings)
+        (has (register r))
+  after_has n flow it was has brings (memory address) =
+      either_way P _ _ _ (all_has was.register (λ r. has (register r)) flow.stored)
+        (has (memory address))
+  after_has n flow it was has brings way =
+      either_has _ _
+        (either_has _ _ (has way) (all_has was.register (λ r. has (register r)) flow.steers))
+        (if_so (elim it [ none ↦ false | some i ↦ not (is_plain i) ]) (loaded n flow it was) brings)
+    where
+      if_so : (test : Bool) (loads : Loads) → P loads → P λ m. test && loads m
+      if_so true _ has = has
+      if_so false _ _ = none_has
+
+-- An instruction that reads a byte brings what its place has.
+mod _ (table : ℕ → Loads) (k : ℕ) where
+  has_place : (start : ℕ) (bytes : List ℕ) (i : ℕ) {value : ℕ}
+      → get_elem? bytes i ≡ some value
+      → table (start + i) k ≡ true
+      → all_of table (places_from start bytes) k ≡ true
+  has_place start [] i there _ = absurd grind
+  has_place start (_ ∷ rest) zero _ has =
+      let same : start + 0 ≡ start = omega in
+      let first : table start k ≡ true = subst (λ place. table place k ≡ true) same has in
+      rw first refl
+  has_place start (_ ∷ rest) (suc i) there has =
+      let same : start + suc i ≡ start + 1 + i = omega in
+      let later =
+        has_place (start + 1) rest i there (subst (λ place. table place k ≡ true) same has) in
+      grind_qf only later
+
+  in_span : (old : Span) {address value : ℕ}
+      → patch_of old address ≡ some value
+      → table address k ≡ true
+      → all_of table (places_from old.start old.bytes) k ≡ true
+  in_span old {address} {value} there has = by_place (leb old.start address) refl there
+    where
+      by_place : (test : Bool)
+          → leb old.start address ≡ test
+          → cond test (get_elem? old.bytes (address - old.start)) none ≡ some value
+          → all_of table (places_from old.start old.bytes) k ≡ true
+      by_place false _ never = absurd (cc only never)
+      by_place true above there =
+          let same : address ≡ old.start + (address - old.start) =
+            omega only ((leb-eq-true_iff _ _).0 above) in
+          has_place old.start old.bytes (address - old.start) there
+            (subst (λ place. table place k ≡ true) same has)
+
+  brings_place : (i : Arm.Instruction) {address value : ℕ}
+      → read_by i address ≡ some value
+      → table address k ≡ true
+      → all_of table (read_places i) k ≡ true
+  brings_place (ldr old) = in_span old
+  brings_place (ldapr old) = in_span old
+  brings_place (ldar old) = in_span old
+  brings_place (swaps old _) = in_span old
+  brings_place (casal_fails old) = in_span old
+  brings_place _ = λ never _. absurd (cc only never)
+
+pub no_loads : (at : Place) (m : ℕ) → ¬ (sources_of no_sources at m ≡ true)
+no_loads (register _) m it = cc only it
+no_loads _ m it = cc only it
+
+mod _ (x : Execution) (allowed : IsAllowed x) (uses : Uses) (id : ThreadId) where
+  -- A fence is between them. So `n` comes after `m` anyway.
+  pub record IsBehind (m n : ℕ) : Type 0 where
+    pub at : ℕ
+    pub same_thread : x.thread at ≡ x.thread m
+    pub is_later : m < at
+    pub is_ahead : at < n
+    pub is_fence : x.does at ≡ dmb_ish
+
+  pub later_behind : {m n later : ℕ} → n ≤ later → IsBehind m n → IsBehind m later
+  later_behind h it = record {
+    at = it.at;
+    same_thread = it.same_thread;
+    is_later = it.is_later;
+    is_ahead = omega (it.is_ahead, h);
+    is_fence = it.is_fence;
+  }
+
+  abbrev pub IsIn : Loads → (m n : ℕ) → Type 0
+  IsIn loads m n = (loads m ≡ true) ⊎ IsBehind m n
+
+  -- With a load, all that its thread stored there for it comes along.
+  abbrev pub IsClosed : (n : ℕ) → Loads → Type 0
+  IsClosed n loads =
+      (m w k : ℕ)
+      → loads m ≡ true
+      → ReadsOwn x m w
+      → NeedsRead uses x for_value w k
+      → IsIn loads k n
+
+  abbrev pub IsLast : (address w n : ℕ) → Type 0
+  IsLast address w n =
+      ((value : ℕ) × Writes x w address value)
+      × ((v value : ℕ) → x.thread v ≡ id → w < v → v < n → ¬ Writes x v address value)
+
+  -- All of them are loads of this thread that came before.
+  abbrev pub AreOwn : (n : ℕ) → Sources → Type 0
+  AreOwn n was = (at : Place) (m : ℕ) → sources_of was at m ≡ true → (x.thread m ≡ id) × m < n
+
+  -- Before the `n`-th instruction, `was` has all that counts.
+  pub record IsTracked (n : ℕ) (was : Sources) : Type 0 where
+    pub are_own : AreOwn n was
+    pub are_closed : (at : Place) → IsClosed n (sources_of was at)
+    pub is_last : (address w k : ℕ)
+        → x.thread w ≡ id
+        → w < n
+        → IsLast address w n
+        → NeedsRead uses x for_value w k
+        → IsIn (was.memory address) k n
+    pub is_ordered : (l w k : ℕ)
+        → x.thread l ≡ id
+        → l < n
+        → is_plain (x.does l) ≡ false
+        → ReadsOwn x l w
+        → NeedsRead uses x for_value w k
+        → IsIn was.way k n
+
+  -- `uses` has no more than this instruction takes, but for loads that a fence puts before it anyway.
+  pub record IsUsed (n : ℕ) (flow : Flow) (was : Sources) : Type 0 where
+    pub by_way : (m : ℕ)
+        → x.thread m ≡ id
+        → m < n
+        → Exists x (read m)
+        → uses id (history x id n) for_way (length (history x id m)) ≡ true
+        → IsIn (λ m. was.way m || all_of was.register flow.steers m) m n
+    pub by_value : (m : ℕ)
+        → x.thread m ≡ id
+        → m < n
+        → uses id (history x id n) for_value (length (history x id m)) ≡ true
+        → all_of was.register flow.stored m ≡ true
+
+  -- An instruction can add itself, and what stood in memory where it reads.
+  pub still_own : {n later : ℕ} (flow : Flow) (it : Option Arm.Instruction) {was : Sources}
+      → n ≤ later
+      → (is_some it ≡ true → (x.thread n ≡ id) × n < later)
+      → AreOwn n was
+      → AreOwn later (sources_after n flow it was)
+  still_own {n} {later} flow it {was} low new are_own =
+      after_has Own (λ m never. absurd (cc only never)) either_own n flow it was before
+        (brings it new)
+    where
+      Own : Loads → Type 0
+      Own loads = (m : ℕ) → loads m ≡ true → (x.thread m ≡ id) × m < later
+
+      either_own : (one other : Loads) → Own one → Own other → Own λ m. one m || other m
+      either_own one other first second m it = elim (either_true (one m) (other m) it) [
+        | inl it ↦ first m it
+        | inr it ↦ second m it
+      ]
+
+      before : (at : Place) → Own (sources_of was at)
+      before at m it = let (own, h) = are_own at m it in (own, omega (h, low))
+
+      brings : (it : Option Arm.Instruction)
+          → (is_some it ≡ true → (x.thread n ≡ id) × n < later)
+          → Own (loaded n flow it was)
+      brings none _ m never = absurd (cc only never)
+      brings (some i) new m it = elim (either_true (eqb m n) _ it) [
+        | inl is_n ↦
+            let same : m ≡ n = (eqb-eq-true_iff m n).0 is_n in
+            let (own, h) = new refl in (ap x.thread same ∙ own, omega only (same, h))
+        | inr it ↦
+            all_has Own (λ m never. absurd (cc only never)) either_own was.memory
+              (λ address. before (memory address)) (read_places i) m it
+      ]
+
+  -- What a load finds of its own thread is what that stored there last.
+  own_is_last : {address w n : ℕ}
+      → ReadsFrom x address w n
+      → x.thread n ≡ id
+      → x.thread w ≡ id
+      → IsLast address w n
+  own_is_last {address} {w} {n} ((value, reads), is_source) same own = ((value, writes),
+      λ v other same_too later before writes_too.
+        let is_other : ¬ (x.place address v < x.place address w) = λ less.
+          allowed.coWM address w (write v) (own ∙ sym same_too, later)
+            ((other, writes_too), ((value, writes), less)) in
+        let differ : ¬ (x.place address w ≡ x.place address v) = λ equal.
+          absurd
+            (omega (allowed.one_by_one address w v value other writes writes_too equal, later)) in
+        allowed.coWM address v (read n) (same_too ∙ sym same, before)
+          ((value, reads), rw is_source ((other, writes_too), omega (is_other, differ))))
+    where
+      writes : Writes x w address value
+      writes = rw is_source at (allowed.gives n address value reads)
+
+  more : (loads others : Loads) {k n later : ℕ}
+      → (loads k ≡ true → others k ≡ true)
+      → n < suc later
+      → IsIn loads k n
+      → IsIn others k later
+  more _ _ all h (inl it) = inl (all it)
+  more _ _ all h (inr it) = inr (later_behind (omega h) it)
+
+  either_closed : {n : ℕ} (one other : Loads)
+      → IsClosed n one
+      → IsClosed n other
+      → IsClosed n λ m. one m || other m
+  either_closed {n} one other first second m w k it own needs = elim (either_true (one m) _ it) [
+    | inl it ↦
+        more one (λ m. one m || other m) (λ e. grind_qf only e) omega (first m w k it own needs)
+    | inr it ↦
+        more other (λ m. one m || other m) (λ e. grind_qf only e) omega (second m w k it own needs)
+  ]
+
+  -- What comes along with a load from before a fence is from before it too.
+  still_behind :
+      {n m w k : ℕ} → ReadsOwn x m w → NeedsRead uses x for_value w k → IsBehind m n → IsBehind k n
+  still_behind own then it =
+      let (same, h) = is_earlier_load x allowed then in
+      record {
+        at = it.at;
+        same_thread = it.same_thread ∙ sym own.0 ∙ sym same;
+        is_later = omega (it.is_later, h, own_is_older x allowed own);
+        is_ahead = it.is_ahead;
+        is_fence = it.is_fence;
+      }
+
+  does_read : (m w : ℕ) → ReadsOwn x m w → Exists x (read m)
+  does_read m w (_, (address, ((value, (h, reads)), _))) = (h, is_read m (x.does m) reads)
+
+  -- Loads that have all of their own have what an instruction needs, if they have what it uses. `Counts` says which it is
+  -- enough to look at.
+  with_all : (Counts : (m : ℕ) → Type 0)
+      → ((m w : ℕ) → ReadsOwn x m w → Counts m)
+      → {why : Use} {n k : ℕ} (loads : Loads) → IsClosed n loads
+      → ((m : ℕ) → UsesAt uses x why n m → Counts m → IsIn loads m n)
+      → Counts k
+      → NeedsRead uses x why n k
+      → IsIn loads k n
+  with_all _ _ {k = k} loads _ has counts (directly it) = has k it counts
+  with_all Counts read_counts {k = k} loads closed has _
+        (by_memory {m = m} {w = w} first from then) =
+      elim (with_all Counts read_counts loads closed has (read_counts m w from) first) [
+        | inl it ↦ closed m w k it from then
+        | inr it ↦ inr (still_behind from then it)
+      ]
+
+  pub as_own : {why : Use} {n m : ℕ}
+      → x.thread n ≡ id
+      → UsesAt uses x why n m
+      → uses id (history x id n) why (length (history x id m)) ≡ true
+  as_own {why} {n} {m} own (both, _, it) =
+      subst (λ (t : ThreadId). uses t (history x t n) why (length (history x t m)) ≡ true) own
+        (subst
+          (λ (t : ThreadId).
+            uses (x.thread n) (history x (x.thread n) n) why (length (history x t m)) ≡ true)
+          both it)
+
+  -- `HasNeeds` for one store.
+  pub record WaitsFor (n : ℕ) : Type 0 where
+    pub waits : (why : Use) (m : ℕ)
+        → Exists x (read m)
+        → Exists x (write n)
+        → NeedsRead uses x why n m
+        → Before x (read m) (write n)
+    pub waits_after : (l w m : ℕ)
+        → Exists x (read m)
+        → Exists x (write n)
+        → x.thread l ≡ x.thread n
+        → l < n
+        → is_plain (x.does l) ≡ false
+        → ReadsOwn x l w
+        → NeedsRead uses x for_value w m
+        → Before x (read m) (write n)
+
+  mod _ {n : ℕ} {flow : Flow} {was : Sources} (own : x.thread n ≡ id) (h : n < x.count)
+      (tracked : IsTracked n was) (used : IsUsed n flow was) where
+    registers_closed : (places : List ℕ) → IsClosed n (all_of was.register places)
+    registers_closed =
+        all_has (IsClosed n) (λ m _ _ it _ _. absurd (cc only it)) either_closed was.register
+          λ r. tracked.are_closed (register r)
+
+    -- What it stores, and all that this needs.
+    pub is_stored :
+        {k : ℕ} → NeedsRead uses x for_value n k → IsIn (all_of was.register flow.stored) k n
+    is_stored =
+        with_all (λ _. Unit) (λ _ _ _. tt) (all_of was.register flow.stored)
+          (registers_closed flow.stored)
+          (λ k it _. inl (used.by_value k (it.0 ∙ own) it.1 (as_own own it))) tt
+
+    -- What the load gets from its own thread is what stands there in `memory`.
+    by_own_store : {w k : ℕ}
+        → ReadsOwn x n w
+        → NeedsRead uses x for_value w k
+        → IsIn (loaded n flow (some (x.does n)) was) k (suc n)
+    by_own_store {w} {k} from needs =
+        let (same, (address, gets)) = from in
+        let ((value, (_, reads)), _) = gets in
+        more (was.memory address) (loaded n flow (some (x.does n)) was)
+          (λ has. let it = brings_place was.memory k (x.does n) reads has in grind_qf only it) omega
+          (tracked.is_last address w k (same ∙ own) (own_is_older x allowed from)
+            (own_is_last gets own (same ∙ own)) needs)
+
+    loaded_closed : IsClosed (suc n) (loaded n flow (some (x.does n)) was)
+    loaded_closed m w k it from needs = elim (either_true (eqb m n) _ it) [
+      | inl is_n ↦
+          by_own_store (subst (λ m. ReadsOwn x m w) ((eqb-eq-true_iff m n).0 is_n) from) needs
+      | inr it ↦
+          more (all_of was.memory (read_places (x.does n))) (loaded n flow (some (x.does n)) was)
+            (λ e. grind_qf only e) omega
+            (all_has (IsClosed n) (λ m _ _ it _ _. absurd (cc only it)) either_closed was.memory
+              (λ address. tracked.are_closed (memory address)) (read_places (x.does n)) m w k it
+              from needs)
+    ]
+
+    by_store : (address w k : ℕ)
+        → x.thread w ≡ id
+        → w < suc n
+        → IsLast address w (suc n)
+        → NeedsRead uses x for_value w k
+        → (stores : Bool) → is_some (written_by (x.does n) address) ≡ stores
+        → IsIn (cond stores (all_of was.register flow.stored) (was.memory address)) k (suc n)
+    by_store address w k own_too h_w (writes, last) needs true stores = elim (ℕ_discrete w n) [
+      | yes same ↦
+          more (all_of was.register flow.stored) (all_of was.register flow.stored) (λ e. e) omega
+            (is_stored (subst (λ w. NeedsRead uses x for_value w k) same needs))
+      | no differ ↦
+          let (value, is_it) = is_there (written_by (x.does n) address) stores in
+          absurd (last n value own (omega (h_w, differ)) omega (h, is_it))
+    ]
+    by_store address w k own_too h_w ((value, (h_x, writes)), last) needs false stores =
+        elim (ℕ_discrete w n) [
+          | yes same ↦
+              let is_it : written_by (x.does n) address ≡ some value =
+                subst (λ w. written_by (x.does w) address ≡ some value) same writes in
+              absurd (grind_qf only (is_it, stores))
+          | no differ ↦
+              more (was.memory address) (was.memory address) (λ e. e) omega
+                (tracked.is_last address w k own_too (omega (h_w, differ)) ((value, (h_x, writes)),
+                    λ v other same later before. last v other same later (omega before))
+                  needs)
+        ]
+
+    pub still_tracked : IsTracked (suc n) (sources_after n flow (some (x.does n)) was)
+    still_tracked = record {
+      are_own = still_own flow (some (x.does n)) omega (λ _. (own, omega)) tracked.are_own;
+      are_closed =
+          after_has (IsClosed (suc n)) (λ m _ _ it _ _. absurd (cc only it)) either_closed n flow
+            (some (x.does n)) was
+            (λ at m w k it from needs.
+              more (sources_of was at) (sources_of was at) (λ e. e) omega
+                (tracked.are_closed at m w k it from needs))
+            loaded_closed;
+      is_last = λ address w k own_too h_w last needs.
+          by_store address w k own_too h_w last needs (is_some (written_by (x.does n) address))
+            refl;
+      is_ordered = λ l w k own_too h_l is_ordered from needs.
+          let after = (sources_after n flow (some (x.does n)) was).way in
+          elim (ℕ_discrete l n) [
+            | yes same ↦
+                let brings : IsIn (loaded n flow (some (x.does n)) was) k (suc n) =
+                  by_own_store (subst (λ l. ReadsOwn x l w) same from) needs in
+                let is_n : is_plain (x.does n) ≡ false =
+                  subst (λ l. is_plain (x.does l) ≡ false) same is_ordered in
+                more (loaded n flow (some (x.does n)) was) after (λ e. rw is_n (grind_qf only e))
+                  omega brings
+            | no differ ↦
+                more was.way after (λ e. grind_qf only e) omega
+                  (tracked.is_ordered l w k own_too (omega (h_l, differ)) is_ordered from needs)
+          ];
+    }
+
+    -- What it does with memory, and all that this needs.
+    is_on_its_way : {k : ℕ}
+        → Exists x (read k)
+        → NeedsRead uses x for_way n k
+        → IsIn (λ m. was.way m || all_of was.register flow.steers m) k n
+    is_on_its_way =
+        with_all (λ m. Exists x (read m)) does_read
+          (λ m. was.way m || all_of was.register flow.steers m)
+          (either_closed was.way (all_of was.register flow.steers) (tracked.are_closed way)
+            (registers_closed flow.steers))
+          λ k it reads. used.by_way k (it.0 ∙ own) it.1 reads (as_own own it)
+
+    comes_before : {m : ℕ}
+        → Exists x (read m)
+        → Exists x (write n)
+        → x.thread m ≡ id
+        → m < n
+        → (x.needs n m ≡ true) ⊎ IsBehind m n
+        → Before x (read m) (write n)
+    comes_before h k same less (inl needs) = at_once h k (by_need (same ∙ sym own, less) needs)
+    comes_before {m} h k same less (inr it) =
+        let is_there : Exists x (fence it.at) = (omega (it.is_ahead, k.0), rw it.is_fence refl) in
+        through {b = fence it.at} h (by_thread (sym it.same_thread, it.is_later) refl)
+          (at_once is_there k (by_thread (it.same_thread ∙ same ∙ sym own, it.is_ahead) refl))
+
+    pub waits_for_all :
+        ((m : ℕ) → waited_for n flow (some (x.does n)) was m ≡ true → x.needs n m ≡ true)
+        → WaitsFor n
+    waits_for_all waits = record {
+      waits = λ why m h k needs.
+          let (same, less) = is_earlier_load x allowed needs in
+          comes_before h k (same ∙ own) less (by_use why h needs);
+      waits_after = λ l w m h k same less is_ordered from needs.
+          let (same_too, less_too) = is_earlier_load x allowed needs in
+          comes_before h k (same_too ∙ from.0 ∙ same ∙ own)
+            (omega (less_too, own_is_older x allowed from, less))
+            (enough was.way (λ e. grind_qf only e)
+              (tracked.is_ordered l w m (same ∙ own) less is_ordered from needs));
+    }
+      where
+        enough : (loads : Loads) {m : ℕ}
+            → (loads m ≡ true → waited_for n flow (some (x.does n)) was m ≡ true)
+            → IsIn loads m n
+            → (x.needs n m ≡ true) ⊎ IsBehind m n
+        enough loads {m} all (inl it) = inl (waits m (all it))
+        enough loads all (inr it) = inr it
+
+        by_use : (why : Use) {m : ℕ}
+            → Exists x (read m)
+            → NeedsRead uses x why n m
+            → (x.needs n m ≡ true) ⊎ IsBehind m n
+        by_use for_way h needs =
+            enough (λ m. was.way m || all_of was.register flow.steers m) (λ e. grind_qf only e)
+              (is_on_its_way h needs)
+        by_use for_value _ needs =
+            enough (all_of was.register flow.stored) (λ e. grind_qf only e) (is_stored needs)
+
+  -- ## Where nothing of this is done
+
+  pub new_tracked : {n : ℕ} {was : Sources}
+      → ((m : ℕ) → m < n → ¬ (x.thread m ≡ id))
+      → ((at : Place) (m : ℕ) → ¬ (sources_of was at m ≡ true))
+      → IsTracked n was
+  new_tracked nothing empty = record {
+    are_own = λ at m it. absurd (empty at m it);
+    are_closed = λ at m _ _ it _ _. absurd (empty at m it);
+    is_last = λ _ w _ own h _ _. absurd (nothing w h own);
+    is_ordered = λ l _ _ own h _ _ _. absurd (nothing l h own);
+  }
+
+  -- An instruction that no other thread can see.
+  pub silent_tracked : {n : ℕ} {was : Sources} (flow : Flow)
+      → IsTracked n was
+      → IsTracked n (sources_after n flow none was)
+  silent_tracked {n} {was} flow tracked = record {
+    are_own = still_own flow none omega (λ never. absurd (cc only never)) tracked.are_own;
+    are_closed =
+        after_has (IsClosed n) (λ m _ _ it _ _. absurd (cc only it)) either_closed n flow none was
+          tracked.are_closed λ m _ _ it _ _. absurd (cc only it);
+    is_last = tracked.is_last;
+    is_ordered = λ l w k own h is_ordered from needs.
+        more was.way (sources_after n flow none was).way (λ e. grind_qf only e) omega
+          (tracked.is_ordered l w k own h is_ordered from needs);
+  }
+
+  -- What another thread does.
+  pub others_tracked :
+      {n : ℕ} {was : Sources} → IsTracked n was → ¬ (x.thread n ≡ id) → IsTracked (suc n) was
+  others_tracked {n} {was} tracked other = record {
+    are_own = λ place m it. let (own, h) = tracked.are_own place m it in (own, omega h);
+    are_closed = λ place m w k it from needs.
+        more (sources_of was place) (sources_of was place) (λ e. e) omega
+          (tracked.are_closed place m w k it from needs);
+    is_last = λ address w k own h last needs.
+        more (was.memory address) (was.memory address) (λ e. e) omega
+          (tracked.is_last address w k own (earlier w own h)
+            (last.0, λ v value own later before. last.1 v value own later omega) needs);
+    is_ordered = λ l w k own h is_ordered from needs.
+        more was.way was.way (λ e. e) omega
+          (tracked.is_ordered l w k own (earlier l own h) is_ordered from needs);
+  }
+    where
+      earlier : (m : ℕ) → x.thread m ≡ id → m < suc n → m < n
+      earlier m own h = elim (ℕ_discrete m n) [
+        | yes same ↦ absurd (other (subst (λ m. x.thread m ≡ id) same own))
+        | no differ ↦ omega (h, differ)
+      ]
+
+  -- Whatever comes along with something, it needs a load itself.
+  needs_one : {why : Use} {n m : ℕ} → NeedsRead uses x why n m → (k : ℕ) × UsesAt uses x why n k
+  needs_one (directly it) = (_, it)
+  needs_one (by_memory first _ _) = needs_one first
+
+  -- A call ends with a fence, and after that Linux only clears new pages: up to `later`, nothing that the thread
+  -- stores needs a load. Then `was` may have any loads of this thread from before the fence, whatever the call changed.
+  -- What those need is behind the fence too.
+  pub fenced_tracked : {at later : ℕ} (was : Sources)
+      → at < later
+      → x.thread at ≡ id
+      → x.does at ≡ dmb_ish
+      → ((v : ℕ) → at < v → v < later → x.thread v ≡ id → (m : ℕ) → ¬ UsesAt uses x for_value v m)
+      → ((place : Place) (m : ℕ) → sources_of was place m ≡ true → (x.thread m ≡ id) × m < at)
+      → IsTracked later was
+  fenced_tracked {at} {later} was ahead own is_fence since are_before = record {
+    are_own = λ place m it. let (same, less) = are_before place m it in (same, omega (less, ahead));
+    are_closed = λ place m w k it from needs.
+        let (same, less) = are_before place m it in
+        inr (behind w k (from.0 ∙ same) (omega (own_is_older x allowed from, less)) needs);
+    is_last = λ address w k own_too less last needs.
+        inr (behind w k own_too (before w own_too less last.0 needs) needs);
+    is_ordered = λ l w k own_too less _ from needs.
+        let (address, reads) = from.1 in
+        let own_w = from.0 ∙ own_too in
+        inr (
+          behind w k own_w
+            (before w own_w (omega (own_is_older x allowed from, less))
+              (own_is_last reads own_too own_w).0 needs)
+            needs);
+  }
+    where
+      behind :
+          (w m : ℕ) → x.thread w ≡ id → w < at → NeedsRead uses x for_value w m → IsBehind m later
+      behind w m same less needs =
+          let (same_too, less_too) = is_earlier_load x allowed needs in
+          record {
+            at = at;
+            same_thread = own ∙ sym (same_too ∙ same);
+            is_later = omega (less, less_too);
+            is_ahead = ahead;
+            is_fence = is_fence;
+          }
+
+      before : (w : ℕ) {address m : ℕ}
+          → x.thread w ≡ id
+          → w < later
+          → (value : ℕ) × Writes x w address value
+          → NeedsRead uses x for_value w m
+          → w < at
+      before w {address} same less (value, (_, writes)) needs = elim (dec_lt at w) [
+        | yes after ↦ let (k, it) = needs_one needs in absurd (since w after less same k it)
+        | no f ↦ elim (ℕ_discrete w at) [
+          | yes is_at ↦
+              let never : written_by dmb_ish address ≡ some value =
+                subst (λ i. written_by i address ≡ some value) (ap x.does is_at ∙ is_fence)
+                  writes in
+              absurd (cc only never)
+          | no differ ↦ omega (f, differ)
+        ]
+      ]

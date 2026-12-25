@@ -1,0 +1,262 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Two accesses that aren't settled, and all that is past for one of them. No stale load is what these need, or what
+-- others were given.
+
+from ArmMemory.Arm use
+    Before, Effect, Execution, Exists, Instruction, IsAllowed, Span, at_once, by_thread, dmb_ish,
+    fence, is_kind, keeps_order, number, read, swaps, thread_of, write
+from ArmMemory.Needs use HasNeeds, IsEnough, NeedsRead, ReadsOwn, Uses, for_value, for_way
+from ArmMemory.Program use Follows, Program
+from ArmMemory.Proofs.Decisions use either
+from ArmMemory.Proofs.First use AreLoose, IsSolid, IsStale, NoneStale, exists_load, solid_by
+from ArmMemory.Proofs.Needed use
+    IsHeld, IsNeeded, is_earlier_load, needed_before, needed_later, ones_needed, own_is_older
+from ArmMemory.Proofs.Order use join, rank, rank_grows, starts
+from ArmMemory.Proofs.Past use
+    IsHanded, ends, from_earlier, from_other, handed_before, handed_past, in_thread
+from ArmMemory.Proofs.Stop use IsKept, kept_join, p_first
+from ArmMemory.Runs use is_plain
+from Prim.Native.Nat use ℕ, ◌<◌
+from std.Bool use false, true
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use refl, ◌∙◌, ◌≡◌
+
+mod _ (uses : Uses) (x : Execution) where
+  -- What an instruction stores needs no stale load.
+  abbrev pub IsClean : ℕ → Type 0
+  IsClean w = (m : ℕ) → NeedsRead uses x for_value w m → ¬ IsStale x m
+
+  -- What this file shows.
+  pub record AreClean (allowed : IsAllowed x) {p q : Effect} (loose : AreLoose x p q) : Type 0 where
+    pub solid_way : {n m : ℕ}
+        → IsKept x allowed loose n
+        → n < x.count
+        → NeedsRead uses x for_way n m
+        → ¬ IsStale x m
+    pub solid_first : {m : ℕ} → NeedsRead uses x for_way (number p) m → ¬ IsStale x m
+    pub solid_last : {m : ℕ} → NeedsRead uses x for_way (number q) m → ¬ IsStale x m
+    pub stale_is_plain :
+        {r : ℕ} → IsKept x allowed loose r → IsStale x r → is_plain (x.does r) ≡ true
+    -- No stale load is before a fence or a swap that stays.
+    pub none_before_fence : {m n : ℕ}
+        → n < x.count
+        → IsKept x allowed loose n
+        → x.does n ≡ dmb_ish
+        → x.thread m ≡ x.thread n
+        → m < n
+        → ¬ IsStale x m
+    pub none_before_swap : {m n : ℕ} {old new : Span}
+        → n < x.count
+        → IsKept x allowed loose n
+        → x.does n ≡ swaps old new
+        → x.thread m ≡ x.thread n
+        → m < n
+        → ¬ IsStale x m
+    -- An ordered load may read what its own thread stored. That needs no stale load.
+    pub own_is_clean : {n w : ℕ}
+        → IsKept x allowed loose n
+        → is_plain (x.does n) ≡ false
+        → ReadsOwn x n w
+        → IsClean w
+    -- What was handed to something that stays doesn't, either.
+    pub handed_is_clean : {w r : ℕ} → IsKept x allowed loose r → IsHanded x w r → IsClean w
+
+mod _ {program : Program} {uses : Uses} (enough : IsEnough program uses) (x : Execution)
+    (allowed : IsAllowed x) (follows : Follows program x) (needs : HasNeeds uses x) where
+  mod _ {p q : Effect} (loose : AreLoose x p q)
+      (solid_p : IsSolid x allowed (ones_needed enough x allowed follows needs) (number p))
+      (solid_q : IsSolid x allowed (ones_needed enough x allowed follows needs) (number q))
+      (none_earlier : NoneStale x allowed
+        (ones_needed enough x allowed follows needs)
+        (rank x q)) where
+    first : Before x p q
+    first = p_first x allowed loose
+
+    goes_before : {a b : Effect} → Before x a b → rank x a < rank x b
+    goes_before = rank_grows x allowed.external
+
+    -- Handed to one of the two.
+    IsGiven : ℕ → Type 0
+    IsGiven n = IsHanded x n (number p) ⊎ IsHanded x n (number q)
+
+    given_earlier : {m n : ℕ} → x.thread m ≡ x.thread n → m < n → IsGiven n → IsGiven m
+    unfolding IsGiven
+    given_earlier same less (inl it) = inl (from_earlier x (same, omega less) it)
+    given_earlier same less (inr it) = inr (from_earlier x (same, omega less) it)
+
+    given_before : {a : Effect} → Exists x a → IsGiven (number a) → Before x a q
+    unfolding IsGiven
+    given_before h (inl it) = join x (handed_before x it h (starts x first) refl refl) first
+    given_before h (inr it) = handed_before x it h (ends x first) refl refl
+
+    given_or_before : {n : ℕ}
+        → IsKept x allowed loose n
+        → IsGiven n
+          ⊎ (((x.thread n ≡ thread_of x p) × n < number p)
+              ⊎ ((x.thread n ≡ thread_of x q) × n < number q))
+    unfolding IsGiven
+    given_or_before (inl (in_thread same less)) = inr (inl (same, less))
+    given_or_before (inr (in_thread same less)) = inr (inr (same, less))
+    given_or_before (inl (from_other it)) = inl (inl it)
+    given_or_before (inr (from_other it)) = inl (inr it)
+
+    given_is_kept : {n : ℕ} → IsGiven n → IsKept x allowed loose n
+    unfolding IsGiven
+    given_is_kept (inl it) = inl (from_other it)
+    given_is_kept (inr it) = inr (from_other it)
+
+    -- Nothing that stays needs a stale load for its way.
+    solid : {n : ℕ}
+        → IsKept x allowed loose n
+        → IsSolid x allowed (ones_needed enough x allowed follows needs) n
+    solid {n} kept = elim (given_or_before kept) [
+      | inl it ↦
+          solid_by x allowed (ones_needed enough x allowed follows needs) n
+            λ m needed stale is_solid.
+              let (same, less) = needed_before enough x allowed follows needed in
+              none_earlier m stale is_solid
+                (goes_before (given_before (exists_load x stale) (given_earlier same less it)))
+      | inr (inl (same, less)) ↦
+          λ m it. solid_p m (needed_later enough x allowed follows (starts x first).0 same less it)
+      | inr (inr (same, less)) ↦
+          λ m it. solid_q m (needed_later enough x allowed follows (ends x first).0 same less it)
+    ]
+
+    solid_way : {n m : ℕ}
+        → IsKept x allowed loose n
+        → n < x.count
+        → NeedsRead uses x for_way n m
+        → ¬ IsStale x m
+    unfolding IsNeeded
+    solid_way {m} kept h it = solid kept m (h, inl it)
+
+    -- Stale loads that stay aren't before `q`, so `q` doesn't wait for them.
+    late : {r : ℕ} → IsKept x allowed loose r → IsStale x r → ¬ Before x (read r) q
+    late {r} kept stale it = none_earlier r stale (solid kept) (goes_before it)
+
+    none_given : {m n : ℕ} → IsGiven n → x.thread m ≡ x.thread n → m < n → ¬ IsStale x m
+    none_given it same less stale =
+        let given = given_earlier same less it in
+        late (given_is_kept given) stale (given_before (exists_load x stale) given)
+
+    -- If all that comes later in its thread waits for `e`, so does `q`.
+    all_wait : {e : Effect}
+        → Exists x e
+        → IsKept x allowed loose (number e)
+        → ((b : Effect) (j : Instruction) → keeps_order e (x.does (number e)) b j ≡ true)
+        → Before x e q
+    all_wait {e} h kept waits = elim (given_or_before kept) [
+      | inl it ↦ given_before h it
+      | inr (inl order) ↦
+          join x (at_once h (starts x first) (by_thread order (waits p (x.does (number p))))) first
+      | inr (inr order) ↦ at_once h (ends x first) (by_thread order (waits q (x.does (number q))))
+    ]
+
+    ordered_first : (n : ℕ) (i : Instruction) (b : Effect) (j : Instruction)
+        → is_kind (read n) i ≡ true
+        → is_plain i ≡ false
+        → keeps_order (read n) i b j ≡ true
+    ordered_first n i b j h ordered = grind_qf
+
+    stale_is_plain : {r : ℕ} → IsKept x allowed loose r → IsStale x r → is_plain (x.does r) ≡ true
+    stale_is_plain {r} kept stale = elim (either (is_plain (x.does r))) [
+      | inl plain ↦ plain
+      | inr ordered ↦
+          let h = exists_load x stale in
+          absurd
+            (late kept stale (all_wait h kept λ b j. ordered_first r (x.does r) b j h.1 ordered))
+    ]
+
+    none_before : {m : ℕ} {e : Effect}
+        → Exists x e
+        → IsKept x allowed loose (number e)
+        → ((b : Effect) (j : Instruction) → keeps_order e (x.does (number e)) b j ≡ true)
+        → ((a : Effect) (i : Instruction) → keeps_order a i e (x.does (number e)) ≡ true)
+        → (x.thread m ≡ thread_of x e) × m < number e
+        → ¬ IsStale x m
+    none_before {m} {e} h kept waits waits_too order stale =
+        let exists = exists_load x stale in
+        late (kept_join x allowed loose (in_thread order.0 order.1) kept) stale (
+          join x (at_once exists h (by_thread order (waits_too (read m) (x.does m))))
+            (all_wait h kept waits))
+
+    none_before_fence : {m n : ℕ}
+        → n < x.count
+        → IsKept x allowed loose n
+        → x.does n ≡ dmb_ish
+        → x.thread m ≡ x.thread n
+        → m < n
+        → ¬ IsStale x m
+    none_before_fence {n} h kept is_fence same less =
+        none_before {e = fence n} (h, rw is_fence refl) kept (λ b j. refl) (λ a i. grind_qf)
+          (same, less)
+
+    none_before_swap : {m n : ℕ} {old new : Span}
+        → n < x.count
+        → IsKept x allowed loose n
+        → x.does n ≡ swaps old new
+        → x.thread m ≡ x.thread n
+        → m < n
+        → ¬ IsStale x m
+    none_before_swap {n} {old} {new} h kept is_swap same less =
+        none_before {e = write n} (h, rw is_swap refl) kept (λ b j. rw is_swap (after_swap b j))
+          (λ a i. rw is_swap (before_swap a i)) (same, less)
+      where
+        after_swap :
+            (b : Effect) (j : Instruction) → keeps_order (write n) (swaps old new) b j ≡ true
+        after_swap b j = grind_qf
+
+        before_swap :
+            (a : Effect) (i : Instruction) → keeps_order a i (write n) (swaps old new) ≡ true
+        before_swap a i = grind_qf
+
+    own_is_clean : {n w : ℕ}
+        → IsKept x allowed loose n
+        → is_plain (x.does n) ≡ false
+        → ReadsOwn x n w
+        → IsClean uses x w
+    unfolding IsNeeded
+    own_is_clean {n} {w} kept ordered own m it =
+        let (same, less) = is_earlier_load x allowed it in
+        elim (given_or_before kept) [
+          | inl given ↦ none_given given (same ∙ own.0) (omega (less, own_is_older x allowed own))
+          | inr (inl order) ↦ solid_p m ((starts x first).0, inr (held (number p) order))
+          | inr (inr order) ↦ solid_q m ((ends x first).0, inr (held (number q) order))
+        ]
+      where
+        held : (k : ℕ) → (x.thread n ≡ x.thread k) × n < k → IsHeld enough x allowed follows k m
+        held k (same, less) = record {
+          load = n;
+          store = w;
+          same_thread = same;
+          is_older = less;
+          is_ordered = ordered;
+          own = own;
+          needs = it;
+        }
+
+    handed_is_clean : {w r : ℕ} → IsKept x allowed loose r → IsHanded x w r → IsClean uses x w
+    unfolding IsGiven
+    handed_is_clean kept handed m it =
+        let (same, less) = is_earlier_load x allowed it in
+        none_given
+          (elim kept [
+            | inl past ↦ inl (handed_past x handed past)
+            | inr past ↦ inr (handed_past x handed past)
+          ])
+          same less
+
+    pub are_clean : AreClean uses x allowed loose
+    unfolding IsNeeded
+    are_clean = record {
+      solid_way = solid_way;
+      solid_first = λ {m} it. solid_p m ((starts x first).0, inl it);
+      solid_last = λ {m} it. solid_q m ((ends x first).0, inl it);
+      stale_is_plain = stale_is_plain;
+      none_before_fence = none_before_fence;
+      none_before_swap = none_before_swap;
+      own_is_clean = own_is_clean;
+      handed_is_clean = handed_is_clean;
+    }

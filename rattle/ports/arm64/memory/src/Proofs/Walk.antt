@@ -1,0 +1,779 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The run of the store buffers, one time after the other. At the time of a load, a swap or a fence, its thread first
+-- does the stores that come before it, and then the instruction. At the time of a store, that store lands.
+
+use ArmMemory.Arm as Arm
+from ArmMemory.Arm use
+    Execution, Instruction, IsAfter, IsAllowed, Reads, Writes, casal_fails, dmb_ish, is_one_access,
+    ldr, read, stlr, str, swaps, write
+from ArmMemory.Proofs.Alike use small_in
+from ArmMemory.Proofs.Decisions use dec_below, either
+from ArmMemory.Proofs.Keys use Keyed, is_quick_load, is_store
+from ArmMemory.Proofs.Pending use
+    pending, pending_first, pending_last, pending_none, pending_same, store_of, what_is_seen
+from ArmMemory.Runs use IsEnd, MustFollow, Run, action_of, acts, begins, lands
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌≤◌
+from RattleThreads.Buffers use
+    Buffered, CanAct, IsLocked, Store, after_action, assigned, patched, read_by, seen_by, through,
+    written_by
+from RattleThreads.Proofs.Landing.Facts use assigned_at, assigned_off, none_or_some
+from native.Bool use eqb, leb
+from native.Decide use dec_lt, ℕ_discrete
+from std.Bool use Bool, false, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## What an instruction's action does
+
+after_store : (now : Buffered) (id : ℕ) (i : Instruction)
+    → is_store i ≡ true
+    → after_action now id (action_of i) ≡ record {
+      ram = now.ram;
+      buffers = assigned now.buffers id (now.buffers id ++ [ store_of i ]);
+    }
+unfolding store_of
+after_store now id (str _) e = refl
+after_store now id (stlr _) e = refl
+after_store now id _ e = absurd grind
+
+after_other : (now : Buffered) (id : ℕ) (i : Instruction)
+    → is_store i ≡ false
+    → after_action now id (action_of i)
+      ≡ record { ram = patched (written_by (action_of i)) now.ram; buffers = now.buffers }
+after_other now id (str _) e = absurd grind
+after_other now id (stlr _) e = absurd grind
+after_other now id _ e = refl
+
+same_read : (i : Instruction) → read_by (action_of i) ≡ Arm.read_by i
+same_read (ldr _) = refl
+same_read _ = refl
+
+no_lock : (i : Instruction) → is_store i ≡ true → ¬ IsLocked (action_of i)
+no_lock (swaps _ _) e it = absurd grind
+no_lock (casal_fails _) e it = absurd grind
+no_lock dmb_ish e it = absurd grind
+no_lock _ e it = it
+
+store_reads_none : (i : Instruction) {address value : ℕ}
+    → is_store i ≡ true
+    → ¬ (Arm.read_by i address ≡ some value)
+store_reads_none i e f = grind_qf
+
+writes_bytes : (i : Instruction) {address value : ℕ}
+    → is_one_access i ≡ true
+    → written_by (action_of i) address ≡ some value
+    → value < 256
+writes_bytes (str new) e f = small_in new e f
+writes_bytes (stlr new) e f = small_in new e f
+writes_bytes (swaps old new) e f = small_in new grind_qf f
+writes_bytes (casal_fails old) e f = small_in old e f
+writes_bytes _ e f = absurd grind
+
+no_quick_store : (i : Instruction) → is_store i ≡ true → ¬ (is_quick_load i ≡ true)
+no_quick_store i e f = grind_qf
+
+locked_is_slow : (i : Instruction) → IsLocked (action_of i) → is_quick_load i ≡ false
+locked_is_slow (swaps _ _) it = refl
+locked_is_slow (casal_fails _) it = refl
+locked_is_slow dmb_ish it = refl
+locked_is_slow _ it = absurd it
+
+pub same_write : (i : Instruction) {address value : ℕ}
+    → Arm.written_by i address ≡ some value
+    → written_by (action_of i) address ≡ some value
+same_write i e = grind_qf
+
+-- A swap that fails puts back what it has read. Nothing else stores more than it says.
+no_other_write : (i : Instruction) {address value : ℕ}
+    → Arm.written_by i address ≡ none
+    → written_by (action_of i) address ≡ some value
+    → Arm.read_by i address ≡ some value × IsLocked (action_of i)
+no_other_write (casal_fails old) e f = (f, _)
+no_other_write _ e f = absurd grind
+
+mod _ (x : Execution) (key : ℕ → ℕ) (allowed : IsAllowed x) (keyed : Keyed x key) where
+  -- Whether the store of `n` is in the buffer of thread `id`.
+  waits : (time : ℕ) (is_done : ℕ → Bool) (id n : ℕ) → Bool
+  waits time is_done id n =
+      is_done n && is_store (x.does n) && leb time (key n) && eqb (x.thread n) id
+
+  waiting : {time : ℕ} {is_done : ℕ → Bool} {id : ℕ} (n : ℕ)
+      → waits time is_done id n ≡ true
+      → (is_done n ≡ true) × (is_store (x.does n) ≡ true) × time ≤ key n × (x.thread n ≡ id)
+  unfolding waits
+  waiting n w = (grind_qf, grind_qf, grind_qf, grind_qf)
+
+  is_waiting : {time : ℕ} {is_done : ℕ → Bool} {id : ℕ} (n : ℕ)
+      → is_done n ≡ true
+      → is_store (x.does n) ≡ true
+      → time ≤ key n
+      → x.thread n ≡ id
+      → waits time is_done id n ≡ true
+  unfolding waits
+  is_waiting n done store late same = grind_qf
+
+  still_waits : {time : ℕ} {is_done : ℕ → Bool} {id : ℕ} (n : ℕ)
+      → ¬ (key n ≡ time)
+      → waits time is_done id n ≡ waits (suc time) is_done id n
+  unfolding waits
+  still_waits {time} n f = grind_qf
+
+  same_waits : {time : ℕ} {before after : ℕ → Bool} {id : ℕ} (n : ℕ)
+      → before n ≡ after n
+      → waits time before id n ≡ waits time after id n
+  unfolding waits
+  same_waits n e = grind_qf
+
+  not_here : {time : ℕ} {is_done : ℕ → Bool} {id n : ℕ}
+      → ¬ (x.thread n ≡ id)
+      → waits time is_done id n ≡ false
+  unfolding waits
+  not_here f = grind_qf
+
+  is_past : {time : ℕ} {is_done : ℕ → Bool} {id : ℕ} (n : ℕ)
+      → key n < time
+      → waits time is_done id n ≡ false
+  unfolding waits
+  is_past n less = grind_qf
+
+  is_no_store : {time : ℕ} {is_done : ℕ → Bool} {id : ℕ} (n : ℕ)
+      → is_store (x.does n) ≡ false
+      → waits time is_done id n ≡ false
+  unfolding waits
+  is_no_store n e = grind_qf
+
+  record At (time : ℕ) : Type 0 where
+    is_done : ℕ → Bool
+    now : Buffered
+    run : Run x is_done now
+    exists : (n : ℕ) → is_done n ≡ true → n < x.count
+    in_turn : (m n : ℕ) → is_done n ≡ true → m < n → x.thread m ≡ x.thread n → is_done m ≡ true
+    on_time : (n : ℕ) → n < x.count → key n < time → is_done n ≡ true
+    not_early : (n : ℕ) → is_done n ≡ true → is_store (x.does n) ≡ false → key n < time
+    buffers : (id : ℕ) → now.buffers id ≡ pending x.does (waits time is_done id) x.count
+    has_newest : (n address value : ℕ)
+        → Writes x n address value
+        → key n < time
+        → ((m other : ℕ) → Writes x m address other → key m < time → key m ≤ key n)
+        → now.ram address ≡ value
+    has_start : (address : ℕ)
+        → ((n value : ℕ) → Writes x n address value → ¬ (key n < time))
+        → now.ram address ≡ x.start address
+
+  at_start : At 0
+  unfolding waits
+  at_start = record {
+    is_done = λ _. false;
+    now = record { ram = x.start; buffers = λ _. [] };
+    run = begins;
+    exists = λ n e. absurd grind;
+    in_turn = λ m n e. absurd grind;
+    on_time = λ n h k. absurd omega;
+    not_early = λ n e. absurd grind;
+    buffers = λ id. sym (pending_none x.does {waits = waits 0 (λ _. false) id} x.count λ n h. refl);
+    has_newest = λ n address value h k. absurd omega;
+    has_start = λ address h. refl;
+  }
+
+  -- A store enters its thread's buffer.
+  enter : {time : ℕ} (at : At time) (n : ℕ)
+      → n < x.count
+      → is_store (x.does n) ≡ true
+      → at.is_done n ≡ false
+      → ((m : ℕ) → m < n → x.thread m ≡ x.thread n → at.is_done m ≡ true)
+      → At time
+  unfolding waits
+  enter {time} at n h store new earlier = record {
+    is_done = assigned at.is_done n true;
+    now = record {
+      ram = at.now.ram;
+      buffers =
+          assigned at.now.buffers (x.thread n)
+            (at.now.buffers (x.thread n) ++ [ store_of (x.does n) ]);
+    };
+    run =
+        subst (Run x (assigned at.is_done n true))
+          (after_store at.now (x.thread n) (x.does n) store) (acts n at.run h new follows can_act);
+    exists = λ m e. elim (ℕ_discrete m n) [
+      | yes same ↦ omega (h, same)
+      | no f ↦ at.exists m (grind (e, f))
+    ];
+    in_turn = λ m k e less same. elim (ℕ_discrete k n) [
+      | yes last ↦ grind_qf (earlier m (omega (less, last)) (same ∙ ap x.thread last))
+      | no f ↦ grind_qf (at.in_turn m k (grind (e, f)) less same)
+    ];
+    on_time = λ m k less. grind_qf (at.on_time m k less);
+    not_early = λ m e no_store. elim (ℕ_discrete m n) [
+      | yes same ↦ absurd (grind (ap (λ it. is_store (x.does it)) same, no_store, store))
+      | no f ↦ at.not_early m (grind (e, f)) no_store
+    ];
+    buffers = λ id. elim (ℕ_discrete (x.thread n) id) [
+      | yes same ↦
+          subst
+            (λ id.
+              assigned at.now.buffers (x.thread n)
+                (at.now.buffers (x.thread n) ++ [ store_of (x.does n) ]) id
+              ≡ pending x.does (waits time (assigned at.is_done n true) id) x.count)
+            same own_buffer
+      | no f ↦
+          assigned_off at.now.buffers _ (λ e. f (sym e))
+          ∙ at.buffers id
+          ∙ pending_same x.does x.count λ m k. elsewhere m id f
+    ];
+    has_newest = at.has_newest;
+    has_start = at.has_start;
+  }
+    where
+      late : time ≤ key n
+      late = elim (dec_lt (key n) time) [
+        | yes less ↦ absurd (grind (at.on_time n h less, new))
+        | no f ↦ omega f
+      ]
+
+      elsewhere : (m id : ℕ)
+          → ¬ (x.thread n ≡ id)
+          → waits time at.is_done id m ≡ waits time (assigned at.is_done n true) id m
+      elsewhere m id f = elim (ℕ_discrete m n) [
+        | yes same ↦ grind_qf (ap x.thread same, f)
+        | no g ↦ grind_qf
+      ]
+
+      none_later : (m : ℕ) → n < m → m < x.count → waits time at.is_done (x.thread n) m ≡ false
+      none_later m less _ = elim (either (at.is_done m)) [
+        | inl done ↦ elim (ℕ_discrete (x.thread m) (x.thread n)) [
+          | yes same ↦ absurd (grind (at.in_turn n m done less (sym same), new))
+          | no f ↦ grind_qf f
+        ]
+        | inr new ↦ grind_qf new
+      ]
+
+      own_buffer :
+          assigned at.now.buffers
+            (x.thread n)
+            (at.now.buffers (x.thread n) ++ [ store_of (x.does n) ])
+            (x.thread n)
+          ≡ pending x.does (waits time (assigned at.is_done n true) (x.thread n)) x.count
+      own_buffer =
+          assigned_at at.now.buffers _ refl
+          ∙ ap (λ it. it ++ [ store_of (x.does n) ]) (at.buffers (x.thread n))
+          ∙ sym (
+              pending_last x.does x.count n h (grind_qf new)
+                (is_waiting {is_done = assigned at.is_done n true} n
+                  (assigned_at at.is_done true {id = n} refl) store late refl)
+                (λ m k f. grind_qf) none_later)
+
+      follows : (m : ℕ) → m < x.count → MustFollow x m n → at.is_done m ≡ true
+      follows m k (inl (same, less)) = earlier m less same
+      follows m k (inr (_, is_fence, _)) = absurd (grind (ap is_store is_fence, store))
+
+      can_act : CanAct at.now (x.thread n) (action_of (x.does n))
+      can_act = record {
+        finds = λ address value e. absurd (
+            store_reads_none (x.does n) store
+              (sym (ap (λ it. it address) (same_read (x.does n))) ∙ e));
+        writes_bytes = λ address value e. writes_bytes (x.does n) (allowed.has_accesses n h) e;
+        is_drained = λ locked. absurd (no_lock (x.does n) store locked);
+      }
+
+  -- A thread does the stores that its program has before `n`. The others there are done already.
+  record Caught (time n limit : ℕ) : Type 0 where
+    at : At time
+    is_done_below : (m : ℕ) → m < limit → x.thread m ≡ x.thread n → at.is_done m ≡ true
+
+  catch_up : {time : ℕ} (n limit : ℕ)
+      → n < x.count
+      → key n ≡ time
+      → limit ≤ n
+      → At time
+      → Caught time n limit
+  unfolding enter
+  catch_up n zero h now below at = record { at = at; is_done_below = λ m k. absurd omega }
+  catch_up {time} n (suc m) h now below at = next (catch_up n m h now (omega below) at)
+    where
+      with_this_one : (is_done : ℕ → Bool)
+          → ((k : ℕ) → k < m → x.thread k ≡ x.thread n → is_done k ≡ true)
+          → is_done m ≡ true
+          → (k : ℕ) → k < suc m
+          → x.thread k ≡ x.thread n
+          → is_done k ≡ true
+      with_this_one is_done others this k less same = elim (ℕ_discrete k m) [
+        | yes e ↦ subst (λ it. is_done it ≡ true) (sym e) this
+        | no f ↦ others k (omega (less, f)) same
+      ]
+
+      next : Caught time n m → Caught time n (suc m)
+      next it = elim (ℕ_discrete (x.thread m) (x.thread n)) [
+        | no f ↦ record {
+          at = it.at;
+          is_done_below = λ k less same. elim (ℕ_discrete k m) [
+            | yes e ↦ absurd (f (ap x.thread (sym e) ∙ same))
+            | no g ↦ it.is_done_below k (omega (less, g)) same
+          ];
+        }
+        | yes same ↦ elim (either (it.at.is_done m)) [
+          | inl done ↦ record {
+            at = it.at;
+            is_done_below = with_this_one it.at.is_done it.is_done_below done;
+          }
+          | inr new ↦ record {
+            at =
+                enter it.at m (omega (h, below))
+                  (elim (keyed.in_program m n h same (omega below)) [
+                    | inl less ↦
+                        absurd (grind (it.at.on_time m (omega (h, below)) (omega (less, now)), new))
+                    | inr quick ↦ quick.0
+                  ])
+                  new λ k less also. it.is_done_below k less (also ∙ same);
+            is_done_below =
+                with_this_one (assigned it.at.is_done m true)
+                  (λ k less also. grind_qf (it.is_done_below k less also))
+                  (assigned_at it.at.is_done _ refl);
+          }
+        ]
+      ]
+
+  -- A load, a swap or a fence is done at its time.
+  mod _ {time : ℕ} (n : ℕ) (h : n < x.count) (now : key n ≡ time) (at : At time)
+      (earlier : (m : ℕ) → m < n → x.thread m ≡ x.thread n → at.is_done m ≡ true) where
+    no_later :
+        is_store (x.does n) ≡ false → (m : ℕ) → waits time at.is_done (x.thread n) m ≡ true → m < n
+    no_later other m w =
+        let (done, store, _, same) = waiting m w in
+        elim (dec_lt m n) [
+          | yes less ↦ less
+          | no f ↦ elim (ℕ_discrete m n) [
+            | yes e ↦ absurd (grind (ap (λ it. is_store (x.does it)) e, store, other))
+            | no g ↦
+                absurd (
+                  omega (at.not_early n (at.in_turn n m done (omega (f, g)) (sym same)) other, now))
+          ]
+        ]
+
+    waits_or_is_past : (w address value : ℕ)
+        → Writes x w address value
+        → x.thread w ≡ x.thread n
+        → w < n
+        → (waits time at.is_done (x.thread n) w ≡ true) ⊎ key w < time
+    waits_or_is_past w address value writes same less =
+        let done = earlier w less same in
+        elim (dec_lt (key w) time) [
+          | yes past ↦ inr past
+          | no f ↦ elim (either (is_store (x.does w))) [
+            | inl store ↦ inl (is_waiting w done store (omega f) same)
+            | inr no_store ↦ inr (at.not_early w done no_store)
+          ]
+        ]
+
+    its_store : {address value w : ℕ}
+        → x.source n address ≡ some w
+        → Reads x n address value
+        → Writes x w address value
+    its_store {address} {value} e reads =
+        subst (λ it. elim it [ none ↦ x.start address ≡ value | some w ↦ Writes x w address value ])
+          e (allowed.gives n address value reads)
+
+    -- Memory has what the last store before `n`, in the order of the times, left there.
+    from_memory : (address value : ℕ) (source : Option ℕ)
+        → x.source n address ≡ source
+        → Reads x n address value
+        → ((m other : ℕ) → waits time at.is_done (x.thread n) m ≡ true → ¬ Writes x m address other)
+        → at.now.ram address ≡ value
+    from_memory address value none e reads none_waits =
+        at.has_start address (λ m other writes past.
+          elim (keyed.to_store address n value m reads
+            (subst (λ it. IsAfter x address it m) (sym e) ((other, writes), tt))) [
+              | inl same ↦ omega (ap key same, past, now)
+              | inr less ↦ omega (less, past, now)
+            ])
+        ∙ subst
+            (λ it. elim it [ none ↦ x.start address ≡ value | some w ↦ Writes x w address value ]) e
+            (allowed.gives n address value reads)
+    from_memory address value (some w) e reads none_waits =
+        at.has_newest w address value writes is_past is_newest
+      where
+        writes : Writes x w address value
+        writes = its_store e reads
+
+        is_past : key w < time
+        is_past = elim (keyed.from_store address n value w reads e) [
+          | inl less ↦ omega (less, now)
+          | inr (same, less) ↦ elim (waits_or_is_past w address value writes same less) [
+            | inl waiting ↦ absurd (none_waits w value waiting writes)
+            | inr past ↦ past
+          ]
+        ]
+
+        is_newest : (m other : ℕ) → Writes x m address other → key m < time → key m ≤ key w
+        is_newest m other also past = elim (dec_lt (x.place address m) (x.place address w)) [
+          | yes less ↦ omega (keyed.in_memory address m w other value also writes less)
+          | no f ↦ elim (dec_lt (x.place address w) (x.place address m)) [
+            | yes less ↦
+                elim (keyed.to_store address n value m reads
+                  (subst (λ it. IsAfter x address it m) (sym e) ((other, also), less))) [
+                    | inl same ↦ absurd (omega (ap key same, past, now))
+                    | inr later ↦ absurd (omega (later, past, now))
+                  ]
+            | no g ↦
+                omega
+                  (ap key (allowed.one_by_one address m w other value also writes (omega (f, g))))
+          ]
+        ]
+
+    -- A load reads from the last store of its thread that still waits, if there is one to its byte.
+    from_buffer : (address value stored j : ℕ) (source : Option ℕ)
+        → x.source n address ≡ source
+        → Reads x n address value
+        → Writes x j address stored
+        → waits time at.is_done (x.thread n) j ≡ true
+        → j < n
+        → ((m other : ℕ)
+            → j < m
+            → waits time at.is_done (x.thread n) m ≡ true
+            → ¬ Writes x m address other)
+        → stored ≡ value
+    from_buffer address value stored j none e reads writes waiting_j less is_last = absurd (
+        allowed.coWM address j (read n) ((waiting j waiting_j).3, less)
+          ((value, reads), subst (λ it. IsAfter x address it j) (sym e) ((stored, writes), tt)))
+    from_buffer address value stored j (some w) e reads writes waiting_j less is_last =
+        elim (ℕ_discrete w j) [
+          | yes same ↦ grind_qf (writes.1,
+              subst (λ it. Arm.written_by (x.does it) address ≡ some value) same from_w.1)
+          | no f ↦ absurd (not_other f)
+        ]
+      where
+        from_w : Writes x w address value
+        from_w = its_store e reads
+
+        is_later : ¬ (w ≡ j) → x.place address j < x.place address w
+        is_later f = elim (dec_lt (x.place address w) (x.place address j)) [
+          | yes before ↦ absurd (
+              allowed.coWM address j (read n) ((waiting j waiting_j).3, less) ((value, reads),
+                  subst (λ it. IsAfter x address it j) (sym e) ((stored, writes), before)))
+          | no g ↦ elim (dec_lt (x.place address j) (x.place address w)) [
+            | yes after ↦ after
+            | no k ↦ absurd (f
+                  (allowed.one_by_one address w j value stored from_w writes (omega (g, k))))
+          ]
+        ]
+
+        not_other : ¬ (w ≡ j) → ⊥
+        not_other f =
+            let late : time < key w = omega ((waiting j waiting_j).2,
+              keyed.in_memory address j w stored value writes from_w (is_later f)) in
+            elim (keyed.from_store address n value w reads e) [
+              | inl before ↦ omega (late, before, now)
+              | inr (same, before) ↦ elim (waits_or_is_past w address value from_w same before) [
+                | inr past ↦ omega (late, past)
+                | inl waiting_w ↦ elim (dec_lt j w) [
+                  | yes after ↦ is_last w value after waiting_w from_w
+                  | no g ↦
+                      allowed.coWM address w (write j)
+                        (same ∙ sym (waiting j waiting_j).3, omega (f, g))
+                        ((stored, writes), ((value, from_w), is_later f))
+                ]
+              ]
+            ]
+
+    finds : (address value : ℕ)
+        → is_store (x.does n) ≡ false
+        → Reads x n address value
+        → seen_by at.now (x.thread n) address ≡ value
+    finds address value other reads =
+        ap (λ it. through it at.now.ram address) (at.buffers (x.thread n))
+        ∙ elim (what_is_seen x.does (waits time at.is_done (x.thread n)) x.count address
+            at.now.ram) [
+              | inl it ↦
+                  from_buffer address value _ it.n (x.source n address) refl reads
+                    (it.is_below, it.stores) it.does_wait (no_later other it.n it.does_wait)
+                    λ m stored less w writes. it.is_last m stored less writes.0 w writes.1
+              | inr it ↦
+                  it.is_memory
+                  ∙ from_memory address value (x.source n address) refl reads
+                      λ m stored w writes. it.none_wait m stored writes.0 w writes.1
+            ]
+
+    -- Nothing of the thread waits any more at a swap or a fence.
+    drained :
+        is_store (x.does n) ≡ false
+        → is_quick_load (x.does n) ≡ false
+        → at.now.buffers (x.thread n) ≡ []
+    drained other slow =
+        at.buffers (x.thread n)
+        ∙ pending_none x.does {waits = waits time at.is_done (x.thread n)} x.count λ m k.
+          elim (either (waits time at.is_done (x.thread n) m)) [
+            | inr quiet ↦ quiet
+            | inl w ↦
+                let (_, _, late, same) = waiting m w in
+                elim (keyed.in_program m n h same (no_later other m w)) [
+                  | inl less ↦ absurd (omega (late, less, now))
+                  | inr quick ↦ absurd (grind (quick.1, slow))
+                ]
+          ]
+
+  -- The time of `n` is over.
+  mod _ {time : ℕ} (at : At time) (n : ℕ) (h : n < x.count) (now : key n ≡ time) where
+    moves_on : (is_done : ℕ → Bool) (after : Buffered)
+        → Run x is_done after
+        → is_done n ≡ true
+        → ((m : ℕ) → ¬ (m ≡ n) → is_done m ≡ at.is_done m)
+        → ((m : ℕ) → m < n → x.thread m ≡ x.thread n → at.is_done m ≡ true)
+        → ((id : ℕ) → after.buffers id ≡ pending x.does (waits (suc time) is_done id) x.count)
+        → ((address value : ℕ) → Writes x n address value → after.ram address ≡ value)
+        → ((address : ℕ)
+            → Arm.written_by (x.does n) address ≡ none
+            → after.ram address ≡ at.now.ram address)
+        → At (suc time)
+    moves_on is_done after run done others earlier buffers stored left = record {
+      is_done = is_done;
+      now = after;
+      run = run;
+      exists = λ m e. elim (ℕ_discrete m n) [
+        | yes same ↦ omega (h, same)
+        | no f ↦ at.exists m (sym (others m f) ∙ e)
+      ];
+      in_turn = λ m k e less same. elim (ℕ_discrete m n) [
+        | yes this ↦ ap is_done this ∙ done
+        | no f ↦ others m f ∙ elim (ℕ_discrete k n) [
+          | yes last ↦ earlier m (omega (less, last)) (same ∙ ap x.thread last)
+          | no g ↦ at.in_turn m k (sym (others k g) ∙ e) less same
+        ]
+      ];
+      on_time = λ m k less. elim (ℕ_discrete m n) [
+        | yes this ↦ ap is_done this ∙ done
+        | no f ↦ others m f ∙ at.on_time m k (sooner m k f less)
+      ];
+      not_early = λ m e no_store. elim (ℕ_discrete m n) [
+        | yes this ↦ omega (ap key this, now)
+        | no f ↦ omega (at.not_early m (sym (others m f) ∙ e) no_store)
+      ];
+      buffers = buffers;
+      has_newest = λ m address value writes past newest. elim (ℕ_discrete m n) [
+        | yes this ↦ stored address value (subst (λ it. Writes x it address value) this writes)
+        | no f ↦ elim (none_or_some (Arm.written_by (x.does n) address)) [
+          | inl nothing ↦
+              left address nothing
+              ∙ at.has_newest m address value writes (sooner m writes.0 f past)
+                  λ k other also less. newest k other also (omega less)
+          | inr (other, also) ↦
+              absurd (omega (newest n other (h, also) (omega now), now, sooner m writes.0 f past))
+        ]
+      ];
+      has_start = λ address no_writer.
+          left address (elim (none_or_some (Arm.written_by (x.does n) address)) [
+            | inl nothing ↦ nothing
+            | inr (other, also) ↦ absurd (no_writer n other (h, also) (omega now))
+          ])
+          ∙ at.has_start address λ m value writes less. no_writer m value writes (omega less);
+    }
+      where
+        sooner : (m : ℕ) → m < x.count → ¬ (m ≡ n) → key m < suc time → key m < time
+        sooner m k f less = elim (ℕ_discrete (key m) time) [
+          | yes e ↦ absurd (f (keyed.differ m n k h (e ∙ sym now)))
+          | no g ↦ omega (less, g)
+        ]
+
+    -- At the time of a store it is the oldest of its thread that waits.
+    land :
+        is_store (x.does n) ≡ true
+        → at.is_done n ≡ true
+        → ((m : ℕ) → m < n → x.thread m ≡ x.thread n → at.is_done m ≡ true)
+        → At (suc time)
+    unfolding store_of
+    land store done earlier =
+        moves_on at.is_done _
+          (lands (x.thread n) (store_of (x.does n)) (rest (x.thread n)) at.run
+            (at.buffers (x.thread n) ∙ splits))
+          done (λ m f. refl) earlier
+          (λ id. elim (ℕ_discrete (x.thread n) id) [
+            | yes same ↦
+                subst (λ id. assigned at.now.buffers (x.thread n) (rest (x.thread n)) id ≡ rest id)
+                  same (assigned_at at.now.buffers _ refl)
+            | no f ↦
+                assigned_off at.now.buffers _ (λ e. f (sym e))
+                ∙ at.buffers id
+                ∙ pending_same x.does x.count λ m k. elsewhere m id k f
+          ])
+          (λ address value writes. rw writes.1 refl) λ address nothing. rw nothing refl
+      where
+        rest : ℕ → List Store
+        rest id = pending x.does (waits (suc time) at.is_done id) x.count
+
+        elsewhere : (m id : ℕ)
+            → m < x.count
+            → ¬ (x.thread n ≡ id)
+            → waits time at.is_done id m ≡ waits (suc time) at.is_done id m
+        elsewhere m id k f = elim (ℕ_discrete m n) [
+          | yes this ↦
+              not_here (λ e. f (sym (ap x.thread this) ∙ e))
+              ∙ sym (not_here λ e. f (sym (ap x.thread this) ∙ e))
+          | no g ↦ still_waits m λ e. g (keyed.differ m n k h (e ∙ sym now))
+        ]
+
+        splits :
+            pending x.does (waits time at.is_done (x.thread n)) x.count
+            ≡ store_of (x.does n) ∷ rest (x.thread n)
+        splits =
+            pending_first x.does x.count n h (is_waiting n done store (omega now) refl)
+              (is_past n (omega now))
+              (λ m k f. still_waits m λ e. f (keyed.differ m n k h (e ∙ sym now)))
+              λ m less. elim (either (waits time at.is_done (x.thread n) m)) [
+                | inr quiet ↦ quiet
+                | inl w ↦
+                    let (_, _, late, same) = waiting m w in
+                    elim (keyed.in_program m n h same less) [
+                      | inl sooner ↦ absurd (omega (late, sooner, now))
+                      | inr quick ↦ absurd (no_quick_store (x.does n) store quick.1)
+                    ]
+              ]
+
+    act :
+        is_store (x.does n) ≡ false
+        → ((m : ℕ) → m < n → x.thread m ≡ x.thread n → at.is_done m ≡ true)
+        → At (suc time)
+    act other earlier =
+        moves_on (assigned at.is_done n true) _ (acts n at.run h new follows can_act)
+          (assigned_at at.is_done _ refl) (λ m f. assigned_off at.is_done _ f) earlier
+          (λ id.
+            ap (λ it. it id)
+              (ap (λ it. it.buffers) (after_other at.now (x.thread n) (x.does n) other))
+            ∙ at.buffers id
+            ∙ pending_same x.does x.count λ m k. elim (ℕ_discrete m n) [
+              | yes this ↦
+                  let no_store = ap (λ it. is_store (x.does it)) this ∙ other in
+                  is_no_store m no_store ∙ sym (is_no_store m no_store)
+              | no f ↦
+                  still_waits m (λ e. f (keyed.differ m n k h (e ∙ sym now)))
+                  ∙ same_waits m (sym (assigned_off at.is_done _ f))
+            ])
+          (λ address value writes. memory address ∙ rw (same_write (x.does n) writes.1) refl)
+          λ address nothing. memory address ∙ unchanged address nothing
+      where
+        new : at.is_done n ≡ false
+        new = elim (either (at.is_done n)) [
+          | inl done ↦ absurd (omega (at.not_early n done other, now))
+          | inr not_yet ↦ not_yet
+        ]
+
+        follows : (m : ℕ) → m < x.count → MustFollow x m n → at.is_done m ≡ true
+        follows m k (inl (same, less)) = earlier m less same
+        follows m k (inr (p, q, e)) = at.on_time m k (omega (keyed.in_kernel m n k h p q e, now))
+
+        can_act : CanAct at.now (x.thread n) (action_of (x.does n))
+        can_act = record {
+          finds = λ address value e.
+              finds n h now at earlier address value other
+                (h, sym (ap (λ it. it address) (same_read (x.does n))) ∙ e);
+          writes_bytes = λ address value e. writes_bytes (x.does n) (allowed.has_accesses n h) e;
+          is_drained =
+              λ locked. drained n h now at earlier other (locked_is_slow (x.does n) locked);
+        }
+
+        memory : (address : ℕ)
+            → (after_action at.now (x.thread n) (action_of (x.does n))).ram address
+              ≡ patched (written_by (action_of (x.does n))) at.now.ram address
+        memory address =
+            ap (λ it. it.ram address) (after_other at.now (x.thread n) (x.does n) other)
+
+        unchanged : (address : ℕ)
+            → Arm.written_by (x.does n) address ≡ none
+            → patched (written_by (action_of (x.does n))) at.now.ram address ≡ at.now.ram address
+        unchanged address nothing =
+            elim (none_or_some (written_by (action_of (x.does n)) address)) [
+              | inl e ↦ rw e refl
+              | inr (value, e) ↦
+                  let (reads, locked) = no_other_write (x.does n) nothing e in
+                  rw e (
+                    sym (finds n h now at earlier address value other (h, reads))
+                    ∙ rw (drained n h now at earlier other (locked_is_slow (x.does n) locked)) refl)
+            ]
+
+  -- No instruction has this time.
+  pass : {time : ℕ} (at : At time) → ((n : ℕ) → n < x.count → ¬ (key n ≡ time)) → At (suc time)
+  pass at nobody = record {
+    is_done = at.is_done;
+    now = at.now;
+    run = at.run;
+    exists = at.exists;
+    in_turn = at.in_turn;
+    on_time = λ n h less. at.on_time n h (omega (less, nobody n h));
+    not_early = λ n e no_store. omega (at.not_early n e no_store);
+    buffers = λ id. at.buffers id ∙ pending_same x.does x.count λ m k. still_waits m (nobody m k);
+    has_newest = λ n address value writes past newest.
+        at.has_newest n address value writes (omega (past, nobody n writes.0))
+          λ m other also less. newest m other also (omega less);
+    has_start = λ address no_writer.
+        at.has_start address λ n value writes less. no_writer n value writes (omega less);
+  }
+
+  with_store : {time : ℕ} (n : ℕ)
+      → n < x.count
+      → key n ≡ time
+      → is_store (x.does n) ≡ true
+      → Caught time n n
+      → At (suc time)
+  unfolding enter
+  with_store n h now store it = elim (either (it.at.is_done n)) [
+    | inl done ↦ land it.at n h now store done it.is_done_below
+    | inr new ↦
+        land (enter it.at n h store new it.is_done_below) n h now store
+          (assigned_at it.at.is_done _ refl)
+          λ m less same. assigned_off it.at.is_done _ (omega less) ∙ it.is_done_below m less same
+  ]
+
+  walk : (time : ℕ) → At time
+  walk zero = at_start
+  walk (suc time) = elim (dec_below x.count λ n. ℕ_discrete (key n) time) [
+    | no f ↦ pass (walk time) λ n h e. f (n, h, e)
+    | yes (n, h, now) ↦ elim (either (is_store (x.does n))) [
+      | inr other ↦
+          let it = catch_up n n h now omega (walk time) in act it.at n h now other it.is_done_below
+      | inl store ↦ with_store n h now store (catch_up n n h now omega (walk time))
+    ]
+  ]
+
+  -- A time after those of the first `limit` instructions.
+  after_all : (limit : ℕ) → (time : ℕ) × ((n : ℕ) → n < limit → key n < time)
+  after_all zero = (0, λ n h. absurd omega)
+  after_all (suc last) =
+      let (time, later) = after_all last in
+      (time + suc (key last),
+        λ n h. elim (ℕ_discrete n last) [
+          | yes e ↦ omega (ap key e)
+          | no f ↦ omega (later n (omega (h, f)))
+        ])
+
+  pub walked : (is_done : ℕ → Bool) × (now : Buffered) × Run x is_done now × IsEnd x is_done now
+  walked = (it.is_done, it.now, it.run,
+      record {
+        all_done = λ n h. it.on_time n h (later n h);
+        all_landed = λ id.
+            it.buffers id
+            ∙ pending_none x.does {waits = waits time it.is_done id} x.count
+                λ n h. is_past n (later n h);
+        has_last = λ n address value writes none_after.
+            it.has_newest n address value writes (later n writes.0) λ m other also _.
+              elim (dec_lt (x.place address m) (x.place address n)) [
+                | yes less ↦ omega (keyed.in_memory address m n other value also writes less)
+                | no f ↦ elim (dec_lt (x.place address n) (x.place address m)) [
+                  | yes less ↦ absurd (none_after m ((value, writes), ((other, also), less)))
+                  | no g ↦ omega (
+                      ap key
+                        (allowed.one_by_one address m n other value also writes (omega (f, g))))
+                ]
+              ];
+        has_others =
+            λ address no_writer. it.has_start address λ n value writes _. no_writer n value writes;
+      })
+    where
+      time : ℕ
+      time = (after_all x.count).0
+
+      later : (n : ℕ) → n < x.count → key n < time
+      later = (after_all x.count).1
+
+      it : At time
+      it = walk time

@@ -1,0 +1,321 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- New for ARM64, and in part follows Rattle's code and proofs for x86-64.
+
+-- What a new thread does: it calls its function, and when that has returned it asks Linux to unmap its own
+-- region and ends.
+
+from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Arm64.Decoding use or_else, pick
+use Rattle.assembler.specs.Arm64.Instructions as A64
+from Rattle.assembler.specs.Arm64.Instructions use
+    Instruction, add_imm, dmb, encode, movz, svc, three
+from Rattle.assembler.specs.Arm64.Machine use Core, execute, may_run, next
+from Rattle.assembler.specs.Arm64.Processor use
+    Registers, arm_chip, around, core_in, counter_in, register_in
+from Rattle.assembler.specs.Follows use Shows
+from Rattle.assembler.specs.Lemmas.Chip use arm_follows
+from Rattle.assembler.specs.Running use Abi, processor_of
+from Rattle.linux.specs.Kernel use Forked, may_change, own_service
+from Rattle.linux.specs.Lemmas.Kernel use is_not_run
+use RattleDenotation.Operations as Operations
+from RattleFunction.Processor use Cpu, function, plain
+from RattleLanguage.Bytes use range
+from RattleLanguage.Options use is_some
+from RattleLanguage.Syntax use Ty
+from RattleLanguage.Target use aarch64
+from RattleLanguage.Types use scalar
+from RattleLanguage.Value use Callee, Pointer, ptr
+from RattleMini.Arm64.Code use ahead_if_zero, emit, image_start
+from RattleMini.Code use size_of
+from RattleMini.Item use Places
+from RattleMini.Runtime use ask, child_code, end_code, parent_code, reserve
+from RattleMiniProof.Arm64.Jumps use jumps_if_zero
+from RattleMiniProof.Arm64.Leaves use put_runs
+from RattleMiniProof.Arm64.Running use emitted, run, same_place, step_to, steps_to
+from RattleMiniProof.Host use Describes, mini_abi
+from RattleMiniProof.Machine.Placed use At, first_of, past, rest_of
+from RattleMiniProof.Runtime.Running use
+    IsForLinux, answered_at, asking_at, asks, ends_asking, fenced, gets, has_resumed, is_answered,
+    is_between, is_code, running, serves, stops, text, was_last
+from RattleMiniProof.Runtime.Spawning use HasParts, HasRegions
+from RattleMiniProof.Runtime.Values use write_pointer
+from RattleMiniProof.Starting.Calling use assume_whole
+from RattleThreads.Build use ArePages, Build, Region, aligned_up, region_in
+from RattleThreads.Kernel use Kernel
+from RattleThreads.Stubs use Begins, IsPublicIn, Knowledge, Leaves, UnmapsOwn, has_left, leaves_next
+from native.Bool use eqb, ltb
+from std.Bool use Bool, false, true, ◌||◌
+from std.List use [], ◌∷◌
+from std.Logic use inl
+from std.Option use none, some
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+mod _ {abi : Abi arm_chip} {build : Build (processor_of arm_chip abi)}
+    (for_linux : IsForLinux build) where
+  -- ## The end
+
+  abbrev is_fixed : (address : ℕ) → Bool
+  is_fixed address = is_some (build.host.image.bytes address)
+
+  -- An instruction on the way to the thread's end, with any memory. It reads and writes none.
+  leaves_by : {registers : Registers} {pc : ℕ} {s : Core} (i : Instruction)
+      → At (text build) (emit i) pc
+      → Shows arm_chip registers pc s
+      → ((bytes : ℕ → ℕ)
+          → let t = record s { bytes = bytes } in
+            (may_run (around build.host.image is_fixed λ _. false) i t ≡ true)
+            × (next i pc t ≡ pc + 4))
+      → ((after : Registers) (bytes : ℕ → ℕ)
+          → Shows arm_chip after (past (emit i) pc) (execute i pc (record s { bytes = bytes }))
+          → after.last ≡ encode i
+          → Leaves build after)
+      → Leaves build registers
+  leaves_by {registers} {pc} {s} i at shows runs then =
+      let is_whole : pc % 4 ≡ 0 =
+        subst (λ (n : ℕ). n % 4 ≡ 0) shows.is_at (arm_follows.is_whole registers) in
+      let (_, size, _) = emitted i at in
+      let steps = λ (bytes : ℕ → ℕ).
+        let t = record s { bytes = bytes } in
+        arm_follows.steps build.host.image (text build) is_fixed (λ _. false) registers pc
+          (past (emit i) pc) t (execute i pc t) (is_code build.host.image)
+          (record { is_at = shows.is_at; register = shows.register; flags = shows.flags })
+          (steps_to i at (runs bytes).0 ((runs bytes).1 ∙ omega only size) is_whole)
+          (omega only (is_whole, size)) in
+      leaves_next
+        (subst⁻¹
+          (λ (kernel : Kernel (processor_of arm_chip abi)). kernel.service_at registers ≡ none)
+          for_linux.is_linux
+          (is_not_run build.host.image (record { registers = registers; bytes = s.bytes })
+            (plain is_fixed λ _. false) (steps s.bytes).0))
+        (λ bytes _. (steps bytes).0)
+        λ bytes after _ went.
+          then after.registers bytes ((steps bytes).1 after went).0
+            (was_last build.host.image i at shows went.4)
+
+  -- `exit`, once the thread has no stack.
+  leaves : {registers : Registers} {pc : ℕ} {s : Core}
+      → At (text build) (ask 93) pc
+      → Shows arm_chip registers pc s
+      → Leaves build registers
+  unfolding ask own_service or_else pick
+  leaves {s = s} at shows =
+      leaves_by (movz 8 93 0) (first_of at) shows (λ _. (refl, refl))
+        λ _ _ first _.
+          leaves_by dmb (first_of (rest_of at)) first (λ _. (refl, refl))
+            λ last _ second is_last.
+              let (_, _, is_word) = emitted svc (first_of (rest_of (rest_of at))) in
+              has_left (
+                serves build.host for_linux.is_linux is_word (rw is_last (is_between 93 at)) refl
+                  second)
+
+  -- After its function has returned.
+  unmaps_own : (region : Region) (last : Cpu Registers) {pc : ℕ}
+      → At (text build) end_code pc
+      → counter_in last.registers ≡ pc
+      → ((core_in last).register 19 ≡ region.stack.start)
+        × ((core_in last).register 20 ≡ region.stack.size + build.locals_size)
+      → (region.stack.start % 65536 ≡ 0)
+        × 0 < region.stack.size
+        × region.stack.start + region.stack.size + build.locals_size < 2 ^ 64
+      → UnmapsOwn build region last
+  unfolding ask end_code own_service or_else pick
+  unmaps_own region last at is_at (has_start, has_size) is_region =
+      gets build
+        (λ _ _ _ _.
+          let c2 = rest_of at in
+          let c3 = rest_of c2 in
+          let size = region.stack.size + build.locals_size in
+          let is_start : ((core_in last).register 19 + 0) % 2 ^ 64 ≡ region.stack.start =
+            omega only (has_start, is_region) in
+          let is_size : ((core_in last).register 20 + 0) % 2 ^ 64 ≡ size =
+            omega only (has_size, is_region) in
+          let some_size : ltb 0 size ≡ true = grind_qf only is_region in
+          run (add_imm 0 19 0) (first_of at) refl refl (
+            run (add_imm 1 20 0) (first_of c2) refl refl (
+              asks build 215 for_linux (first_of c3)
+                (rw (is_start, is_size, is_region.0, some_size) refl) (λ _. refl)
+                λ registers shows result after resumes.
+                  let (shown, _) =
+                    is_answered 215 (λ _. 0) (first_of c3) shows
+                      (has_resumed build for_linux resumes) in
+                  leaves_by dmb (rest_of (rest_of (rest_of (first_of c3)))) shown
+                    (λ _. (refl, refl))
+                    λ last _ still _.
+                      leaves (subst (At (text build) (ask 93)) (ends_asking 215 _) (rest_of c3))
+                        still)))
+        last.registers (record { is_at = is_at; register = refl; flags = refl })
+
+-- ## The beginning
+
+mod _ {places : Places}
+    {build : Build (processor_of arm_chip (mini_abi arm_chip image_start places))}
+    (for_linux : IsForLinux build) {slots region locals first : ℕ}
+    (regions : HasRegions build slots region locals first) where
+  -- Where the new thread starts: after the same `svc`, but with `x0` = 0 and its own stack.
+  starts : {before : Registers} {child : Cpu Registers} {own : ℕ} {u : Core}
+      → At (text build) (ask 220) own
+      → Shows arm_chip before (asking_at 220 own) u
+      → build.host.kernel.Forks before child.registers
+      → Shows arm_chip child.registers (answered_at 220 own) (core_in child)
+        × ((core_in child).register 0 ≡ 0)
+        × ((core_in child).register 31 ≡ u.register 1)
+        × ((r : ℕ) → may_change r || eqb r 31 ≡ false → (core_in child).register r ≡ u.register r)
+  unfolding ask
+  starts {before} {child} at shows forks =
+      let forked : Forked before child.registers =
+        subst
+          (λ (kernel : Kernel (processor_of arm_chip (mini_abi arm_chip image_start places))).
+            kernel.Forks before child.registers)
+          for_linux.is_linux forks in
+      let (_, size, _) = emitted svc (first_of (rest_of (rest_of at))) in
+      let same = λ (r : ℕ). ap (λ (register : ℕ → ℕ). register r) shows.register in
+      (record {
+        is_at = forked.is_next ∙ rw shows.is_at (omega only size);
+        register = refl;
+        flags = refl;
+      },
+        forked.has_result, forked.has_stack ∙ same 1, λ r other. forked.keeps r other ∙ same r)
+
+  pub begins :
+      {before : Registers} {child : Cpu Registers} {own after : ℕ} {u : Core} (id : ℕ)
+      (callee : Callee) (argument : Pointer) (code address size : ℕ) (later : Knowledge build)
+      → build.source.program.declarations.target ≡ aarch64
+      → build.host.image.entry (function callee (scalar Ty.unit) 1) ≡ some code
+      → code % 4 ≡ 0
+      → ArePages build (range address size)
+      → At (text build) (ask 220) own × (past (ask 220) own ≡ after)
+      → At (text build) (ahead_if_zero 0 (size_of (parent_code slots region))) after
+      → At (text build) (child_code first) (
+          past (ahead_if_zero 0 (size_of (parent_code slots region))) after
+          + size_of (parent_code slots region))
+      → HasParts code argument.address size u
+      → (u.register 1 ≡ address + size - locals) × (u.register 14 ≡ address)
+      → Shows arm_chip before (asking_at 220 own) u
+      → build.host.kernel.Forks before child.registers
+      → IsPublicIn build later argument.provenance
+      → Begins build
+          (suc id)
+          (region_in build (range address size))
+          later
+          (Operations.call callee [ ptr argument ] (scalar Ty.unit))
+          child
+  unfolding child_code aligned_up
+  begins {child = child} {own} {u = u} id callee argument code address size later is_for_arm64
+        is_entry is_code are_pages (own_at, ends) test at parts (has_stack, has_start) shows forks
+        is_public _ _ =
+      let (shown, is_child, is_stack, kept) = starts own_at shows forks in
+      fenced build 220 own_at
+        (gets build λ _ words readable writable. same_place (sym ends) (
+          jumps_if_zero 0 _ test
+            (λ _.
+              let region = region_in build (range address size) in
+              let c2 = rest_of at in
+              let c3 = rest_of c2 in
+              let c4 = rest_of c3 in
+              let c5 = rest_of c4 in
+              let c6 = rest_of c5 in
+              let c7 = rest_of c6 in
+              let c8 = rest_of c7 in
+              let c9 = rest_of c8 in
+              let goal = running build readable writable _ in
+              put_runs goal 10 reserve (first_of at) λ t has_reserve.
+                run (three A64.add 27 14 10) (first_of c2) refl refl (
+                  put_runs goal 10 first (first_of c3) λ w has_first.
+                    let same =
+                      λ (r : ℕ) (n10 : eqb r 10 ≡ false) (n27 : eqb r 27 ≡ false)
+                          (other : may_change r || eqb r 31 ≡ false).
+                        has_first.others r n10 ∙ rw n27 (has_reserve.others r n10) ∙ kept r other in
+                    let is_target : w.register 11 ≡ code =
+                      same 11 refl refl refl ∙ parts.has_code in
+                    let stack = address + size - locals in
+                    let is_sp : w.register 31 ≡ stack =
+                      has_first.others 31 refl
+                      ∙ has_reserve.others 31 refl
+                      ∙ is_stack
+                      ∙ has_stack in
+                    let is_large : locals + reserve + 16 ≤ size =
+                      omega only (are_pages, regions.is_least) in
+                    let is_local : region.first_local ≡ stack = rw regions.has_locals.1 (
+                      omega only
+                        (regions.has_locals.0, regions.are_aligned, are_pages, is_large)) in
+                    run (add_imm 9 A64.sp 0) (first_of c4) refl refl (
+                      run (three A64.sub 28 9 10) (first_of c5) refl refl (
+                        run (add_imm 0 12 0) (first_of c6) refl refl (
+                          run (add_imm 19 14 0) (first_of c7) refl refl (
+                            run (add_imm 20 13 0) (first_of c8) refl refl (
+                              assume_whole λ is_whole.
+                                step_to (A64.call_to 11) (first_of c9) refl is_target (λ _. is_code)
+                                  (stops build
+                                    (λ address. has_first.bytes address ∙ has_reserve.bytes address)
+                                    λ now shown.
+                                      let start : Cpu Registers = record {
+                                        registers = now;
+                                        bytes = w.bytes;
+                                      } in
+                                      let has = λ (r : ℕ).
+                                        ap (λ (register : ℕ → ℕ). register r) shown.register in
+                                      let back = past (emit (A64.call_to 11)) _ in
+                                      let (_, call_size, _) =
+                                        emitted (A64.call_to 11) (first_of c9) in
+                                      let ends_at = rest_of c9 in
+                                      let returns_there : (core_in start).register 30 ≡ back =
+                                        has 30
+                                        ∙ omega only (call_size, ends_at.has_text.in_user_space) in
+                                      let pointer : (core_in start).register 31 ≡ stack =
+                                        has 31 ∙ is_sp in
+                                      let limit : (core_in start).register 27 ≡ address + reserve =
+                                        has 27
+                                        ∙ has_first.others 27 refl
+                                        ∙ omega only (has_reserve.others 14 refl, kept 14 refl,
+                                            has_start, has_reserve.has, are_pages) in
+                                      (1,
+                                        ((is_entry ∙ ap some (sym shown.is_at),
+                                          record {
+                                            has_arguments =
+                                                (write_pointer (Describes image_start places)
+                                                    later.memory _ is_for_arm64 argument
+                                                    (register_in now 0) omega is_public
+                                                    (has 0
+                                                      ∙ omega only (same 12 refl refl refl,
+                                                          parts.has_argument, words 12,
+                                                          kept 12 refl)),
+                                                  tt);
+                                            has_descriptor = λ _ _. refl;
+                                            has_result_place = record {
+                                              is_above =
+                                                  omega only
+                                                    (pointer, is_large, regions.has_locals.0);
+                                              each = λ _ inside. absurd (grind_qf only inside);
+                                            };
+                                            can_return =
+                                                rw returns_there
+                                                  (omega only ends_at.has_text.in_user_space,
+                                                    omega only (is_whole, call_size));
+                                            is_aligned =
+                                                omega only (pointer, are_pages, regions.are_aligned,
+                                                  is_large);
+                                            has_thread_pointer =
+                                                has 28
+                                                ∙ omega only (is_sp, has_first.has, is_local,
+                                                    regions.has_first, are_pages);
+                                            has_limit = limit;
+                                            is_above_limit = omega only (limit, pointer, is_large);
+                                          }),
+                                        λ _ _ last returned. inl (
+                                          unmaps_own for_linux region last ends_at
+                                            (returned.is_back.0 ∙ returns_there)
+                                            (returned.keeps_registers 19 refl
+                                                ∙ has 19
+                                                ∙ omega only
+                                                    (same 14 refl refl refl, has_start, are_pages),
+                                              returned.keeps_registers 20 refl
+                                                ∙ has 20
+                                                ∙ omega only (same 13 refl refl refl,
+                                                    parts.has_size, are_pages, is_large,
+                                                    regions.has_locals.0))
+                                            (omega only (are_pages, is_large,
+                                              regions.has_locals.0)))))))))))))
+            λ is_not. absurd (is_not is_child)))
+        child.registers shown

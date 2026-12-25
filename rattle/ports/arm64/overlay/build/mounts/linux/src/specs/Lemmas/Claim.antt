@@ -5,27 +5,27 @@
 
 -- The executable of a correct program keeps `main`'s contract.
 
-from Prim.Native.Nat use suc, ℕ
-from Prim.Native.String use String
-from Rattle.assembler.specs.Arm64.Processor use arm_chip
-from Rattle.assembler.specs.Running use Abi, processor_of
+from Prim.Native.Nat use ℕ
 from Rattle.base.specs.Text use Bytes
 from Rattle.linux.specs.Claim use
     KeepsClaim, MayShow, MeetsClaim, RunsWell, ShowsOnly, snapshot, source_of
-from Rattle.linux.specs.Executable use IsCompiledFrom, IsFirst, config_at
+from Rattle.link.specs.Loading use ProcessImage
+from Rattle.linux.specs.Executable use IsCompiledFrom, config_at
+from Rattle.linux.specs.Inputs use HasInputs
 from Rattle.linux.specs.Lemmas.Meaning use from_mir, is_safe, keeps_claim, must_halt, shows_only
 use RattleBehavior.Behavior as Given
 from RattleBehavior.Behavior use
-    Behavior, HangingCalls, Snapshot, Status, StartsIn, as_loaded, running
+    Behavior, Snapshot, Status, StartsIn, as_loaded, running
 from RattleBehavior.Budget use RuntimeConfig
 from RattleBehavior.Proofs.Behavior use IsUnfinished, keeps_termination
 from RattleDenotation.Operations use Builtin
 from RattleDenotation.Program use Program
 from RattleFunction.Processor use Processor
 from RattleGuarantees.Crates use CrateCode, link
-from RattleGuarantees.Guarantee use Claim, IsCorrect, main_call
+from RattleGuarantees.Guarantee use Claim, IsCorrect
 from RattleGuarantees.Limit use RequestsOnly
 from RattleGuarantees.Verified use IsCorrectForAllInputs, IsVerified
+from RattleInstances.Behavior use IsSafe
 from RattleInstances.Declaring use plain_source
 from RattleInstances.Proofs.ToMir use allows, was_safe
 from RattleLanguage.Limits use CompilationConfig
@@ -33,17 +33,17 @@ from RattleLanguage.Syntax use FunctionId
 from RattleLanguage.Target use aarch64
 from RattleLinux.SystemCalls use linux_calls
 from RattleLinuxInputs.Inputs use Inputs, linux_loader
-from RattleMachine.Machine use Starts, State
+from RattleMachine.Machine use State
 from RattleMemory.Memory use ThreadId
 from RattleThreads.Kernel use Service
 from RattleThreads.Machine use
     Host, KernelStep, Label, Phase, Process, ProcessStep, Task, UserStep, by_kernel, by_user, flushes,
-    flushes_early, ends, reserves_pages, grants_pages, refuses_pages, removes_pages, keeps_pages, moves_pages, refuses_move, takes_advice, has_advised, starts_discard, has_discarded, grants_thread, refuses_thread, set_up, has_set_up, tells_size, has_told, grants_stack, refuses_stack, sleeps, retries, settles, skips_sleep, stops_sleeping, has_yielded, wakes_some, gathers, uses_stack, sends, replies, copies, has_copied, abandons, clobbers, withdraws, clobbers_early, begins, acts, retires, enters, resumes, leaves
+    flushes_early, ends, begins
 from RattleThreads.Proofs.Endless.Extend use goes_on
-from RattleThreads.Runs use FairRun, FollowsSource, HasStatus, LooksLike, ProcessSteps, stays, then_steps
+from RattleThreads.Runs use FollowsSource, HasStatus, LooksLike, ProcessSteps, stays, then_steps
 from std.Bool use true
 from std.HLevel use ⊥_prop
-from std.List use List, [], ◌++◌, ◌∷◌
+from std.List use List, []
 from std.Logic use inl, inr, ∥∥₁_elim, ∥∥₁_map, ∥∥₁_prop, ◌⊎◌
 from std.Option use Option, none, some
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
@@ -63,53 +63,14 @@ mod _ {processor : Processor} (host : Host processor) where
         → now.ended ≡ none
         → StillOrSame next
     after_kernel ends _ = inr refl
-    after_kernel reserves_pages alive = inl alive
-    after_kernel (grants_pages _ _ _ _ _) alive = inl alive
-    after_kernel (refuses_pages _) alive = inl alive
-    after_kernel (removes_pages _ _) alive = inl alive
-    after_kernel (keeps_pages _ _) alive = inl alive
-    after_kernel (moves_pages _ _ _ _ _) alive = inl alive
-    after_kernel (refuses_move _) alive = inl alive
-    after_kernel takes_advice alive = inl alive
-    after_kernel (has_advised _) alive = inl alive
-    after_kernel (starts_discard _) alive = inl alive
-    after_kernel (has_discarded _) alive = inl alive
-    after_kernel (grants_thread _ _ _ _) alive = inl alive
-    after_kernel (refuses_thread _) alive = inl alive
-    after_kernel set_up alive = inl alive
-    after_kernel (has_set_up _) alive = inl alive
-    after_kernel (tells_size _ _) alive = inl alive
-    after_kernel (has_told _) alive = inl alive
-    after_kernel (grants_stack _ _) alive = inl alive
-    after_kernel refuses_stack alive = inl alive
-    after_kernel (sleeps _ _) alive = inl alive
-    after_kernel retries alive = inl alive
-    after_kernel settles alive = inl alive
-    after_kernel (skips_sleep _) alive = inl alive
-    after_kernel (stops_sleeping _) alive = inl alive
-    after_kernel (has_yielded _) alive = inl alive
-    after_kernel (wakes_some _ _ _ _ _) alive = inl alive
-    after_kernel gathers alive = inl alive
-    after_kernel (uses_stack _ _ _) alive = inl alive
-    after_kernel sends alive = inl alive
-    after_kernel (replies _ _ _ _ _ _ _ _ _) alive = inl alive
-    after_kernel (copies _ _ _) alive = inl alive
-    after_kernel (has_copied _) alive = inl alive
-    after_kernel abandons alive = inl alive
-    after_kernel (clobbers _ _ _) alive = inl alive
-    after_kernel withdraws alive = inl alive
-    after_kernel (clobbers_early _ _ _) alive = inl alive
+    after_kernel _ alive = inl alive
 
     after_user : {task : Task processor} {label : Label} {next : Process processor}
         → UserStep host now id task label next
         → now.ended ≡ none
         → StillOrSame next
     after_user (begins _) alive = inl alive
-    after_user (acts _ _ _) alive = inl alive
-    after_user (retires _ _ _ _) alive = inl alive
-    after_user (enters _) alive = inl alive
-    after_user (resumes _) alive = inl alive
-    after_user leaves alive = inl alive
+    after_user _ alive = inl alive
 
     ends_quietly : {label : Label} {next : Process processor}
         → ProcessStep host now id label next
@@ -181,10 +142,7 @@ mod _ {processor : Processor} (now : Process processor) where
   shown_as none same = inl (looks_so none same same)
   shown_as (some Status.running) same = inr (inl (ap status_from same))
   shown_as (some Status.deadlocked) same = inr (inr (ap status_from same))
-  shown_as (some Status.panicked) same = inl (looks_so _ same same)
-  shown_as (some Status.overflowed) same = inl (looks_so _ same same)
-  shown_as (some (Status.exited code)) same = inl (looks_so _ same same)
-  shown_as (some Status.crashed) same = inl (looks_so _ same same)
+  shown_as _ same = inl (looks_so _ same same)
 
 -- ## What it keeps
 
@@ -294,6 +252,38 @@ mod _ {κ μ} (config : RuntimeConfig) (program : Program) (main : FunctionId) {
 
 -- ## The executable
 
+-- A process of a correct program.
+mod _ {κ μ} (config : RuntimeConfig) (program : Program) (main : FunctionId)
+    {claim : Inputs → Claim {κ, μ}} (on_linux : program.system_calls ≡ linux_calls)
+    (is_correct : IsCorrectForAllInputs linux_loader program main claim) (locals_size : ℕ)
+    {process : ProcessImage} {inputs : Inputs} (has_inputs : HasInputs process inputs) where
+  abbrev given : RuntimeConfig
+  given = config_at inputs locals_size config
+
+  correct : (first : State)
+      → StartsIn (source_of given program main) first
+      → IsCorrect (as_loaded given program) main (claim inputs)
+  correct first starts =
+      is_correct.given inputs (
+        record { is_given = has_inputs.are_possible; starts = (first, starts) })
+
+  pub starts_safe : IsSafe (plain_source (source_of given program main))
+  starts_safe = was_safe (source_of given program main) (is_safe given program main correct)
+
+  pub keeps_to_claim : {processor : Processor} {host : Host processor} {first : Process processor}
+      → first.ended ≡ none
+      → FollowsSource host (plain_source (source_of given program main)) first
+      → RunsWell (claim inputs) host first
+        × ((labels : List Label) (now : Process processor)
+            → ProcessSteps host first labels now
+            → now.ended ≡ none
+            → MayShow (source_of given program main) (snapshot now))
+  keeps_to_claim is_running follows =
+      (runs_well given program main on_linux correct is_running follows,
+        λ labels now steps alive.
+          may_show given program main on_linux correct is_running follows labels now steps
+            (looks_so now none alive alive))
+
 pub correct_meets_claim {κ μ} :
     {config : RuntimeConfig} {program : Program} {main : FunctionId}
     {claim : Inputs → Claim {κ, μ}}
@@ -305,24 +295,15 @@ correct_meets_claim {config} {program} {main} {claim} is_correct bytes compiled 
   locals_size = compiled.is_executable.locals_size;
   locals_need_it = compiled.is_executable.has_locals;
   runs = λ process stack_limit inputs loaded has_inputs.
-      let given = config_at inputs compiled.is_executable.locals_size config in
-      let correct : (first : State)
-          → StartsIn (source_of given program main) first
-          → IsCorrect (as_loaded given program) main (claim inputs) =
-        λ first begins.
-          is_correct.given inputs (
-            record { is_given = has_inputs.are_possible; starts = (first, begins) }) in
+      let size = compiled.is_executable.locals_size in
+      let on_linux = compiled.is_for_linux.1 in
       let (abi, host, is_host, follows) =
         compiled.is_executable.follows process stack_limit inputs loaded has_inputs in
       (abi, host, is_host, λ first is_first.
-          let own =
-            follows first is_first
-              (was_safe (source_of given program main) (is_safe given program main correct)) in
-          let running = is_first.is_new.is_running in
-          (runs_well given program main compiled.is_for_linux.1 correct running own,
-            λ labels now steps alive.
-              may_show given program main compiled.is_for_linux.1 correct running own labels now steps
-                (looks_so now none alive alive)));
+          keeps_to_claim config program main on_linux is_correct size has_inputs
+            is_first.is_new.is_running
+            (follows first is_first
+              (starts_safe config program main on_linux is_correct size has_inputs)));
 }
 
 pub executable_meets_claim {κ μ} :

@@ -1,0 +1,192 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- New for ARM64.
+
+-- What an instruction asks for is in what its rights let it use. For an `ldr` or `str` that is what the thread owns, as
+-- the processor of the proofs lets an `ldr` run only where the thread may also write.
+
+from ArmMemory.Program use IsAt, Request, is_plain_one
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.assembler.specs.Arm64.Atomics use
+    Atomic, Sharing, access_by, casal, ldaddal, ldar, swpal
+from Rattle.assembler.specs.Arm64.Instructions use
+    Instruction, dmb, ldapr, load, load_under, stlr, store, store_under
+from Rattle.assembler.specs.Arm64.Machine use
+    Around, access_of, all_from, at_under, at_units, byte_count, is_aligned, is_allowed, is_call,
+    owns, reads, writes
+from Rattle.assembler.specs.Arm64.Processor use MayRun, Registers, around, core_in, counter_in
+from Rattle.linux.specs.Lemmas.Along use subst2
+from Rattle.linux.specs.Lemmas.Bytes use word_bytes, word_length
+from Rattle.linux.specs.Lemmas.Taken use ordinary_next, sharing_next
+from Rattle.linux.specs.Lemmas.Tested use steps_by
+from Rattle.linux.specs.Lemmas.Turn use
+    Own, Turn, asked, asked_by, core_of, ordinary, own_of, sharing, turn_at
+from RattleFunction.Processor use Cpu, Image, Rights, atomic, plain
+from RattleLists.Cases use both_true, same_some
+from RattleThreads.Buffers use IsPlain, lets_read, lets_write
+from native.Bool use eqb
+from native.Decide use ℕ_discrete
+from native.List use length
+from std.Bool use Bool, false, not, true, ◌||◌
+from std.Option use none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- What rights say of an address that `r` is at.
+pub record Lets (rights : Rights) (r : Request) (address : ℕ) : Type 0 where
+  pub uses : lets_read rights address || lets_write rights address ≡ true
+  pub owns : is_plain_one r ≡ true → IsPlain rights × (lets_write rights address ≡ true)
+
+all_there : (test : ℕ → Bool) (count start address : ℕ)
+    → all_from test count start ≡ true
+    → start ≤ address
+    → address < start + count
+    → test address ≡ true
+unfolding all_from
+all_there _ zero _ _ _ low high = absurd (omega (low, high))
+all_there test (suc count) start address all low high =
+    let (here, later) = both_true (test start) _ all in
+    elim (ℕ_discrete start address) [
+      | yes same ↦ subst (λ address. test address ≡ true) same here
+      | no other ↦ all_there test count (start + 1) address later (omega (low, other)) (omega high)
+    ]
+
+mod _ (readable writable : (address : ℕ) → Bool) {image : Image} {address : ℕ} (own : Own) where
+  abbrev near : Around
+  near = around image readable writable
+
+  abbrev LetsPlain : Request → Type 0
+  LetsPlain r = Lets (plain readable writable) r address
+
+  owns_there : (r : Request) (start count : ℕ)
+      → is_allowed near (owns start count) ≡ true
+      → start ≤ address
+      → address < start + count
+      → LetsPlain r
+  owns_there r start count allowed low high =
+      let all = (both_true (eqb (start % count) 0) _ allowed).1 in
+      let may =
+        all_there writable count start address (both_true (all_from readable count start) _ all).1
+          low high in
+      record { uses = grind_qf only may; owns = λ _. (tt, may) }
+
+  writes_there : (r : Request) (start count : ℕ)
+      → is_allowed near (writes start count) ≡ true
+      → start ≤ address
+      → address < start + count
+      → LetsPlain r
+  writes_there r start count allowed low high =
+      let may =
+        all_there writable count start address (both_true (eqb (start % count) 0) _ allowed).1 low
+          high in
+      record { uses = grind_qf only may; owns = λ _. (tt, may) }
+
+  reads_there : (r : Request) (start count : ℕ)
+      → is_plain_one r ≡ false
+      → is_allowed near (reads start count) ≡ true
+      → start ≤ address
+      → address < start + count
+      → LetsPlain r
+  reads_there r start count no_plain allowed low high = record {
+    uses =
+        rw
+          (all_there readable count start address (both_true (eqb (start % count) 0) _ allowed).1
+            low high)
+          refl;
+    owns = λ is_plain. absurd (cc only (is_plain, no_plain));
+  }
+
+  is_within : (count word : ℕ) {start : ℕ}
+      → address < start + length (word_bytes count word)
+      → address < start + count
+  is_within count word high = omega only (high, word_length count word)
+
+  plain_lets : (bytes : ℕ → ℕ) (i : Instruction)
+      → is_allowed near (access_of i (core_of own bytes)) ≡ true
+      → (r : Request) → asked (ordinary i) own ≡ some r
+      → IsAt r address
+      → LetsPlain r
+  plain_lets bytes i allowed r is_r at =
+      subst (λ it. elim it [ none ↦ Unit {0} | some r ↦ IsAt r address → LetsPlain r ]) is_r
+        (by_kind i allowed) at
+    where
+      by_kind :
+          (i : Instruction)
+          → is_allowed near (access_of i (core_of own bytes)) ≡ true
+          → elim (asked (ordinary i) own) [
+            | none ↦ Unit {0}
+            | some r ↦ IsAt r address → LetsPlain r
+          ]
+      by_kind (load size rt rn units) allowed = λ (low, high).
+          owns_there _ (at_units size rn units (core_of own bytes)) (byte_count size) allowed low
+            high
+      by_kind (load_under rt rn under) allowed =
+          λ (low, high). owns_there _ (at_under rn under (core_of own bytes)) 8 allowed low high
+      by_kind (ldapr size rt rn) allowed =
+          λ (low, high). reads_there _ (own.register rn) (byte_count size) refl allowed low high
+      by_kind (store size rt rn units) allowed = λ (low, high).
+          writes_there _ (at_units size rn units (core_of own bytes)) (byte_count size) allowed low
+            (is_within (byte_count size) (own.register rt) high)
+      by_kind (store_under rt rn under) allowed = λ (low, high).
+          writes_there _ (at_under rn under (core_of own bytes)) 8 allowed low
+            (is_within 8 (own.register rt) high)
+      by_kind (stlr size rt rn) allowed = λ (low, high).
+          writes_there _ (own.register rn) (byte_count size) allowed low
+            (is_within (byte_count size) (own.register rt) high)
+      by_kind dmb _ = λ never. absurd never
+      by_kind _ _ = tt
+
+shared_lets : (i : Atomic) (own : Own) {address : ℕ}
+    → IsAt (asked_by i own) address
+    → Lets (atomic (access_by i own.register)) (asked_by i own) address
+shared_lets i own {address} at = by_kind i.does at
+  where
+    by_kind : (does : Sharing)
+        → let i = record i { does = does } in
+          IsAt (asked_by i own) address
+          → Lets (atomic (access_by i own.register)) (asked_by i own) address
+    by_kind ldar (low, high) = record {
+      uses = grind_qf only (low, high);
+      owns = λ never. absurd (cc only never);
+    }
+    by_kind swpal (low, high) = record {
+      uses = grind_qf only (low, high);
+      owns = λ never. absurd (cc only never);
+    }
+    by_kind ldaddal (low, high) = record {
+      uses = grind_qf only (low, high);
+      owns = λ never. absurd (cc only never);
+    }
+    by_kind casal (low, high) =
+        let has = word_length (byte_count i.size) (own.register i.rs) in
+        record { uses = grind_qf only (low, high, has); owns = λ never. absurd (cc only never) }
+
+pub lets_use :
+    (image : Image) (rights : Rights) (cpu : Cpu Registers) {turn : Turn} {r : Request}
+    {address : ℕ}
+    → MayRun image rights cpu
+    → turn_at image (counter_in cpu.registers) ≡ some turn
+    → asked turn (own_of cpu.registers) ≡ some r
+    → IsAt r address
+    → Lets rights r address
+lets_use image (plain readable writable) cpu {r = r} {address} (after, t, goes, level) is_there is_r
+      at =
+    let pc = counter_in cpu.registers in
+    let (i, it) = steps_by (around image readable writable) pc (core_in cpu) after t goes in
+    let whole : pc % 4 ≡ 0 = omega in
+    let same : _ ≡ ordinary i =
+      same_some
+        (sym is_there ∙ ordinary_next image pc it.word i whole it.is_word it.is_it it.no_call) in
+    let allowed =
+      (both_true (is_aligned i (core_in cpu)) _ (both_true (not (is_call i)) _ it.may).1).1 in
+    plain_lets readable writable {image = image} (own_of cpu.registers) cpu.bytes i allowed r
+      (rw same at is_r) at
+lets_use image (atomic access) cpu {r = r} {address} (i, is_next, is_access, _, _) is_there is_r
+      at =
+    let pc = counter_in cpu.registers in
+    let whole : pc % 4 ≡ 0 = omega in
+    let same : _ ≡ sharing i =
+      same_some (sym is_there ∙ sharing_next image pc i whole is_next.fits is_next.is_word) in
+    let its : asked_by i (own_of cpu.registers) ≡ r = same_some (rw same at is_r) in
+    subst2 (λ rights r. Lets rights r address) (ap atomic (sym is_access)) its
+      (shared_lets i (own_of cpu.registers) (subst (λ r. IsAt r address) (sym its) at))

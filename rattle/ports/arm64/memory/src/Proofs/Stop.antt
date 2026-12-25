@@ -1,0 +1,335 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Two accesses that aren't settled, and the execution that stops right before them. All stays that is past for one of
+-- them. If that much is allowed and settled, there is a run of it, and at its end two threads clash.
+
+from ArmMemory.Arm use
+    Before, Effect, Execution, Instruction, IsAllowed, Meets, Reads, Span, Writes, at_once,
+    by_memory, fence, is_one_access, number, patch_of, read, read_by, swaps, thread_of, write,
+    written_by
+from ArmMemory.Needs use IsSameWay
+from ArmMemory.Program use
+    Becomes, Follows, IsAt, IsPart, NeverClash, Program, Request, compares, fences, history,
+    is_plain_one, loads, loads_acquire, loads_pc, may_store, stores, stores_release, updates
+from ArmMemory.Proofs.Cut use cut, history_of_stopped, redone
+from ArmMemory.Proofs.Decisions use dec_either, or_left, past_end
+from ArmMemory.Proofs.First use AreLoose, is_read, is_write, reads_later, stored
+from ArmMemory.Proofs.Order use join, starts
+from ArmMemory.Proofs.Past use
+    IsPast, dec_past, ends, from_other, handed_before, in_thread, past_if_follows, past_join
+from ArmMemory.Runs use IsSettled, MustFollow, is_plain
+from ArmMemory.Theorem use is_buffered
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from native.Decide use ℕ_discrete
+from native.List use length
+from std.Bool use Bool, false, true, ◌||◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## The request of an instruction
+
+abbrev pub Touches : Instruction → (address : ℕ) → Type 0
+Touches i address =
+    (value : ℕ) × ((read_by i address ≡ some value) ⊎ (written_by i address ≡ some value))
+
+-- `r` asks for all that `i` does.
+pub record Asks (r : Request) (i : Instruction) : Type 0 where
+  pub is_at : (address : ℕ) → Touches i address → IsAt r address
+  pub same_plain : is_plain_one r ≡ is_plain i
+  pub stores_too : (address value : ℕ) → written_by i address ≡ some value → may_store r ≡ true
+
+in_span : (it : Span) {address value : ℕ}
+    → patch_of it address ≡ some value
+    → it.start ≤ address × address < it.start + length it.bytes
+in_span it {address} {value} e = (grind, grind (past_end it.bytes (address - it.start) value))
+
+-- It reads or stores within `old`, or it swaps there.
+in_one : (start size : ℕ) (old : Span)
+    → old.start ≡ start
+    → length old.bytes ≡ size
+    → {address value : ℕ} → patch_of old address ≡ some value
+    → start ≤ address × address < start + size
+in_one start size old same fits e =
+    let (h, k) = in_span old e in (omega (h, same), omega (k, same, fits))
+
+asks_swap : (r : Request) (old new : Span)
+    → is_one_access (swaps old new) ≡ true
+    → ((address : ℕ)
+        → old.start ≤ address × address < old.start + length old.bytes
+        → IsAt r address)
+    → is_plain_one r ≡ false
+    → may_store r ≡ true
+    → Asks r (swaps old new)
+asks_swap r old new one at plain may = record {
+  is_at = λ address it. at address (elim it.1 [
+    | inl e ↦ in_span old e
+    | inr e ↦ in_one old.start (length old.bytes) new grind grind e
+  ]);
+  same_plain = plain;
+  stores_too = λ _ _ _. may;
+}
+
+pub asks_if_becomes :
+    (r : Request) (i : Instruction) → is_one_access i ≡ true → Becomes r i → Asks r i
+asks_if_becomes (loads start size) i one (old, fits, e) =
+    subst (Asks (loads start size)) (sym e) (record {
+      is_at = λ address it. elim it.1 [
+        | inl e ↦ in_one start size (record { start = start; bytes = old }) refl fits e
+        | inr e ↦ absurd grind
+      ];
+      same_plain = refl;
+      stores_too = λ _ _ e. absurd grind;
+    })
+asks_if_becomes (loads_pc start size) i one (old, fits, e) =
+    subst (Asks (loads_pc start size)) (sym e) (record {
+      is_at = λ address it. elim it.1 [
+        | inl e ↦ in_one start size (record { start = start; bytes = old }) refl fits e
+        | inr e ↦ absurd grind
+      ];
+      same_plain = refl;
+      stores_too = λ _ _ e. absurd grind;
+    })
+asks_if_becomes (loads_acquire start size) i one (old, fits, e) =
+    subst (Asks (loads_acquire start size)) (sym e) (record {
+      is_at = λ address it. elim it.1 [
+        | inl e ↦ in_one start size (record { start = start; bytes = old }) refl fits e
+        | inr e ↦ absurd grind
+      ];
+      same_plain = refl;
+      stores_too = λ _ _ e. absurd grind;
+    })
+asks_if_becomes (stores new) i one e = subst (Asks (stores new)) (sym e) (record {
+  is_at = λ address it. elim it.1 [ inl e ↦ absurd grind | inr e ↦ in_span new e ];
+  same_plain = refl;
+  stores_too = λ _ _ _. refl;
+})
+asks_if_becomes (stores_release new) i one e = subst (Asks (stores_release new)) (sym e) (record {
+  is_at = λ address it. elim it.1 [ inl e ↦ absurd grind | inr e ↦ in_span new e ];
+  same_plain = refl;
+  stores_too = λ _ _ _. refl;
+})
+asks_if_becomes (updates start size new) i one (old, fits, e) =
+    subst (Asks (updates start size new)) (sym e) (
+      asks_swap (updates start size new) _ _ (subst (λ i. is_one_access i ≡ true) e one)
+        (λ address (h, k). (h, omega (k, fits))) refl refl)
+asks_if_becomes (compares expected new) i one (inl e) =
+    subst (Asks (compares expected new)) (sym e) (
+      asks_swap (compares expected new) expected new (subst (λ i. is_one_access i ≡ true) e one)
+        (λ _ it. it) refl refl)
+asks_if_becomes (compares expected new) i one (inr (old, fits, _, inl e)) =
+    subst (Asks (compares expected new)) (sym e) (record {
+      is_at = λ address it. elim it.1 [
+        | inl e ↦
+            in_one expected.start (length expected.bytes)
+              (record { start = expected.start; bytes = old }) refl fits e
+        | inr e ↦ absurd grind
+      ];
+      same_plain = refl;
+      stores_too = λ _ _ _. refl;
+    })
+asks_if_becomes (compares expected new) i one (inr (old, fits, _, inr e)) =
+    subst (Asks (compares expected new)) (sym e) (
+      asks_swap (compares expected new) _ _ (subst (λ i. is_one_access i ≡ true) e one)
+        (λ address (h, k). (h, omega (k, fits))) refl refl)
+asks_if_becomes fences i one e = subst (Asks fences) (sym e) (record {
+  is_at = λ address it. elim it.1 [ inl e ↦ absurd grind | inr e ↦ absurd grind ];
+  same_plain = refl;
+  stores_too = λ _ _ e. absurd grind;
+})
+
+-- So does another request that goes the same way.
+pub asks_too : (r s : Request) (i : Instruction) → IsSameWay r s → Asks r i → Asks s i
+asks_too r s i same it = record {
+  is_at = λ address touches. at_too r s same (it.is_at address touches);
+  same_plain = sym (plain_too r s same) ∙ it.same_plain;
+  stores_too = λ address value e. sym (may_too r s same) ∙ it.stores_too address value e;
+}
+  where
+    at_too : (r s : Request) {address : ℕ} → IsSameWay r s → IsAt r address → IsAt s address
+    at_too r s same at = grind_qf
+
+    plain_too : (r s : Request) → IsSameWay r s → is_plain_one r ≡ is_plain_one s
+    plain_too r s same = grind_qf
+
+    may_too : (r s : Request) → IsSameWay r s → may_store r ≡ may_store s
+    may_too r s same = grind_qf
+
+-- ## What is past for one of the two
+
+pub is_yes : {A : Type 0} → Dec A → Bool
+is_yes (yes _) = true
+is_yes (no _) = false
+
+pub if_yes : {A : Type 0} (d : Dec A) → is_yes d ≡ true → A
+unfolding is_yes
+if_yes (yes a) _ = a
+if_yes (no _) e = absurd grind
+
+pub yes_if : {A : Type 0} (d : Dec A) → A → is_yes d ≡ true
+unfolding is_yes
+yes_if (yes _) _ = refl
+yes_if (no f) a = absurd (f a)
+
+no_if : {A : Type 0} (d : Dec A) → ¬ A → is_yes d ≡ false
+unfolding is_yes
+no_if (yes a) f = absurd (f a)
+no_if (no _) _ = refl
+
+mod _ (x : Execution) (allowed : IsAllowed x) where
+  reads_at : {n address value : ℕ} → Reads x n address value → Touches (x.does n) address
+  reads_at {value} it = (value, inl it.1)
+
+  writes_at : {n address value : ℕ} → Writes x n address value → Touches (x.does n) address
+  writes_at {value} it = (value, inr it.1)
+
+  -- Two accesses that meet are at the same byte, and one of them stores there.
+  pub at_one_place : (a b : Effect)
+      → Meets x a b
+      → (address : ℕ) × Touches (x.does (number a)) address
+        × Touches (x.does (number b)) address
+        × (((value : ℕ) × (written_by (x.does (number a)) address ≡ some value))
+            ⊎ ((value : ℕ) × (written_by (x.does (number b)) address ≡ some value)))
+  at_one_place (write w) (read r) (address, it) =
+      let (value, writes) = stored x allowed it in
+      (address, writes_at writes, reads_at it.0.1, inl (value, writes.1))
+  at_one_place (read r) (write w) (address, (reads, ((value, writes), _))) =
+      (address, reads_at reads.1, writes_at writes, inr (value, writes.1))
+  at_one_place (write v) (write w) (address, (first, ((value, writes), _))) =
+      (address, writes_at first.1, writes_at writes, inr (value, writes.1))
+  at_one_place (fence _) (write _) (_, it) = absurd it
+  at_one_place _ _ it = absurd it
+
+  pub before_if_meet :
+      (a b : Effect) → ¬ (thread_of x a ≡ thread_of x b) → Meets x a b → Before x a b
+  before_if_meet (write w) (read r) differ (address, it) = reads_later x allowed it differ
+  before_if_meet (read r) (write w) differ (address, it) =
+      at_once (it.0.1.0, is_read r (x.does r) it.0.1.1)
+        (it.1.0.1.0, is_write w (x.does w) it.1.0.1.1) (by_memory differ (address, it))
+  before_if_meet (write v) (write w) differ (address, it) =
+      at_once (it.0.1.0, is_write v (x.does v) it.0.1.1)
+        (it.1.0.1.0, is_write w (x.does w) it.1.0.1.1) (by_memory differ (address, it))
+  before_if_meet (fence _) (write _) _ (_, it) = absurd it
+  before_if_meet _ _ _ it = absurd it
+
+  mod _ {p q : Effect} (loose : AreLoose x p q) where
+    pub p_first : Before x p q
+    p_first = before_if_meet p q loose.differ loose.meet
+
+    abbrev pub IsKept : ℕ → Type 0
+    IsKept n = IsPast x n (number p) ⊎ IsPast x n (number q)
+
+    pub kept_join : {m n : ℕ} → IsPast x m n → IsKept n → IsKept m
+    kept_join it (inl past) = inl (past_join x it past)
+    kept_join it (inr past) = inr (past_join x it past)
+
+    -- Neither of the two is past for one of them.
+    p_goes : ¬ IsKept (number p)
+    p_goes (inl (in_thread _ h)) = omega
+    p_goes (inl (from_other it)) =
+        allowed.external p (handed_before x it (starts x p_first) (starts x p_first) refl refl)
+    p_goes (inr (in_thread same _)) = loose.differ same
+    p_goes (inr (from_other it)) = loose.not_handed it
+
+    q_goes : ¬ IsKept (number q)
+    q_goes (inl (in_thread same _)) = loose.differ (sym same)
+    q_goes (inl (from_other it)) =
+        allowed.external p
+          (join x p_first (handed_before x it (ends x p_first) (starts x p_first) refl refl))
+    q_goes (inr (in_thread _ h)) = omega
+    q_goes (inr (from_other it)) =
+        allowed.external q (handed_before x it (ends x p_first) (ends x p_first) refl refl)
+
+    dec_kept : (n : ℕ) → Dec (IsKept n)
+    dec_kept n = dec_either (dec_past x n (number p)) (dec_past x n (number q))
+
+    pub keeps : ℕ → Bool
+    keeps n = is_yes (dec_kept n)
+
+    pub is_kept : {n : ℕ} → keeps n ≡ true → IsKept n
+    unfolding keeps
+    is_kept {n} e = if_yes (dec_kept n) e
+
+    pub if_kept : {n : ℕ} → IsKept n → keeps n ≡ true
+    unfolding keeps
+    if_kept {n} it = yes_if (dec_kept n) it
+
+    not_kept : {n : ℕ} → ¬ IsKept n → keeps n ≡ false
+    unfolding keeps
+    not_kept {n} it = no_if (dec_kept n) it
+
+    pub p_is_out : keeps (number p) ≡ false
+    p_is_out = not_kept p_goes
+
+    pub earlier_stays :
+        (m n : ℕ) → keeps n ≡ true → m < n → x.thread m ≡ x.thread n → keeps m ≡ true
+    earlier_stays m n e h same = if_kept (kept_join (in_thread same h) (is_kept e))
+
+    pub what_follows_stays :
+        (m n : ℕ) → m < x.count → n < x.count → keeps n ≡ true → MustFollow x m n → keeps m ≡ true
+    what_follows_stays m n h k e first =
+        if_kept (kept_join (past_if_follows x h k first) (is_kept e))
+
+    -- ## The clash
+
+    mod _ (does : ℕ → Instruction) (source : (n address : ℕ) → Option ℕ)
+        (needs : (n m : ℕ) → Bool) where
+      abbrev pub stopped : Execution
+      stopped = cut (redone x does source needs) keeps
+
+      -- What the thread of `p` or `q` did in all is what it did before that.
+      stops_at : (n : ℕ)
+          → n < x.count
+          → ((m : ℕ) → m < n → x.thread m ≡ x.thread n → IsKept m)
+          → ¬ IsKept n
+          → history stopped (x.thread n) stopped.count
+            ≡ history (redone x does source needs) (x.thread n) n
+      stops_at n h whole goes =
+          history_of_stopped (redone x does source needs) keeps (omega h)
+            (λ m less same. if_kept (whole m less same))
+            λ m k less same. not_kept λ kept. goes (elim (ℕ_discrete n m) [
+              | yes same ↦ subst IsKept (sym same) kept
+              | no f ↦ kept_join (in_thread (sym same) (omega (k, f))) kept
+            ])
+
+      -- The two are what their threads are about to do. That is a clash.
+      pub never_stops : (program : Program)
+          → NeverClash program x
+          → IsPart stopped x
+          → Follows program stopped
+          → IsAllowed stopped
+          → IsSettled stopped
+          → (r s : Request)
+          → program
+              (x.thread (number p))
+              (history (redone x does source needs) (x.thread (number p)) (number p))
+            ≡ some r
+          → program
+              (x.thread (number q))
+              (history (redone x does source needs) (x.thread (number q)) (number q))
+            ≡ some s
+          → Asks r (x.does (number p))
+          → Asks s (x.does (number q))
+          → ⊥
+      never_stops program never part follows fine settled r s is_r is_s asks_p asks_q =
+          let (is_done, now, run, end) = is_buffered stopped fine settled in
+          let (address, at_p, at_q, writes) = at_one_place p q loose.meet in
+          never stopped is_done now part follows fine run end (x.thread (number p))
+            (x.thread (number q)) r s loose.differ
+            (ap (program (x.thread (number p))) (
+                stops_at (number p) (starts x p_first).0 (λ m h same. inl (in_thread same h))
+                  p_goes)
+              ∙ is_r)
+            (ap (program (x.thread (number q)))
+                (stops_at (number q) (ends x p_first).0 (λ m h same. inr (in_thread same h)) q_goes)
+              ∙ is_s)
+            ((address, asks_p.is_at address at_p, asks_q.is_at address at_q),
+              one_of asks_p.same_plain asks_q.same_plain loose.has_plain,
+              elim writes [
+                | inl it ↦ rw (asks_p.stores_too address it.0 it.1) refl
+                | inr it ↦ or_left (may_store r) _ (asks_q.stores_too address it.0 it.1)
+              ])
+        where
+          one_of : {b c d e : Bool} → b ≡ d → c ≡ e → (d ≡ true) ⊎ (e ≡ true) → b || c ≡ true
+          one_of same too either = grind_qf

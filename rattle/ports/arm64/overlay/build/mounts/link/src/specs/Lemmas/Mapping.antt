@@ -5,7 +5,7 @@
 
 -- Linux maps the segments that our headers describe.
 
-from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
 from Rattle.link.specs.Internal.Bytes use HasAt
 from Rattle.link.specs.Internal.Elf use
     CanWrite, MapsBody, Sections, bounds_of, encode_segment, header_with, headers_with,
@@ -184,26 +184,26 @@ mod _ {bytes body : List ℕ} {sizes : Sizes} {entry : ℕ} (sections : Sections
       → CanMap bytes (decoded (own index))
   can_map zero _ _ = record {
     is_in_file = omega only (long_enough, in_order);
-    has_room = omega;
+    has_room = inl refl;
     is_not_empty = omega;
     is_aligned = omega;
-    is_in_user_space = omega only in_order;
+    is_below_stack = omega only in_order;
     has_flags = inl refl;
   }
   can_map (suc zero) _ _ = record {
     is_in_file = omega only (long_enough, in_order);
-    has_room = omega;
+    has_room = inl refl;
     is_not_empty = omega;
     is_aligned = omega;
-    is_in_user_space = omega only in_order;
+    is_below_stack = omega only in_order;
     has_flags = inr (inl refl);
   }
   can_map (suc (suc zero)) _ _ = record {
     is_in_file = omega only (long_enough, in_order);
-    has_room = omega only in_order;
+    has_room = inr (refl, omega only in_order);
     is_not_empty = omega;
     is_aligned = omega;
-    is_in_user_space = omega only in_order;
+    is_below_stack = omega only in_order;
     has_flags = inr (inr refl);
   }
   can_map (suc (suc (suc zero))) _ never = absurd (omega only never)

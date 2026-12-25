@@ -15,7 +15,7 @@ from Rattle.assembler.specs.Words use flip_sign, invert
 from Rattle.object.types use symbol-Runtime as Runtime
 from RattleMini.Arm64.Code use ahead_if, emit
 from RattleMini.Arm64.Words use put
-from RattleMini.Code use size_of, ◌++◌
+from RattleMini.Code use size_of
 from RattleMini.Item use routine_item
 from RattleMini.Frames use Plan
 from RattleMini.Statements.Calls use check_room, to_overflow
@@ -35,7 +35,7 @@ from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
 
 -- The test is a signed one, so it also fails where the frame would start below 0.
 has_room_if : (stack limit size lowered : ℕ)
-    → (stack < 2 ^ 48) × (limit < 2 ^ 48) × (size < 2 ^ 30)
+    → (stack ≤ 2 ^ 48) × (limit ≤ 2 ^ 48) × (size < 2 ^ 30)
     → lowered ≡ (stack + (2 ^ 64 - (size + 16))) % 2 ^ 64
     → ltb (flip_sign lowered) (flip_sign limit) ≡ false
     → (limit + size + 16 ≤ stack) × (lowered ≡ stack - 16 - size)
@@ -43,7 +43,7 @@ has_room_if _ _ _ _ low is_lowered passes = grind_qf only (low, is_lowered, pass
 
 passes_if : (lowered limit : ℕ)
     → lowered < 2 ^ 64
-    → limit < 2 ^ 48
+    → limit ≤ 2 ^ 48
     → holds ge (flags_of lowered (invert limit) 1) ≡ true
     → ltb (flip_sign lowered) (flip_sign limit) ≡ false
 passes_if lowered limit first second holds_ge =
@@ -52,7 +52,7 @@ passes_if lowered limit first second holds_ge =
 lowers : (stack size x y : ℕ)
     → x ≡ (stack + 0) % 2 ^ 64
     → y ≡ (size + 16) % 2 ^ 64
-    → stack < 2 ^ 48
+    → stack ≤ 2 ^ 48
     → size < 2 ^ 30
     → (x + invert y + 1) % 2 ^ 64 ≡ (stack + (2 ^ 64 - (size + 16))) % 2 ^ 64
 lowers stack size x y is_x is_y low small = omega only (is_x, is_y, low, small)
@@ -61,7 +61,7 @@ pub room_runs :
     {linked : Linked} (host : Host linked) {goal : Goal (runner_of host)}
     {w : World (runner_of host)} {from : ℕ} {s : Core} (plan : Plan)
     → At linked.text (check_room host.places plan) from
-    → (s.register 31 < 2 ^ 48) × (s.register 27 < 2 ^ 48) × (plan.size < 2 ^ 30)
+    → (s.register 31 ≤ 2 ^ 48) × (s.register 27 ≤ 2 ^ 48) × (plan.size < 2 ^ 30)
     → ((target : ℕ) (t : Core)
         → host.places (routine_item Runtime.Overflow) ≡ some target
         → From goal w (linked.start + target) t)

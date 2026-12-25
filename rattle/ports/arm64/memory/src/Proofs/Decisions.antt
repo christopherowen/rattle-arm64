@@ -1,0 +1,218 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Whether an effect comes directly before another is decided, so nothing in this proof is classical.
+
+from ArmMemory.Arm use
+    Directly, Effect, Execution, Exists, InOrder, Instruction, IsAfter, IsBefore, IsSwap,
+    KernelOrders, Meets, Needs, Span, by_kernel, by_memory, by_need, by_swap, by_thread,
+    casal_fails, fence, is_kind, keeps_order, ldapr, ldar, ldr, number, patch_of, read, read_by,
+    stlr, str, swaps, thread_of, write, written_by
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌
+from native.Decide use dec_lt, map_dec, ℕ_discrete
+from native.List use get_elem?, length
+from std.Bool use Bool, false, true, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Logic.Dec use and, not
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, ◌≡◌
+
+pub either : (b : Bool) → (b ≡ true) ⊎ (b ≡ false)
+either true = inl refl
+either false = inr refl
+
+pub clash : {b : Bool} → b ≡ true → ¬ (b ≡ false)
+clash p q = grind
+
+pub or_right : (p q : Bool) → p ≡ true → p || q ≡ true
+or_right p q e = grind_qf
+
+pub or_left : (p q : Bool) → q ≡ true → p || q ≡ true
+or_left p q e = grind_qf
+
+pub dec_either : {A B : Type 0} → Dec A → Dec B → Dec (A ⊎ B)
+dec_either (yes a) _ = yes (inl a)
+dec_either (no f) (yes b) = yes (inr b)
+dec_either (no f) (no g) = no λ either. elim either [ inl a ↦ f a | inr b ↦ g b ]
+
+pub dec_true : (b : Bool) → Dec (b ≡ true)
+dec_true true = yes refl
+dec_true false = no λ e. grind
+
+pub dec_below : {P : ℕ → Type 0} (n : ℕ) → ((i : ℕ) → Dec (P i)) → Dec ((i : ℕ) × (i < n) × P i)
+dec_below zero _ = no λ it. absurd (omega it.1)
+dec_below {P} (suc n) decide = go (decide n) (dec_below n decide)
+  where
+    go : Dec (P n) → Dec ((i : ℕ) × (i < n) × P i) → Dec ((i : ℕ) × (i < suc n) × P i)
+    go (yes p) _ = yes (n, omega, p)
+    go (no f) (yes (i, h, p)) = yes (i, omega h, p)
+    go (no f) (no g) = no λ (i, h, p). elim (ℕ_discrete i n) [
+      | yes e ↦ f (subst P e p)
+      | no e ↦ g (i, omega (h, e), p)
+    ]
+
+pub dec_same_option : (a b : Option ℕ) → Dec (a ≡ b)
+dec_same_option none none = yes refl
+dec_same_option none (some _) = no λ e. grind
+dec_same_option (some _) none = no λ e. grind
+dec_same_option (some m) (some n) = map_dec (ap some) (λ e. grind) (ℕ_discrete m n)
+
+pub dec_has : {P : Type 0} (byte : Option ℕ) → Dec P → Dec ((value : ℕ) × (P × (byte ≡ some value)))
+dec_has none _ = no λ it. grind
+dec_has (some value) (yes p) = yes (value, (p, refl))
+dec_has (some value) (no f) = no λ it. f it.1.0
+
+dec_somewhere : {P : ℕ → Type 0} (limit : ℕ)
+    → ((address : ℕ) → P address → address < limit)
+    → ((address : ℕ) → Dec (P address))
+    → Dec ((address : ℕ) × P address)
+dec_somewhere limit is_below decide =
+    map_dec (λ it. (it.0, it.2)) (λ it. (it.0, is_below it.0 it.1, it.1)) (dec_below limit decide)
+
+-- The bytes of an access end somewhere.
+end_of_span : Span → ℕ
+end_of_span it = it.start + length it.bytes
+
+pub past_end : (bytes : List ℕ) (i value : ℕ) → get_elem? bytes i ≡ some value → i < length bytes
+past_end [] i value e = absurd grind
+past_end (first ∷ rest) zero value e = omega
+past_end (first ∷ rest) (suc i) value e = omega (past_end rest i value e)
+
+pub byte_at :
+    (bytes : List ℕ) (i : ℕ) → i < length bytes → (value : ℕ) × (get_elem? bytes i ≡ some value)
+byte_at [] i h = absurd omega
+byte_at (first ∷ rest) zero h = (first, refl)
+byte_at (first ∷ rest) (suc i) h = byte_at rest i omega
+
+in_span :
+    (it : Span) (address value : ℕ) → patch_of it address ≡ some value → address < end_of_span it
+unfolding end_of_span
+in_span it address value e = grind (past_end it.bytes (address - it.start) value)
+
+pub end_of_read : Instruction → ℕ
+unfolding end_of_span
+end_of_read (ldr old) = end_of_span old
+end_of_read (ldapr old) = end_of_span old
+end_of_read (ldar old) = end_of_span old
+end_of_read (swaps old _) = end_of_span old
+end_of_read (casal_fails old) = end_of_span old
+end_of_read _ = 0
+
+pub is_read_below :
+    (i : Instruction) (address value : ℕ) → read_by i address ≡ some value → address < end_of_read i
+unfolding end_of_read
+is_read_below (ldr old) = in_span old
+is_read_below (ldapr old) = in_span old
+is_read_below (ldar old) = in_span old
+is_read_below (swaps old _) = in_span old
+is_read_below (casal_fails old) = in_span old
+is_read_below _ = λ address value e. absurd grind
+
+pub end_of_write : Instruction → ℕ
+end_of_write (str new) = end_of_span new
+end_of_write (stlr new) = end_of_span new
+end_of_write (swaps _ new) = end_of_span new
+end_of_write _ = 0
+
+pub is_written_below : (i : Instruction) (address value : ℕ)
+    → written_by i address ≡ some value
+    → address < end_of_write i
+unfolding end_of_write
+is_written_below (str new) = in_span new
+is_written_below (stlr new) = in_span new
+is_written_below (swaps _ new) = in_span new
+is_written_below _ = λ address value e. absurd grind
+
+mod _ (x : Execution) where
+  dec_after : (address : ℕ) (source : Option ℕ) (w : ℕ) → Dec (IsAfter x address source w)
+  dec_after address none w =
+      and (dec_has (written_by (x.does w) address) (dec_lt w x.count)) (yes tt)
+  dec_after address (some v) w =
+      and (dec_has (written_by (x.does w) address) (dec_lt w x.count))
+        (dec_lt (x.place address v) (x.place address w))
+
+  pub dec_is_before : (address : ℕ) (a : Effect) (w : ℕ) → Dec (IsBefore x address a w)
+  dec_is_before address (read r) w =
+      and (dec_has (read_by (x.does r) address) (dec_lt r x.count))
+        (dec_after address (x.source r address) w)
+  dec_is_before address (write v) w =
+      and (dec_has (written_by (x.does v) address) (dec_lt v x.count))
+        (dec_after address (some v) w)
+  dec_is_before _ (fence _) _ = no λ it. it
+
+  pub dec_overwritten : (a : Effect) (w : ℕ) → Dec ((address : ℕ) × IsBefore x address a w)
+  dec_overwritten a w =
+      dec_somewhere (end_of_write (x.does w)) (λ address it. is_below a it)
+        λ address. dec_is_before address a w
+    where
+      is_below :
+          {address : ℕ} (a : Effect) → IsBefore x address a w → address < end_of_write (x.does w)
+      is_below (read r) it = is_written_below (x.does w) _ _ it.1.0.1.1
+      is_below (write v) it = is_written_below (x.does w) _ _ it.1.0.1.1
+      is_below (fence _) it = absurd it
+
+  dec_meets : (a b : Effect) → Dec (Meets x a b)
+  dec_meets (write w) (read r) =
+      dec_somewhere (end_of_read (x.does r))
+        (λ address it. is_read_below (x.does r) address _ it.0.1.1)
+        λ address.
+          and (dec_has (read_by (x.does r) address) (dec_lt r x.count))
+            (dec_same_option (x.source r address) (some w))
+  dec_meets (read r) (write w) = dec_overwritten (read r) w
+  dec_meets (write v) (write w) = dec_overwritten (write v) w
+  dec_meets (fence n) (write w) = dec_overwritten (fence n) w
+  dec_meets _ _ = no λ it. it
+
+  dec_needs : (a b : Effect) → Dec (Needs x a b)
+  dec_needs (read m) (write n) = dec_true (x.needs n m)
+  dec_needs _ _ = no λ it. it
+
+  dec_swap : (a b : Effect) → Dec (IsSwap x a b)
+  dec_swap (read m) (write n) = ℕ_discrete m n
+  dec_swap _ _ = no λ it. it
+
+  dec_kernel : (a b : Effect) → Dec (KernelOrders x a b)
+  dec_kernel (fence m) (fence n) = dec_true (x.kernel_orders m n)
+  dec_kernel _ _ = no λ it. it
+
+  dec_directly : (a b : Effect) → Dec (Directly x a b)
+  dec_directly a b = map_dec to from (
+      dec_either
+        (and (and (ℕ_discrete (thread_of x a) (thread_of x b)) (dec_lt (number a) (number b)))
+          (dec_true (keeps_order a (x.does (number a)) b (x.does (number b)))))
+        (dec_either
+          (and (and (ℕ_discrete (thread_of x a) (thread_of x b)) (dec_lt (number a) (number b)))
+            (dec_needs a b))
+          (dec_either (dec_swap a b) (
+            dec_either (and (not (ℕ_discrete (thread_of x a) (thread_of x b))) (dec_meets a b))
+              (dec_kernel a b)))))
+    where
+      Any : Type 0
+      Any =
+          (InOrder x a b × (keeps_order a (x.does (number a)) b (x.does (number b)) ≡ true))
+          ⊎ ((InOrder x a b × Needs x a b)
+              ⊎ (IsSwap x a b
+                  ⊎ ((¬ (thread_of x a ≡ thread_of x b) × Meets x a b) ⊎ KernelOrders x a b)))
+
+      to : Any → Directly x a b
+      to (inl it) = by_thread it.0 it.1
+      to (inr (inl it)) = by_need it.0 it.1
+      to (inr (inr (inl it))) = by_swap it
+      to (inr (inr (inr (inl it)))) = by_memory it.0 it.1
+      to (inr (inr (inr (inr it)))) = by_kernel it
+
+      from : Directly x a b → Any
+      from (by_thread it e) = inl (it, e)
+      from (by_need it e) = inr (inl (it, e))
+      from (by_swap it) = inr (inr (inl it))
+      from (by_memory h it) = inr (inr (inr (inl (h, it))))
+      from (by_kernel it) = inr (inr (inr (inr it)))
+
+  dec_exists : (e : Effect) → Dec (Exists x e)
+  dec_exists e = and (dec_lt (number e) x.count) (dec_true (is_kind e (x.does (number e))))
+
+  pub dec_step : (a b : Effect) → Dec (Exists x a × Exists x b × Directly x a b)
+  dec_step a b =
+      map_dec (λ it. (it.0, it.1.0, it.1.1)) (λ it. (it.0, (it.1, it.2)))
+        (and (dec_exists a) (and (dec_exists b) (dec_directly a b)))

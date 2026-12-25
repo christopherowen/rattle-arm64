@@ -6,59 +6,46 @@
 
 -- A loaded executable's memory is as the theorem about threads wants it.
 
-from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
-from Rattle.link.specs.Internal.Elf use load_address
+from Prim.Native.Nat use min, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
 from Rattle.link.specs.Internal.Sections use in_pages
-from Rattle.link.specs.Link use locals_footprint
 from Rattle.link.specs.Placement use start_of_item
-from Rattle.object.specs.Contents use size_of
 from Rattle.object.specs.Object use Definition, symbol_of
 from Rattle.object.specs.Types.Contents use Contents
 from Rattle.object.types use
     FirstLocal, LocalsAlign, LocalsEnd, LocalsStart, contents-Contents as Kinds,
     symbol-Symbol as Symbol, symbol-Symbol as Symbols
 from Rattle.runtime_theory.specs.Lemmas.Memory.FirstMemory use
-    IsFirstMemory, IsInItem, IsOnFirstStack, IsPrepared, IsResident, item_owns, keeps_present,
+    IsFirstMemory, IsPrepared, IsResident, item_owns, keeps_present,
     resident_is_real
 from Rattle.runtime_theory.specs.Lemmas.Memory.Items use
-    Mapped, Owns, address_of, bounds_range, has_item, image_is_below, image_of, inputs_range, in_an_item, is_fixed, is_in_item, is_local,
+    Mapped, address_of, bounds_range, has_item, image_is_below, image_of, inputs_range, in_an_item, is_fixed, is_in_item, is_local,
     is_on_stack, is_outside_locals, is_per_thread, is_present, item_is_inside, items,
     locals_are_zeros, locals_range, may_be_written, may_change, not_in_other_item, owns_bounds,
     owns_slots, place_of, same_or_apart, same_owner, slots_are_zeros, slots_range, static_at,
     static_in_image, strings_are_above, which_item
 from Rattle.runtime_theory.specs.Lemmas.Memory.Lists use IsIn, which_passes
 from Rattle.runtime_theory.specs.Lemmas.Memory.Statics use
-    AreDistinct, Each, IsEmitted, IsStatic, MayHold, adds_statics, each_at, each_fails, each_weaken,
-    place_is_real
+    MayHold, each_at, each_fails
 from Rattle.x64_refinement.specs.Convention use reserved_stack
 use RattleBehavior.Behavior
 from RattleBehavior.Budget use bytes_for, thread_size
-from RattleDenotation.Context use Context
-from RattleDenotation.Program use Program
-from RattleFunction.Agreement use Agree, Encodes, block_is, has_byte, is_outside_mir, is_real
-from RattleFunction.Processor use Image, Processor, Routine, in_cache
+from RattleFunction.Agreement use has_byte
+from RattleFunction.Processor use Image, Processor, Routine
 from RattleFunction.Proofs.Blocks use by_test
-from RattleLanguage.Bytes use Bytes, Range, end_of, in_range, overlap, range
-from RattleLanguage.Layout use Layout
-from RattleLanguage.Options use any, bind, is_some
-from RattleLanguage.Syntax use Static, StaticId
-from RattleLanguage.Target use aarch64
-from RattleLanguage.Value use BlockId, Provenance, uninit
+from RattleLanguage.Bytes use Range, end_of, in_range, overlap, range
+from RattleLanguage.Options use any
+from RattleLanguage.Syntax use StaticId
 from RattleLinux.SystemCalls use linux_calls
-from RattleMachine.Statics use Placement, add_statics, initial_memory, value_of_constant
-from RattleMemory.Memory use Block, Memory, holds_static, static
-from RattleMemory.Result use done, ◌>>=◌
-from RattleThreads.Build use Build, IsRegionSize, Region, in_region, setting_of
+from RattleMemory.Memory use Block, Memory, holds_static
+from RattleThreads.Build use Build, IsRegionSize, Region
 from RattleThreads.Kernel use Kernel
 from RattleThreads.Loaded use IsLaidOut, IsLoaded, local_place
 from RattleThreads.Start use no_pages
 from native.Bool use eqb
-from native.List use length
-from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
-from std.List use List, [], ◌∷◌
+from std.Bool use Bool, cond, false, not, true, ◌||◌
 from std.Logic use inl, inr, ◌⊎◌
-from std.Option use Option, none, some
-from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+from std.Option use Option, some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
 
 -- ## The build
 
@@ -99,7 +86,7 @@ mod _ (mapped : Mapped) where
 
   pub present_is_low : (address : ℕ)
       → is_present mapped address ≡ true
-      → (65536 ≤ address) × (address + 65536 < 2 ^ 48)
+      → (65536 ≤ address) × (address < 2 ^ 48)
   present_is_low address present =
       let bounds = mapped.program.has_bounds in
       by_test (in_range (locals_range mapped) address)
@@ -179,7 +166,8 @@ mod _ (mapped : Mapped) where
         stack_limit = stack_limit;
         stack_room = no_pages;
       };
-      region_size = λ asked. in_pages (cond (eqb asked 0) source.config.stack_size asked) + locals_size;
+      region_size = λ asked.
+          in_pages (cond (eqb asked 0) source.config.stack_size (min asked (2 ^ 48))) + locals_size;
       least_region_size = locals_size + reserved_stack source.program + 16;
       locals_size = locals_size;
       locals_align = offset (Symbols.Marker LocalsAlign);

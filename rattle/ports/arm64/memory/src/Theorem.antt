@@ -1,0 +1,19 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What ARM64 does with ordered accesses, Rattle's store buffers do too.
+
+from ArmMemory.Arm use Execution, IsAllowed
+from ArmMemory.Proofs.Keys use key, keyed
+from ArmMemory.Proofs.Walk use walked
+from ArmMemory.Runs use IsEnd, IsSettled, Run
+from Prim.Native.Nat use ℕ
+from RattleThreads.Buffers use Buffered
+from std.Bool use Bool
+
+-- In the run each load gives what it gives in the execution, since `Run` asks for `CanAct` at every instruction.
+pub is_buffered : (x : Execution)
+    → IsAllowed x
+    → IsSettled x
+    → (is_done : ℕ → Bool) × (now : Buffered) × Run x is_done now × IsEnd x is_done now
+is_buffered x allowed settled = walked x (key x) allowed (keyed x allowed settled)

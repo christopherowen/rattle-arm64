@@ -1,6 +1,7 @@
 {
   "name": "Mounted_linux",
   "mounts": {
+    "ArmMemory": "../../../ports/arm64/memory",
     "Rattle.assembler": "../assembler",
     "Rattle.base": "../base",
     "Rattle.limits": "../limits",

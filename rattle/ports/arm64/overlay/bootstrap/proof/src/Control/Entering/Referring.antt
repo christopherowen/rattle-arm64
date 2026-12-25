@@ -7,7 +7,6 @@
 
 from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌<◌, ◌^◌
 from Rattle.assembler.specs.Arm64.Instructions use jump_to
-from Rattle.assembler.specs.Arm64.Machine use set_register
 from Rattle.assembler.specs.Lemmas.Running use From, Goal, World
 from Rattle.assembler.specs.Loaded use Linked
 from Rattle.assembler.specs.Machine use Core

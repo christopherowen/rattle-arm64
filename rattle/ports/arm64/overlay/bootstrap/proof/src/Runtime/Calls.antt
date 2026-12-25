@@ -5,7 +5,7 @@
 
 -- What the routine for a call that transfers data does on the machine.
 
-from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
 from Rattle.assembler.specs.Arm64.Instructions use
     add, lsl, lsr, movz, msub, mul, three, two, uxtw
 from Rattle.assembler.specs.Arm64.Machine use Around, Core, set_register
@@ -18,14 +18,14 @@ from RattleIntegers.Integer use ℤ
 from RattleLanguage.Syntax use i64
 from RattleLanguage.Value use fits, from_bits
 from RattleMini.Arm64.Code use emit
-from RattleMini.Code use Code, nothing, ◌++◌
+from RattleMini.Code use Code, nothing
 from RattleMini.Runtime use
     answer_register, call_code, flags_register, move_flags, moves_flags, narrow_from
 from RattleMiniProof.Arm64.Leaves use chain, runs_nothing
 from RattleMiniProof.Arm64.Running use Goal, Runs, assume_words, run, same_place
 from RattleMiniProof.Machine.Placed use At, first_of, past-join, rest_of
 from RattleMiniProof.Runtime.Running use
-    Here, IsForLinux, Keeps, answers, asks, gets, goes_back, running, text
+    Here, IsForLinux, Keeps, answers, asks, gets, goes_back, is_untouched, running, text
 from RattleMiniProof.Runtime.Simple use Returning, still
 from RattleThreads.Build use Build
 from RattleThreads.Kernel use Service
@@ -154,7 +154,7 @@ pub record HasMoved (place : Option ℕ) (s t : Core) : Type 0 where
 stays_high : (place : Option ℕ) {s t : Core}
     → is_low place ≡ true
     → HasMoved place s t
-    → (r : ℕ) → leb 18 r ≡ true → t.register r ≡ s.register r
+    → (r : ℕ) → is_untouched r ≡ true → t.register r ≡ s.register r
 stays_high place low moved r is_high =
     let elsewhere : is_in place r ≡ false = by_place place low in
     moved.each r (grind_qf only is_high) ∙ rw elsewhere refl

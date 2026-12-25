@@ -19,6 +19,7 @@ pub mod Storage
 pub mod Calls
 pub mod Routines
 pub mod Atomics
+pub mod Floats
 pub mod Tests
 pub mod Continuing
 pub mod Statements

@@ -12,7 +12,7 @@ and from a larger set MOST programs are taken at random.
 
 usage: compare.py [MOST] [SEED] [FROM], where FROM is the number of the set to start at
 """
-import itertools, multiprocessing, os, random, sys, tempfile, time
+import itertools, multiprocessing, os, random, sys, time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import litmus
 
@@ -58,14 +58,11 @@ def chance(rng):
 
 def work(job):
     arch, programs = job
-    with tempfile.TemporaryDirectory() as folder:
-        paths = []
-        for n, program in enumerate(programs):
-            paths.append(f'{folder}/T{n}.litmus')
-            with open(paths[-1], 'w') as file: file.write((litmus.arm if arch == 'AArch64' else litmus.x86)(f'T{n}', program))
-        found = litmus.herd(paths, '-model', 'aarch64.cat' if arch == 'AArch64' else 'x86tso-mixed.cat')
+    write, model = (litmus.arm, 'aarch64.cat') if arch == 'AArch64' else (litmus.x86, 'x86tso-mixed.cat')
+    found = litmus.in_herd({f'T{n}': write(f'T{n}', program) for n, program in enumerate(programs)}, '-model', model)
     out = []
     for n, program in enumerate(programs):
+        assert found[f'T{n}'][1], program
         real, machine = litmus.as_tuples(arch, program, found[f'T{n}'][1]), litmus.buffered(program)
         out.append((len(real), len(machine), sorted(real - machine)[:1], real == machine, program))
     return out

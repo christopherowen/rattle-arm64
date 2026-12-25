@@ -16,7 +16,7 @@ the order of the program, and what the places hold in the end.
 
 usage: litmus.py    writes the tests of `NAMED` to the folder `tests`
 """
-import os, re, subprocess
+import os, re, resource, signal, subprocess, tempfile
 
 PLACES = 'xyzw'
 READS = ('load', 'swap', 'add', 'cas')
@@ -79,21 +79,35 @@ def x86(name, program, exists=()):
         columns.append(code)
     return finish(name, 'X86_64', start, columns, program, exists)
 
-def herd(paths, *options):
-    """The results that herd7 gives for each file: from the test's name to (whether its condition can hold, results). A
-    result is from the names of registers and places to numbers."""
-    out = {}
-    for start in range(0, len(paths), 200):
-        run = subprocess.run(['herd7', *options, *paths[start:start + 200]], capture_output=True, text=True)
+def herd(paths, *options, seconds=None):
+    """What herd7 gives for each file: from the test's name to (whether its condition can hold, results, the model's flags).
+    A result is from the names of registers and places to numbers. A test that takes more than `seconds` of processor time is
+    left out. herd7 has `-timeout` for that, but now and then it ends with an error instead."""
+    def limit(): resource.setrlimit(resource.RLIMIT_CPU, (seconds, seconds + 1))
+    out, at_once = {}, 1 if seconds else 200
+    for start in range(0, len(paths), at_once):
+        run = subprocess.run(['herd7', *options, *paths[start:start + at_once]], capture_output=True, text=True,
+                             preexec_fn=limit if seconds else None)
+        if run.returncode == -signal.SIGXCPU: continue
         noise = [it for it in run.stderr.splitlines() if it.strip()]
         if run.returncode or noise: raise RuntimeError(f'herd7: {noise[:3] or run.returncode}')
-        for part in re.split(r'^Test ', run.stdout, flags=re.M)[1:]:
+        parts = re.split(r'^Test ', run.stdout, flags=re.M)[1:]
+        if len(parts) != len(paths[start:start + at_once]): raise RuntimeError(f'herd7: {len(parts)} answers for {paths[start:start + at_once]}')
+        for part in parts:
             name, lines = part.split()[0], part.splitlines()
             count = int(next(it for it in lines if it.startswith('States ')).split()[1])
             at = next(i for i, it in enumerate(lines) if it.startswith('States ')) + 1
             results = [{what.strip('[]').lower(): int(n, 0) for what, n in re.findall(r'(\S+)=(-?\w+);', it)} for it in lines[at:at + count]]
-            out[name] = (f'Observation {name} Never' not in part, results)
+            out[name] = (f'Observation {name} Never' not in part, results, re.findall(r'^Flag (\S+)', part, flags=re.M))
     return out
+
+def in_herd(tests, *options, seconds=None):
+    """The same for tests by their names."""
+    with tempfile.TemporaryDirectory() as folder:
+        paths = [os.path.join(folder, f'{name}.litmus') for name in tests]
+        for path, text in zip(paths, tests.values()):
+            with open(path, 'w') as file: file.write(text)
+        return herd(paths, *options, seconds=seconds)
 
 def as_tuples(arch, program, results):
     """herd7's results in the form of `buffered`."""

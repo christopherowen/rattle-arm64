@@ -1,0 +1,306 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- New for ARM64, and in part follows Rattle's code and proofs for x86-64.
+
+-- What the routines that wait and wake do on the machine.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Arm64.Decoding use or_else, pick
+from Rattle.assembler.specs.Arm64.Instructions use
+    add_imm, lsr, movz, msub, store_under, sub_imm, three, two, udiv, uxtb, uxtw
+from Rattle.assembler.specs.Arm64.Machine use Core, set_register
+from Rattle.assembler.specs.Arm64.Processor use arm_chip
+from Rattle.assembler.specs.Running use Abi, processor_of
+from Rattle.assembler.specs.Words use wrap
+from Rattle.linux.specs.Kernel use own_service, service_of, svc_word
+from RattleFunction.Operations use wake_count
+from RattleFunction.Proofs.Blocks use by_test
+from RattleIntegers.Integer use ℤ
+from RattleLanguage.Bytes use Range, range
+from RattleLanguage.Options use only_if
+from RattleMini.Arm64.Code use ahead_if_zero, emit
+from RattleMini.Arm64.Words use put
+from RattleMini.Code use size_of, ◌++◌
+from RattleMini.Runtime use
+    ask, back, find_time, need_time, sleep_code, store_time, wait_code, wake_code, yield_code
+from RattleMiniProof.Arm64.Accesses use IsBase, puts, stores_under
+from RattleMiniProof.Arm64.Jumps use jumps_if_zero
+from RattleMiniProof.Arm64.Running use From, assume_words, run, same_place
+from RattleMiniProof.Machine.Placed use At, first_of, past, past-join, rest_of
+from RattleMiniProof.Runtime.Report use HasFrame, untouched
+from RattleMiniProof.Runtime.Running use
+    Here, IsForLinux, Keeps, Serves, Within, asking, asks_within, gets, gets_with_scratch, running,
+    text
+from RattleMiniProof.Runtime.Simple use Returning, answers_and_returns, still
+from RattleThreads.Build use Build
+from RattleThreads.Kernel use IsEnough, Service, waits, wakes, yields
+from RattleThreads.Stubs use Condition, OnResult, Requests, RunsWithin
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, cond, false, true
+from std.Option use Option, none, some
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+
+-- The count that the routine asks for.
+abbrev at_most : ℕ → ℕ
+at_most n = cond (ltb n (2 ^ 31)) n (n / 2)
+
+is_at_most : (n : ℕ) → n < 2 ^ 32 → wrap (wrap n / 2 ^ (wrap (wrap n / 2 ^ 31) % 64)) ≡ at_most n
+is_at_most n small =
+    by_test (ltb n (2 ^ 31))
+      (λ is_low.
+        let none : wrap (wrap n / 2 ^ 31) ≡ 0 = grind_qf only is_low in
+        rw (none, is_low) (omega only small))
+      λ is_high.
+        let one : wrap (wrap n / 2 ^ 31) ≡ 1 = grind_qf only (is_high, small) in
+        rw (one, is_high) (omega only small)
+
+fits : (n : ℕ) → n < 2 ^ 32 → ltb (at_most n) (2 ^ 31) ≡ true
+fits _ small = grind_qf only small
+
+is_enough : (count : Option ℕ) (n : ℕ)
+    → n ≡ wake_count count
+    → IsEnough count (only_if (leb (at_most n) (2 ^ 22)) (at_most n))
+is_enough none n same = rw same tt
+is_enough (some count) n same = rw same grind_qf
+
+mod _ {abi : Abi arm_chip} {build : Build (processor_of arm_chip abi)}
+    (for_linux : IsForLinux build) {scratch : ℕ → Bool} {Done : Condition build} (start : Core)
+    (is_whole : start.register 30 % 4 ≡ 0) (done : Returning build Done start λ _. Unit) where
+  -- The thread asks for this service, and then returns, whatever the answer is.
+  abbrev Then : Condition build
+  Then cpu =
+      (result : ℤ) → OnResult build scratch result (RunsWithin build scratch (λ _. false) Done) cpu
+
+  abbrev IsUntouched : Core → Type 0
+  IsUntouched s = (address : ℕ) → scratch address ≡ false → s.bytes address ≡ start.bytes address
+
+  abbrev tested : Core
+  tested = set_register 2 (start.register 2 % 2 ^ 8) (set_register 4 (0 * 2 ^ (16 * 0)) start)
+
+  tested_keeps : Keeps build start tested
+  tested_keeps r is_high =
+      let n2 : eqb r 2 ≡ false = grind_qf only is_high in
+      let n4 : eqb r 4 ≡ false = grind_qf only is_high in rw (n2, n4) refl
+
+  mod _ {readable writable : ℕ → Bool} where
+    abbrev AsksFor : Service → (pc : ℕ) → Core → Type 0
+    AsksFor service pc s =
+        From
+          (running build readable writable
+            (Within build scratch start.bytes λ cpu. Serves build service cpu × Then cpu))
+          pc s
+
+    asks_and_returns : (number : ℕ) {service : Service} {pc : ℕ} {s : Core}
+        → At (text build) (ask number ++ back) pc
+        → service_of build.host.image (some svc_word) (asking number s).register ≡ some service
+        → IsUntouched s
+        → Keeps build start s
+        → AsksFor service pc s
+    asks_and_returns number {s = s} at found same keeps =
+        asks_within build number for_linux (first_of at) found same λ registers shows result.
+          answers_and_returns for_linux (λ _. Unit) start number at is_whole
+            (still start s 8 (number * 2 ^ (16 * 0)) refl keeps) (λ _ _. tt) done registers shows
+
+    sleeps : {pc : ℕ} {s : Core} (timeout : Option Range)
+        → At (text build) sleep_code pc
+        → (s.register 0 ≡ start.register 0) × (s.register 1 ≡ start.register 1)
+        → s.register 4 < 2 ^ 64
+        → only_if (ltb 0 (s.register 4)) (range (s.register 4) 16) ≡ timeout
+        → IsUntouched s
+        → Keeps build start s
+        → AsksFor (waits (start.register 0) (start.register 1 % 2 ^ 32) timeout) pc s
+    unfolding sleep_code own_service or_else pick
+    sleeps {s = s} timeout at (same_word, same_value) is_word has_time same keeps =
+        let c2 = rest_of at in
+        let c3 = rest_of c2 in
+        let has_place : (s.register 4 + 0) % 2 ^ 64 ≡ s.register 4 = omega only is_word in
+        let has_value : start.register 1 % 2 ^ 32 % 2 ^ 64 ≡ start.register 1 % 2 ^ 32 = omega in
+        let is_small : ltb (start.register 1 % 2 ^ 32) (2 ^ 32) ≡ true = grind_qf in
+        run (add_imm 3 4 0) (first_of at) refl refl (
+          run (two uxtw 2 1) (first_of c2) refl refl (
+            run (movz 1 128 0) (first_of c3) refl refl (
+              asks_and_returns 98 (rest_of c3)
+                (rw (has_place, same_word, same_value, has_value, is_small, has_time) refl) same
+                λ r is_high.
+                  let n1 : eqb r 1 ≡ false = grind_qf only is_high in
+                  let n2 : eqb r 2 ≡ false = grind_qf only is_high in
+                  let n3 : eqb r 3 ≡ false = grind_qf only is_high in
+                  rw (n1, n2, n3) (keeps r is_high))))
+
+    -- `x4` points to the time then.
+    stores_time : {pc : ℕ} {s : Core} {service : Service}
+        → HasFrame scratch start
+        → At (text build) store_time pc
+        → s.register 31 ≡ start.register 31
+        → s.bytes ≡ start.bytes
+        → Keeps build start s
+        → ((t : Core)
+            → (t.register 0 ≡ s.register 0) × (t.register 1 ≡ s.register 1)
+            → t.register 4 ≡ start.register 31 - 16
+            → IsUntouched t
+            → Keeps build start t
+            → AsksFor service (past store_time pc) t)
+        → ((address : ℕ) → scratch address ≡ true → writable address ≡ true)
+        → AsksFor service pc s
+    unfolding store_time
+    stores_time {pc} {s} frame at has_stack same keeps then may = assume_words λ words.
+        let top = start.register 31 in
+        let bounds = frame.is_low in
+        let own = λ (address : ℕ) (above : top ≤ address + 16) (below : address < top).
+          may address (frame.is_scratch address above below) in
+        let c2 = rest_of at in
+        let c3 = rest_of c2 in
+        let c4 = rest_of c3 in
+        let c5 = rest_of c4 in
+        let c6 = rest_of c5 in
+        let seconds = (s.register 3 / 1000000000) % 2 ^ 64 in
+        let more = (s.register 3 + (2 ^ 64 - seconds * 1000000000 % 2 ^ 64)) % 2 ^ 64 in
+        let base : IsBase 31 s = rw has_stack (grind_qf only frame.is_aligned) in
+        let whole : ((top - 16) % 8 ≡ 0) × ((top - 8) % 8 ≡ 0) =
+          omega only (frame.is_aligned, bounds) in
+        puts 9 1000000000 omega (first_of at) (
+          run (three udiv 10 3 9) (first_of c2) refl refl (
+            run (msub 11 10 9 3) (first_of c3) refl refl (
+              stores_under 10 31 16 (top - 16) seconds refl base (omega only (bounds, has_stack))
+                omega whole.0
+                (λ address above below.
+                  own address (omega only (above, bounds)) (omega only (below, bounds)))
+                (first_of c4)
+                (stores_under 11 31 8 (top - 8) more refl base (omega only (bounds, has_stack))
+                  omega whole.1
+                  (λ address above below.
+                    own address (omega only (above, bounds)) (omega only (below, bounds)))
+                  (first_of c5)
+                  (run (sub_imm 4 31 16) c6 refl refl (
+                    same_place (ends pc) (
+                      then _ (refl, refl) (omega only (has_stack, bounds, words 31))
+                        (λ address is_other.
+                          rw same (untouched frame seconds more address is_other))
+                        λ r is_high.
+                          let n4 : eqb r 4 ≡ false = grind_qf only is_high in
+                          let n9 : eqb r 9 ≡ false = grind_qf only is_high in
+                          let n10 : eqb r 10 ≡ false = grind_qf only is_high in
+                          let n11 : eqb r 11 ≡ false = grind_qf only is_high in
+                          rw (n4, n9, n10, n11) (keeps r is_high))))))))
+      where
+        ends : (from : ℕ)
+            → past store_time from
+              ≡ past (emit (sub_imm 4 31 16)) (
+                  past (emit (store_under 11 31 8)) (
+                    past (emit (store_under 10 31 16)) (
+                      past
+                        (emit (msub 11 10 9 3))
+                        (past (emit (three udiv 10 3 9)) (past (put 9 1000000000) from)))))
+        ends from =
+            past-join (put 9 1000000000) _ from
+            ∙ past-join (emit (three udiv 10 3 9)) _ _
+            ∙ past-join (emit (msub 11 10 9 3)) _ _
+            ∙ past-join (emit (store_under 10 31 16)) _ _
+            ∙ past-join (emit (store_under 11 31 8)) (emit (sub_imm 4 31 16)) _
+
+    needs_time : {pc : ℕ} {service : Service}
+        → At (text build) need_time pc
+        → (start.register 2 % 256 ≡ 0
+            → AsksFor service (past need_time pc + size_of find_time) tested)
+        → (¬ (start.register 2 % 256 ≡ 0) → AsksFor service (past need_time pc) tested)
+        → AsksFor service pc start
+    unfolding need_time
+    needs_time {pc} at if_none if_some =
+        let c2 = rest_of at in
+        run (movz 4 0 0) (first_of at) refl refl (
+          run (two uxtb 2 2) (first_of c2) refl refl (
+            jumps_if_zero 2 _ (rest_of c2)
+              (λ is_none.
+                same_place (ap (λ (n : ℕ). n + size_of find_time) (ends pc))
+                  (if_none (omega only is_none)))
+              λ is_some. same_place (ends pc) (if_some λ is_none. is_some (omega only is_none))))
+      where
+        ends : (from : ℕ)
+            → past need_time from
+              ≡ past
+                  (ahead_if_zero 2 (size_of find_time))
+                  (past (emit (two uxtb 2 2)) (past (emit (movz 4 0 0)) from))
+        ends from =
+            past-join (emit (movz 4 0 0)) _ from
+            ∙ past-join (emit (two uxtb 2 2)) (ahead_if_zero 2 (size_of find_time)) _
+
+  pub runs_wait : {pc : ℕ}
+      → At (text build) wait_code pc
+      → (start.register 2 % 256 ≡ 0
+          → Here build
+              (Requests build scratch
+                (waits (start.register 0) (start.register 1 % 2 ^ 32) none)
+                Then)
+              pc start)
+        × (start.register 2 % 256 ≡ 1
+            → start.register 3 ≡ 0
+            → Here build (Requests build scratch yields Then) pc start)
+        × (start.register 2 % 256 ≡ 1
+            → ¬ (start.register 3 ≡ 0)
+            → HasFrame scratch start
+            → Here build
+                (Requests build scratch
+                  (waits
+                    (start.register 0)
+                    (start.register 1 % 2 ^ 32)
+                    (some (range (start.register 31 - 16) 16)))
+                  Then)
+                pc start)
+  unfolding wait_code find_time yield_code own_service or_else pick
+  runs_wait {pc} at =
+      let c2 = rest_of at in
+      let c3 = rest_of c2 in
+      let timed = first_of c2 in
+      let after = past need_time pc in
+      (λ has_none. gets build λ _ _ _ _.
+          needs_time (first_of at)
+            (λ _. sleeps none (first_of c3) (refl, refl) omega refl (λ _ _. refl) tested_keeps)
+            λ has_time. absurd (has_time has_none),
+        λ has_time is_now. gets build λ _ _ _ _.
+          needs_time (first_of at) (λ has_none. absurd (omega only (has_none, has_time)))
+            λ _.
+              jumps_if_zero 3 _ (first_of timed)
+                (λ _.
+                  same_place (omega only (past-join (ahead_if_zero 3 _) store_time after))
+                    (asks_and_returns 124 (rest_of c3) refl (λ _ _. refl) tested_keeps))
+                λ is_later. absurd (is_later is_now),
+        λ has_time is_later frame. gets_with_scratch build λ _ _ _ may.
+          needs_time (first_of at) (λ has_none. absurd (omega only (has_none, has_time)))
+            λ _.
+              jumps_if_zero 3 _ (first_of timed) (λ is_now. absurd (is_later is_now))
+                λ _.
+                  stores_time frame (rest_of timed) refl refl tested_keeps
+                    (λ t same has_place is_kept keeps.
+                      let is_some : ltb 0 (start.register 31 - 16) ≡ true =
+                        grind_qf only frame.is_low in
+                      same_place (past-join (ahead_if_zero 3 _) store_time after) (
+                        sleeps (some (range (start.register 31 - 16) 16)) (first_of c3) same
+                          (omega only (has_place, frame.is_low)) (rw (has_place, is_some) refl)
+                          is_kept keeps))
+                    may)
+
+  pub runs_wake : {pc : ℕ} (count : Option ℕ)
+      → start.register 1 % 2 ^ 32 ≡ wake_count count
+      → At (text build) wake_code pc
+      → (asked : Option ℕ) × IsEnough count asked
+        × Here build (Requests build scratch (wakes (start.register 0) asked) Then) pc start
+  unfolding wake_code own_service or_else pick
+  runs_wake count is_count at =
+      let n = start.register 1 % 2 ^ 32 in
+      let c2 = rest_of at in
+      let c3 = rest_of c2 in
+      let c4 = rest_of c3 in
+      let c5 = rest_of c4 in
+      (only_if (leb (at_most n) (2 ^ 22)) (at_most n), is_enough count n is_count,
+        gets build λ _ _ _ _. run (two uxtw 2 1) (first_of at) refl refl (
+          run (movz 3 31 0) (first_of c2) refl refl (
+            run (three lsr 3 2 3) (first_of c3) refl refl (
+              run (three lsr 2 2 3) (first_of c4) refl refl (
+                run (movz 1 129 0) (first_of c5) refl refl (
+                  asks_and_returns 98 (rest_of c5) (rw (is_at_most n omega, fits n omega) refl)
+                    (λ _ _. refl)
+                    λ r is_high.
+                      let n1 : eqb r 1 ≡ false = grind_qf only is_high in
+                      let n2 : eqb r 2 ≡ false = grind_qf only is_high in
+                      let n3 : eqb r 3 ≡ false = grind_qf only is_high in rw (n1, n2, n3) refl))))))

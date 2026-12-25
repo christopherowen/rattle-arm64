@@ -1,0 +1,116 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Bytes in a row, and tables in which each entry rests on others.
+
+from ArmMemory.Arm use Instruction, are_bytes
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌≤◌
+from native.Decide use ℕ_discrete
+from native.List use get_elem?, length
+from std.Bool use true
+from std.List use List, [], ◌∷◌
+from std.Option use some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- ## Bytes in a row
+
+pub bytes_of : (byte : ℕ → ℕ) (start size : ℕ) → List ℕ
+bytes_of byte start zero = []
+bytes_of byte start (suc size) = byte start ∷ bytes_of byte (suc start) size
+
+pub size_of_bytes : (byte : ℕ → ℕ) (start size : ℕ) → length (bytes_of byte start size) ≡ size
+unfolding bytes_of
+size_of_bytes byte start zero = refl
+size_of_bytes byte start (suc size) = ap suc (size_of_bytes byte (suc start) size)
+
+pub byte_is : (byte : ℕ → ℕ) (start size i : ℕ) {value : ℕ}
+    → get_elem? (bytes_of byte start size) i ≡ some value
+    → byte (start + i) ≡ value
+unfolding bytes_of
+byte_is byte start zero i e = absurd grind
+byte_is byte start (suc size) zero e = let same : start + 0 ≡ start = omega in ap byte same ∙ grind
+byte_is byte start (suc size) (suc i) e =
+    let same : start + suc i ≡ suc start + i = omega in
+    ap byte same ∙ byte_is byte (suc start) size i e
+
+pub same_if_all : (byte : ℕ → ℕ) (start : ℕ) (old : List ℕ)
+    → ((i value : ℕ) → get_elem? old i ≡ some value → byte (start + i) ≡ value)
+    → bytes_of byte start (length old) ≡ old
+unfolding bytes_of
+same_if_all byte start [] all = refl
+same_if_all byte start (value ∷ rest) all =
+    let same : start ≡ start + 0 = omega in
+    rw (ap byte same ∙ all 0 value refl,
+        same_if_all byte (suc start) rest λ i value e.
+          let same_too : suc start + i ≡ start + suc i = omega in
+          ap byte same_too ∙ all (suc i) value e)
+      refl
+
+pub bytes_change : (byte other : ℕ → ℕ) (start size : ℕ)
+    → ((address : ℕ) → start ≤ address → address < start + size → byte address ≡ other address)
+    → bytes_of byte start size ≡ bytes_of other start size
+unfolding bytes_of
+bytes_change byte other start zero all = refl
+bytes_change byte other start (suc size) all =
+    rw (all start omega omega,
+        bytes_change byte other (suc start) size λ a h k. all a (omega h) (omega k))
+      refl
+
+pub are_small : (byte : ℕ → ℕ) (start size : ℕ)
+    → ((address : ℕ) → start ≤ address → address < start + size → byte address < 256)
+    → are_bytes (bytes_of byte start size) ≡ true
+unfolding bytes_of
+are_small byte start zero all = refl
+are_small byte start (suc size) all =
+    rw (are_small byte (suc start) size λ a h k. all a (omega h) (omega k))
+      (grind (all start omega omega))
+
+pub is_small : (bytes : List ℕ) (i : ℕ) {value : ℕ}
+    → are_bytes bytes ≡ true
+    → get_elem? bytes i ≡ some value
+    → value < 256
+is_small [] i h e = absurd grind
+is_small (first ∷ rest) zero h e = grind_qf
+is_small (first ∷ rest) (suc i) h e = is_small rest i grind_qf e
+
+-- ## A table in which each entry rests on those with smaller keys
+
+pick : {A B : Type 0} → Dec A → B → B → B
+pick (yes _) one _ = one
+pick (no _) _ other = other
+
+pick_yes : {A B : Type 0} (d : Dec A) {one other : B} → A → pick d one other ≡ one
+unfolding pick
+pick_yes (yes _) _ = refl
+pick_yes (no f) a = absurd (f a)
+
+pick_no : {A B : Type 0} (d : Dec A) {one other : B} → ¬ A → pick d one other ≡ other
+unfolding pick
+pick_no (yes a) f = absurd (f a)
+pick_no (no _) _ = refl
+
+mod _ (key : ℕ → ℕ) (entry : (ℕ → Instruction) → ℕ → Instruction) (first : ℕ → Instruction) where
+  filled : (limit : ℕ) → ℕ → Instruction
+  filled zero n = first n
+  filled (suc limit) n = pick (ℕ_discrete (key n) limit) (entry (filled limit) n) (filled limit n)
+
+  pub table : ℕ → Instruction
+  table n = filled (suc (key n)) n
+
+  is_final : (limit : ℕ) {n : ℕ} → key n < limit → filled limit n ≡ table n
+  unfolding filled table
+  is_final zero h = absurd omega
+  is_final (suc limit) {n} h = elim (ℕ_discrete (key n) limit) [
+    | yes same ↦ ap (λ limit. filled (suc limit) n) (sym same)
+    | no f ↦ pick_no (ℕ_discrete (key n) limit) f ∙ is_final limit (omega (h, f))
+  ]
+
+  pub table_is : (n : ℕ)
+      → ((one other : ℕ → Instruction)
+          → ((m : ℕ) → key m < key n → one m ≡ other m)
+          → entry one n ≡ entry other n)
+      → table n ≡ entry table n
+  unfolding filled table
+  table_is n same =
+      pick_yes (ℕ_discrete (key n) (key n)) refl
+      ∙ same (filled (key n)) table λ m less. is_final (key n) less

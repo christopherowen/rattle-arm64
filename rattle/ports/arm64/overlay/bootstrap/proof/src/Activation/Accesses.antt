@@ -240,7 +240,7 @@ pub mirs_are_low : {setting : Setting} {memory : Memory} {bytes : ℕ → ℕ} {
     → IsWellFormed setting memory bytes
     → AreMirs memory address size
     → 0 < size
-    → address + size < 2 ^ 48
+    → address + size ≤ 2 ^ 48
 mirs_are_low {address} {size} well_formed are_mirs is_positive = omega only (is_positive,
     well_formed.is_mapped (address + size - 1) (
       grind_qf only

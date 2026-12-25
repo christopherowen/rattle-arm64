@@ -1,0 +1,197 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Instructions that are the same but for the bytes of plain loads and stores.
+
+from ArmMemory.Arm use
+    Effect, Instruction, Span, are_bytes, dmb_ish, is_acquire, is_acquire_pc, is_kind,
+    is_one_access, is_release, is_single, is_write_of_swap, keeps_order, ldr, patch_of, read_by,
+    stlr, str, swaps, written_by
+from ArmMemory.Needs use bytes_read
+from ArmMemory.Program use IsAlike
+from ArmMemory.Proofs.Decisions use byte_at, past_end
+from ArmMemory.Proofs.Tables use is_small
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from native.List use get_elem?, length
+from std.Bool use true
+from std.List use List, []
+from std.Option use some
+from std.Path use ap, refl, subst, ◌≡◌
+
+pub alike_refl : (i : Instruction) → IsAlike i i
+alike_refl i = grind_qf
+
+pub alike_join : (i j k : Instruction) → IsAlike i j → IsAlike j k → IsAlike i k
+alike_join i j k first second = grind_qf
+
+pub alike_back : (i j : Instruction) → IsAlike i j → IsAlike j i
+alike_back i j alike = grind_qf
+
+pub fence_only : (i j : Instruction) → IsAlike i j → i ≡ dmb_ish → j ≡ dmb_ish
+fence_only i j alike e = grind_qf
+
+pub fence_too : (i j : Instruction) → IsAlike i j → j ≡ dmb_ish → i ≡ dmb_ish
+fence_too i j alike e = grind_qf
+
+pub same_kind : (e : Effect) (i j : Instruction) → IsAlike i j → is_kind e i ≡ is_kind e j
+same_kind e i j alike = grind_qf
+
+pub same_order : (a b : Effect) (i i' j j' : Instruction)
+    → IsAlike i i'
+    → IsAlike j j'
+    → keeps_order a i b j ≡ keeps_order a i' b j'
+same_order a b i i' j j' first second =
+    rw (acquire a i i' first, acquire_pc a i i' first, release a i i' first, of_swap a i i' first,
+        release b j j' second, acquire b j j' second)
+      refl
+  where
+    acquire : (e : Effect) (i j : Instruction) → IsAlike i j → is_acquire e i ≡ is_acquire e j
+    acquire e i j alike = grind_qf
+
+    acquire_pc :
+        (e : Effect) (i j : Instruction) → IsAlike i j → is_acquire_pc e i ≡ is_acquire_pc e j
+    acquire_pc e i j alike = grind_qf
+
+    release : (e : Effect) (i j : Instruction) → IsAlike i j → is_release e i ≡ is_release e j
+    release e i j alike = grind_qf
+
+    of_swap :
+        (e : Effect) (i j : Instruction) → IsAlike i j → is_write_of_swap e i ≡ is_write_of_swap e j
+    of_swap e i j alike = grind_qf
+
+-- ## At which bytes
+
+pub same_bytes : (v w : Span) {address value : ℕ}
+    → v.start ≡ w.start
+    → length v.bytes ≡ length w.bytes
+    → patch_of v address ≡ some value
+    → (other : ℕ) × (patch_of w address ≡ some other)
+same_bytes v w {address} {value} same fits e =
+    let below = past_end v.bytes (address - v.start) value grind in
+    let (other, is_it) = byte_at w.bytes (address - w.start) (omega (below, same, fits)) in
+    (other, grind)
+
+same_span : (v w : Span) → v.start ≡ w.start → v.bytes ≡ w.bytes → v ≡ w
+same_span v w begins e = grind
+
+data Likeness : Instruction → Instruction → Type 0 where
+  same : {i j : Instruction} → i ≡ j → Likeness i j
+  both_load :
+      (v w : Span) → v.start ≡ w.start → length v.bytes ≡ length w.bytes → Likeness (ldr v) (ldr w)
+  both_store :
+      (v w : Span) → v.start ≡ w.start → length v.bytes ≡ length w.bytes → Likeness (str v) (str w)
+  both_release : (v w : Span)
+      → v.start ≡ w.start
+      → length v.bytes ≡ length w.bytes
+      → Likeness (stlr v) (stlr w)
+
+likeness : (i j : Instruction) → IsAlike i j → Likeness i j
+likeness (ldr v) (ldr w) it = both_load v w it.0 it.1
+likeness (str v) (str w) it = both_store v w it.0 it.1
+likeness (stlr v) (stlr w) it = both_release v w it.0 it.1
+likeness i j it = same grind_qf
+
+pub reads_too : (i j : Instruction) {address value : ℕ}
+    → IsAlike i j
+    → read_by i address ≡ some value
+    → (other : ℕ) × (read_by j address ≡ some other)
+reads_too i j {address} {value} alike e = go (likeness i j alike) e
+  where
+    go : {i j : Instruction}
+        → Likeness i j
+        → read_by i address ≡ some value
+        → (other : ℕ) × (read_by j address ≡ some other)
+    go (same it) e = (value, subst (λ i. read_by i address ≡ some value) it e)
+    go (both_load v w begins fits) e = same_bytes v w begins fits e
+    go (both_store v w _ _) e = absurd grind
+    go (both_release v w _ _) e = absurd grind
+
+pub writes_too : (i j : Instruction) {address value : ℕ}
+    → IsAlike i j
+    → written_by i address ≡ some value
+    → (other : ℕ) × (written_by j address ≡ some other)
+writes_too i j {address} {value} alike e = go (likeness i j alike) e
+  where
+    go : {i j : Instruction}
+        → Likeness i j
+        → written_by i address ≡ some value
+        → (other : ℕ) × (written_by j address ≡ some other)
+    go (same it) e = (value, subst (λ i. written_by i address ≡ some value) it e)
+    go (both_load v w _ _) e = absurd grind
+    go (both_store v w begins fits) e = same_bytes v w begins fits e
+    go (both_release v w begins fits) e = same_bytes v w begins fits e
+
+abbrev pub bytes_written : Instruction → List ℕ
+bytes_written (str new) = new.bytes
+bytes_written (stlr new) = new.bytes
+bytes_written (swaps _ new) = new.bytes
+bytes_written _ = []
+
+pub same_stores : (i j : Instruction) (address : ℕ)
+    → IsAlike i j
+    → bytes_written i ≡ bytes_written j
+    → written_by i address ≡ written_by j address
+same_stores i j address alike e = go (likeness i j alike) e
+  where
+    go : {i j : Instruction}
+        → Likeness i j
+        → bytes_written i ≡ bytes_written j
+        → written_by i address ≡ written_by j address
+    go (same it) _ = ap (λ i. written_by i address) it
+    go (both_load v w _ _) _ = refl
+    go (both_store v w begins _) e = ap (λ it. patch_of it address) (same_span v w begins e)
+    go (both_release v w begins _) e = ap (λ it. patch_of it address) (same_span v w begins e)
+
+pub same_if_bytes : (i j : Instruction)
+    → IsAlike i j
+    → bytes_read i ≡ bytes_read j
+    → bytes_written i ≡ bytes_written j
+    → i ≡ j
+same_if_bytes i j alike read written = go (likeness i j alike) read written
+  where
+    go : {i j : Instruction}
+        → Likeness i j
+        → bytes_read i ≡ bytes_read j
+        → bytes_written i ≡ bytes_written j
+        → i ≡ j
+    go (same it) _ _ = it
+    go (both_load v w begins _) e _ = ap ldr (same_span v w begins e)
+    go (both_store v w begins _) _ e = ap str (same_span v w begins e)
+    go (both_release v w begins _) _ e = ap stlr (same_span v w begins e)
+
+-- ## Accesses of one size
+
+pub single_too : (v w : Span)
+    → v.start ≡ w.start
+    → length v.bytes ≡ length w.bytes
+    → are_bytes v.bytes ≡ true
+    → is_single w ≡ true
+    → is_single v ≡ true
+single_too v w begins fits bytes one = grind
+
+pub patch_at : (it : Span) {i value : ℕ}
+    → get_elem? it.bytes i ≡ some value
+    → patch_of it (it.start + i) ≡ some value
+patch_at it {i} {value} e = let begins : it.start + i - it.start ≡ i = omega in grind
+
+pub in_patch : (it : Span) {address : ℕ}
+    → it.start ≤ address
+    → address < it.start + length it.bytes
+    → (value : ℕ) × (patch_of it address ≡ some value)
+in_patch it {address} h k =
+    let (value, is_it) = byte_at it.bytes (address - it.start) (omega (h, k)) in (value, grind)
+
+pub small_in : (it : Span) {address value : ℕ}
+    → is_single it ≡ true
+    → patch_of it address ≡ some value
+    → value < 256
+small_in it {address} one e = is_small it.bytes (address - it.start) grind grind
+
+pub stores_small : (i : Instruction) {address value : ℕ}
+    → is_one_access i ≡ true
+    → written_by i address ≡ some value
+    → value < 256
+stores_small (str new) one e = small_in new one e
+stores_small (stlr new) one e = small_in new one e
+stores_small (swaps old new) one e = small_in new grind e
+stores_small _ one e = absurd grind

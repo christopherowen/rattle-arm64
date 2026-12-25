@@ -1,0 +1,551 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- New for ARM64.
+
+-- When the run of an execution does an instruction, the machine goes on with its thread.
+
+use ArmMemory.Arm as Arm
+from ArmMemory.Arm use Execution, dmb_ish, ldapr, stlr
+from ArmMemory.Runs use action_of
+from Prim.Native.Nat use suc, ℕ, ◌<◌, ◌≤◌
+from Rattle.assembler.specs.Arm64.Processor use Registers, arm_chip
+from Rattle.assembler.specs.Running use Abi, processor_of
+from Rattle.linux.specs.Effects use span_of
+from Rattle.linux.specs.Lemmas.Acts use
+    at_byte, byte_store, goes_to_sleep, has_loaded, in_call, loads_for, stores_too, zeroes
+from Rattle.linux.specs.Lemmas.Beside use IsRight, IsSameTask, Keeps
+from Rattle.linux.specs.Lemmas.Between use IsAsleep, is_awake
+from Rattle.linux.specs.Lemmas.Calls use
+    carried_then, not_asleep, nothing, only_task, same_call, same_ready
+from Rattle.linux.specs.Lemmas.Carries use Carried, Reached, reach, runs_one
+use Rattle.linux.specs.Lemmas.Moves as Moves
+from Rattle.linux.specs.Lemmas.Moves use IsLost, Own
+from Rattle.linux.specs.Lemmas.Served use copies_too, is_copying, same_phase
+from Rattle.linux.specs.Lemmas.Stands use
+    HasMemory, IsAt, IsBeside, has_entered, has_looked, is_resting, is_same
+from Rattle.linux.specs.Lemmas.Turns use at_own
+from Rattle.linux.specs.Parallel use MayLoad, MayStore, is_looking
+from RattleLanguage.Bytes use Range
+from RattleLists.Cases use same_some
+from RattleMemory.Memory use ThreadId
+from RattleThreads.Buffers use
+    Buffered, CanAct, Holds, Patch, after_action, assigned, seen_by, stores
+from RattleThreads.Kernel use
+    Service, Transfer, finds_transfer, found_in, in_ranges, kernel_reads, kernel_writes, waits
+from RattleThreads.Machine use
+    Host, Phase, Process, Task, abandoned, answered, asking, asleep, begins, by_user, clobbers,
+    clobbers_early, copies, copying, entered, enters, executing, holding, in_kernel, ready,
+    with_task, withdrawn, word_at, working
+from RattleThreads.Runs use is_answered, is_pinned
+from native.Decide use ℕ_discrete
+from std.Bool use Bool, false, not, true, ◌&&◌, ◌||◌
+from std.List use [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub is_awake_or : {abi : Abi arm_chip} (task : Task (processor_of arm_chip abi))
+    → (is_awake task ≡ true) ⊎ (is_awake task ≡ false)
+is_awake_or task = by_test (is_awake task) refl
+  where
+    by_test :
+        (awake : Bool) → is_awake task ≡ awake → (is_awake task ≡ true) ⊎ (is_awake task ≡ false)
+    by_test true is_it = inl is_it
+    by_test false is_it = inr is_it
+
+mod _ {abi : Abi arm_chip} where
+  -- Linux looks at the word of a wait as soon as that is loaded.
+  abbrev pub HasLooked : (task own : Task (processor_of arm_chip abi)) → Arm.Instruction → Type 0
+  HasLooked task own it =
+      (registers : Registers) (address expected : ℕ) (timeout : Option Range) (bytes : ℕ → ℕ)
+      → task ≡ in_kernel registers (waits address expected timeout) entered
+      → it ≡ ldapr (span_of bytes address 4)
+      → IsAsleep own
+
+  still_ready :
+      {host : Host (processor_of arm_chip abi)} {own : Task (processor_of arm_chip abi)}
+      {registers : Registers} {seen : Patch}
+      → IsAt host own (ready registers) seen
+      → host.kernel.service_at registers ≡ none
+      → own ≡ ready registers
+  still_ready {own = own} (is_same same) _ = same_ready own same
+  still_ready (has_entered _ _ asks _ _) asks_not = absurd (cc only (asks, asks_not))
+
+  record Looks (host : Host (processor_of arm_chip abi)) (own : Task (processor_of arm_chip abi))
+      (registers : Registers) (service : Service) (phase : Phase) (seen : Patch) (address : ℕ)
+      : Type 0 where
+    pub waits_now : is_answered own ≡ false
+    pub pinned : is_pinned own address ≡ true
+    pub is_at : (last : Patch) → IsAt host own (in_kernel registers service phase) last
+
+  -- While Linux only looks, it is at the same in the machine, or sleeps there.
+  looks :
+      {host : Host (processor_of arm_chip abi)} {own : Task (processor_of arm_chip abi)}
+      {registers : Registers} {service : Service} {phase : Phase} {seen : Patch} (address : ℕ)
+      → IsAt host own (in_kernel registers service phase) seen
+      → is_looking host phase ≡ true
+      → kernel_reads service address || kernel_writes service address ≡ true
+      → Looks host own registers service phase seen address
+  looks {host = host} {own = own} {registers} {service} {phase} address (is_same same) looking
+        uses =
+      let it = same_call own same in
+      let (goes_on, copies_not) = by_phase phase looking in
+      let is_it =
+        it.is_it
+        ∙ ap (in_kernel registers service)
+            (same_phase service it.now phase (inr copies_not) it.is_alike) in
+      record {
+        waits_now = ap is_answered is_it ∙ goes_on;
+        pinned =
+            ap (λ task. is_pinned task address) is_it
+            ∙ by_both
+                (is_answered {processor = processor_of arm_chip abi}
+                  (in_kernel registers service phase))
+                goes_on uses;
+        is_at = λ _. is_same same;
+      }
+    where
+      by_both : (answers : Bool) {uses : Bool}
+          → answers ≡ false
+          → uses ≡ true
+          → not answers && uses ≡ true
+      by_both false _ is_it = is_it
+      by_both true never _ = absurd (cc only never)
+
+      by_phase : (phase : Phase)
+          → is_looking host phase ≡ true
+          → (is_answered {processor = processor_of arm_chip abi} (in_kernel registers service phase)
+              ≡ false)
+            × (is_copying phase ≡ false)
+      by_phase entered _ = (refl, refl)
+      by_phase working _ = (refl, refl)
+      by_phase (holding _) _ = (refl, refl)
+      by_phase (asking _) _ = (refl, refl)
+      by_phase _ never = absurd (cc only never)
+  looks address (has_looked is_own) _ uses = record {
+    waits_now = ap is_answered is_own;
+    pinned = ap (λ task. is_pinned task address) is_own ∙ uses;
+    is_at = λ _. has_looked is_own;
+  }
+
+mod _ {abi : Abi arm_chip} {host : Host (processor_of arm_chip abi)}
+    {own : Task (processor_of arm_chip abi)} {registers : Registers} {address expected : ℕ}
+    {timeout : Option Range} where
+  asleep_there : {seen : Patch}
+      → IsAt host own (in_kernel registers (waits address expected timeout) entered) seen
+      → IsAsleep own
+      → IsAt host own (in_kernel registers (waits address expected timeout) (asleep true)) seen
+  asleep_there (has_looked is_own) _ = is_same (
+      subst
+        (λ own. IsSameTask own (in_kernel registers (waits address expected timeout) (asleep true)))
+        (sym is_own) (refl, refl, refl))
+  asleep_there (is_same same) sleeps_now =
+      let it = same_call own same in
+      let is_entered =
+        same_phase (waits address expected timeout) it.now entered (inr refl) it.is_alike in
+      absurd (cc only (it.is_it, sleeps_now.is_it, is_entered))
+
+  -- The execution has it asleep, too.
+  beside_asleep : {mine theirs : Buffered} {id : ThreadId} {seen : Patch}
+      → IsBeside host own mine theirs id
+          (in_kernel registers (waits address expected timeout) entered)
+          seen
+      → IsAsleep own
+      → IsBeside host own mine theirs id
+          (in_kernel registers (waits address expected timeout) (asleep true))
+          seen
+  beside_asleep beside sleeps_now = record {
+    is_at = asleep_there beside.is_at sleeps_now;
+    keeps = beside.keeps;
+    is_zeroed = beside.is_zeroed;
+  }
+
+mod _ {abi : Abi arm_chip} {host : Host (processor_of arm_chip abi)}
+    {first : Process (processor_of arm_chip abi)} (right : IsRight host first) where
+  -- What the machine can't begin, no thread gets to.
+  gets_lost_not : {mine : Process (processor_of arm_chip abi)}
+      → Reached right mine
+      → mine.ended ≡ none
+      → (id : ThreadId) {registers : Registers} → mine.tasks id ≡ ready registers
+      → IsLost host registers
+      → ⊥
+  gets_lost_not {mine} reached runs id {registers} is_ready lost =
+      let begun : Process (processor_of arm_chip abi) =
+        record (with_task mine id (executing registers [])) {
+          stable = assigned mine.stable id mine.mapped;
+        } in
+      let reached_begun : Reached right begun =
+        reach right reached runs (by_user is_ready (begins lost.asks_nothing)) in
+      let its =
+        (right.is_sound reached_begun.0 begun reached_begun.1 runs id).instruction registers []
+          (at_own mine.tasks id (executing registers [])) in
+      lost.cannot_run its.0 its.1 its.2.may_run
+
+  -- Linux begins the call before it loads what the request says.
+  loads_first : {mine : Process (processor_of arm_chip abi)} {theirs : Buffered}
+      → Reached right mine
+      → mine.ended ≡ none
+      → HasMemory mine.tasks mine.memory theirs
+      → (id : ThreadId) {registers : Registers} {seen : Patch} {address value : ℕ}
+        {find : (ℕ → ℕ) → Option Transfer}
+      → host.kernel.service_at registers ≡ some (finds_transfer find)
+      → ((bytes : ℕ → ℕ) (it : Transfer)
+          → Holds bytes seen
+          → find bytes ≡ some it
+          → in_ranges it.sent address ≡ true)
+      → IsAt host (mine.tasks id) (ready registers) seen
+      → IsBeside host (mine.tasks id) mine.memory theirs id (ready registers) seen
+      → seen_by theirs id address ≡ value
+      → Carried right id mine theirs theirs (ready registers) (assigned seen address (some value))
+  unfolding only_task
+  loads_first reached runs has id asks sends (has_entered bytes is_own asks_too _ is_found) beside
+        finds =
+      loads_for right reached runs has id asks sends beside is_own bytes
+        (ap (found_in bytes) (same_some (sym asks ∙ asks_too)) ∙ is_found) finds
+  loads_first {mine} {theirs} reached runs has id {registers} {seen} {find = find} asks sends
+        (is_same same) beside finds =
+      let is_ready = same_ready (mine.tasks id) same in
+      let bytes = seen_by mine.memory id in
+      let next : Task (processor_of arm_chip abi) =
+        in_kernel registers (found_in bytes (finds_transfer find)) entered in
+      let nothing_seen : (address value : ℕ) → ¬ (seen address ≡ some value) =
+        λ address value seen_it.
+          cc only
+            (subst (λ own. Keeps own mine.memory id seen) is_ready beside.keeps address value
+              seen_it refl).0 in
+      let holds : Holds bytes seen =
+        λ address value seen_it. absurd (nothing_seen address value seen_it) in
+      let one : Carried right id mine theirs theirs (ready registers) seen =
+        only_task right reached runs has id next
+          (reach right reached runs (by_user is_ready (enters asks))) (ap is_answered is_ready) refl
+          (λ never. absurd (cc only never)) (has_entered bytes refl asks holds refl)
+          λ address value seen_it. absurd (nothing_seen address value seen_it) in
+      carried_then right one (
+        loads_for right one.reached runs one.has_memory id asks sends one.beside
+          (at_own mine.tasks id next) bytes refl finds)
+
+  mod _ {mine : Process (processor_of arm_chip abi)} {theirs : Buffered}
+      (reached : Reached right mine) (runs : mine.ended ≡ none)
+      (has : HasMemory mine.tasks mine.memory theirs) (id : ThreadId) where
+    -- With the next instruction done, and what the thread was at before.
+    pub record Goes (it : Arm.Instruction) (was task : Task (processor_of arm_chip abi))
+        (seen : Patch) : Type 0 where
+      pub carried : Carried right id mine theirs (after_action theirs id (action_of it)) task seen
+      pub has_looked : HasLooked was (carried.later.tasks id) it
+
+    abbrev Sleeps :
+        {it : Arm.Instruction} {was task : Task (processor_of arm_chip abi)} {seen : Patch}
+        → Goes it was task seen
+        → Type 0
+    Sleeps goes = IsAsleep (goes.carried.later.tasks id)
+
+    -- Either the move from `n` goes on, or it is over. The machine's thread sleeps before the execution's only
+    -- where the second fence of a wait comes next.
+    pub data GoesOn (it : Arm.Instruction) (n next until : ℕ)
+        (task last : Task (processor_of arm_chip abi)) (seen seen_last : Patch) : Type 0 where
+      is_inside :
+          next < until
+          → (goes : Goes it task task seen) → (Sleeps goes → next ≡ suc (suc n))
+          → GoesOn it n next until task last seen seen_last
+      is_over :
+          until ≡ next
+          → (goes : Goes it task last seen_last) → (Sleeps goes → is_awake last ≡ false)
+          → GoesOn it n next until task last seen seen_last
+
+    -- As `Goes`, for an instruction that is known.
+    with_it :
+        {it known : Arm.Instruction} {was task : Task (processor_of arm_chip abi)} {seen : Patch}
+        → it ≡ known
+        → Goes known was task seen
+        → Goes it was task seen
+    with_it {was = was} {task} {seen} is_it goes =
+        subst (λ it. Goes it was task seen) (sym is_it) goes
+
+    loads_any : (task : Task (processor_of arm_chip abi)) {seen : Patch} {address value : ℕ}
+        → MayLoad host seen task address
+        → IsBeside host (mine.tasks id) mine.memory theirs id task seen
+        → seen_by theirs id address ≡ value
+        → (goes : Goes
+            (ldapr (record { start = address; bytes = [ value ] }))
+            task task
+            (assigned seen address (some value)))
+          × (Sleeps goes → is_awake task ≡ true → IsAsleep (mine.tasks id))
+    unfolding nothing has_loaded
+    loads_any (ready registers) (find, asks, sends) beside finds =
+        let one = loads_first reached runs has id asks sends beside.is_at beside finds in
+        (record { carried = one; has_looked = λ _ _ _ _ _ never _. absurd (cc only never) },
+          λ sleeps_now _.
+            let (_, _, _, _, never) = not_asleep one.beside.is_at sleeps_now refl in
+            absurd (cc only never))
+    loads_any (in_kernel registers service phase) (looking, uses) beside finds =
+        let it = looks _ beside.is_at looking uses in
+        (record {
+          carried =
+              has_loaded right reached runs has id beside it.waits_now it.pinned finds
+                λ _. it.is_at _;
+          has_looked = λ _ _ _ _ _ _ never. absurd (cc only never);
+        },
+          λ sleeps_now _. sleeps_now)
+    loads_any (executing _ _) never _ _ = absurd never
+    loads_any RattleThreads.Machine.absent never _ _ = absurd never
+
+    stores_any : (task : Task (processor_of arm_chip abi)) {seen : Patch} {address value : ℕ}
+        → MayStore host task address value
+        → IsBeside host (mine.tasks id) mine.memory theirs id task seen
+        → CanAct theirs id (stores (byte_store address value))
+        → Goes
+            (stlr (record { start = address; bytes = [ value ] }))
+            task task
+            (assigned seen address (some value))
+    stores_any (in_kernel registers service (answered result)) (new, zero) beside _ = record {
+      carried = zeroes right reached runs has id beside new zero;
+      has_looked = λ _ _ _ _ _ never _. absurd (cc only never);
+    }
+    stores_any (in_kernel registers service (copying wanted result)) writes beside can =
+        let own = in_call beside.is_at λ never. cc only never in
+        let it = copies_too service own.now wanted result own.is_alike in
+        let is_own = own.is_it ∙ ap (in_kernel registers service) it.is_it in
+        record {
+          carried =
+              stores_too right reached runs has id beside is_own (it.same, refl)
+                (ap is_answered is_own) (ap is_resting is_own) writes can copies;
+          has_looked = λ _ _ _ _ _ never _. absurd (cc only never);
+        }
+    stores_any (in_kernel registers service abandoned) writes beside can =
+        let own = in_call beside.is_at λ never. cc only never in
+        let is_own =
+          own.is_it
+          ∙ ap (in_kernel registers service)
+              (same_phase service own.now abandoned (inr refl) own.is_alike) in
+        record {
+          carried =
+              stores_too right reached runs has id beside is_own refl (ap is_answered is_own)
+                (ap is_resting is_own) writes can clobbers;
+          has_looked = λ _ _ _ _ _ never _. absurd (cc only never);
+        }
+    stores_any (in_kernel registers service withdrawn) writes beside can =
+        let own = in_call beside.is_at λ never. cc only never in
+        let is_own =
+          own.is_it
+          ∙ ap (in_kernel registers service)
+              (same_phase service own.now withdrawn (inr refl) own.is_alike) in
+        record {
+          carried =
+              stores_too right reached runs has id beside is_own refl (ap is_answered is_own)
+                (ap is_resting is_own) writes can clobbers_early;
+          has_looked = λ _ _ _ _ _ never _. absurd (cc only never);
+        }
+    stores_any _ never _ _ = absurd never
+
+    -- A fence of Linux, or of a call.
+    unfoldable waits_too : {task : Task (processor_of arm_chip abi)} {seen : Patch}
+        → IsBeside host (mine.tasks id) mine.memory theirs id task seen
+        → Goes dmb_ish task task seen
+    unfolding nothing
+    waits_too beside = record {
+      carried = nothing right reached runs has id beside;
+      has_looked = λ _ _ _ _ _ _ never. absurd (cc only never);
+    }
+
+    looks_here :
+        {it : Arm.Instruction} {registers : Registers} {address expected : ℕ}
+        {timeout : Option Range} {seen : Patch} (bytes : ℕ → ℕ)
+        → word_at bytes address ≡ expected
+        → it ≡ ldapr (span_of bytes address 4)
+        → IsBeside host
+            (mine.tasks id)
+            mine.memory theirs id
+            (in_kernel registers (waits address expected timeout) entered)
+            seen
+        → CanAct theirs id (action_of it)
+        → theirs.buffers id ≡ []
+        → Goes it
+            (in_kernel registers (waits address expected timeout) entered)
+            (in_kernel registers (waits address expected timeout) entered)
+            seen
+    unfolding nothing
+    looks_here {registers = registers} {address} {expected} {timeout} {seen} bytes is_word is_it
+          beside can drained =
+        with_it is_it (by_place beside.is_at)
+      where
+        by_place :
+            IsAt host
+              (mine.tasks id)
+              (in_kernel registers (waits address expected timeout) entered)
+              seen
+            → Goes
+                (ldapr (span_of bytes address 4))
+                (in_kernel registers (waits address expected timeout) entered)
+                (in_kernel registers (waits address expected timeout) entered)
+                seen
+        by_place (is_same same) =
+            let own = same_call (mine.tasks id) same in
+            let is_own =
+              own.is_it
+              ∙ ap (in_kernel registers (waits address expected timeout)) (
+                  same_phase (waits address expected timeout) own.now entered (inr refl)
+                    own.is_alike) in
+            let (one, sleeps_now) =
+              goes_to_sleep right reached runs has id bytes is_own beside is_word
+                (subst (λ it. CanAct theirs id (action_of it)) is_it can).finds drained in
+            record { carried = one; has_looked = λ _ _ _ _ _ _ _. sleeps_now }
+        by_place (has_looked is_own) = record {
+          carried = nothing right reached runs has id beside;
+          has_looked = λ _ _ _ _ _ _ _. record {
+            registers = registers;
+            service = waits address expected timeout;
+            may_retry = true;
+            is_it = is_own;
+          };
+        }
+
+    is_now_asleep :
+        {it : Arm.Instruction} {registers : Registers} {address expected : ℕ}
+        {timeout : Option Range} {seen : Patch}
+        (goes : Goes it
+          (in_kernel registers (waits address expected timeout) entered)
+          (in_kernel registers (waits address expected timeout) entered)
+          seen)
+        → IsAsleep (goes.carried.later.tasks id)
+        → Goes it
+            (in_kernel registers (waits address expected timeout) entered)
+            (in_kernel registers (waits address expected timeout) (asleep true))
+            seen
+    is_now_asleep goes sleeps_now =
+        let one = goes.carried in
+        record {
+          carried = record {
+            later = one.later;
+            reached = one.reached;
+            same = one.same;
+            has_memory = one.has_memory;
+            is_step = one.is_step;
+            beside = beside_asleep one.beside sleeps_now;
+          };
+          has_looked = goes.has_looked;
+        }
+
+    -- An instruction that is a move of its own.
+    alone :
+        {it known : Arm.Instruction} {n m until : ℕ} {was last : Task (processor_of arm_chip abi)}
+        {seen seen_last : Patch}
+        → until ≡ suc m
+        → it ≡ known
+        → (goes : Goes known was last seen_last) → (Sleeps goes → is_awake last ≡ false)
+        → GoesOn it n (suc m) until was last seen seen_last
+    alone {n = n} {m} {until} {was} {last} {seen} {seen_last} is_last is_it goes sleeps_then =
+        subst (λ it. GoesOn it n (suc m) until was last seen seen_last) (sym is_it)
+          (is_over is_last goes sleeps_then)
+
+    -- The first fence of a wait.
+    pauses_first :
+        {it : Arm.Instruction} {n m until : ℕ} {task last : Task (processor_of arm_chip abi)}
+        {seen seen_last : Patch}
+        → suc m < until
+        → it ≡ dmb_ish
+        → IsBeside host (mine.tasks id) mine.memory theirs id task seen
+        → ¬ IsAsleep (mine.tasks id)
+        → GoesOn it n (suc m) until task last seen seen_last
+    unfolding nothing waits_too
+    pauses_first {n = n} {m} {until} {task} {last} {seen} {seen_last} short is_it beside awake =
+        subst (λ it. GoesOn it n (suc m) until task last seen seen_last) (sym is_it)
+          (is_inside short (waits_too beside) λ sleeps_now. absurd (awake sleeps_now))
+
+    pub goes_here :
+        {x : Execution} {n until : ℕ} {task last : Task (processor_of arm_chip abi)}
+        {seen seen_last : Patch}
+        → Own host x n id task seen until last seen_last
+        → (m : ℕ) → n ≤ m
+        → m < until
+        → IsBeside host (mine.tasks id) mine.memory theirs id task seen
+        → CanAct theirs id (action_of (x.does m))
+        → (m ≡ suc n → x.does n ≡ dmb_ish → theirs.buffers id ≡ [])
+        → (m ≡ suc (suc n) → HasLooked task (mine.tasks id) (x.does (suc n)))
+        → (IsAsleep (mine.tasks id) → is_awake task ≡ true → m ≡ suc (suc n))
+        → GoesOn (x.does m) n (suc m) until task last seen seen_last
+    unfolding nothing waits_too
+    goes_here {x = x} (Moves.shows {before} {seen = seen} asks does (_, is_it)) m above below beside
+          can _ _ _ =
+        let is_there = ap x.does (omega (above, below)) ∙ is_it in
+        let is_ready = still_ready beside.is_at asks in
+        let one =
+          runs_one right reached runs has id is_ready asks does
+            (subst (λ it. CanAct theirs id (action_of it)) is_there can)
+            (subst (λ own. Keeps own mine.memory id seen) is_ready beside.keeps) in
+        alone (omega (above, below)) is_there
+          (record { carried = one; has_looked = λ _ _ _ _ _ never _. absurd (cc only never) })
+          λ sleeps_now.
+            let (_, _, _, _, never) = not_asleep one.beside.is_at sleeps_now refl in
+            absurd (cc only never)
+    goes_here (Moves.is_lost lost _ _) _ _ _ beside _ _ _ _ =
+        absurd (gets_lost_not reached runs id (still_ready beside.is_at lost.asks_nothing) lost)
+    goes_here {x = x} {n} (Moves.loads {task} {seen} {address} {value} may (_, is_it)) m above below
+          beside can _ _ within =
+        let is_there = ap x.does (omega (above, below)) ∙ is_it in
+        let finds : seen_by theirs id address ≡ value =
+          (subst (λ it. CanAct theirs id (action_of it)) is_there can).finds address value
+            (at_byte address value) in
+        let (goes, slept) = loads_any task may beside finds in
+        alone (omega (above, below)) is_there goes λ sleeps_now.
+          elim (is_awake_or {abi = abi} task) [
+            | inl awake ↦ absurd (omega (within (slept sleeps_now awake) awake, below))
+            | inr asleep_too ↦ asleep_too
+          ]
+    goes_here {x = x} (Moves.stores {task} {seen} {address} {value} may (_, is_it)) m above below
+          beside can _ _ _ =
+        let is_there = ap x.does (omega (above, below)) ∙ is_it in
+        let goes =
+          stores_any task may beside (subst (λ it. CanAct theirs id (action_of it)) is_there can) in
+        alone (omega (above, below)) is_there goes λ sleeps_now.
+          elim (is_awake_or {abi = abi} task) [
+            | inl awake ↦
+                let (_, _, _, _, is_wait) = not_asleep goes.carried.beside.is_at sleeps_now awake in
+                absurd (subst (λ task. MayStore host task address value) is_wait may)
+            | inr asleep_too ↦ asleep_too
+          ]
+    goes_here {x = x} (Moves.pauses {registers} {service} {phase} (_, is_it)) m above below beside _
+          _ _ within =
+        alone (omega (above, below)) (ap x.does (omega (above, below)) ∙ is_it) (waits_too beside)
+          λ sleeps_now. elim (is_awake_or {abi = abi} (in_kernel registers service phase)) [
+            | inl awake ↦ absurd (omega (within sleeps_now awake, below))
+            | inr asleep_too ↦ asleep_too
+          ]
+    goes_here {x = x} {n} (Moves.sleeps bytes is_word one two three) m above below beside can
+          drained looked within =
+        elim (ℕ_discrete m n) [
+          | yes is_first ↦
+              pauses_first (omega is_first) (ap x.does is_first ∙ one.1) beside
+                λ sleeps_now. omega (within sleeps_now refl, is_first)
+          | no other ↦ elim (ℕ_discrete m (suc n)) [
+            | yes is_second ↦
+                is_inside (omega is_second)
+                  (looks_here bytes is_word (ap x.does is_second ∙ two.1) beside can
+                    (drained is_second one.1))
+                  λ _. omega is_second
+            | no another ↦
+                let is_third : m ≡ suc (suc n) = omega (above, below, other, another) in
+                is_over (omega is_third)
+                  (with_it (ap x.does is_third ∙ three.1) (record {
+                    carried =
+                        nothing right reached runs has id
+                          (beside_asleep beside (looked is_third _ _ _ _ bytes refl two.1));
+                    has_looked = λ _ _ _ _ _ _ never. absurd (cc only never);
+                  }))
+                  λ _. refl
+          ]
+        ]
+    goes_here {x = x} {n} (Moves.nearly_sleeps bytes is_word one two _) m above below beside can
+          drained _ within =
+        elim (ℕ_discrete m n) [
+          | yes is_first ↦
+              pauses_first (omega is_first) (ap x.does is_first ∙ one.1) beside
+                λ sleeps_now. omega (within sleeps_now refl, is_first)
+          | no other ↦
+              let is_second : m ≡ suc n = omega (above, below, other) in
+              let is_load = ap x.does is_second ∙ two.1 in
+              let goes = looks_here bytes is_word is_load beside can (drained is_second one.1) in
+              is_over (omega is_second)
+                (is_now_asleep goes (goes.has_looked _ _ _ _ bytes refl is_load)) λ _. refl
+        ]
+    goes_here _ _ above below _ _ _ _ _ = absurd (omega (above, below))

@@ -12,13 +12,22 @@ pub mod Backed
 pub mod Started
 pub mod Executable
 from Prim.Native.Nat use suc, zero, ℕ, ◌<◌
-from Rattle.linux.specs.Claim use MeetsClaim
-from Rattle.linux.specs.Executable use IsCompiledFrom
+from Rattle.assembler.specs.Arm64.Processor use arm_chip
+from Rattle.assembler.specs.Running use Abi, processor_of
+from Rattle.link.specs.Loading use IsLoaded, ProcessImage
+from Rattle.linux.specs.Claim use MeetsClaim, source_of
+from Rattle.linux.specs.Executable use IsCompiledFrom, IsFirst, IsHostOf, config_at
+from Rattle.linux.specs.Inputs use HasInputs
 from Rattle.linux.specs.Lemmas.Claim use executable_meets_claim
+from Rattle.linux.specs.Lemmas.OnArm use process_runs_well
+from Rattle.linux.specs.Parallel use RunsWellOnArm
+from RattleBehavior.Locals use LocalsNeed
 from RattleDenotation.Program use Program
 from RattleGuarantees.Crates use CrateCode, link
 from RattleGuarantees.Guarantee use Claim
 from RattleGuarantees.Verified use IsVerified
+from RattleInstances.Declaring use declaring
+from RattleInstances.Program use no_instances
 from RattleLanguage.Limits use CompilationConfig
 from RattleLanguage.Syntax use StaticId
 from RattleLanguage.Target use aarch64
@@ -27,13 +36,14 @@ from RattleLinuxInputs.Inputs use Inputs, linux_loader
 from RattleMini.Linker use jobs, piece_count
 from RattleMini.Linker.Directory use Hints, places
 from RattleMini.Program use
-    define, is_complete, linked_piece, piece, program_of, runtime_or_nothing, usual_config
+    define, first_local, is_complete, linked_piece, piece, program_of, runtime_or_nothing, usual_config
 from RattleMini.Source use Source
 from RattleMiniProof.Link use pieces_are_linked
 from RattleMiniProof.Link.Claim use ArePieces, file_from
 from RattleMiniProof.Link.Quick use piece_has_bytes
 from RattleMiniProof.Theorem.Checks use code_is_defined, main_fits
-from RattleMiniProof.Theorem.Executable use linked_is_executable
+from RattleMiniProof.Theorem.Executable use NeverClashes, given, linked_is_executable, linked_never_clashes
+from RattleThreads.Machine use Host, Process
 from native.List use get_or, length
 from std.Bool use Bool, false, true
 from std.List use List
@@ -50,7 +60,7 @@ mod _ (source : Source) (ids : List StaticId) (hints : Hints) where
 
   abbrev Linked : List (List ℕ) → Type 0
   Linked =
-      ArePieces hints (runtime_or_nothing source ids (places hints) hints.sizes.locals)
+      ArePieces hints (runtime_or_nothing source ids (places hints) hints.sizes.locals (first_local hints))
         (define source ids (places hints))
 
   has_first : 0 < piece_count hints
@@ -102,6 +112,17 @@ mod _ (source : Source) (ids : List StaticId) (hints : Hints) where
         is_executable = linked_is_executable source ids hints complete is_for_arm64 linked;
       }
 
+  -- No two of its threads clash. Store buffers don't need this, and ARM64's memory does.
+  pub pieces_never_clash : (pieces : List (List ℕ))
+      → source.declarations.target ≡ aarch64
+      → AreComputed pieces
+      → (locals_size : ℕ) × LocalsNeed source.declarations locals_size
+        × NeverClashes (declaring (given source ids) no_instances) (file_from pieces) locals_size
+  pieces_never_clash pieces is_for_arm64 computed =
+      let complete = (first_piece _ (computed.each 0 (omega only (computed.count, has_first)))).0 in
+      linked_never_clashes source ids hints complete is_for_arm64
+        (pieces_are_linked hints _ _ pieces (are_linked pieces computed))
+
   -- What is proved of the MIR holds of the executable.
   pub pieces_meet_claim {κ μ} :
       (limits : CompilationConfig) (crates : List CrateCode) (claim : Inputs → Claim {κ, μ})
@@ -115,3 +136,44 @@ mod _ (source : Source) (ids : List StaticId) (hints : Hints) where
       executable_meets_claim verified (file_from pieces) (
         subst (λ it. IsCompiledFrom usual_config it source.main (file_from pieces)) same
           (pieces_are_compiled pieces (ap (λ (it : Program). it.declarations.target) same) computed))
+
+  -- And of each execution that ARM64's memory allows of its threads.
+  pub pieces_run_well_on_arm {κ μ} :
+      (limits : CompilationConfig) (crates : List CrateCode) (claim : Inputs → Claim {κ, μ})
+      (pieces : List (List ℕ))
+      → program_of source ids ≡ link aarch64 limits linux_calls crates
+      → IsVerified aarch64 limits linux_calls linux_loader crates source.main claim
+      → AreComputed pieces
+      → (locals_size : ℕ)
+        × LocalsNeed (link aarch64 limits linux_calls crates).declarations locals_size
+        × ((process : ProcessImage) (stack_limit : ℕ) (inputs : Inputs)
+            → IsLoaded (file_from pieces) process
+            → HasInputs process inputs
+            → (abi : Abi arm_chip) × (host : Host (processor_of arm_chip abi))
+              × IsHostOf process stack_limit host
+              × ((first : Process (processor_of arm_chip abi))
+                  → IsFirst process first
+                  → RunsWellOnArm host
+                      (source_of (config_at inputs locals_size usual_config)
+                        (link aarch64 limits linux_calls crates)
+                        source.main)
+                      (claim inputs)
+                      first))
+  pieces_run_well_on_arm limits crates claim pieces same verified computed =
+      let is_for_arm64 = ap (λ (it : Program). it.declarations.target) same in
+      let (size, need, runs) =
+        subst
+          (λ (it : Program).
+            (locals_size : ℕ) × LocalsNeed it.declarations locals_size
+            × NeverClashes (declaring (record (given source ids) { program = it }) no_instances)
+                (file_from pieces) locals_size)
+          same (pieces_never_clash pieces is_for_arm64 computed) in
+      (size, need,
+        λ process stack_limit inputs loaded has_inputs.
+            let (abi, host, is_host, writable_is_loaded, shows) =
+              runs process stack_limit inputs loaded has_inputs in
+            (abi, host, is_host,
+              λ first is_first.
+                process_runs_well usual_config (link aarch64 limits linux_calls crates) source.main
+                  refl verified.correct has_inputs loaded.are_bytes is_host writable_is_loaded
+                  is_first (shows first is_first)))

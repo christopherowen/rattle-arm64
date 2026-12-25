@@ -1,0 +1,143 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The pair of accesses to look at, if some pair isn't settled: one for which no older load is to blame.
+--
+-- A load is stale if another thread hasn't handed it what it read. `IsNeeded n m` says that `n` can't be as it is without
+-- what `m` read. If some pair isn't settled, there is one where neither side needs a stale load. For if one needs it, go
+-- on with that load and with the store that it read. If that store needs a stale load, that load came before it in Arm's
+-- order. So this ends.
+
+from ArmMemory.Arm use
+    Before, Effect, Execution, Exists, Instruction, IsAllowed, Meets, ReadsFrom, Writes, at_once,
+    by_memory, is_kind, number, read, read_by, thread_of, write, written_by
+from ArmMemory.Proofs.Decisions use either
+from ArmMemory.Proofs.Order use rank, rank_grows
+from ArmMemory.Proofs.Past use IsHanded, handed_if_ordered
+from ArmMemory.Runs use is_plain
+from Prim.Native.Nat use suc, zero, ℕ, ◌<◌
+from std.Bool use true
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use none, some
+from std.Path use subst, ◌≡◌
+
+pub from_smaller : {P : ℕ → Type 0} → ((n : ℕ) → ((m : ℕ) → m < n → P m) → P n) → (n : ℕ) → P n
+from_smaller {P} step n = below (suc n) n omega
+  where
+    below : (limit m : ℕ) → m < limit → P m
+    below zero m h = absurd omega
+    below (suc limit) m h = step m λ k less. below limit k omega
+
+pub is_read : (n : ℕ) (i : Instruction) {address value : ℕ}
+    → read_by i address ≡ some value
+    → is_kind (read n) i ≡ true
+is_read n i e = grind_qf
+
+pub is_write : (n : ℕ) (i : Instruction) {address value : ℕ}
+    → written_by i address ≡ some value
+    → is_kind (write n) i ≡ true
+is_write n i e = grind_qf
+
+mod _ (x : Execution) where
+  -- Two accesses that meet, and nothing was handed over between them. All that aren't settled are so.
+  pub record AreLoose (a b : Effect) : Type 0 where
+    pub differ : ¬ (thread_of x a ≡ thread_of x b)
+    pub meet : Meets x a b
+    pub has_plain : (is_plain (x.does (number a)) ≡ true) ⊎ (is_plain (x.does (number b)) ≡ true)
+    pub not_handed : ¬ IsHanded x (number a) (number b)
+
+  pub record IsStale (r : ℕ) : Type 0 where
+    pub address : ℕ
+    pub store : ℕ
+    pub reads : ReadsFrom x address store r
+    pub differ : ¬ (x.thread store ≡ x.thread r)
+    pub not_handed : ¬ IsHanded x store r
+
+  pub exists_load : {r : ℕ} → IsStale r → Exists x (read r)
+  exists_load {r} it = let reads = it.reads.0.1 in (reads.0, is_read r (x.does r) reads.1)
+
+  pub record AreNeeds (IsNeeded : (n m : ℕ) → Type 0) : Type 0 where
+    pub is_older : {n m : ℕ} → IsNeeded n m → m < n
+    pub join_needs : {k m n : ℕ} → IsNeeded n m → IsNeeded m k → IsNeeded n k
+    pub before_store :
+        {n m : ℕ} → Exists x (write n) → IsNeeded n m → IsStale m → Before x (read m) (write n)
+
+  mod _ (allowed : IsAllowed x) where
+    grows : {a b : Effect} → Before x a b → rank x a < rank x b
+    grows = rank_grows x allowed.external
+
+    pub stored :
+        {address w r : ℕ} → ReadsFrom x address w r → (value : ℕ) × Writes x w address value
+    stored {address} {w} {r} ((value, reads), from) = (value,
+        subst (λ it. elim it [ none ↦ x.start address ≡ value | some w ↦ Writes x w address value ])
+          from (allowed.gives r address value reads))
+
+    pub reads_later : {address w r : ℕ}
+        → ReadsFrom x address w r
+        → ¬ (x.thread w ≡ x.thread r)
+        → Before x (write w) (read r)
+    reads_later {address} {w} {r} reads differ =
+        let (_, writes) = stored reads in
+        at_once (writes.0, is_write w (x.does w) writes.1)
+          (reads.0.1.0, is_read r (x.does r) reads.0.1.1) (by_memory differ (address, reads))
+
+    pub loose_if_stale : {r : ℕ} (it : IsStale r) → AreLoose (write it.store) (read r)
+    loose_if_stale {r} it = record {
+      differ = it.differ;
+      meet = (it.address, it.reads);
+      has_plain = elim (either (is_plain (x.does it.store))) [
+        | inl p ↦ inl p
+        | inr p ↦ elim (either (is_plain (x.does r))) [
+          | inl q ↦ inr q
+          | inr q ↦ absurd (it.not_handed
+                (handed_if_ordered x (stored it.reads).1 it.reads it.differ p q))
+        ]
+      ];
+      not_handed = it.not_handed;
+    }
+
+    mod _ {IsNeeded : (n m : ℕ) → Type 0} (needs : AreNeeds IsNeeded) where
+      -- It needs no stale load.
+      abbrev pub IsSolid : ℕ → Type 0
+      IsSolid n = (m : ℕ) → IsNeeded n m → ¬ IsStale m
+
+      -- No stale load that needs no other comes before this rank.
+      abbrev pub NoneStale : ℕ → Type 0
+      NoneStale limit = (r : ℕ) → IsStale r → IsSolid r → ¬ (rank x (read r) < limit)
+
+      -- Of what something needs, the first stale load needs no other.
+      pub solid_by : (n : ℕ) → ((m : ℕ) → IsNeeded n m → IsStale m → IsSolid m → ⊥) → IsSolid n
+      solid_by n never = from_smaller λ m rest needed stale.
+          never m needed stale λ k more. rest k (needs.is_older more) (needs.join_needs needed more)
+
+      mod _
+          (step : (a b : Effect)
+            → AreLoose a b
+            → IsSolid (number a)
+            → IsSolid (number b)
+            → NoneStale (rank x b)
+            → ⊥) where
+        none_stale : (limit : ℕ) → NoneStale limit
+        none_stale zero = λ r stale solid h. omega
+        none_stale (suc limit) = λ r stale solid h.
+            step (write stale.store) (read r) (loose_if_stale stale)
+              (solid_by stale.store λ m needed is_stale is_solid.
+                none_stale limit m is_stale is_solid (
+                  omega (grows (needs.before_store (exists_store stale) needed is_stale),
+                    grows (reads_later stale.reads stale.differ), h)))
+              solid
+              λ s is_stale is_solid less. none_stale limit s is_stale is_solid (omega (less, h))
+          where
+            exists_store : {r : ℕ} (it : IsStale r) → Exists x (write it.store)
+            exists_store it =
+                let (_, writes) = stored it.reads in
+                (writes.0, is_write it.store (x.does it.store) writes.1)
+
+        pub none_loose : (a b : Effect) → ¬ AreLoose a b
+        none_loose a b loose =
+            step a b loose (solid (number a)) (solid (number b)) (none_stale (rank x b))
+          where
+            solid : (n : ℕ) → IsSolid n
+            solid n =
+                solid_by n
+                  λ m _ stale is_solid. none_stale (suc (rank x (read m))) m stale is_solid omega

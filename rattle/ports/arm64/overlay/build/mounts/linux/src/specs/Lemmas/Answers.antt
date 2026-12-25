@@ -1,0 +1,378 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- New for ARM64.
+
+-- When Linux does a step of a call in an execution, it does in the machine, whose other threads may be elsewhere.
+
+from Prim.Native.Nat use ℕ, ◌<◌
+from Rattle.assembler.specs.Arm64.Processor use Registers, arm_chip
+from Rattle.assembler.specs.Running use Abi, processor_of
+from Rattle.linux.specs.Lemmas.Beside use IsRight, IsSameTask, shared_of
+from Rattle.linux.specs.Lemmas.Carries use Reached, own_buffer
+from Rattle.linux.specs.Lemmas.Chain use same_of
+from Rattle.linux.specs.Lemmas.Covered use IsCovered
+from Rattle.linux.specs.Lemmas.Fences use Called
+from Rattle.linux.specs.Lemmas.Served use
+    Serves, Touches, alike_by, alike_then, begins_it, is_asleep, is_granting, leaves_be,
+    serves_here, wakes_it
+from Rattle.linux.specs.Lemmas.Stands use
+    AreSmall, AreZeros, HasMemory, IsBeside, is_resting, is_same, not_new, through_at
+from Rattle.linux.specs.Parallel use IsAlike, just
+from RattleLanguage.Options use any, is_some
+from RattleMemory.Memory use ThreadId
+from RattleThreads.Buffers use Buffered, Holds, Patch, Store, seen_by, through
+from RattleThreads.Kernel use Service
+from RattleThreads.Machine use
+    Host, KernelStep, Label, Phase, Process, Task, absent, asleep, in_kernel, is_new, sleeps_at,
+    woken_up
+from RattleThreads.Runs use
+    IsSound, ProcessSteps, is_answered, is_buffered, is_pinned, stays, then_steps
+from native.Bool use eqb
+from native.Decide use ℕ_discrete
+from std.Bool use Bool, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use none
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## What it does to another thread
+
+mod _ {abi : Abi arm_chip} {is_next : Bool} where
+  not_new_then : {theirs after mine later : Task (processor_of arm_chip abi)}
+      → Touches is_next theirs after mine later
+      → (address : ℕ) → is_new later address ≡ true
+      → is_new mine address ≡ true
+  not_new_then leaves_be _ new = new
+  not_new_then (wakes_it {task} at_address sleeps_now) address new =
+      let it = is_asleep at_address task sleeps_now in
+      absurd (cc only (new, ap (λ task. is_new (woken_up task) address) it.is_it))
+  not_new_then (begins_it _) _ never = absurd (cc only never)
+
+  still_answered : {theirs after mine later : Task (processor_of arm_chip abi)}
+      → Touches is_next theirs after mine later
+      → (is_next ≡ true → mine ≡ absent)
+      → is_answered mine ≡ true
+      → later ≡ mine
+  still_answered leaves_be _ _ = refl
+  still_answered (wakes_it {task} at_address sleeps_now) _ answers =
+      let it = is_asleep at_address task sleeps_now in
+      absurd (cc only (answers, ap is_answered it.is_it))
+  still_answered (begins_it is_next) fresh answers =
+      absurd (cc only (answers, ap is_answered (fresh is_next)))
+
+  rested : {theirs after mine later : Task (processor_of arm_chip abi)}
+      → Touches is_next theirs after mine later
+      → is_resting later ≡ true
+      → is_resting mine ≡ true
+  rested leaves_be is_it = is_it
+  rested (wakes_it {task} at_address sleeps_now) _ =
+      let it = is_asleep at_address task sleeps_now in ap is_resting it.is_it
+  rested (begins_it _) never = absurd (cc only never)
+
+steps_after :
+    {abi : Abi arm_chip} {host : Host (processor_of arm_chip abi)}
+    {one two three : Process (processor_of arm_chip abi)} {before after : List Label}
+    → ProcessSteps host one before two
+    → ProcessSteps host two after three
+    → ProcessSteps host one (before ++ after) three
+steps_after stays rest = rest
+steps_after (then_steps own runs step before) rest =
+    then_steps own runs step (steps_after before rest)
+
+mod _ {abi : Abi arm_chip} {host : Host (processor_of arm_chip abi)}
+    {first : Process (processor_of arm_chip abi)} (right : IsRight host first) where
+  mod _ {mine : Process (processor_of arm_chip abi)} {theirs : Buffered}
+      (reached : Reached right mine) (runs : mine.ended ≡ none)
+      (has : HasMemory mine.tasks mine.memory theirs) (id : ThreadId)
+      {now after : Process (processor_of arm_chip abi)} {registers : Registers} {service : Service}
+      {phase next : Phase} {seen : Patch} (same : shared_of mine ≡ shared_of now)
+      (drained : theirs.buffers id ≡ []) (called : Called host registers service phase)
+      (fresh : mine.tasks now.task_count ≡ absent)
+      (sleeping : (other : ThreadId) (address : ℕ)
+        → sleeps_at address (mine.tasks other) || sleeps_at address (now.tasks other) ≡ true
+        → mine.tasks other ≡ now.tasks other)
+      (step : (bytes : ℕ → ℕ)
+        → Holds bytes seen
+        → (memory : Buffered) × (into : Phase) × IsAlike service into next
+          × KernelStep host
+              (record now { memory = just bytes })
+              id registers service phase into
+              (record after { memory = memory }))
+      (goes_on : ¬ (next ≡ asleep true)) (runs_on : after.ended ≡ none) where
+    pub record Answered : Type 0 where
+      pub later : Process (processor_of arm_chip abi)
+      pub reached_then : Reached right later
+      pub same_then : shared_of later ≡ shared_of after
+      pub has_memory : HasMemory later.tasks later.memory theirs
+      pub same_task : IsSameTask (later.tasks id) (in_kernel registers service next)
+      pub beside :
+          IsBeside host
+            (later.tasks id)
+            later.memory theirs id
+            (in_kernel registers service next)
+            seen
+      pub touches : (other : ThreadId)
+          → ¬ (other ≡ id)
+          → Touches
+              (eqb other now.task_count)
+              (now.tasks other)
+              (after.tasks other)
+              (mine.tasks other)
+              (later.tasks other)
+      pub same_views : (other : ThreadId)
+          → ¬ (other ≡ id)
+          → (address : ℕ) → is_pinned (mine.tasks other) address ≡ true
+          → seen_by later.memory other address ≡ seen_by mine.memory other address
+
+    sound : (other : ThreadId) → IsSound host mine other
+    sound = right.is_sound reached.0 mine reached.1 runs
+
+    mod _ {own given : Phase} (is_own : mine.tasks id ≡ in_kernel registers service own)
+        (waits_now : is_answered (mine.tasks id) ≡ false)
+        (beside : IsBeside host
+          (mine.tasks id)
+          mine.memory theirs id
+          (in_kernel registers service phase)
+          seen)
+        (is_alike : IsAlike service given next) {memory : Buffered}
+        (serves : Serves {host = host}
+          {theirs = record now { memory = just (seen_by mine.memory id) }} mine {id = id}
+          {registers = registers} service given
+          (record after { memory = memory })) where
+      abbrev later : Process (processor_of arm_chip abi)
+      later = serves.later
+
+      is_drained : mine.memory.buffers id ≡ []
+      is_drained = own_buffer right reached runs has id waits_now ∙ drained
+
+      fresh_one : (other : ThreadId) → eqb other now.task_count ≡ true → mine.tasks other ≡ absent
+      fresh_one other is_it = ap mine.tasks (same_of is_it) ∙ fresh
+
+      still_new : (other : ThreadId)
+          → ¬ (other ≡ id)
+          → (address : ℕ) → is_new (later.tasks other) address ≡ true
+          → is_new (mine.tasks other) address ≡ true
+      still_new other apart = not_new_then (serves.touches other apart)
+
+      own_new : (address : ℕ)
+          → is_new (later.tasks id) address ≡ true
+          → (later.memory.ram address ≡ 0) × (host.is_loaded address || mine.mapped address ≡ false)
+      own_new address new =
+          serves.gives_zero address (ap (λ task. is_new task address) (sym serves.is_there) ∙ new)
+
+      new_there : (address : ℕ)
+          → is_new {processor = processor_of arm_chip abi}
+              (in_kernel registers service serves.into)
+              address
+            ≡ true
+          → is_new (later.tasks id) address ≡ true
+      new_there address new = ap (λ task. is_new task address) serves.is_there ∙ new
+
+      -- What is pinned was there before.
+      same_ram : (other : ThreadId) (address : ℕ)
+          → is_pinned (mine.tasks other) address ≡ true
+          → later.memory.ram address ≡ mine.memory.ram address
+      same_ram other address pinned = elim (serves.same_ram address) [
+        | inl same ↦ same
+        | inr new ↦ absurd (
+            cc only
+              ((serves.gives_zero address new).1, ((sound other).pins address pinned).is_mapped))
+      ]
+
+      same_seen : (other : ThreadId) (address : ℕ)
+          → is_pinned (mine.tasks other) address ≡ true
+          → seen_by later.memory other address ≡ seen_by mine.memory other address
+      same_seen other address pinned =
+          ap (λ (buffers : ThreadId → List Store). through (buffers other) later.memory.ram address)
+            serves.same_buffers
+          ∙ through_at (mine.memory.buffers other) later.memory.ram mine.memory.ram address
+              (same_ram other address pinned)
+
+      has_then : HasMemory later.tasks later.memory theirs
+      has_then = record {
+        same_buffers = λ other. by_buffer other (ℕ_discrete other id) (has.same_buffers other);
+        rests_empty = λ other at_rest.
+            ap (λ (buffers : ThreadId → List Store). buffers other) serves.same_buffers
+            ∙ by_rest other at_rest (ℕ_discrete other id);
+        same_ram = λ address. elim (serves.same_ram address) [
+          | inl same ↦ by_ram address same (has.same_ram address)
+          | inr new ↦ inr (id, new_there address new)
+        ];
+        new_is_zero = λ other address new. by_zero other address new (ℕ_discrete other id);
+        new_unbuffered = λ other own address new.
+            ap
+              (λ (buffers : ThreadId → List Store).
+                any (λ (it : Store). is_some (it.patch address)) (buffers own))
+              serves.same_buffers
+            ∙ by_new other own address new (ℕ_discrete other id);
+        are = λ address. elim (serves.same_ram address) [
+          | inl same ↦ subst (λ n. n < 256) (sym same) (has.are address)
+          | inr new ↦ subst (λ n. n < 256) (sym (serves.gives_zero address new).0) omega
+        ];
+        are_small = λ other.
+            subst (λ (buffers : ThreadId → List Store). AreSmall (buffers other))
+              (sym serves.same_buffers) (has.are_small other);
+      }
+        where
+          by_buffer : (other : ThreadId)
+              → Dec (other ≡ id)
+              → (mine.memory.buffers other ≡ theirs.buffers other)
+                ⊎ ((is_answered (mine.tasks other) ≡ true)
+                    × AreZeros (is_new (mine.tasks other)) (theirs.buffers other))
+              → (later.memory.buffers other ≡ theirs.buffers other)
+                ⊎ ((is_answered (later.tasks other) ≡ true)
+                    × AreZeros (is_new (later.tasks other)) (theirs.buffers other))
+          by_buffer other _ (inl same) =
+              inl
+                (ap (λ (buffers : ThreadId → List Store). buffers other) serves.same_buffers ∙ same)
+          by_buffer other (yes is_it) (inr (answers, _)) =
+              absurd
+                (cc only (answers, ap (λ other. is_answered (mine.tasks other)) is_it, waits_now))
+          by_buffer other (no apart) (inr (answers, zeros)) = inr (
+              subst
+                (λ task. (is_answered task ≡ true) × AreZeros (is_new task) (theirs.buffers other))
+                (sym (still_answered (serves.touches other apart) (fresh_one other) answers))
+                (answers, zeros))
+
+          by_rest : (other : ThreadId)
+              → is_resting (later.tasks other) ≡ true
+              → Dec (other ≡ id)
+              → mine.memory.buffers other ≡ []
+          by_rest other _ (yes is_it) = ap mine.memory.buffers is_it ∙ is_drained
+          by_rest other at_rest (no apart) =
+              has.rests_empty other (rested (serves.touches other apart) at_rest)
+
+          by_ram : (address : ℕ)
+              → later.memory.ram address ≡ mine.memory.ram address
+              → (mine.memory.ram address ≡ theirs.ram address)
+                ⊎ ((other : ThreadId) × (is_new (mine.tasks other) address ≡ true))
+              → (later.memory.ram address ≡ theirs.ram address)
+                ⊎ ((other : ThreadId) × (is_new (later.tasks other) address ≡ true))
+          by_ram _ same (inl is_same_now) = inl (same ∙ is_same_now)
+          by_ram address _ (inr (other, new)) = by_id (ℕ_discrete other id)
+            where
+              by_id :
+                  Dec (other ≡ id)
+                  → (later.memory.ram address ≡ theirs.ram address)
+                    ⊎ ((other : ThreadId) × (is_new (later.tasks other) address ≡ true))
+              by_id (yes is_it) = absurd (
+                  cc only (new, ap (λ other. is_new (mine.tasks other) address) is_it,
+                    not_new (mine.tasks id) waits_now address))
+              by_id (no apart) = by_answer (is_answered (mine.tasks other)) refl
+                where
+                  by_answer : (answers : Bool)
+                      → is_answered (mine.tasks other) ≡ answers
+                      → (later.memory.ram address ≡ theirs.ram address)
+                        ⊎ ((other : ThreadId) × (is_new (later.tasks other) address ≡ true))
+                  by_answer true answers = inr (other,
+                      ap (λ task. is_new task address)
+                          (still_answered (serves.touches other apart) (fresh_one other) answers)
+                        ∙ new)
+                  by_answer false waits =
+                      absurd (cc only (new, not_new (mine.tasks other) waits address))
+
+          by_zero : (other : ThreadId) (address : ℕ)
+              → is_new (later.tasks other) address ≡ true
+              → Dec (other ≡ id)
+              → later.memory.ram address ≡ 0
+          by_zero other address new (yes is_it) =
+              (own_new address
+                (ap (λ other. is_new (later.tasks other) address) (sym is_it) ∙ new)).0
+          by_zero other address new (no apart) = elim (serves.same_ram address) [
+            | inl same ↦ same ∙ has.new_is_zero other address (still_new other apart address new)
+            | inr gives ↦ (serves.gives_zero address gives).0
+          ]
+
+          by_new : (other own : ThreadId) (address : ℕ)
+              → is_new (later.tasks other) address ≡ true
+              → Dec (other ≡ id)
+              → is_buffered mine.memory own address ≡ false
+          by_new other own address new (no apart) =
+              has.new_unbuffered other own address (still_new other apart address new)
+          by_new other own address new (yes is_it) =
+              by_test (is_buffered mine.memory own address) refl
+            where
+              unmapped : host.is_loaded address || mine.mapped address ≡ false
+              unmapped =
+                  (own_new address
+                    (ap (λ other. is_new (later.tasks other) address) (sym is_it) ∙ new)).1
+
+              either : (writable loaded mapped : Bool)
+                  → writable || mapped ≡ true
+                  → (writable ≡ true → loaded ≡ true)
+                  → loaded || mapped ≡ true
+              either true loaded mapped _ is_loaded = rw (is_loaded refl) refl
+              either false true _ _ _ = refl
+              either false false _ is_it _ = is_it
+
+              by_test : (test : Bool) → is_buffered mine.memory own address ≡ test → test ≡ false
+              by_test false _ = refl
+              by_test true buffered = absurd (
+                  cc only (unmapped,
+                    either (host.is_loaded_writable address) (host.is_loaded address)
+                      (mine.mapped address) ((sound own).buffer address buffered).is_mapped
+                      (right.writable_is_loaded address)))
+
+      answered : Answered
+      answered = record {
+        later = later;
+        reached_then = (reached.0 ++ serves.labels, steps_after reached.1 serves.steps);
+        same_then = serves.same;
+        has_memory = has_then;
+        same_task = there;
+        beside = record {
+          is_at = is_same there;
+          keeps = λ address value seen_it waits_then.
+              let (pinned, is_there) = beside.keeps address value seen_it waits_now in
+              (ap (λ task. is_pinned task address) serves.is_there
+                  ∙ still_pinned _ _ (ap (λ task. is_pinned task address) (sym is_own) ∙ pinned)
+                      (ap is_answered (sym serves.is_there) ∙ waits_then),
+                same_seen id address pinned ∙ is_there);
+          is_zeroed = λ address new seen_it. absurd (
+              cc only ((own_new address new).1,
+                ((sound id).pins address (beside.keeps address 0 seen_it waits_now).0).is_mapped));
+        };
+        touches = serves.touches;
+        same_views = λ other _ address pinned. same_seen other address pinned;
+      }
+        where
+          there : IsSameTask (later.tasks id) (in_kernel registers service next)
+          there =
+              subst (λ own. IsSameTask own (in_kernel registers service next)) (sym serves.is_there)
+                (refl, refl, alike_then service serves.into given next serves.is_alike is_alike)
+
+          still_pinned : (one two : Bool) {uses : Bool}
+              → not one && uses ≡ true
+              → two ≡ false
+              → not two && uses ≡ true
+          still_pinned _ true _ never = absurd (cc only never)
+          still_pinned false false is_it _ = is_it
+          still_pinned true false never _ = absurd (cc only never)
+
+    pub answers_too : {own : Phase}
+        → mine.tasks id ≡ in_kernel registers service own
+        → IsAlike service own phase
+        → is_answered (mine.tasks id) ≡ false
+        → IsBeside host
+            (mine.tasks id)
+            mine.memory theirs id
+            (in_kernel registers service phase)
+            seen
+        → Answered
+    answers_too {own} is_own alike waits_now beside =
+        let bytes = seen_by mine.memory id in
+        let (memory, into, into_alike, does) =
+          step bytes λ address value seen_it. (beside.keeps address value seen_it waits_now).1 in
+        answered is_own waits_now beside into_alike (
+          serves_here {host = host} {theirs = record now { memory = just bytes }} mine {id = id}
+            {registers = registers} same runs
+            (own_buffer right reached runs has id waits_now ∙ drained) refl has.are sleeping
+            (λ other result is_it. cc only (waits_now, ap is_answered is_it))
+            (λ other phase is_it. subst IsCovered (cc only (is_own, is_it)) called.is_covered)
+            (λ size there is_it.
+              ap is_granting {x = there} (cc only (is_own, is_it))
+              ∙ alike_by is_granting (λ _ _ _ _. refl) service own phase alike
+              ∙ called.grants size (cc only (is_own, is_it)))
+            is_own alike called.is_covered does runs_on
+            λ is_it. goes_on (sym (subst (λ into. IsAlike service into next) is_it into_alike)))

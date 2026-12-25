@@ -6,7 +6,7 @@
 -- Atomics. The address is in `x1`, and the old value comes back in `x0`.
 
 from Prim.Native.Nat use ℕ, ◌/◌
-from Rattle.assembler.specs.Arm64.Atomics use Atomic, Sharing, casal, ldaddal, ldar, swpal
+from Rattle.assembler.specs.Arm64.Atomics use Atomic, Sharing, casal, ldaddal, ldar
 from Rattle.assembler.specs.Arm64.Instructions use dmb, movz, sub, sub_imm, three
 use Rattle.assembler.specs.Arm64.Instructions as A64
 from Rattle.assembler.specs.Instructions use Bits8, Width
@@ -14,7 +14,7 @@ from RattleDenotation.Context use Context, concrete
 from RattleLanguage.Options use bind, ◌>>=◌
 from RattleLanguage.Syntax use BinaryOp, Operand, Ty, add as plus, sub as minus, wrapping
 from RattleLanguage.Value use width
-from RattleMini.Arm64.Code use emit, emit_atomic
+from RattleMini.Arm64.Code use ahead_if_zero, emit, emit_atomic
 from RattleMini.Arm64.Words use size_for
 from RattleMini.Code use Code, ◌++◌
 from RattleMini.Frames use Home, Plan
@@ -63,11 +63,18 @@ mod _ (context : Context) (plan : Plan) (ty : Ty) (result : Home) where
         ++ emit_atomic (at_address ldaddal 0 0 w)
         ++ keep_result result)
 
+  -- The branch goes to the `casal` either way. It makes a later `str` wait for the load of the
+  -- expected value, as on x86-64. A `casal` that fails doesn't do that.
   unfoldable pub exchange_code : (pointer expected new : Operand) → Option Code
   exchange_code pointer expected new = at_pointer pointer λ w. do
     old ← as_word context plan expected
     it ← as_word context plan new
-    some (put 0 old ++ put 2 it ++ emit_atomic (at_address casal 0 2 w) ++ keep_result result)
+    some (
+      put 0 old
+      ++ put 2 it
+      ++ ahead_if_zero 0 0
+      ++ emit_atomic (at_address casal 0 2 w)
+      ++ keep_result result)
 
   abbrev pub fetch_code : BinaryOp → (pointer operand : Operand) → Option Code
   fetch_code (plus wrapping) pointer operand = update_code ldaddal pointer operand

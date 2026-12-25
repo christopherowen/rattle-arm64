@@ -1,0 +1,304 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What is sure to have happened before an instruction: what its thread did before, and what other threads handed to it.
+
+from ArmMemory.Arm use
+    Before, Effect, Execution, Exists, Instruction, IsSwap, ReadsFrom, Writes, at_once, by_kernel,
+    by_memory, by_swap, by_thread, fence, is_acquire, is_acquire_pc, is_fence, is_kind, is_release,
+    keeps_order, number, read, read_by, through, write, written_by
+from ArmMemory.Proofs.Decisions use clash, dec_either, dec_true, or_left, or_right
+from ArmMemory.Proofs.Order use Among, all_effects, dec_before, effects, join, starts
+from ArmMemory.Runs use AreApart, MustFollow, is_plain
+from Prim.Native.Nat use ℕ, ◌<◌, ◌≤◌
+from native.Decide use dec_le, dec_lt, map_dec, ℕ_discrete
+from std.Bool use Bool, false, true, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Logic.Dec use and
+from std.Option use some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- All that its thread did before stays before it.
+abbrev pub is_giving : Effect → Instruction → Bool
+is_giving e i = is_fence e || is_release e i
+
+-- All that its thread does later stays after it.
+abbrev pub is_taking : Effect → Instruction → Bool
+is_taking e i = is_fence e || is_acquire e i || is_acquire_pc e i
+
+gives_ordered :
+    (e : Effect) (i : Instruction) → is_kind e i ≡ true → is_giving e i ≡ true → is_plain i ≡ false
+gives_ordered e i h how = grind_qf
+
+takes_ordered :
+    (e : Effect) (i : Instruction) → is_kind e i ≡ true → is_taking e i ≡ true → is_plain i ≡ false
+takes_ordered e i h how = grind_qf
+
+mod _ (x : Execution) where
+  abbrev pub IsUpTo : (m n : ℕ) → Type 0
+  IsUpTo m n = (x.thread m ≡ x.thread n) × m ≤ n
+
+  -- `m` is done before some effect of its thread that gives, and `n` after one of its own that takes.
+  pub record IsHanded (m n : ℕ) : Type 0 where
+    pub given : Effect
+    pub taken : Effect
+    pub gives : is_giving given (x.does (number given)) ≡ true
+    pub takes : is_taking taken (x.does (number taken)) ≡ true
+    pub before : Before x given taken
+    pub from : IsUpTo m (number given)
+    pub to : IsUpTo (number taken) n
+
+  pub data IsPast (m n : ℕ) : Type 0 where
+    in_thread : x.thread m ≡ x.thread n → m < n → IsPast m n
+    from_other : IsHanded m n → IsPast m n
+
+  pub ends : {a b : Effect} → Before x a b → Exists x b
+  ends (at_once _ k _) = k
+  ends (through _ _ more) = ends more
+
+  -- An instruction has two effects only if it swaps.
+  same_or_swap : (a b : Effect) (i : Instruction)
+      → is_kind a i ≡ true
+      → is_kind b i ≡ true
+      → number a ≡ number b
+      → is_giving b i || is_taking a i ≡ true
+      → (a ≡ b) ⊎ IsSwap x a b
+  same_or_swap (read m) (read n) i h k same how = inl (ap read same)
+  same_or_swap (write m) (write n) i h k same how = inl (ap write same)
+  same_or_swap (fence m) (fence n) i h k same how = inl (ap fence same)
+  same_or_swap (read m) (write n) i h k same how = inr same
+  same_or_swap _ _ i h k same how = absurd grind_qf
+
+  keeps : (a b : Effect) (i j : Instruction)
+      → is_giving b j || is_taking a i ≡ true
+      → keeps_order a i b j ≡ true
+  keeps a b i j how = grind_qf
+
+  pub at_or_before : {a b : Effect}
+      → Exists x a
+      → Exists x b
+      → IsUpTo (number a) (number b)
+      → is_giving b (x.does (number b)) || is_taking a (x.does (number a)) ≡ true
+      → (a ≡ b) ⊎ Before x a b
+  at_or_before {a} {b} h k (same_thread, below) how = elim (dec_lt (number a) (number b)) [
+    | yes less ↦ inr (
+        at_once h k
+          (by_thread (same_thread, less) (keeps a b (x.does (number a)) (x.does (number b)) how)))
+    | no f ↦
+        let same : number a ≡ number b = omega (below, f) in
+        elim (same_or_swap a b (x.does (number b))
+          (subst (λ n. is_kind a (x.does n) ≡ true) same h.1) k.1 same
+          (subst (λ n. is_giving b (x.does (number b)) || is_taking a (x.does n) ≡ true) same
+            how)) [ inl it ↦ inl it | inr it ↦ inr (at_once h k (by_swap it)) ]
+  ]
+
+  then_before : {a b c : Effect} → (a ≡ b) ⊎ Before x a b → Before x b c → Before x a c
+  then_before {c} (inl same) it = subst (λ e. Before x e c) (sym same) it
+  then_before (inr first) it = join x first it
+
+  before_then : {a b c : Effect} → Before x a b → (b ≡ c) ⊎ Before x b c → Before x a c
+  before_then {a} it (inl same) = subst (λ e. Before x a e) same it
+  before_then it (inr last) = join x it last
+
+  mod _ {m n : ℕ} (it : IsHanded m n) where
+    to_given : {a : Effect} → Exists x a → number a ≡ m → (a ≡ it.given) ⊎ Before x a it.given
+    to_given {a} h same =
+        at_or_before h (starts x it.before)
+          (subst (λ k. IsUpTo k (number it.given)) (sym same) it.from)
+          (or_right _ (is_taking a (x.does (number a))) it.gives)
+
+    from_taken : {b : Effect} → Exists x b → number b ≡ n → (it.taken ≡ b) ⊎ Before x it.taken b
+    from_taken {b} k same =
+        at_or_before (ends it.before) k (subst (λ n. IsUpTo (number it.taken) n) (sym same) it.to)
+          (or_left (is_giving b (x.does (number b))) _ it.takes)
+
+    pub before_taken : {a : Effect} → Exists x a → number a ≡ m → Before x a it.taken
+    before_taken h e = then_before (to_given h e) it.before
+
+    pub handed_before :
+        {a b : Effect} → Exists x a → Exists x b → number a ≡ m → number b ≡ n → Before x a b
+    handed_before h k e f = before_then (before_taken h e) (from_taken k f)
+
+    -- Then an ordered access or a fence is between the two, if one of them is plain.
+    pub handed_apart : (a b : Effect)
+        → Exists x a
+        → Exists x b
+        → number a ≡ m
+        → number b ≡ n
+        → (is_plain (x.does (number a)) ≡ true) ⊎ (is_plain (x.does (number b)) ≡ true)
+        → AreApart x a b
+    handed_apart a b h k e f (inl plain) = elim (to_given h e) [
+      | inl same ↦
+          absurd (clash plain (rw same (gives_ordered it.given _ (starts x it.before).1 it.gives)))
+      | inr first ↦ (it.given, gives_ordered it.given _ (starts x it.before).1 it.gives, first,
+          before_then it.before (from_taken k f))
+    ]
+    handed_apart a b h k e f (inr plain) = elim (from_taken k f) [
+      | inl same ↦ absurd (
+          clash plain (
+            subst (λ e. is_plain (x.does (number e)) ≡ false) same
+              (takes_ordered it.taken _ (ends it.before).1 it.takes)))
+      | inr last ↦ (it.taken, takes_ordered it.taken _ (ends it.before).1 it.takes,
+          then_before (to_given h e) it.before, last)
+    ]
+
+  pub from_earlier : {k m n : ℕ} → IsUpTo k m → IsHanded m n → IsHanded k n
+  from_earlier (same, h) it = record {
+    given = it.given;
+    taken = it.taken;
+    gives = it.gives;
+    takes = it.takes;
+    before = it.before;
+    from = (same ∙ it.from.0, omega (h, it.from.1));
+    to = it.to;
+  }
+
+  to_later : {k m n : ℕ} → IsHanded k m → IsUpTo m n → IsHanded k n
+  to_later it (same, h) = record {
+    given = it.given;
+    taken = it.taken;
+    gives = it.gives;
+    takes = it.takes;
+    before = it.before;
+    from = it.from;
+    to = (it.to.0 ∙ same, omega (h, it.to.1));
+  }
+
+  pub handed_past : {k m n : ℕ} → IsHanded k m → IsPast m n → IsHanded k n
+  handed_past it (in_thread t g) = to_later it (t, omega g)
+  handed_past it (from_other next) = record {
+    given = it.given;
+    taken = next.taken;
+    gives = it.gives;
+    takes = next.takes;
+    before = before_then it.before (
+        inr (
+          then_before
+            (at_or_before (ends it.before) (starts x next.before)
+              (it.to.0 ∙ next.from.0, omega (it.to.1, next.from.1))
+              (or_right _ (is_taking it.taken (x.does (number it.taken))) next.gives))
+            next.before));
+    from = it.from;
+    to = next.to;
+  }
+
+  -- What is past of something past is past.
+  pub past_join : {k m n : ℕ} → IsPast k m → IsPast m n → IsPast k n
+  past_join (in_thread s h) (in_thread t g) = in_thread (s ∙ t) (omega (h, g))
+  past_join (in_thread s h) (from_other it) = from_other (from_earlier (s, omega h) it)
+  past_join (from_other it) next = from_other (handed_past it next)
+
+  -- What `n` got before one of its effects comes before a fence that this comes before.
+  pub handed_to_fence :
+      {m o : ℕ} {b : Effect} → IsHanded m (number b) → Before x b (fence o) → IsHanded m o
+  handed_to_fence it more = record {
+    given = it.given;
+    taken = fence _;
+    gives = it.gives;
+    takes = refl;
+    before = join x it.before (then_before (from_taken it (starts x more) refl) more);
+    from = it.from;
+    to = (refl, omega);
+  }
+
+  -- ## What hands something on
+
+  gives_if_ordered : (n : ℕ) (i : Instruction) {address value : ℕ}
+      → written_by i address ≡ some value
+      → is_plain i ≡ false
+      → (is_kind (write n) i ≡ true) × (is_giving (write n) i ≡ true)
+  gives_if_ordered n i e ordered = grind_qf
+
+  takes_if_ordered : (n : ℕ) (i : Instruction) {address value : ℕ}
+      → read_by i address ≡ some value
+      → is_plain i ≡ false
+      → (is_kind (read n) i ≡ true) × (is_taking (read n) i ≡ true)
+  takes_if_ordered n i e ordered = grind_qf
+
+  -- A load that gets what another thread stored, if neither is plain.
+  pub handed_if_ordered : {address w r value : ℕ}
+      → Writes x w address value
+      → ReadsFrom x address w r
+      → ¬ (x.thread w ≡ x.thread r)
+      → is_plain (x.does w) ≡ false
+      → is_plain (x.does r) ≡ false
+      → IsHanded w r
+  handed_if_ordered {address} {w} {r} writes reads differ p q =
+      let (is_write, gives) = gives_if_ordered w (x.does w) writes.1 p in
+      let (is_read, takes) = takes_if_ordered r (x.does r) reads.0.1.1 q in
+      record {
+        given = write w;
+        taken = read r;
+        gives = gives;
+        takes = takes;
+        before =
+            at_once (writes.0, is_write) (reads.0.1.0, is_read) (by_memory differ (address, reads));
+        from = (refl, omega);
+        to = (refl, omega);
+      }
+
+  pub past_if_follows : {m n : ℕ} → m < x.count → n < x.count → MustFollow x m n → IsPast m n
+  past_if_follows h k (inl (same, less)) = in_thread same less
+  past_if_follows {m} {n} h k (inr (is_first, is_last, orders)) = from_other (record {
+    given = fence m;
+    taken = fence n;
+    gives = refl;
+    takes = refl;
+    before = at_once (h, rw is_first refl) (k, rw is_last refl) (by_kernel orders);
+    from = (refl, omega);
+    to = (refl, omega);
+  })
+
+  -- ## Whether something is past is decided
+
+  dec_among : {P : Effect → Type 0} (among : List Effect)
+      → ((e : Effect) → Dec (P e))
+      → Dec ((e : Effect) × Among e among × P e)
+  unfolding Among
+  dec_among [] decide = no λ it. it.1
+  dec_among {P} (first ∷ rest) decide =
+      map_dec to from (dec_either (decide first) (dec_among rest decide))
+    where
+      to :
+          P first ⊎ ((e : Effect) × Among e rest × P e)
+          → (e : Effect) × ((e ≡ first) ⊎ Among e rest) × P e
+      to (inl it) = (first, inl refl, it)
+      to (inr it) = (it.0, inr it.1, it.2)
+
+      from :
+          (e : Effect) × ((e ≡ first) ⊎ Among e rest) × P e
+          → P first ⊎ ((e : Effect) × Among e rest × P e)
+      from (e, inl same, it) = inl (subst P same it)
+      from (e, inr among, it) = inr (e, among, it)
+
+  dec_up_to : (m n : ℕ) → Dec (IsUpTo m n)
+  dec_up_to m n = and (ℕ_discrete (x.thread m) (x.thread n)) (dec_le m n)
+
+  pub dec_handed : (m n : ℕ) → Dec (IsHanded m n)
+  dec_handed m n =
+      map_dec
+        (λ (given, _, (taken, _, (gives, (takes, (before, (from, to)))))). record {
+          given = given;
+          taken = taken;
+          gives = gives;
+          takes = takes;
+          before = before;
+          from = from;
+          to = to;
+        })
+        (λ (it : IsHanded m n). (it.given, all_effects x.count it.given (starts x it.before).0,
+          (it.taken, all_effects x.count it.taken (ends it.before).0, (it.gives, (it.takes,
+          (it.before, (it.from, it.to)))))))
+        (dec_among (effects x.count) λ given. dec_among (effects x.count) λ taken.
+          and (dec_true (is_giving given (x.does (number given)))) (
+            and (dec_true (is_taking taken (x.does (number taken)))) (
+              and (dec_before x given taken)
+                (and (dec_up_to m (number given)) (dec_up_to (number taken) n)))))
+
+  pub dec_past : (m n : ℕ) → Dec (IsPast m n)
+  dec_past m n =
+      map_dec
+        (λ it. elim it [ inl (same, less) ↦ in_thread same less | inr handed ↦ from_other handed ])
+        (elim [ in_thread same less ↦ inl (same, less) | from_other handed ↦ inr handed ])
+        (dec_either (and (ℕ_discrete (x.thread m) (x.thread n)) (dec_lt m n)) (dec_handed m n))

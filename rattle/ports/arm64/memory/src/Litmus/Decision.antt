@@ -1,0 +1,321 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Whether the model allows an execution, decided. The type says that the answer is right.
+
+from ArmMemory.Arm use
+    Before, Directly, Effect, Execution, Exists, InOrder, IsAllowed, IsBefore, Reads, Writes,
+    at_once, fence, is_one_access, number, read, read_by, through, write, written_by
+from ArmMemory.Proofs.Decisions use
+    dec_has, dec_is_before, dec_overwritten, dec_same_option, dec_step, dec_true, end_of_read,
+    end_of_write, is_read_below, is_written_below
+from ArmMemory.Proofs.Order use Among, all_effects, effects, join, rank, rank_grows, starts
+from Prim.Native.Nat use suc, zero, ℕ, ◌<◌, ◌≤◌
+from native.Decide use dec_lt, map_dec, ℕ_discrete
+from native.List use length
+from std.Bool use true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Logic.Dec use and, not
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌≡◌
+
+dec_if : {P Q : Type 0} → Dec P → Dec Q → Dec (P → Q)
+dec_if (no f) _ = yes λ p. absurd (f p)
+dec_if (yes p) (yes q) = yes λ _. q
+dec_if (yes p) (no g) = no λ h. g (h p)
+
+dec_all : {P : ℕ → Type 0} (count : ℕ) → ((n : ℕ) → Dec (P n)) → Dec ((n : ℕ) → n < count → P n)
+dec_all zero _ = yes λ n h. absurd omega
+dec_all {P} (suc last) decide = go (decide last) (dec_all last decide)
+  where
+    go : Dec (P last) → Dec ((n : ℕ) → n < last → P n) → Dec ((n : ℕ) → n < suc last → P n)
+    go (no f) _ = no λ h. f (h last omega)
+    go (yes _) (no f) = no λ h. f λ n less. h n (omega less)
+    go (yes p) (yes q) =
+        yes
+          λ n h. elim (ℕ_discrete n last) [ yes e ↦ subst P (sym e) p | no f ↦ q n (omega (h, f)) ]
+
+dec_if_some : {P : ℕ → Type 0} (byte : Option ℕ)
+    → ((value : ℕ) → Dec (P value))
+    → Dec ((value : ℕ) → byte ≡ some value → P value)
+dec_if_some none _ = yes λ value e. absurd grind
+dec_if_some {P} (some byte) decide = go (decide byte)
+  where
+    go : Dec (P byte) → Dec ((value : ℕ) → some byte ≡ some value → P value)
+    go (yes p) = yes λ value e. subst P grind p
+    go (no f) = no λ h. f (h byte refl)
+
+mod _ (x : Execution) where
+  -- ## Whether Arm's order has a cycle
+
+  abbrev Step : (a b : Effect) → Type 0
+  Step a b = Exists x a × Exists x b × Directly x a b
+
+  abbrev IsFollowed : List Effect → Effect → Type 0
+  IsFollowed among e = (next : Effect) × (Among next among × Step e next)
+
+  dec_is_followed : (among : List Effect) (e : Effect) → Dec (IsFollowed among e)
+  unfolding Among
+  dec_is_followed [] e = no λ it. it.1.0
+  dec_is_followed (first ∷ rest) e = go (dec_step x e first) (dec_is_followed rest e)
+    where
+      go : Dec (Step e first) → Dec (IsFollowed rest e) → Dec (IsFollowed (first ∷ rest) e)
+      go (yes it) _ = yes (first, (inl refl, it))
+      go (no f) (yes it) = yes (it.0, (inr it.1.0, it.1.1))
+      go (no f) (no g) = no λ it. elim it.1.0 [
+        | inl e' ↦ f (subst (Step e) e' it.1.1)
+        | inr later ↦ g (it.0, (later, it.1.1))
+      ]
+
+  -- Those of `part` that something in `whole` follows.
+  record Kept (whole part : List Effect) : Type 0 where
+    kept : List Effect
+    is_from : (e : Effect) → Among e kept → Among e part
+    has_all : (e : Effect) → Among e part → IsFollowed whole e → Among e kept
+    is_shorter : length kept < length part ⊎ ((e : Effect) → Among e part → IsFollowed whole e)
+    is_no_longer : length kept ≤ length part
+
+  keep : (whole part : List Effect) → Kept whole part
+  unfolding Among
+  keep whole [] = record {
+    kept = [];
+    is_from = λ e it. it;
+    has_all = λ e it _. it;
+    is_shorter = inr λ e it. absurd it;
+    is_no_longer = omega;
+  }
+  keep whole (first ∷ rest) = go (dec_is_followed whole first) (keep whole rest)
+    where
+      go : Dec (IsFollowed whole first) → Kept whole rest → Kept whole (first ∷ rest)
+      go (no f) it = record {
+        kept = it.kept;
+        is_from = λ e among. inr (it.is_from e among);
+        has_all = λ e among followed. elim among [
+          | inl same ↦ absurd (f (subst (IsFollowed whole) same followed))
+          | inr later ↦ it.has_all e later followed
+        ];
+        is_shorter = inl (omega it.is_no_longer);
+        is_no_longer = omega it.is_no_longer;
+      }
+      go (yes followed) it = record {
+        kept = first ∷ it.kept;
+        is_from =
+            λ e among. elim among [ inl same ↦ inl same | inr later ↦ inr (it.is_from e later) ];
+        has_all = λ e among also. elim among [
+          | inl same ↦ inl same
+          | inr later ↦ inr (it.has_all e later also)
+        ];
+        is_shorter = elim it.is_shorter [
+          | inl less ↦ inl (omega less)
+          | inr all ↦ inr λ e among. elim among [
+            | inl same ↦ subst (IsFollowed whole) (sym same) followed
+            | inr later ↦ all e later
+          ]
+        ];
+        is_no_longer = omega it.is_no_longer;
+      }
+
+  abbrev HasNoCycle : Type 0
+  HasNoCycle = (e : Effect) → ¬ Before x e e
+
+  highest : (first : Effect) (rest : List Effect)
+      → (top : Effect) × (Among top (first ∷ rest)
+          × ((e : Effect) → Among e (first ∷ rest) → rank x e ≤ rank x top))
+  unfolding Among
+  highest first [] = (first, (inl refl,
+      λ e it. elim it [ inl same ↦ omega (ap (rank x) same) | inr it ↦ absurd it ]))
+  highest first (second ∷ rest) = go (highest second rest)
+    where
+      go :
+          ((top : Effect) × (Among top (second ∷ rest)
+              × ((e : Effect) → Among e (second ∷ rest) → rank x e ≤ rank x top)))
+          → (top : Effect) × (Among top (first ∷ second ∷ rest)
+              × ((e : Effect) → Among e (first ∷ second ∷ rest) → rank x e ≤ rank x top))
+      go (top, (is_among, all)) = elim (dec_lt (rank x top) (rank x first)) [
+        | yes less ↦ (first, (inl refl,
+            λ e it. elim it [
+              | inl same ↦ omega (ap (rank x) same)
+              | inr later ↦ omega (all e later, less)
+            ]))
+        | no f ↦ (top, (inr is_among,
+            λ e it. elim it [ inl same ↦ omega (ap (rank x) same, f) | inr later ↦ all e later ]))
+      ]
+
+  -- If each is followed, so is the one of the highest rank, and ranks grow along the order.
+  has_cycle : (first : Effect) (rest : List Effect)
+      → ((e : Effect) → Among e (first ∷ rest) → IsFollowed (first ∷ rest) e)
+      → ¬ HasNoCycle
+  has_cycle first rest all external =
+      let (top, (is_among, is_highest)) = highest first rest in
+      let (next, (also, (h, k, it))) = all top is_among in
+      omega (is_highest next also, rank_grows x external (at_once h k it))
+
+  goes_round : (e : Effect) → Before x e e → (next : Effect) × (Before x next next × Step e next)
+  goes_round e (at_once h k it) = (e, (at_once h k it, (h, k, it)))
+  goes_round e (through {b} h it more) =
+      (b, (join x more (at_once h (starts x more) it), (h, starts x more, it)))
+
+  -- Takes away the effects that nothing follows, again and again. What is on a cycle stays.
+  dec_no_cycle : (room : ℕ) (left : List Effect)
+      → length left ≤ room
+      → ((e : Effect) → Before x e e → Among e left)
+      → Dec HasNoCycle
+  unfolding Among
+  dec_no_cycle room [] h all = yes all
+  dec_no_cycle zero (_ ∷ _) h all = absurd omega
+  dec_no_cycle (suc room) (first ∷ rest) h all =
+      elim (keep (first ∷ rest) (first ∷ rest)).is_shorter [
+        | inr each ↦ no (has_cycle first rest each)
+        | inl less ↦
+            dec_no_cycle room (keep (first ∷ rest) (first ∷ rest)).kept (omega (h, less)) λ e round.
+              let (next, (also, it)) = goes_round e round in
+              (keep (first ∷ rest) (first ∷ rest)).has_all e (all e round)
+                (next, (all next also, it))
+      ]
+
+  dec_external : Dec HasNoCycle
+  dec_external =
+      dec_no_cycle (length (effects x.count)) (effects x.count) omega
+        λ e round. all_effects x.count e (starts x round).0
+
+  -- ## The other rules
+
+  dec_accesses : Dec ((n : ℕ) → n < x.count → is_one_access (x.does n) ≡ true)
+  dec_accesses = dec_all x.count λ n. dec_true (is_one_access (x.does n))
+
+  IsRight : (n address : ℕ) → Type 0
+  IsRight n address =
+      (value : ℕ) → read_by (x.does n) address ≡ some value → elim (x.source n address) [
+        | none ↦ x.start address ≡ value
+        | some w ↦ Writes x w address value
+      ]
+
+  dec_right : (n address : ℕ) → Dec (IsRight n address)
+  unfolding IsRight
+  dec_right n address = dec_if_some (read_by (x.does n) address) λ value.
+      elim (x.source n address)
+        as (λ source.
+          Dec
+            (elim source [ none ↦ x.start address ≡ value | some w ↦ Writes x w address value ])) [
+              | none ↦ ℕ_discrete (x.start address) value
+              | some w ↦
+                  and (dec_lt w x.count)
+                    (dec_same_option (written_by (x.does w) address) (some value))
+            ]
+
+  IsAlone : (m n address : ℕ) → Type 0
+  IsAlone m n address =
+      (v : ℕ)
+      → written_by (x.does m) address ≡ some v
+      → (w : ℕ) → written_by (x.does n) address ≡ some w
+      → x.place address m ≡ x.place address n
+      → m ≡ n
+
+  dec_alone : (m n address : ℕ) → Dec (IsAlone m n address)
+  unfolding IsAlone
+  dec_alone m n address = dec_if_some (written_by (x.does m) address) λ v.
+      dec_if_some (written_by (x.does n) address)
+        λ w. dec_if (ℕ_discrete (x.place address m) (x.place address n)) (ℕ_discrete m n)
+
+  IsFromEarlier : (r address : ℕ) → Type 0
+  IsFromEarlier r address =
+      (w : ℕ)
+      → x.source r address ≡ some w
+      → (value : ℕ) × Reads x r address value
+      → x.thread w ≡ x.thread r
+      → w < r
+
+  dec_from_earlier : (r address : ℕ) → Dec (IsFromEarlier r address)
+  unfolding IsFromEarlier
+  dec_from_earlier r address = dec_if_some (x.source r address) λ w.
+      dec_if (dec_has (read_by (x.does r) address) (dec_lt r x.count))
+        (dec_if (ℕ_discrete (x.thread w) (x.thread r)) (dec_lt w r))
+
+  IsNotBack : (w : ℕ) (e : Effect) → Type 0
+  IsNotBack w e = InOrder x (write w) e → ¬ ((address : ℕ) × IsBefore x address e w)
+
+  dec_not_back : (w : ℕ) (e : Effect) → Dec (IsNotBack w e)
+  unfolding IsNotBack
+  dec_not_back w e =
+      dec_if (and (ℕ_discrete (x.thread w) (x.thread (number e))) (dec_lt w (number e)))
+        (not (dec_overwritten x e w))
+
+  IsWhole : (n w address : ℕ) → Type 0
+  IsWhole n w address = IsBefore x address (read n) w → ¬ IsBefore x address (write w) n
+
+  dec_whole : (n w address : ℕ) → Dec (IsWhole n w address)
+  unfolding IsWhole
+  dec_whole n w address =
+      dec_if (dec_is_before x address (read n) w) (not (dec_is_before x address (write w) n))
+
+  IsAllowedToo : Type 0
+  IsAllowedToo =
+      ((n : ℕ) → n < x.count → is_one_access (x.does n) ≡ true)
+      × (((n : ℕ)
+            → n < x.count
+            → (address : ℕ) → address < end_of_read (x.does n)
+            → IsRight n address × IsFromEarlier n address)
+          × (((n : ℕ)
+                → n < x.count
+                → (m : ℕ) → m < x.count
+                → ((address : ℕ)
+                    → address < end_of_write (x.does m)
+                    → IsAlone m n address × IsWhole m n address)
+                  × (IsNotBack m (read n) × IsNotBack m (write n)))
+              × HasNoCycle))
+
+  dec_too : Dec IsAllowedToo
+  unfolding IsAllowedToo
+  dec_too = and dec_accesses (
+      and
+        (dec_all x.count λ n.
+          dec_all (end_of_read (x.does n))
+            λ address. and (dec_right n address) (dec_from_earlier n address))
+        (and
+          (dec_all x.count λ n. dec_all x.count λ m.
+            and
+              (dec_all (end_of_write (x.does m))
+                λ address. and (dec_alone m n address) (dec_whole m n address))
+              (and (dec_not_back m (read n)) (dec_not_back m (write n))))
+          dec_external))
+
+  allowed : IsAllowedToo → IsAllowed x
+  unfolding IsAllowedToo IsRight IsAlone IsFromEarlier IsNotBack IsWhole
+  allowed (accesses, (reads, (stores, external))) = record {
+    has_accesses = accesses;
+    gives = λ n address value it.
+        (reads n it.0 address (is_read_below (x.does n) address value it.1)).0 value it.1;
+    one_by_one = λ address m n v w p q.
+        ((stores n q.0 m p.0).0 address (is_written_below (x.does m) address v p.1)).0 v p.1 w q.1;
+    external = external;
+    coRW = λ address w r it.
+        (reads r it.0.1.0 address (is_read_below (x.does r) address _ it.0.1.1)).1 w it.1 it.0;
+    coWM = λ address w e order it. not_back address w e order it;
+    atomic = λ address n w p q.
+        ((stores w p.1.0.1.0 n q.1.0.1.0).0 address
+            (is_written_below (x.does n) address _ q.1.0.1.1)).1
+          p q;
+  }
+    where
+      not_back : (address w : ℕ) (e : Effect) → InOrder x (write w) e → ¬ IsBefore x address e w
+      not_back address w (read n) order it =
+          (stores n it.0.1.0 w it.1.0.1.0).1.0 order (address, it)
+      not_back address w (write n) order it =
+          (stores n it.0.1.0 w it.1.0.1.0).1.1 order (address, it)
+      not_back address w (fence n) order it = it
+
+  allowed_too : IsAllowed x → IsAllowedToo
+  unfolding IsAllowedToo IsRight IsAlone IsFromEarlier IsNotBack IsWhole
+  allowed_too it = (it.has_accesses,
+      (λ n h address _.
+        (λ value e. it.gives n address value (h, e), λ w e reads. it.coRW address w n (reads, e)),
+      (λ n k m h.
+        (λ address _.
+            (λ v p w q. it.one_by_one address m n v w (h, p) (k, q), it.atomic address m n),
+          (λ order (address, back). it.coWM address m (read n) order back,
+          λ order (address, back). it.coWM address m (write n) order back)),
+      it.external)))
+
+  pub decide : Dec (IsAllowed x)
+  decide = map_dec allowed allowed_too dec_too
