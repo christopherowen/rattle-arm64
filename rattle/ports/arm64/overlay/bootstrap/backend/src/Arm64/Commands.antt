@@ -12,20 +12,21 @@
 --   x3   the bytes on their way
 --   x4   the turns that are left, of 8 bytes each
 
-from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
 from Rattle.assembler.specs.Instructions use Bits16, Bits32, Bits64, Bits8, Width
 from Rattle.assembler.specs.Words use byte_count
 from RattleMini.Arm64.Code use ahead, ahead_if, ahead_if_zero, emit, until_zero
-from Rattle.assembler.specs.Arm64.Instructions use add_imm, bits8, cmp, lo, lsr, movz, mul, sub_imm, three, two, uxtb
+from Rattle.assembler.specs.Arm64.Instructions use
+    add_imm, bits8, cmp, lo, load_under, lsr, movz, mul, store_under, sub_imm, three, two, uxtb
 use Rattle.assembler.specs.Arm64.Instructions as A64
 from RattleMini.Arm64.Words use
-    into, is_leaf, is_near, leaf_code, put, reload, size_for, spill, store_near
+    frame_register, into, is_leaf, is_near, leaf_code, put, reload, size_for, spill, store_near
 from RattleMini.Code use Code, nothing, size_of, ◌++◌
 from RattleMini.Item use Places
 from RattleMini.Words use
-    Command, Word, branch, copy, fill_bytes, move_bytes, skip, spread, store, store_long, ◌⨾◌
+    Command, Word, below, branch, copy, fill_bytes, move_bytes, skip, spread, store, store_long, ◌⨾◌
 from native.Bool use eqb, leb, ltb
-from std.Bool use false, true, ◌&&◌
+from std.Bool use Bool, false, true, ◌&&◌
 
 -- ---- Loops
 
@@ -72,15 +73,36 @@ widest left = elim (ltb left 4) [
   | false ↦ elim (ltb left 8) [ true ↦ Bits32 | false ↦ Bits64 ]
 ]
 
+-- Where one side of a short copy is: where a register points, or this far below `x29`.
+pub data Side : Type 0 where
+  at_register in_frame : ℕ → Side
+
+unfoldable pub load_part : Side → Width → (done : ℕ) → Code
+load_part (at_register r) w done = emit (A64.load (size_for w) 3 r (done / byte_count w))
+load_part (in_frame offset) _ done = emit (load_under 3 frame_register (offset - done))
+
+unfoldable pub store_part : Side → Width → (done : ℕ) → Code
+store_part (at_register r) w done = emit (A64.store (size_for w) 3 r (done / byte_count w))
+store_part (in_frame offset) _ done = emit (store_under 3 frame_register (offset - done))
+
 -- Copies `left` bytes from `done` on, in at most that many moves.
-unfoldable pub moves : (fuel done left : ℕ) → Code
-moves _ _ zero = nothing
-moves zero _ _ = nothing
-moves (suc fuel) done (suc less) =
+unfoldable pub moves : (from to : Side) (fuel done left : ℕ) → Code
+moves _ _ _ _ zero = nothing
+moves _ _ zero _ _ = nothing
+moves from to (suc fuel) done (suc less) =
     let w = widest (suc less) in
-    emit (A64.load (size_for w) 3 0 (done / byte_count w))
-    ++ emit (A64.store (size_for w) 3 1 (done / byte_count w))
-    ++ moves fuel (done + byte_count w) (suc less - byte_count w)
+    load_part from w done
+    ++ store_part to w done
+    ++ moves from to fuel (done + byte_count w) (suc less - byte_count w)
+
+-- Whole words of the frame that single instructions reach from `x29`.
+unfoldable pub are_near : (size : ℕ) → Word → Bool
+are_near size (below offset) = eqb (size % 8) 0 && (leb size offset && ltb offset 257)
+are_near _ _ = false
+
+unfoldable pub side_of : Word → Side
+side_of (below offset) = in_frame offset
+side_of _ = at_register 0
 
 unfoldable pub downward : Code
 downward = emit (three A64.add 0 0 2) ++ emit (three A64.add 1 1 2) ++ all down
@@ -117,7 +139,10 @@ mod _ (places : Places) where
   unfoldable pub two_words : (first second : Word) → Code
   two_words first second = elim (is_leaf first) [
     | true ↦ into places second 0 ++ leaf_code first 1
-    | false ↦ (into places first 0 ++ spill 0) ++ into places second 1 ++ reload 1 0
+    | false ↦ elim (is_leaf second) [
+      | true ↦ into places first 0 ++ emit (add_imm 1 0 0) ++ leaf_code second 0
+      | false ↦ (into places first 0 ++ spill 0) ++ into places second 1 ++ reload 1 0
+    ]
   ]
 
   -- And the third in `x2`.
@@ -133,6 +158,15 @@ mod _ (places : Places) where
         ++ reload 1 0
         ++ reload 0 1
   ]
+
+  unfoldable pub short_copy : (to_near from_near : Bool) (size : ℕ) (to from : Word) → Code
+  short_copy true true size to from = moves (side_of from) (side_of to) size 0 size
+  short_copy true false size to from =
+      into places from 0 ++ moves (at_register 0) (side_of to) size 0 size
+  short_copy false true size to from =
+      into places to 0 ++ moves (side_of from) (at_register 0) size 0 size
+  short_copy false false size to from =
+      two_words to from ++ moves (at_register 0) (at_register 1) size 0 size
 
   unfoldable pub command_code : Command → Code
   command_code skip = nothing
@@ -154,7 +188,7 @@ mod _ (places : Places) where
       ++ emit (A64.store A64.bits64 0 1 0)
       ++ emit (A64.store A64.bits64 2 1 1)
   command_code (copy size to from) = elim (leb size 64) [
-    | true ↦ two_words to from ++ moves size 0 size
+    | true ↦ short_copy (are_near size to) (are_near size from) size to from
     | false ↦ two_words to from ++ put 2 size ++ all up
   ]
   command_code (move_bytes to from count) = three_words to from count ++ either_way

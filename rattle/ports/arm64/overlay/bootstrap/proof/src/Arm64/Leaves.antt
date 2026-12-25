@@ -17,13 +17,14 @@ from RattleMiniProof.Arm64.Running use From, Goal, Runs, assume_words, run, same
 from RattleMiniProof.Arm64.Station use
     Changed, IsAt, Station, all_allowed, read_same, set_changed, still_at
 from RattleMini.Arm64.Words use
-    is_leaf, is_near, is_working, leaf_code, load_near, over_frame, put, put_part, size_for, under_frame
+    is_leaf, is_near, is_small, is_working, leaf_code, load_near, over_frame, put, put_part,
+    size_for, under_frame, with_small
 from RattleFunction.Proofs.Blocks use by_test
 from RattleMini.Code use Code, nothing, ◌++◌
 from RattleMini.Words use
-    Word, above, address_of, below, binary, choose, compare_bytes, long_quotient, long_remainder,
-    number, thread_pointer, unary
-from RattleMiniProof.Machine.Meaning use AllIn, CanCompute, value
+    Binary, Word, above, add, address_of, below, binary, choose, compare_bytes, long_quotient,
+    long_remainder, number, subtract, thread_pointer, unary
+from RattleMiniProof.Machine.Meaning use AllIn, CanCompute, apply, value
 from RattleMiniProof.Machine.Placed use At, first_of, past, past-join, rest_of, size_of-nothing
 from native.Bool use eqb, ltb
 from native.Nat use pow-succ'
@@ -295,23 +296,26 @@ mod _ {around : Around} (goal : Goal around) (station : Station around) {bytes :
   unfolding is_near load_near value CanCompute
   near_loads Bits64 (below offset) r _ (inside, may) standing code rest =
       under_loads offset r standing inside may code rest
-  near_loads Bits8 _ _ never _ _ _ _ = absurd (cc only never)
-  near_loads Bits16 _ _ never _ _ _ _ = absurd (cc only never)
-  near_loads Bits32 _ _ never _ _ _ _ = absurd (cc only never)
-  near_loads Bits64 (number _) _ never _ _ _ _ = absurd (cc only never)
-  near_loads Bits64 (above _) _ never _ _ _ _ = absurd (cc only never)
-  near_loads Bits64 thread_pointer _ never _ _ _ _ = absurd (cc only never)
-  near_loads Bits64 (address_of _) _ never _ _ _ _ = absurd (cc only never)
-  near_loads Bits64 (Word.load _ _) _ never _ _ _ _ = absurd (cc only never)
-  near_loads Bits64 (unary _ _) _ never _ _ _ _ = absurd (cc only never)
-  near_loads Bits64 (binary _ _ _) _ never _ _ _ _ = absurd (cc only never)
-  near_loads Bits64 (choose _ _ _) _ never _ _ _ _ = absurd (cc only never)
-  near_loads Bits64 (long_quotient _ _ _ _ _) _ never _ _ _ _ = absurd (cc only never)
-  near_loads Bits64 (long_remainder _ _ _ _ _) _ never _ _ _ _ = absurd (cc only never)
-  near_loads Bits64 (compare_bytes _ _ _) _ never _ _ _ _ = absurd (cc only never)
+  near_loads _ _ _ never _ _ _ _ = absurd (cc only never)
 
   twice : (n : ℕ) → n % 2 ^ 64 % 2 ^ 64 ≡ n % 2 ^ 64
   twice _ = omega
+
+  -- A sum or a difference with a number that is a part of the instruction.
+  pub small_runs : (op : Binary) (b' : Word) (r a : ℕ) {from : ℕ} {s : Core}
+      → is_small op b' ≡ true
+      → s.register r ≡ a
+      → At around.text (with_small op b' r) from
+      → Runs goal (with_small op b' r) from s
+          (Sets r (apply op a (value station.frame bytes b')) s)
+  unfolding is_small with_small value
+  small_runs add (number n) r _ {s = s} is has at rest =
+      let small : n < 2048 = grind_qf only is in
+      run (add_imm r r n) at refl refl (rest _ (sets_as (sets r _ s) (rw has (omega only small))))
+  small_runs subtract (number n) r _ {s = s} is has at rest =
+      let small : n < 2048 = grind_qf only is in
+      run (sub_imm r r n) at refl refl (rest _ (sets_as (sets r _ s) (rw has (omega only small))))
+  small_runs _ _ _ _ never _ _ _ = absurd (cc only never)
 
   -- What a leaf's code computes, in any register but those that hold the frame and the stack.
   pub leaf_runs : (word : Word) (r : ℕ) {from : ℕ} {s : Core}
@@ -357,7 +361,13 @@ mod _ {around : Around} (goal : Goal around) (station : Station around) {bytes :
             rest
   leaf_runs (address_of _) _ never _ _ _ _ _ _ = absurd (cc only never)
   leaf_runs (unary _ _) _ never _ _ _ _ _ _ = absurd (cc only never)
-  leaf_runs (binary _ _ _) _ never _ _ _ _ _ _ = absurd (cc only never)
+  leaf_runs (binary op a b') r is_it apart works can standing at rest =
+      chain goal
+        (leaf_runs a r (grind_qf only is_it) apart works can.0 standing (first_of at))
+        (λ t it after.
+          small_runs op b' r _ (grind_qf only is_it) it.has (rest_of at) λ u last.
+            after u (sets_twice it last))
+        rest
   leaf_runs (choose _ _ _) _ never _ _ _ _ _ _ = absurd (cc only never)
   leaf_runs (long_quotient _ _ _ _ _) _ never _ _ _ _ _ _ = absurd (cc only never)
   leaf_runs (long_remainder _ _ _ _ _) _ never _ _ _ _ _ _ = absurd (cc only never)

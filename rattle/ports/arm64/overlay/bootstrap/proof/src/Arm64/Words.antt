@@ -16,15 +16,17 @@ from RattleMiniProof.Arm64.Comparison use compares
 from RattleMiniProof.Arm64.Division use divides
 from RattleMiniProof.Arm64.Jumps use ahead_size, jumps, jumps_if_zero
 from RattleMiniProof.Arm64.Leaves use
-    Sets, apart, chain, leaf_runs, loads, near_loads, put_runs, sets, sets_as, sets_changed
+    Sets, apart, chain, leaf_runs, loads, near_loads, put_runs, sets, sets_as, sets_changed,
+    small_runs
 from RattleMiniProof.Arm64.Operators use Gives, binary_runs, unary_runs
 from RattleMiniProof.Arm64.Running use From, Goal, Runs, assume_words, run, same_place
 from RattleMiniProof.Arm64.Station use
     Changed, IsAt, Station, all_allowed, read_same, reloads, set_changed, shallower, slot, spill_fits,
     spills, still_aside, still_at, then_changed, unchanged
 from RattleMini.Arm64.Words use
-    binary_code, dividing, in_half, into, is_leaf, is_near, is_working, item_address, leaf_code,
-    comparison, load_near, long_division, put, reload, size_for, spill, unary_code
+    binary_code, dividing, in_half, into, is_leaf, is_near, is_small, is_working, item_address,
+    leaf_code, comparison, load_near, long_division, put, reload, size_for, spill, unary_code,
+    with_small
 from RattleMini.Code use Code, given, invalid, mention, size_of, ◌++◌
 from RattleMini.Item use Item
 from RattleMini.Words use
@@ -226,6 +228,51 @@ mod _ {around : Around} (goal : Goal around) (station : Station around) {bytes :
                 after v
                   (computed_gives (then_changed one.changed (sets_changed refl two')) it
                     (rw (left, two'.has) refl)))
+        rest
+
+  operand_small : (op : Binary) (a b' : Word) (depth : ℕ)
+      → is_small op b' ≡ true
+      → Computes (Code' a depth) (value' a) depth
+      → Computes (Code' a depth ++ with_small op b' 0) (apply op (value' a) (value' b')) depth
+  operand_small op a b' depth is runs_a from s standing at rest =
+      chain goal (runs_a from s standing (first_of at))
+        (λ t one after.
+          small_runs goal station op b' 0 _ is one.has (rest_of at) λ u it.
+            after u (computed_sets one.changed it))
+        rest
+
+  -- `mov x1, x0`.
+  pub moves_over : {n depth from : ℕ} {s t : Core}
+      → Computed n depth s t
+      → At around.text (emit (add_imm 1 0 0)) from
+      → Runs goal (emit (add_imm 1 0 0)) from t
+          λ u. (u.register 1 ≡ n) × Changed station.stack depth s u
+  moves_over {t = t} it at rest = assume_words λ words.
+      run (add_imm 1 0 0) at refl refl
+        (rest _ (omega only (words 0) ∙ it.has, then_changed it.changed (set_changed 1 _ refl)))
+
+  operand_first : (op : Binary) (a b' : Word) (depth : ℕ)
+      → is_leaf a ≡ true
+      → CanCompute station.frame station.rights bytes a
+      → CanApply op (value' b')
+      → Computes (Code' b' depth) (value' b') depth
+      → Computes (Code' b' depth ++ emit (add_imm 1 0 0) ++ leaf_code a 0 ++ binary_code op 1)
+          (apply op (value' a) (value' b')) depth
+  operand_first op a b' depth is can can_apply runs_b from s standing at rest =
+      let second = rest_of at in
+      let third = rest_of second in
+      chain goal (runs_b from s standing (first_of at))
+        (λ t one.
+          chain goal (moves_over one (first_of second)) λ u (has_right, changed).
+            chain goal
+              (leaf_runs goal station a 0 is (refl, refl) refl can (still_at standing changed)
+                (first_of third))
+              λ v left after.
+                let right : v.register 1 ≡ value' b' = left.others 1 refl ∙ has_right in
+                binary_runs goal op 1 v refl refl (rw right can_apply) (rest_of third) λ w it.
+                  after w
+                    (computed_gives (then_changed changed (sets_changed refl left)) it
+                      (rw (left.has, right) refl)))
         rest
 
   operand_aside : (op : Binary) (a b' : Word) (depth : ℕ)
@@ -511,24 +558,34 @@ mod _ {around : Around} (goal : Goal around) (station : Station around) {bytes :
             after u (computed_gives it.changed last (rw it.has refl)))
         rest
   word_runs (binary op a b') depth can =
-      by_leaf (is_leaf b') refl (word_runs a depth can.0) (word_runs a (depth + 1) can.0)
-        (word_runs b' depth can.1)
+      by_leaf (is_small op b') (is_leaf b') (is_leaf a) refl refl refl (word_runs a depth can.0)
+        (word_runs a (depth + 1) can.0) (word_runs b' depth can.1)
     where
-      Whole : Bool → Code
-      Whole test = elim test [
-        | true ↦ Code' a depth ++ leaf_code b' 16 ++ binary_code op 16
-        | false ↦
-            (Code' b' depth ++ spill depth) ++ Code' a (depth + 1) ++ reload 1 depth
-            ++ binary_code op 1
+      Whole : (small second first : Bool) → Code
+      Whole small second first = elim small [
+        | true ↦ Code' a depth ++ with_small op b' 0
+        | false ↦ elim second [
+          | true ↦ Code' a depth ++ leaf_code b' 16 ++ binary_code op 16
+          | false ↦ elim first [
+            | true ↦ Code' b' depth ++ emit (add_imm 1 0 0) ++ leaf_code a 0 ++ binary_code op 1
+            | false ↦
+                (Code' b' depth ++ spill depth) ++ Code' a (depth + 1) ++ reload 1 depth
+                ++ binary_code op 1
+          ]
+        ]
       ]
-      by_leaf : (test : Bool)
-          → is_leaf b' ≡ test
+      by_leaf : (small second first : Bool)
+          → is_small op b' ≡ small
+          → is_leaf b' ≡ second
+          → is_leaf a ≡ first
           → Computes (Code' a depth) (value' a) depth
           → Computes (Code' a (depth + 1)) (value' a) (depth + 1)
           → Computes (Code' b' depth) (value' b') depth
-          → Computes (Whole test) (apply op (value' a) (value' b')) depth
-      by_leaf true is runs_a _ _ = operand_leaf op a b' depth is can.1 can.2 runs_a
-      by_leaf false _ _ runs_a runs_b = operand_aside op a b' depth can.2 runs_a runs_b
+          → Computes (Whole small second first) (apply op (value' a) (value' b')) depth
+      by_leaf true _ _ is _ _ runs_a _ _ = operand_small op a b' depth is runs_a
+      by_leaf false true _ _ is _ runs_a _ _ = operand_leaf op a b' depth is can.1 can.2 runs_a
+      by_leaf false false true _ _ is _ _ runs_b = operand_first op a b' depth is can.0 can.2 runs_b
+      by_leaf false false false _ _ _ _ runs_a runs_b = operand_aside op a b' depth can.2 runs_a runs_b
   word_runs (choose test a b') depth can =
       chooses test (Code' a depth) (Code' b' depth) (value' a) (value' b') depth
         (word_runs test depth can.0) (λ is_not. word_runs a depth (can.1 is_not))
