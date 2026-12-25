@@ -17,7 +17,7 @@ from RattleLanguage.Options use bind, only_if, ◌>>=◌
 from RattleLanguage.Syntax use Operand, Ty, constant, copy, i128, u128
 from RattleLanguage.Types use Concrete, scalar
 from RattleMini.Arm64.Code use ahead_if, emit, image_start
-from RattleMini.Arm64.Words use into, leaf_code, under_frame
+from RattleMini.Arm64.Words use into, is_near, item_address, leaf_code, store_near, under_frame
 use RattleMini.Arm64.Words as Arm64
 from RattleMini.Code use Code, given, invalid, mention, nothing, size_of, ◌++◌
 from RattleMini.Commands use command_code
@@ -49,30 +49,33 @@ pub data Passed : Type 0 where
   word_at address_at : (depth : ℕ) → Passed
   a_number : ℕ → Passed
 
-unfoldable pub put : (r : ℕ) → Passed → Code
-put r (word_at depth) = leaf_code (load Bits64 (below depth)) r
-put r (address_at depth) = leaf_code (below depth) r
-put r (a_number n) = leaf_code (number n) r
+unfoldable pub put : (extent r : ℕ) → Passed → Code
+put extent r (word_at depth) = leaf_code extent (load Bits64 (below depth)) r
+put extent r (address_at depth) = leaf_code extent (below depth) r
+put extent r (a_number n) = leaf_code extent (number n) r
 
 -- A home is padded, so it has a whole word unless it is empty.
 unfoldable pub word_in : Home → Passed
 word_in home = elim home.size [ zero ↦ a_number 0 | suc _ ↦ word_at home.depth ]
 
-unfoldable pub keep_result : Home → Code
-keep_result home = elim home.size [
+unfoldable pub keep_result : (extent : ℕ) → Home → Code
+keep_result extent home = elim home.size [
   | zero ↦ nothing
-  | suc _ ↦ under_frame 1 home.depth ++ emit (A64.store A64.bits64 0 1 0)
+  | suc _ ↦ elim (is_near extent Bits64 (below home.depth)) [
+    | true ↦ store_near extent Bits64 (below home.depth)
+    | false ↦ under_frame 1 home.depth ++ emit (A64.store A64.bits64 0 1 0)
+  ]
 ]
 
-unfoldable pub pass : (index : ℕ) → Passed → Code
-pass index it = elim (ltb index 6) [
-  | true ↦ put (word_register index) it
-  | false ↦ put 17 it ++ emit (A64.store A64.bits64 17 A64.sp (index - 6))
+unfoldable pub pass : (extent index : ℕ) → Passed → Code
+pass extent index it = elim (ltb index 6) [
+  | true ↦ put extent (word_register index) it
+  | false ↦ put extent 17 it ++ emit (A64.store A64.bits64 17 A64.sp (index - 6))
 ]
 
-unfoldable pub pass_all : (index : ℕ) → List Passed → Code
-pass_all _ [] = nothing
-pass_all index (first ∷ rest) = pass index first ++ pass_all (suc index) rest
+unfoldable pub pass_all : (extent index : ℕ) → List Passed → Code
+pass_all _ _ [] = nothing
+pass_all extent index (first ∷ rest) = pass extent index first ++ pass_all extent (suc index) rest
 
 unfoldable pub leave : Code
 leave =
@@ -83,7 +86,7 @@ leave =
 
 mod _ (places : Places) where
   unfoldable pub go_to : Item → Code
-  go_to item = into places (address_of item) 0 ++ emit (jump_to 0)
+  go_to item = item_address places item ++ emit (jump_to 0)
 
   -- It needs no frame, so it knows where the program is loaded.
   unfoldable pub jump_far : (target : Option ℕ) → Code
@@ -101,9 +104,9 @@ mod _ (places : Places) where
 
   unfoldable pub call_code : Plan → (target : Word) → List Passed → (result : Home) → Code
   call_code plan target passed result =
-      given (leb (plan.limit + 8 * (length passed - 6)) plan.size) (into places target 0)
+      given (leb (plan.limit + 8 * (length passed - 6)) plan.size) (into plan.size places target 0)
       ++ emit (add_imm 16 0 0)
-      ++ pass_all 0 passed
+      ++ pass_all plan.size 0 passed
       ++ under_frame 8 result.depth
       ++ emit (call_to 16)
 
@@ -164,7 +167,7 @@ prologue places plan parameters _ =
     ++ link
     ++ note
     ++ spill_registers parameters
-    ++ or_invalid (bind (receive_all plan parameters) λ it. some (command_code places it))
+    ++ or_invalid (bind (receive_all plan parameters) λ it. some (command_code plan.size places it))
 
 pub record Laid : Type 0 where
   pub command : Command
@@ -201,20 +204,20 @@ mod _ (context : Context) (plan : Plan) (places : Places) where
   unfoldable pub function_call :
       (target : Word) → List Operand → (result : Home) (top : ℕ) → Option Code
   function_call target arguments result top = bind (lay arguments top) λ laid. some (
-      command_code places laid.command
+      command_code plan.size places laid.command
       ++ call_code places plan target laid.passed result
-      ++ elim (is_word result.type) [ true ↦ keep_result result | false ↦ nothing ])
+      ++ elim (is_word result.type) [ true ↦ keep_result plan.size result | false ↦ nothing ])
 
   unfoldable pub routine_call : Runtime → List Passed → (result : Home) → Code
   routine_call routine passed result =
-      call_code places plan (address_of (routine_item routine)) passed result ++ keep_result result
+      call_code places plan (address_of (routine_item routine)) passed result ++ keep_result plan.size result
 
   -- `result` is the function's result type.
   unfoldable pub return_code : (result : Concrete) → Operand → Option Code
   return_code result a = elim (is_word result) [
-    | true ↦ bind (as_word context plan a) λ it. some (put 0 it ++ leave)
+    | true ↦ bind (as_word context plan a) λ it. some (put plan.size 0 it ++ leave)
     | false ↦
         bind
           (Operands.write context plan places a (object (load Bits64 (below result_depth)) result))
-          λ writes. some (command_code places writes ++ leave)
+          λ writes. some (command_code plan.size places writes ++ leave)
   ]

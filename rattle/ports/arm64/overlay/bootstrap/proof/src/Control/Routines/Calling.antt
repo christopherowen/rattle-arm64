@@ -383,7 +383,7 @@ mod _ {linked : Linked} (this : Activation linked) (goal : Goal (runner_of this.
     calls symbol passed home from s has_item are_few facts code ready words answered =
         let order = is_ordered this in
         let item = routine_item symbol in
-        let target = into this.host.places (address_of item) 0 in
+        let target = into this.plan.size this.host.places (address_of item) 0 in
         let test = leb (this.plan.limit + 8 * (length passed - 6)) this.plan.size in
         let same = (was_given test target (first_of code)).1 in
         let first = given_code test target (first_of code) in
@@ -391,7 +391,7 @@ mod _ {linked : Linked} (this : Activation linked) (goal : Goal (runner_of this.
         let back = past whole from in
         let place = frame_pointer this - home.depth in
         let holds_it = emit (add_imm 16 0 0) in
-        let fills = pass_all 0 passed in
+        let fills = pass_all this.plan.size 0 passed in
         let points = under_frame 8 home.depth in
         let goes = emit (call_to 16) in
         let at_second = rest_of code in
@@ -416,7 +416,7 @@ mod _ {linked : Linked} (this : Activation linked) (goal : Goal (runner_of this.
               run (add_imm 16 0 0) (first_of at_second) refl refl (then_mir (
                 passes_all still.frame.is_laid_out passed arguments 0 _ held (omega only are_few)
                   (words t.bytes still.frame valid.well_formed.has_bytes) (first_of at_third)
-                  still.registers.rbp
+                  (still.registers.rbp, still.registers.rsp)
                   λ u set given_all.
                     let v = ready_to_go place back u in
                     let kept = λ (r : ℕ) (is : leb 6 r ≡ true) (differs : eqb r 16 ≡ false)

@@ -17,7 +17,7 @@ from Rattle.assembler.specs.Arm64.Instructions use add_imm, load, lsr, movz, sto
 use Rattle.assembler.specs.Arm64.Instructions as A64
 from Rattle.assembler.specs.Arm64.Machine use Around, Core, all_from
 use Rattle.assembler.specs.Arm64.Machine as Arm
-from RattleMiniProof.Arm64.Leaves use apart, chain, read_small
+from RattleMiniProof.Arm64.Leaves use IsBase, apart, chain, read_small
 from RattleMiniProof.Arm64.Loops use loops
 from RattleMiniProof.Arm64.Running use AreWords, From, Goal, Runs, assume_words, run, same_place
 from RattleMiniProof.Arm64.Station use all_allowed
@@ -59,7 +59,7 @@ read_word Bits64 start bytes = omega only (read_small 8 start bytes)
 mod _ {around : Around} {goal : Goal around} where
   -- `ldr rt, [rn, #n]` and `str rt, [rn, #n]`, within a place that code may touch.
   pub go_load_at : (w : Width) (rt rn units : ℕ) {from start size : ℕ} {s : Core} (more : ℕ)
-      → eqb rn 31 ≡ false
+      → IsBase rn s
       → At around.text (emit (load (size_for w) rt rn units)) from
       → CanTouch around.may_read start size
       → more + byte_count w ≤ size
@@ -67,7 +67,7 @@ mod _ {around : Around} {goal : Goal around} where
       → From goal (past (emit (load (size_for w) rt rn units)) from)
           (Arm.set_register rt (read (byte_count w) (start + more) s.bytes) s)
       → From goal from s
-  go_load_at w rt rn units {start = start} {s = s} more not_sp at can fits is_there rest =
+  go_load_at w rt rn units {start = start} {s = s} more is_base at can fits is_there rest =
       let some_bytes = width_range w in
       let there : wrap (s.register rn + Arm.byte_count (size_for w) * units) ≡ start + more =
         rw (same_size w, is_there)
@@ -75,11 +75,11 @@ mod _ {around : Around} {goal : Goal around} where
       let may : all_from around.may_read (byte_count w) (start + more) ≡ true =
         all_allowed around.may_read (byte_count w) (start + more) λ a above below.
           can.each a (omega only above) (omega only (below, fits)) in
-      run (load (size_for w) rt rn units) at (rw (not_sp, there, same_size w, may) refl) refl
+      run (load (size_for w) rt rn units) at (rw (is_base, there, same_size w, may) refl) refl
         (rw (there, same_size w) rest)
 
   pub go_store_at : (w : Width) (rt rn units : ℕ) {from start size : ℕ} {s : Core} (more : ℕ)
-      → eqb rn 31 ≡ false
+      → IsBase rn s
       → At around.text (emit (store (size_for w) rt rn units)) from
       → CanTouch around.may_write start size
       → more + byte_count w ≤ size
@@ -87,7 +87,7 @@ mod _ {around : Around} {goal : Goal around} where
       → From goal (past (emit (store (size_for w) rt rn units)) from)
           (Arm.set_bytes (byte_count w) (start + more) (s.register rt) s)
       → From goal from s
-  go_store_at w rt rn units {start = start} {s = s} more not_sp at can fits is_there rest =
+  go_store_at w rt rn units {start = start} {s = s} more is_base at can fits is_there rest =
       let some_bytes = width_range w in
       let there : wrap (s.register rn + Arm.byte_count (size_for w) * units) ≡ start + more =
         rw (same_size w, is_there)
@@ -95,12 +95,12 @@ mod _ {around : Around} {goal : Goal around} where
       let may : all_from around.may_write (byte_count w) (start + more) ≡ true =
         all_allowed around.may_write (byte_count w) (start + more) λ a above below.
           can.each a (omega only above) (omega only (below, fits)) in
-      run (store (size_for w) rt rn units) at (rw (not_sp, there, same_size w, may) refl) refl
+      run (store (size_for w) rt rn units) at (rw (is_base, there, same_size w, may) refl) refl
         (rw (there, same_size w) rest)
 
   -- And with no offset.
   pub go_load : (w : Width) (rt rn : ℕ) {from start size : ℕ} {s : Core} (more : ℕ)
-      → eqb rn 31 ≡ false
+      → IsBase rn s
       → At around.text (emit (load (size_for w) rt rn 0)) from
       → CanTouch around.may_read start size
       → more + byte_count w ≤ size
@@ -108,11 +108,11 @@ mod _ {around : Around} {goal : Goal around} where
       → From goal (past (emit (load (size_for w) rt rn 0)) from)
           (Arm.set_register rt (read (byte_count w) (start + more) s.bytes) s)
       → From goal from s
-  go_load w rt rn more not_sp at can fits is_there =
-      go_load_at w rt rn 0 more not_sp at can fits (omega only is_there)
+  go_load w rt rn more is_base at can fits is_there =
+      go_load_at w rt rn 0 more is_base at can fits (omega only is_there)
 
   pub go_store : (w : Width) (rt rn : ℕ) {from start size : ℕ} {s : Core} (more : ℕ)
-      → eqb rn 31 ≡ false
+      → IsBase rn s
       → At around.text (emit (store (size_for w) rt rn 0)) from
       → CanTouch around.may_write start size
       → more + byte_count w ≤ size
@@ -120,8 +120,8 @@ mod _ {around : Around} {goal : Goal around} where
       → From goal (past (emit (store (size_for w) rt rn 0)) from)
           (Arm.set_bytes (byte_count w) (start + more) (s.register rt) s)
       → From goal from s
-  go_store w rt rn more not_sp at can fits is_there =
-      go_store_at w rt rn 0 more not_sp at can fits (omega only is_there)
+  go_store w rt rn more is_base at can fits is_there =
+      go_store_at w rt rn 0 more is_base at can fits (omega only is_there)
 
 itself : (r : ℕ) → eqb r r ≡ true
 itself _ = grind_qf

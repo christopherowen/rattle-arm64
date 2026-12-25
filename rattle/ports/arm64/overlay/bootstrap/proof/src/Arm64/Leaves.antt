@@ -12,7 +12,7 @@ use Rattle.assembler.specs.Words as Mini
 from RattleMini.Arm64.Code use emit
 from Rattle.assembler.specs.Arm64.Instructions use add_imm, load, load_under, movk, movz, sub_imm, three
 use Rattle.assembler.specs.Arm64.Instructions as A64
-from Rattle.assembler.specs.Arm64.Machine use Around, Core, all_from, at_under, byte_count, set_register
+from Rattle.assembler.specs.Arm64.Machine use Around, Core, all_from, byte_count, set_register
 from RattleMiniProof.Arm64.Running use From, Goal, Runs, assume_words, run, same_place
 from RattleMiniProof.Arm64.Station use
     Changed, IsAt, Station, all_allowed, read_same, set_changed, still_at
@@ -27,8 +27,8 @@ from RattleMini.Words use
 from RattleMiniProof.Machine.Meaning use AllIn, CanCompute, apply, value
 from RattleMiniProof.Machine.Placed use At, first_of, past, past-join, rest_of, size_of-nothing
 from native.Bool use eqb, ltb
-from native.Nat use pow-succ'
-from std.Bool use Bool, cond, false, true
+from native.Nat use div-add-mod, pow-succ'
+from std.Bool use Bool, cond, false, not, true, ◌||◌
 from std.Path use ap, fun_ext, refl, subst, sym, ◌∙◌, ◌≡◌
 
 -- A register that is kept is not one of those that code uses.
@@ -189,6 +189,21 @@ mod _ {around : Around} (goal : Goal around) where
                       (rw (there, has.has) (omega only (inside, rw has_pointer at small)))))))
             rest
 
+-- Where a local is, seen from `sp`.
+pub from_stack : (w : Width) (offset : ℕ) {stack extent pointer : ℕ}
+    → is_near extent w (below offset) ≡ true
+    → stack + extent ≡ pointer
+    → stack + Mini.byte_count w * ((extent - offset) / Mini.byte_count w) ≡ pointer - offset
+unfolding is_near
+from_stack w offset {extent = extent} is is_framed =
+    let inside : offset ≤ extent = grind_qf only is in
+    let whole : (extent - offset) % Mini.byte_count w ≡ 0 = grind_qf only is in
+    omega only (inside, div-add-mod (extent - offset) (Mini.byte_count w), whole, is_framed)
+
+-- `ldr` and `str` through `sp` want it to be a multiple of 16.
+abbrev pub IsBase : (rn : ℕ) → Core → Type 0
+IsBase rn s = (not (eqb rn 31) || eqb (s.register 31 % 16) 0) ≡ true
+
 mod _ {around : Around} (goal : Goal around) (station : Station around) {bytes : ℕ → ℕ} where
   abbrev Standing : Core → Type 0
   Standing = IsAt station.frame station.stack bytes
@@ -246,6 +261,26 @@ mod _ {around : Around} (goal : Goal around) (station : Station around) {bytes :
   read_word Bits32 start = omega only (read_small 4 start bytes)
   read_word Bits64 start = omega only (read_small 8 start bytes)
 
+  -- `ldr rt, [rn, #offset]`, whose offset counts in units of what it loads.
+  loads_at : (w : Width) (rt rn units address : ℕ) {from : ℕ} {s : Core}
+      → IsBase rn s
+      → Standing s
+      → wrap (s.register rn + Mini.byte_count w * units) ≡ address
+      → AllIn station.rights.may_read address (Mini.byte_count w)
+      → At around.text (emit (load (size_for w) rt rn units)) from
+      → Runs goal (emit (load (size_for w) rt rn units)) from s
+          (Sets rt (read (Mini.byte_count w) address bytes) s)
+  loads_at w rt rn units address {s = s} is_base at_frame lands may code rest =
+      let there : wrap (s.register rn + byte_count (size_for w) * units) ≡ address =
+        rw (same_count w) lands in
+      let allowed : all_from around.may_read (byte_count (size_for w)) address ≡ true =
+        rw (same_count w) (all_allowed around.may_read _ address λ a above below. (station.reads a (may a above below)).0) in
+      let same : read (byte_count (size_for w)) address s.bytes ≡ read (Mini.byte_count w) address bytes =
+        rw (same_count w) (read_same _ address s.bytes bytes λ a above below.
+          at_frame.has_bytes a (station.reads a (may a above below)).1) in
+      run (load (size_for w) rt rn units) code (rw (is_base, there, allowed) refl) refl
+        (rest _ (sets_as (sets rt _ s) (rw there (ap wrap same ∙ read_word w address))))
+
   -- `ldr r, [r]`.
   pub loads : (w : Width) (r address : ℕ) {from : ℕ} {s : Core}
       → eqb r 31 ≡ false
@@ -256,46 +291,24 @@ mod _ {around : Around} (goal : Goal around) (station : Station around) {bytes :
       → Runs goal (emit (load (size_for w) r r 0)) from s
           (Sets r (read (Mini.byte_count w) address bytes) s)
   loads w r address {s = s} not_sp at_frame has may code rest = assume_words λ words.
-      let there : wrap (s.register r + byte_count (size_for w) * 0) ≡ address =
-        rw has (omega only (rw has at (words r))) in
-      let allowed : all_from around.may_read (byte_count (size_for w)) address ≡ true =
-        rw (same_count w) (all_allowed around.may_read _ address λ a above below. (station.reads a (may a above below)).0) in
-      let same : read (byte_count (size_for w)) address s.bytes ≡ read (Mini.byte_count w) address bytes =
-        rw (same_count w) (read_same _ address s.bytes bytes λ a above below.
-          at_frame.has_bytes a (station.reads a (may a above below)).1) in
-      run (load (size_for w) r r 0) code (rw (not_sp, there, allowed) refl) refl
-        (rest _ (sets_as (sets r _ s) (rw there (ap wrap same ∙ read_word w address))))
+      loads_at w r r 0 address (rw not_sp refl) at_frame (omega only (has, words r)) may code rest
 
-  -- `ldur r, [x29, #-offset]`.
-  under_loads : (offset r : ℕ) {from : ℕ} {s : Core}
-      → Standing s
-      → offset ≤ station.frame.pointer
-      → AllIn station.rights.may_read (station.frame.pointer - offset) 8
-      → At around.text (emit (load_under r 29 offset)) from
-      → Runs goal (emit (load_under r 29 offset)) from s
-          (Sets r (read 8 (station.frame.pointer - offset) bytes) s)
-  under_loads offset r {s = s} at_frame inside may code rest =
-      let address = station.frame.pointer - offset in
-      let there : at_under 29 offset s ≡ address =
-        rw at_frame.pointer (omega only (inside, station.fits.pointer)) in
-      let allowed : all_from around.may_read 8 address ≡ true =
-        all_allowed around.may_read 8 address λ a above below. (station.reads a (may a above below)).0 in
-      let same : read 8 address s.bytes ≡ read 8 address bytes =
-        read_same 8 address s.bytes bytes λ a above below.
-          at_frame.has_bytes a (station.reads a (may a above below)).1 in
-      run (load_under r 29 offset) code (rw (there, allowed) refl) refl
-        (rest _ (sets_as (sets r _ s) (rw there (ap wrap same ∙ read_word Bits64 address))))
+  pub sp_is_base : {s : Core} → Standing s → IsBase 31 s
+  sp_is_base standing = rw standing.stack_pointer (grind_qf only station.is_whole)
 
+  -- `ldr r, [sp, #offset]`.
   pub near_loads : (w : Width) (address : Word) (r : ℕ) {from : ℕ} {s : Core}
-      → is_near w address ≡ true
+      → is_near station.extent w address ≡ true
       → CanCompute station.frame station.rights bytes (Word.load w address)
       → Standing s
-      → At around.text (load_near address r) from
-      → Runs goal (load_near address r) from s
+      → At around.text (load_near station.extent w address r) from
+      → Runs goal (load_near station.extent w address r) from s
           (Sets r (value station.frame bytes (Word.load w address)) s)
   unfolding is_near load_near value CanCompute
-  near_loads Bits64 (below offset) r _ (inside, may) standing code rest =
-      under_loads offset r standing inside may code rest
+  near_loads w (below offset) r is (_, may) standing code rest =
+      loads_at w r 31 ((station.extent - offset) / Mini.byte_count w) (station.frame.pointer - offset)
+        (sp_is_base standing) standing
+        (rw (standing.stack_pointer, from_stack w offset is station.is_framed) (omega only station.fits.pointer)) may code rest
   near_loads _ _ _ never _ _ _ _ = absurd (cc only never)
 
   twice : (n : ℕ) → n % 2 ^ 64 % 2 ^ 64 ≡ n % 2 ^ 64
@@ -324,8 +337,8 @@ mod _ {around : Around} (goal : Goal around) (station : Station around) {bytes :
       → is_working r ≡ true
       → CanCompute station.frame station.rights bytes word
       → Standing s
-      → At around.text (leaf_code word r) from
-      → Runs goal (leaf_code word r) from s (Sets r (value station.frame bytes word) s)
+      → At around.text (leaf_code station.extent word r) from
+      → Runs goal (leaf_code station.extent word r) from s (Sets r (value station.frame bytes word) s)
   unfolding leaf_code is_leaf value CanCompute
   leaf_runs (number n) r _ _ _ _ _ at rest =
       put_runs goal r (n % 2 ^ 64) at λ t it. rest t (sets_as it (twice n))
@@ -337,19 +350,19 @@ mod _ {around : Around} (goal : Goal around) (station : Station around) {bytes :
       run (add_imm r 28 0) at refl refl
         (rest _ (sets_as (sets r _ s) (omega only (standing.thread, words 28))))
   leaf_runs (Word.load w address) r {from} {s} leaf apart works can standing at rest =
-      by_near (is_near w address) refl (leaf_runs address r leaf apart works can.0 standing) at rest
+      by_near (is_near station.extent w address) refl (leaf_runs address r leaf apart works can.0 standing) at rest
     where
       Whole : Bool → Code
       Whole test = elim test [
-        | true ↦ load_near address r
-        | false ↦ leaf_code address r ++ emit (load (size_for w) r r 0)
+        | true ↦ load_near station.extent w address r
+        | false ↦ leaf_code station.extent address r ++ emit (load (size_for w) r r 0)
       ]
       Loaded : Core → Type 0
       Loaded = Sets r (value station.frame bytes (Word.load w address)) s
       by_near : (test : Bool)
-          → is_near w address ≡ test
-          → (At around.text (leaf_code address r) from
-            → Runs goal (leaf_code address r) from s (Sets r (value station.frame bytes address) s))
+          → is_near station.extent w address ≡ test
+          → (At around.text (leaf_code station.extent address r) from
+            → Runs goal (leaf_code station.extent address r) from s (Sets r (value station.frame bytes address) s))
           → At around.text (Whole test) from
           → Runs goal (Whole test) from s Loaded
       by_near true is _ code rest = near_loads w address r is can standing code rest

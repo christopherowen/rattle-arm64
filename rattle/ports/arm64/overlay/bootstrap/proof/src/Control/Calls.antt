@@ -268,11 +268,11 @@ mod _ {linked : Linked} (this : Activation linked) (goal : Goal (runner_of this.
       let (laid, is_laid, fourth) =
         bind_found (lay context this.plan this.host.places arguments scope.top)
           (λ (it : Laid). some (
-            command_code this.host.places it.command
+            command_code this.plan.size this.host.places it.command
             ++ call_code this.host.places this.plan word it.passed home
             ++ after_return home))
           third in
-      let first = command_code this.host.places laid.command in
+      let first = command_code this.plan.size this.host.places laid.command in
       let call_part = call_code this.host.places this.plan word laid.passed home in
       let is_code : first ++ call_part ++ after_return home ≡ code = some-injective _ _ fourth in
       let whole : IsAt this (first ++ call_part ++ after_return home) from = rw is_code at in

@@ -117,34 +117,34 @@ mod _ {linked : Linked} {this : Activation linked} {goal : Goal (runner_of this.
   pub passes_all : (passed : List Passed) (values : List Value) (index from : ℕ) (s : Core)
       → index + length values ≤ 6
       → AreWords this h.memory s.bytes passed values
-      → IsAt this (pass_all index passed) from
-      → s.register 29 ≡ frame_pointer this
+      → IsAt this (pass_all this.plan.size index passed) from
+      → (s.register 29 ≡ frame_pointer this) × (s.register 31 ≡ stack_pointer this)
       → ((t : Core)
           → SetFrom index s t
           → InRegisters this h.memory t.register index values
-          → From goal (world_on this frames thread h) (past (pass_all index passed) from) t)
+          → From goal (world_on this frames thread h) (past (pass_all this.plan.size index passed) from) t)
       → From goal (world_on this frames thread h) from s
   unfolding pass_all pass
   passes_all [] [] _ _ s _ _ _ _ rest =
       same_address (omega only size_of-nothing) (
         rest s (record { saved = λ _ _. refl; bytes = refl; earlier = λ _ _. refl }) tt)
-  passes_all (it ∷ others) (value ∷ more) index from s fits words code has_rbp rest =
+  passes_all (it ∷ others) (value ∷ more) index from s fits words code has rest =
       let r = word_register index in
       let is_early : index < 6 = omega only fits in
       let test : ltb index 6 ≡ true = grind_qf only is_early in
-      let same : pass index it ≡ put r it = rw test in
+      let same : pass this.plan.size index it ≡ put this.plan.size r it = rw test in
       let word = word_for this s.bytes it in
       let u = set_register r word s in
       let kept = λ (other : ℕ) (is : leb 6 other ≡ true).
         sets_other_word index other word s is_early is in
-      put_runs {scope = scope} r it (is_argument index is_early) (subst (λ c. IsAt this c from) same (first_of code)) has_rbp
+      put_runs {scope = scope} r it (is_argument index is_early) (subst (λ c. IsAt this c from) same (first_of code)) has
         frame words.0.0
         (passes_all others more (suc index) _ u (omega only fits) words.1
-          (subst (λ c. IsAt this (pass_all (suc index) others) (past c from)) same (rest_of code))
-          (kept 29 refl ∙ has_rbp)
+          (subst (λ c. IsAt this (pass_all this.plan.size (suc index) others) (past c from)) same (rest_of code))
+          (kept 29 refl ∙ has.0, kept 31 refl ∙ has.1)
           λ t set given.
             same_address
-              (past-join _ _ from ∙ ap (λ c. past (pass_all (suc index) others) (past c from)) same)
+              (past-join _ _ from ∙ ap (λ c. past (pass_all this.plan.size (suc index) others) (past c from)) same)
               (rest t
                 (record {
                   saved = λ other is. set.saved other is ∙ kept other is;

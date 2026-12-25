@@ -174,7 +174,7 @@ mod _ (places : Places) (context : Context) (plan : Plan) (result : Concrete) wh
   unfoldable pub branch : (test : Word) (if_nonzero if_zero : Code) → Code
   branch test first second =
       let skips = first ++ jump_over (size_of second) in
-      jump_if_zero places test 0 (size_of skips) ++ skips ++ second
+      jump_if_zero plan.size places test 0 (size_of skips) ++ skips ++ second
 
   -- Where the first branch ends, if the second ends at this position.
   abbrev pub before : (second : Code) (position : ℕ) → ℕ
@@ -204,7 +204,7 @@ mod _ (places : Places) (context : Context) (plan : Plan) (result : Concrete) wh
   intrinsic_code (compare_exchange _ ty) [ a, b, c ] home _ =
       exchange_code context plan ty home a b c
   intrinsic_code (fetch op _ ty) [ a, b ] home _ = fetch_code context plan ty home op a b
-  intrinsic_code fence [] home _ = some (fence_code ++ keep_result home)
+  intrinsic_code fence [] home _ = some (fence_code ++ keep_result plan.size home)
   intrinsic_code _ _ _ _ = none
 
   abbrev pub special : Rvalue → Home → (top : ℕ) → Option Code
@@ -213,7 +213,7 @@ mod _ (places : Places) (context : Context) (plan : Plan) (result : Concrete) wh
 
   unfoldable pub simply : Statement → (otherwise_try : Unit {0} → Option Code) → Code
   simply statement other = elim (Simple.simple context plan places statement) [
-    | some command ↦ command_code places command
+    | some command ↦ command_code plan.size places command
     | none ↦ or_invalid (other tt)
   ]
 
@@ -232,7 +232,7 @@ mod _ (places : Places) (context : Context) (plan : Plan) (result : Concrete) wh
     align ← alignment context.declarations own
     let at = storage_at context top bytes align
     only_if (leb at.0 plan.limit && ltb 0 align)
-        (command_code places (store Bits64 (below home.depth) at.1), at.0)
+        (command_code plan.size places (store Bits64 (below home.depth) at.1), at.0)
 
   -- Code is made from the end backward, and every `exit` jumps forward. So a position is the size
   -- of the code after it. `top` is the depth where the frame's free space starts.

@@ -15,7 +15,7 @@ from RattleFunction.Proofs.Blocks use by_test
 from RattleMini.Arm64.Code use emit
 from RattleMini.Arm64.Words use put, under_frame
 from RattleMini.Code use Code, ◌++◌
-from RattleMiniProof.Arm64.Leaves use Sets, read_small, sets, sets_as, sets_is, sets_twice
+from RattleMiniProof.Arm64.Leaves use IsBase, Sets, read_small, sets, sets_as, sets_is, sets_twice
 use RattleMiniProof.Arm64.Leaves as Leaves
 from RattleMiniProof.Arm64.Running use From, Goal, assume_words, run
 from RattleMiniProof.Arm64.Station use all_allowed
@@ -30,10 +30,6 @@ pub set_twice : (r m n : ℕ) (s : Core) → n < 2 ^ 64
 set_twice r m n s small =
     sets_is r n small
       (sets_twice (sets r m s) (sets_as (sets r n (set_register r m s)) (omega only small)))
-
--- `ldr` and `str` through `sp` want it to be a multiple of 16.
-abbrev pub IsBase : (rn : ℕ) → Core → Type 0
-IsBase rn s = (not (eqb rn 31) || eqb (s.register 31 % 16) 0) ≡ true
 
 mod _ {around : Around} {goal : Goal around} {from : ℕ} {s : Core} where
   becomes : {code : Code} (r n : ℕ) → n < 2 ^ 64

@@ -17,12 +17,12 @@ from RattleMini.Arm64.Commands use
 from Rattle.assembler.specs.Arm64.Instructions use add_imm, bits64
 use Rattle.assembler.specs.Arm64.Instructions as A64
 from Rattle.assembler.specs.Arm64.Machine use Around, Core, set_bytes
-from RattleMiniProof.Arm64.Accesses use stores_under
 from RattleMiniProof.Arm64.Bulk use
-    Stands, Writes, copies_up, fills, moves_either_way, run_moves, spreads
+    Stands, Writes, copies_up, fills, moves_either_way, run_moves, spreads, suits_widest
 from RattleMiniProof.Arm64.Jumps use ahead_size, jumps, jumps_if_zero
 from RattleMiniProof.Arm64.Leaves use
-    Sets, apart, chain, leaf_runs, put_runs, runs_nothing, sets, sets_as, sets_changed
+    IsBase, Sets, apart, chain, from_stack, leaf_runs, put_runs, runs_nothing, sets, sets_as,
+    sets_changed, sp_is_base
 from RattleMiniProof.Arm64.Running use
     AreWords, From, Goal, Runs, assume_bytes, assume_words, run, same_place
 from RattleMiniProof.Arm64.Station use
@@ -49,6 +49,7 @@ from RattleMiniProof.Machine.Placed use At, first_of, past, past-join, rest_of
 from native.Bool use eqb, leb
 from native.Nat use mod-lt
 from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.Logic use inl
 from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
 
 mod _ {around : Around} (goal : Goal around) (station : Station around) where
@@ -162,20 +163,22 @@ mod _ {around : Around} (goal : Goal around) (station : Station around) where
     two_run : (first second : Word) {from : ℕ} {s : Core}
         → Can first × Can second
         → IsAt station.frame station.stack bytes s
-        → At around.text (two_words station.frame.places first second) from
-        → Runs goal (two_words station.frame.places first second) from s (Two (the first) (the second) s)
+        → At around.text (two_words station.extent station.frame.places first second) from
+        → Runs goal (two_words station.extent station.frame.places first second) from s (Two (the first) (the second) s)
     unfolding two_words
     two_run first second {from} {s} (can_first, can_second) standing =
         by_leaf (is_leaf first) (is_leaf second) refl refl
       where
+        extent : ℕ
+        extent = station.extent
         places : Places
         places = station.frame.places
         Whole : (is_first is_second : Bool) → Code
         Whole is_first is_second = elim is_first [
-          | true ↦ into places second 0 ++ leaf_code first 1
+          | true ↦ into extent places second 0 ++ leaf_code extent first 1
           | false ↦ elim is_second [
-            | true ↦ into places first 0 ++ emit (add_imm 1 0 0) ++ leaf_code second 0
-            | false ↦ (into places first 0 ++ spill 0) ++ into places second 1 ++ reload 1 0
+            | true ↦ into extent places first 0 ++ emit (add_imm 1 0 0) ++ leaf_code extent second 0
+            | false ↦ (into extent places first 0 ++ spill 0) ++ into extent places second 1 ++ reload 1 0
           ]
         ]
         by_leaf : (is_first is_second : Bool)
@@ -234,22 +237,24 @@ mod _ {around : Around} (goal : Goal around) (station : Station around) where
     three_run : (first second third : Word) {from : ℕ} {s : Core}
         → Can first × Can second × Can third
         → IsAt station.frame station.stack bytes s
-        → At around.text (three_words station.frame.places first second third) from
-        → Runs goal (three_words station.frame.places first second third) from s
+        → At around.text (three_words station.extent station.frame.places first second third) from
+        → Runs goal (three_words station.extent station.frame.places first second third) from s
             (Three (the first) (the second) (the third) s)
     unfolding three_words
     three_run first second third {from} {s} (can_first, can_second, can_third) standing =
         by_leaves (is_leaf first && is_leaf second) refl
       where
+        extent : ℕ
+        extent = station.extent
         places : Places
         places = station.frame.places
         Whole : Bool → Code
         Whole test = elim test [
-          | true ↦ into places third 0 ++ emit (add_imm 2 0 0) ++ leaf_code first 1 ++ leaf_code second 0
+          | true ↦ into extent places third 0 ++ emit (add_imm 2 0 0) ++ leaf_code extent first 1 ++ leaf_code extent second 0
           | false ↦
-              (into places first 0 ++ spill 0)
-              ++ (into places second 1 ++ spill 1)
-              ++ into places third 2
+              (into extent places first 0 ++ spill 0)
+              ++ (into extent places second 1 ++ spill 1)
+              ++ into extent places third 2
               ++ emit (add_imm 2 0 0)
               ++ reload 1 0
               ++ reload 0 1
@@ -261,10 +266,10 @@ mod _ {around : Around} (goal : Goal around) (station : Station around) where
         by_leaves true are at rest =
             let to_move = rest_of at in
             let to_first = rest_of to_move in
-            let after_move = emit (add_imm 2 0 0) ++ leaf_code first 1 ++ leaf_code second 0 in
+            let after_move = emit (add_imm 2 0 0) ++ leaf_code extent first 1 ++ leaf_code extent second 0 in
             chain goal (word_runs goal station third 0 can_third _ s standing (first_of at))
               (λ t last'. assume_all {code = after_move} λ words.
-                chain goal {a = emit (add_imm 2 0 0)} {b = leaf_code first 1 ++ leaf_code second 0}
+                chain goal {a = emit (add_imm 2 0 0)} {b = leaf_code extent first 1 ++ leaf_code extent second 0}
                   (λ next.
                     run (add_imm 2 0 0) (first_of to_move) refl refl (
                       next _
@@ -344,16 +349,16 @@ mod _ {around : Around} (goal : Goal around) (station : Station around) where
   Performs command =
       (bytes : ℕ → ℕ) (from : ℕ) (s : Core)
       → CanRun station.frame station.rights bytes command
-      → At around.text (command_code station.frame.places command) from
+      → At around.text (command_code station.extent station.frame.places command) from
       → IsAt station.frame station.stack bytes s
-      → Runs goal (command_code station.frame.places command) from s
+      → Runs goal (command_code station.extent station.frame.places command) from s
           (Ended (after station.frame command bytes) s)
 
   branches : (test : Word) (a b' : Command) → Performs a → Performs b' → Performs (branch test a b')
   unfolding command_code CanRun after
   branches test a b' runs_a runs_b bytes from s can at standing rest =
-      let first = command_code station.frame.places a in
-      let second = command_code station.frame.places b' in
+      let first = command_code station.extent station.frame.places a in
+      let second = command_code station.extent station.frame.places b' in
       let value' = value station.frame bytes test in
       let to_skip = rest_of at in
       let to_first = rest_of to_skip in
@@ -406,31 +411,33 @@ mod _ {around : Around} (goal : Goal around) (station : Station around) where
         })
         may (λ _ _. refl) (stored_is_written size target word bytes)
 
-  -- `stur x0, [x29, #-offset]`.
+  -- `str x0, [sp, #offset]`.
   near_stores : (width : Width) (to : Word) (word : ℕ) {bytes : ℕ → ℕ} {from : ℕ} {s t : Core}
-      → is_near width to ≡ true
+      → is_near station.extent width to ≡ true
       → CanCompute station.frame station.rights bytes to
       → AllIn station.rights.may_write (value station.frame bytes to) (byte_count width)
       → IsAt station.frame station.stack bytes s
       → Changed station.stack 0 s t
       → t.register 0 ≡ word
-      → At around.text (store_near to) from
-      → Runs goal (store_near to) from t
+      → At around.text (store_near station.extent width to) from
+      → Runs goal (store_near station.extent width to) from t
           (Ended (stored (byte_count width) (value station.frame bytes to) word bytes) s)
   unfolding is_near store_near value CanCompute
-  near_stores Bits64 (below offset) word {t = t} is inside may standing changed has code rest =
+  near_stores w (below offset) word {t = t} is inside may standing changed has code rest =
       let target = station.frame.pointer - offset in
-      let pointer : t.register 29 ≡ station.frame.pointer = changed.registers 29 refl ∙ standing.pointer in
-      let same : target + 0 ≡ target = omega in
-      stores_under 0 29 offset target (t.register 0) refl refl (omega only (pointer, inside))
-        (grind_qf only is) (can_write target 8 may).each code
-        (rest _ (rw same at (one_store target 8 word standing changed has may)))
+      let still = still_at standing changed in
+      go_store_at w 0 31 ((station.extent - offset) / byte_count w) 0 (sp_is_base goal station still) code
+        (can_write target (byte_count w) may) (omega only)
+        (omega only (still.stack_pointer, from_stack w offset is station.is_framed)) (
+        rest _ (one_store target (byte_count w) word standing changed has may))
   near_stores _ _ _ never _ _ _ _ _ _ _ = absurd (cc only never)
 
   stores : (width : Width) (to a : Word) → Performs (store width to a)
   unfolding command_code CanRun after
-  stores width to a bytes from s (can_to, can_a, may) = by_near (is_near width to) refl
+  stores width to a bytes from s (can_to, can_a, may) = by_near (is_near station.extent width to) refl
     where
+      extent : ℕ
+      extent = station.extent
       places : Places
       places = station.frame.places
       target : ℕ
@@ -439,11 +446,11 @@ mod _ {around : Around} (goal : Goal around) (station : Station around) where
       word = value station.frame bytes a
       Whole : Bool → Code
       Whole test = elim test [
-        | true ↦ into places a 0 ++ store_near to
-        | false ↦ two_words places to a ++ emit (A64.store (size_for width) 0 1 0)
+        | true ↦ into extent places a 0 ++ store_near extent width to
+        | false ↦ two_words extent places to a ++ emit (A64.store (size_for width) 0 1 0)
       ]
       by_near : (test : Bool)
-          → is_near width to ≡ test
+          → is_near extent width to ≡ test
           → At around.text (Whole test) from
           → IsAt station.frame station.stack bytes s
           → Runs goal (Whole test) from s (Ended (stored (byte_count width) target word bytes) s)
@@ -492,23 +499,25 @@ mod _ {around : Around} (goal : Goal around) (station : Station around) where
         rest
 
   near_side : (size : ℕ) (word : Word) {bytes : ℕ → ℕ} {t : Core}
-      → are_near size word ≡ true
+      → are_near station.extent size word ≡ true
       → CanCompute station.frame station.rights bytes word
-      → t.register 29 ≡ station.frame.pointer
-      → Stands goal (side_of word) (value station.frame bytes word) size t
+      → (t.register 31 ≡ station.stack) × IsBase 31 t
+      → Stands goal (side_of station.extent word) (value station.frame bytes word) size t
   unfolding are_near side_of value CanCompute
-  near_side size (below offset) is inside has =
-      (omega only (has, inside), grind_qf only is, grind_qf only is, grind_qf only is)
+  near_side size (below offset) is inside (has, is_base) =
+      let within : offset ≤ station.extent = grind_qf only is in
+      (refl, is_base, omega only (has, within, station.is_framed),
+        suits_widest goal (station.extent - offset) size (grind_qf only is))
   near_side _ _ never _ _ = absurd (cc only never)
 
   short_copies : (to_near from_near : Bool) (size : ℕ) (to origin : Word) (bytes : ℕ → ℕ)
       (from : ℕ) (s : Core)
-      → are_near size to ≡ to_near
-      → are_near size origin ≡ from_near
+      → are_near station.extent size to ≡ to_near
+      → are_near station.extent size origin ≡ from_near
       → CanRun station.frame station.rights bytes (copy size to origin)
-      → At around.text (short_copy station.frame.places to_near from_near size to origin) from
+      → At around.text (short_copy station.extent station.frame.places to_near from_near size to origin) from
       → IsAt station.frame station.stack bytes s
-      → Runs goal (short_copy station.frame.places to_near from_near size to origin) from s
+      → Runs goal (short_copy station.extent station.frame.places to_near from_near size to origin) from s
           (Ended (after station.frame (copy size to origin) bytes) s)
   unfolding CanRun after short_copy
   short_copies to_near from_near size to origin bytes from s is_to is_from
@@ -537,44 +546,52 @@ mod _ {around : Around} (goal : Goal around) (station : Station around) where
                   (λ i. finds source size i (still_at standing changed) are_bytes may_read)
                   λ _. refl)
 
-      pointer : {t : Core} → Changed station.stack 0 s t → t.register 29 ≡ station.frame.pointer
-      pointer changed = changed.registers 29 refl ∙ standing.pointer
+      pointer : {t : Core} → Changed station.stack 0 s t → (t.register 31 ≡ station.stack) × IsBase 31 t
+      pointer changed =
+          let still = still_at standing changed in (still.stack_pointer, sp_is_base goal station still)
+
+      -- A register that has the address itself.
+      points : (r : ℕ) {base : ℕ} {t : Core}
+          → (eqb r 3 ≡ false) × (eqb r 31 ≡ false)
+          → t.register r ≡ base
+          → Stands goal (at_register r) base size t
+      points r (apart_3, not_sp) has = (apart_3, rw not_sp refl, omega only has, inl refl)
 
       each : (to_near from_near : Bool)
-          → are_near size to ≡ to_near
-          → are_near size origin ≡ from_near
-          → At around.text (short_copy station.frame.places to_near from_near size to origin) from
-          → Runs goal (short_copy station.frame.places to_near from_near size to origin) from s Done
+          → are_near station.extent size to ≡ to_near
+          → are_near station.extent size origin ≡ from_near
+          → At around.text (short_copy station.extent station.frame.places to_near from_near size to origin) from
+          → Runs goal (short_copy station.extent station.frame.places to_near from_near size to origin) from s Done
       each true true is_to is_from code last =
-          goes (side_of origin) (side_of to) unchanged
-            (near_side size origin is_from can_from standing.pointer,
-              near_side size to is_to can_to standing.pointer)
+          goes (side_of station.extent origin) (side_of station.extent to) unchanged
+            (near_side size origin is_from can_from (pointer unchanged),
+              near_side size to is_to can_to (pointer unchanged))
             code last
       each true false is_to _ code last =
           chain goal (word_runs goal station {bytes = bytes} origin 0 can_from from s standing (first_of code))
             (λ t held.
-              goes (at_register 0) (side_of to) held.changed
-                ((refl, refl, held.has), near_side size to is_to can_to (pointer held.changed))
+              goes (at_register 0) (side_of station.extent to) held.changed
+                (points 0 (refl, refl) held.has, near_side size to is_to can_to (pointer held.changed))
                 (rest_of code))
             last
       each false true _ is_from code last =
           chain goal (word_runs goal station {bytes = bytes} to 0 can_to from s standing (first_of code))
             (λ t held.
-              goes (side_of origin) (at_register 0) held.changed
-                (near_side size origin is_from can_from (pointer held.changed), (refl, refl, held.has))
+              goes (side_of station.extent origin) (at_register 0) held.changed
+                (near_side size origin is_from can_from (pointer held.changed), points 0 (refl, refl) held.has)
                 (rest_of code))
             last
       each false false _ _ code last =
           chain goal (two_run {bytes = bytes} to origin (can_to, can_from) standing (first_of code))
             (λ t held.
               goes (at_register 0) (at_register 1) held.changed
-                ((refl, refl, held.second'), (refl, refl, held.first')) (rest_of code))
+                (points 0 (refl, refl) held.second', points 1 (refl, refl) held.first') (rest_of code))
             last
 
   abbrev CopyCode : (is_short : Bool) (size : ℕ) (to origin : Word) → Code
   CopyCode is_short size to origin = elim is_short [
-    | true ↦ short_copy station.frame.places (are_near size to) (are_near size origin) size to origin
-    | false ↦ two_words station.frame.places to origin ++ put 2 size ++ all up
+    | true ↦ short_copy station.extent station.frame.places (are_near station.extent size to) (are_near station.extent size origin) size to origin
+    | false ↦ two_words station.extent station.frame.places to origin ++ put 2 size ++ all up
   ]
 
   copies : (is_short : Bool) (size : ℕ) (to origin : Word) (bytes : ℕ → ℕ) (from : ℕ) (s : Core)
@@ -585,7 +602,7 @@ mod _ {around : Around} (goal : Goal around) (station : Station around) where
       → Runs goal (CopyCode is_short size to origin) from s (Ended (after station.frame (copy size to origin) bytes) s)
   unfolding CanRun after
   copies true size to origin bytes from s _ can at standing rest =
-      short_copies (are_near size to) (are_near size origin) size to origin bytes from s refl refl can at
+      short_copies (are_near station.extent size to) (are_near station.extent size origin) size to origin bytes from s refl refl can at
         standing rest
   copies false size to origin bytes from s is_long (can_to, can_from, may_write, may_read, apart') at
       standing rest =
