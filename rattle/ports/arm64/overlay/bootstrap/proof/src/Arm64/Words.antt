@@ -16,15 +16,15 @@ from RattleMiniProof.Arm64.Comparison use compares
 from RattleMiniProof.Arm64.Division use divides
 from RattleMiniProof.Arm64.Jumps use ahead_size, jumps, jumps_if_zero
 from RattleMiniProof.Arm64.Leaves use
-    Sets, apart, chain, leaf_runs, loads, put_runs, sets, sets_as, sets_changed
+    Sets, apart, chain, leaf_runs, loads, near_loads, put_runs, sets, sets_as, sets_changed
 from RattleMiniProof.Arm64.Operators use Gives, binary_runs, unary_runs
 from RattleMiniProof.Arm64.Running use From, Goal, Runs, assume_words, run, same_place
 from RattleMiniProof.Arm64.Station use
     Changed, IsAt, Station, all_allowed, read_same, reloads, set_changed, shallower, slot, spill_fits,
-    spills, still_aside, still_at, then_changed
+    spills, still_aside, still_at, then_changed, unchanged
 from RattleMini.Arm64.Words use
-    binary_code, dividing, in_half, into, is_leaf, is_working, item_address, leaf_code,
-    comparison, long_division, put, reload, size_for, spill, unary_code
+    binary_code, dividing, in_half, into, is_leaf, is_near, is_working, item_address, leaf_code,
+    comparison, load_near, long_division, put, reload, size_for, spill, unary_code
 from RattleMini.Code use Code, given, invalid, mention, size_of, ◌++◌
 from RattleMini.Item use Item
 from RattleMini.Words use
@@ -483,12 +483,27 @@ mod _ {around : Around} (goal : Goal around) (station : Station around) {bytes :
   word_runs (above n) depth can = leaf (above n) depth refl can
   word_runs thread_pointer depth can = leaf thread_pointer depth refl can
   word_runs (address_of item) depth _ = finds_item item depth
-  word_runs (Word.load w address) depth can = λ from s standing at rest.
-      chain goal (word_runs address depth can.0 from s standing (first_of at))
-        (λ t it after.
-          loads goal station w 0 _ refl (still_at standing it.changed) it.has can.1 (rest_of at)
-            λ u last. after u (computed_sets it.changed last))
-        rest
+  word_runs (Word.load w address) depth can =
+      by_near (is_near w address) refl (word_runs address depth can.0)
+    where
+      Whole : Bool → Code
+      Whole test = elim test [
+        | true ↦ load_near address 0
+        | false ↦ Code' address depth ++ emit (load (size_for w) 0 0 0)
+      ]
+      by_near : (test : Bool)
+          → is_near w address ≡ test
+          → Computes (Code' address depth) (value' address) depth
+          → Computes (Whole test) (value' (Word.load w address)) depth
+      by_near true is _ from s standing at rest =
+          near_loads goal station w address 0 is can standing at λ t it.
+            rest t (computed_sets unchanged it)
+      by_near false _ runs from s standing at rest =
+          chain goal (runs from s standing (first_of at))
+            (λ t it after.
+              loads goal station w 0 _ refl (still_at standing it.changed) it.has can.1 (rest_of at)
+                λ u last. after u (computed_sets it.changed last))
+            rest
   word_runs (unary op a) depth can = λ from s standing at rest.
       chain goal (word_runs a depth can from s standing (first_of at))
         (λ t it after.

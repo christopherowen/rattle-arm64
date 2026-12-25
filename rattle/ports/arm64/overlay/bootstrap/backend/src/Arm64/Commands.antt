@@ -18,13 +18,14 @@ from Rattle.assembler.specs.Words use byte_count
 from RattleMini.Arm64.Code use ahead, ahead_if, ahead_if_zero, emit, until_zero
 from Rattle.assembler.specs.Arm64.Instructions use add_imm, bits8, cmp, lo, lsr, movz, mul, sub_imm, three, two, uxtb
 use Rattle.assembler.specs.Arm64.Instructions as A64
-from RattleMini.Arm64.Words use into, put, reload, size_for, spill
+from RattleMini.Arm64.Words use
+    into, is_leaf, is_near, leaf_code, put, reload, size_for, spill, store_near
 from RattleMini.Code use Code, nothing, size_of, ◌++◌
 from RattleMini.Item use Places
 from RattleMini.Words use
     Command, Word, branch, copy, fill_bytes, move_bytes, skip, spread, store, store_long, ◌⨾◌
 from native.Bool use eqb, leb, ltb
-from std.Bool use false, true
+from std.Bool use false, true, ◌&&◌
 
 -- ---- Loops
 
@@ -111,19 +112,27 @@ spreading size count = elim (eqb size 1) [
 -- ---- Commands
 
 mod _ (places : Places) where
-  -- The first word ends in `x1`, and the second in `x0`.
+  -- The first word ends in `x1`, and the second in `x0`. A leaf needs only its own register, so it
+  -- can wait until the other is there.
   unfoldable pub two_words : (first second : Word) → Code
-  two_words first second = (into places first 0 ++ spill 0) ++ into places second 1 ++ reload 1 0
+  two_words first second = elim (is_leaf first) [
+    | true ↦ into places second 0 ++ leaf_code first 1
+    | false ↦ (into places first 0 ++ spill 0) ++ into places second 1 ++ reload 1 0
+  ]
 
   -- And the third in `x2`.
   unfoldable pub three_words : (first second third : Word) → Code
-  three_words first second third =
-      (into places first 0 ++ spill 0)
-      ++ (into places second 1 ++ spill 1)
-      ++ into places third 2
-      ++ emit (add_imm 2 0 0)
-      ++ reload 1 0
-      ++ reload 0 1
+  three_words first second third = elim (is_leaf first && is_leaf second) [
+    | true ↦
+        into places third 0 ++ emit (add_imm 2 0 0) ++ leaf_code first 1 ++ leaf_code second 0
+    | false ↦
+        (into places first 0 ++ spill 0)
+        ++ (into places second 1 ++ spill 1)
+        ++ into places third 2
+        ++ emit (add_imm 2 0 0)
+        ++ reload 1 0
+        ++ reload 0 1
+  ]
 
   unfoldable pub command_code : Command → Code
   command_code skip = nothing
@@ -136,7 +145,10 @@ mod _ (places : Places) where
       ++ first
       ++ ahead (size_of second)
       ++ second
-  command_code (store w to a) = two_words to a ++ emit (A64.store (size_for w) 0 1 0)
+  command_code (store w to a) = elim (is_near w to) [
+    | true ↦ into places a 0 ++ store_near to
+    | false ↦ two_words to a ++ emit (A64.store (size_for w) 0 1 0)
+  ]
   command_code (store_long to a b) =
       three_words to a b
       ++ emit (A64.store A64.bits64 0 1 0)

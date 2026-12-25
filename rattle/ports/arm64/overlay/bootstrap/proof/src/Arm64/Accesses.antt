@@ -78,6 +78,21 @@ mod _ {around : Around} {goal : Goal around} {from : ℕ} {s : Core} where
       let may = all_allowed around.may_read 8 address all in
       run (load bits64 rt rn units) code (rw (is_base, there, may) refl) refl (rw there rest)
 
+  pub loads_under : (rt rn under address : ℕ)
+      → IsBase rn s
+      → address + under ≡ s.register rn
+      → under ≤ 256
+      → AllIn around.may_read address 8
+      → At around.text (emit (load_under rt rn under)) from
+      → From goal (past (emit (load_under rt rn under)) from)
+          (set_register rt (read 8 address s.bytes) s)
+      → From goal from s
+  loads_under rt rn under address is_base lands small all code rest = assume_words λ words.
+      let there : (s.register rn + (2 ^ 64 - under)) % 2 ^ 64 ≡ address =
+        omega only (lands, small, words rn) in
+      let may = all_allowed around.may_read 8 address all in
+      run (load_under rt rn under) code (rw (is_base, there, may) refl) refl (rw there rest)
+
   pub stores : (rt rn units address word : ℕ)
       → s.register rt ≡ word
       → IsBase rn s

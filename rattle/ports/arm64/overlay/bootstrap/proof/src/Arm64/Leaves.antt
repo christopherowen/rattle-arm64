@@ -10,14 +10,14 @@ from Rattle.assembler.specs.Instructions use Bits16, Bits32, Bits64, Bits8, Widt
 from Rattle.assembler.specs.Words use load as read, wrap
 use Rattle.assembler.specs.Words as Mini
 from RattleMini.Arm64.Code use emit
-from Rattle.assembler.specs.Arm64.Instructions use add_imm, load, movk, movz, sub_imm, three
+from Rattle.assembler.specs.Arm64.Instructions use add_imm, load, load_under, movk, movz, sub_imm, three
 use Rattle.assembler.specs.Arm64.Instructions as A64
-from Rattle.assembler.specs.Arm64.Machine use Around, Core, all_from, byte_count, set_register
+from Rattle.assembler.specs.Arm64.Machine use Around, Core, all_from, at_under, byte_count, set_register
 from RattleMiniProof.Arm64.Running use From, Goal, Runs, assume_words, run, same_place
 from RattleMiniProof.Arm64.Station use
     Changed, IsAt, Station, all_allowed, read_same, set_changed, still_at
 from RattleMini.Arm64.Words use
-    is_leaf, is_working, leaf_code, over_frame, put, put_part, size_for, under_frame
+    is_leaf, is_near, is_working, leaf_code, load_near, over_frame, put, put_part, size_for, under_frame
 from RattleFunction.Proofs.Blocks use by_test
 from RattleMini.Code use Code, nothing, ◌++◌
 from RattleMini.Words use
@@ -265,6 +265,51 @@ mod _ {around : Around} (goal : Goal around) (station : Station around) {bytes :
       run (load (size_for w) r r 0) code (rw (not_sp, there, allowed) refl) refl
         (rest _ (sets_as (sets r _ s) (rw there (ap wrap same ∙ read_word w address))))
 
+  -- `ldur r, [x29, #-offset]`.
+  under_loads : (offset r : ℕ) {from : ℕ} {s : Core}
+      → Standing s
+      → offset ≤ station.frame.pointer
+      → AllIn station.rights.may_read (station.frame.pointer - offset) 8
+      → At around.text (emit (load_under r 29 offset)) from
+      → Runs goal (emit (load_under r 29 offset)) from s
+          (Sets r (read 8 (station.frame.pointer - offset) bytes) s)
+  under_loads offset r {s = s} at_frame inside may code rest =
+      let address = station.frame.pointer - offset in
+      let there : at_under 29 offset s ≡ address =
+        rw at_frame.pointer (omega only (inside, station.fits.pointer)) in
+      let allowed : all_from around.may_read 8 address ≡ true =
+        all_allowed around.may_read 8 address λ a above below. (station.reads a (may a above below)).0 in
+      let same : read 8 address s.bytes ≡ read 8 address bytes =
+        read_same 8 address s.bytes bytes λ a above below.
+          at_frame.has_bytes a (station.reads a (may a above below)).1 in
+      run (load_under r 29 offset) code (rw (there, allowed) refl) refl
+        (rest _ (sets_as (sets r _ s) (rw there (ap wrap same ∙ read_word Bits64 address))))
+
+  pub near_loads : (w : Width) (address : Word) (r : ℕ) {from : ℕ} {s : Core}
+      → is_near w address ≡ true
+      → CanCompute station.frame station.rights bytes (Word.load w address)
+      → Standing s
+      → At around.text (load_near address r) from
+      → Runs goal (load_near address r) from s
+          (Sets r (value station.frame bytes (Word.load w address)) s)
+  unfolding is_near load_near value CanCompute
+  near_loads Bits64 (below offset) r _ (inside, may) standing code rest =
+      under_loads offset r standing inside may code rest
+  near_loads Bits8 _ _ never _ _ _ _ = absurd (cc only never)
+  near_loads Bits16 _ _ never _ _ _ _ = absurd (cc only never)
+  near_loads Bits32 _ _ never _ _ _ _ = absurd (cc only never)
+  near_loads Bits64 (number _) _ never _ _ _ _ = absurd (cc only never)
+  near_loads Bits64 (above _) _ never _ _ _ _ = absurd (cc only never)
+  near_loads Bits64 thread_pointer _ never _ _ _ _ = absurd (cc only never)
+  near_loads Bits64 (address_of _) _ never _ _ _ _ = absurd (cc only never)
+  near_loads Bits64 (Word.load _ _) _ never _ _ _ _ = absurd (cc only never)
+  near_loads Bits64 (unary _ _) _ never _ _ _ _ = absurd (cc only never)
+  near_loads Bits64 (binary _ _ _) _ never _ _ _ _ = absurd (cc only never)
+  near_loads Bits64 (choose _ _ _) _ never _ _ _ _ = absurd (cc only never)
+  near_loads Bits64 (long_quotient _ _ _ _ _) _ never _ _ _ _ = absurd (cc only never)
+  near_loads Bits64 (long_remainder _ _ _ _ _) _ never _ _ _ _ = absurd (cc only never)
+  near_loads Bits64 (compare_bytes _ _ _) _ never _ _ _ _ = absurd (cc only never)
+
   twice : (n : ℕ) → n % 2 ^ 64 % 2 ^ 64 ≡ n % 2 ^ 64
   twice _ = omega
 
@@ -287,12 +332,29 @@ mod _ {around : Around} (goal : Goal around) (station : Station around) {bytes :
   leaf_runs thread_pointer r {s = s} _ _ _ _ standing at rest = assume_words λ words.
       run (add_imm r 28 0) at refl refl
         (rest _ (sets_as (sets r _ s) (omega only (standing.thread, words 28))))
-  leaf_runs (Word.load w address) r leaf apart works (can, may) standing at rest =
-      chain goal (leaf_runs address r leaf apart works can standing (first_of at))
-        (λ t it after.
-          loads w r _ apart.1 (still_at standing (sets_changed {depth = 0} works it)) it.has may
-            (rest_of at) λ u last. after u (sets_twice it last))
-        rest
+  leaf_runs (Word.load w address) r {from} {s} leaf apart works can standing at rest =
+      by_near (is_near w address) refl (leaf_runs address r leaf apart works can.0 standing) at rest
+    where
+      Whole : Bool → Code
+      Whole test = elim test [
+        | true ↦ load_near address r
+        | false ↦ leaf_code address r ++ emit (load (size_for w) r r 0)
+      ]
+      Loaded : Core → Type 0
+      Loaded = Sets r (value station.frame bytes (Word.load w address)) s
+      by_near : (test : Bool)
+          → is_near w address ≡ test
+          → (At around.text (leaf_code address r) from
+            → Runs goal (leaf_code address r) from s (Sets r (value station.frame bytes address) s))
+          → At around.text (Whole test) from
+          → Runs goal (Whole test) from s Loaded
+      by_near true is _ code rest = near_loads w address r is can standing code rest
+      by_near false _ runs code rest =
+          chain goal (runs (first_of code))
+            (λ t it after.
+              loads w r _ apart.1 (still_at standing (sets_changed {depth = 0} works it)) it.has can.1
+                (rest_of code) λ u last. after u (sets_twice it last))
+            rest
   leaf_runs (address_of _) _ never _ _ _ _ _ _ = absurd (cc only never)
   leaf_runs (unary _ _) _ never _ _ _ _ _ _ = absurd (cc only never)
   leaf_runs (binary _ _ _) _ never _ _ _ _ _ _ = absurd (cc only never)
