@@ -7,7 +7,7 @@
 #
 # A new folder in WORK gets each program's files. The executable is its `program`.
 #
-# All are built at once. With an empty cache a build takes 0.8 GiB and all 16 take 11, whatever JOBS is. If that is too
+# All are built at once. With an empty cache a build takes 0.8 GiB and 16 of them take 11, whatever JOBS is. If that is too
 # much, build one first: with what that leaves in the cache, all take 7 GiB, or 4 with JOBS=2. JOBS is how many pieces of
 # each program are computed at once, 8 if it isn't set.
 set -euo pipefail
@@ -18,26 +18,28 @@ here=$(cd "$(dirname "$0")" && pwd) tree=$(realpath "$1") work=$(realpath "$2");
 native=(reports inputs any_call last_pages crowd)
 if [ "$(uname -m)" = aarch64 ]; then run=(); else run=(qemu-aarch64); fi
 if [ $# = 0 ]; then
-  set -- all_parts overflows panics copies shifts atomics descriptors floats frames threads waits
+  set -- all_parts overflows panics copies shifts atomics descriptors floats frames homes threads waits
   if [ ${#run[@]} = 0 ]; then set -- "$@" "${native[@]}"; else echo "not run, as they need an ARM64 machine: ${native[*]}"; fi
 fi
 
 build() {
   local folder=$work/$1 module=Small
   case $1 in
-    descriptors) module=Descriptors ;; any_call) module=Calls ;; floats) module=Floats ;; frames) module=Frames ;;
+    descriptors) module=Descriptors ;; any_call) module=Calls ;; floats) module=Floats ;; frames) module=Frames ;; homes) module=Homes ;;
     threads | waits) module=Threads ;; crowd) module=Crowd ;;
   esac
   mkdir -p "$folder/src"; rm -f "$folder/program"
   sed "s|\"\.\./\.\./|\"$tree/|; s|\"name\": \"RattleMiniProof\",|\"name\": \"Build\",|; s|\"mounts\": {|\"mounts\": { \"RattleMiniProof\": \"$tree/bootstrap/proof\",|" \
     "$tree/bootstrap/proof/antt-project.json" > "$folder/antt-project.json"
   cp "$here"/programs/* "$folder/src"
-  printf 'pub mod %s\n' Small Descriptors Calls Floats Frames Threads Crowd Whole > "$folder/src/Lib.antt"
+  printf 'pub mod %s\n' Small Descriptors Calls Floats Frames Homes Threads Crowd Whole > "$folder/src/Lib.antt"
   printf 'from Build.%s use %s\nfrom RattleMini.Source use Source\nabbrev pub value : Source\nvalue = %s\n' "$module" "$1" "$1" > "$folder/src/Whole.antt"
   (cd "$folder" && "$ANTT" check src/Whole.antt) > "$folder/check" 2>&1 ||
     { echo "$1: isn't well formed"; grep -v 'warning:\|note:' "$folder/check" | cut -c1-500 | head -20; return 1; }
   (cd "$folder" && printf '6\n5\n' > statics && bash "$tree/bootstrap/assemble.sh" program) > "$folder/log" 2>&1 ||
     { echo "$1: FAILED to compile"; tail -5 "$folder/log"; return 1; }
+  # The backend leaves out what it can't put into instructions, and says so and no more.
+  [ -e "$folder/stubs" ] && [ ! -s "$folder/stubs" ] || { echo "$1: FAILED, as these are left out:"; cat "$folder/stubs"; return 1; }
 }
 
 # check NAME STATUS OUTPUT, with the input from stdin
@@ -68,6 +70,7 @@ for name; do
     descriptors) check descriptors 0 '' < /dev/null ;;
     floats) check floats 0 '' < /dev/null ;;
     frames) check frames 0 hello < /dev/null ;;
+    homes) check homes 0 AABABCDABCDEFGHABCDEFGHIABCDEFGHIJABCDEFGHIJKLABCDEFGHIJKLMNOPAABABCDABCDEFGH < /dev/null ;;
     # A thread that nobody wakes would wait for ever.
     threads | waits) (run=(timeout 60 "${run[@]}"); check "$name" 7 '' < /dev/null) ;;
     # A few hundred threads fill this memory. If they don't give it back, `main` asks for it for ever.

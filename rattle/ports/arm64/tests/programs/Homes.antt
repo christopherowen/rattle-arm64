@@ -1,0 +1,86 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Homes at the ends of what one `ldr` or `str` reaches from `sp`: 2,047 times its size.
+-- `tests/run_programs.sh` runs it.
+
+from Build.Small use plain, text, with_main, word
+from Prim.Native.Nat use ℕ
+from RattleLanguage.Syntax use
+    Body, Function, IntTy, Ty, aggregate_constant, array, assign, binary, bit_xor, call, constant, copy, deref, function,
+    i32, int, intrinsic, isize, load, operand, raw_pointer, return, skip, static_pointer, store,
+    system_call, u16, u32, u64, u8, unaligned, usize, with_storage, ◌⨾◌
+from RattleMini.Source use Source
+from native.List use get_elem?
+from std.Bool use false
+from std.List use List, [], ◌∷◌
+from std.Option use some
+
+-- Moves a value from local 1's address to local 0's, by way of locals 3 and 4. Local 5 fills the frame
+-- up to `sp`, so that local 4 starts `above` it, and local 3 is right above local 4. With `above` a
+-- multiple of 16 and 8 more, no byte is lost to the frame's alignment.
+abbrev pub through : Ty → (above : ℕ) → Function
+through type above =
+    plain [ raw_pointer, raw_pointer ] [ word, type, type, array (int u8) above ] (int u8)
+      (assign 3 (load (unaligned (deref (copy 1) type)))
+        ⨾ assign 4 (operand (copy 3))
+        ⨾ store (unaligned (deref (copy 0) type)) (copy 4)
+        ⨾ return (constant (int u8) 0)
+        ⨾ skip)
+
+-- The same for an integer, whose homes operators read and write.
+abbrev pub worked_on : IntTy → (above : ℕ) → Function
+worked_on type above =
+    plain [ raw_pointer, raw_pointer ] [ word, int type, int type, array (int u8) above ] (int u8)
+      (assign 3 (load (unaligned (deref (copy 1) (int type))))
+        ⨾ assign 3 (binary bit_xor (int type) (copy 3) (constant (int type) 1))
+        ⨾ assign 4 (binary bit_xor (int type) (copy 3) (constant (int type) 1))
+        ⨾ assign 4 (binary bit_xor (int type) (copy 4) (constant (int type) 0))
+        ⨾ store (unaligned (deref (copy 0) (int type))) (copy 4)
+        ⨾ return (constant (int u8) 0)
+        ⨾ skip)
+
+-- Has function `id` move this many letters, and prints them.
+abbrev pub moved : (id count : ℕ) → Body → Body
+moved id count rest =
+    call 3 (function id []) [ copy 1, copy 0 ]
+    ⨾ assign 2 (intrinsic (system_call "write") [ constant (int i32) 1, copy 1, constant usize count ])
+    ⨾ rest
+
+abbrev pub letters : Ty
+letters = array (int u8) 16
+
+-- Of each function's two locals, one instruction reaches the second, and just not the first.
+abbrev pub homes : Source
+homes = record (with_main skip) {
+  statics = λ id. some (record {
+    id = id;
+    terms = [];
+    type = letters;
+    initial = aggregate_constant letters 0
+      (text [ 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80 ]);
+    writable = false;
+  });
+  functions = λ id. get_elem? [
+      plain [] [ raw_pointer, raw_pointer, isize, int u8 ] (int u8) (
+        assign 0 (static_pointer 5)
+        ⨾ with_storage 1 letters (
+            moved 1 1 (moved 2 2 (moved 3 4 (moved 4 8
+              (moved 5 9 (moved 6 10 (moved 7 12 (moved 8 16
+                (moved 9 1 (moved 10 2 (moved 11 4 (moved 12 8 skip))))))))))))
+        ⨾ return (constant (int u8) 0)
+        ⨾ skip),
+      through (int u8) 2040,
+      through (int u16) 4088,
+      through (int u32) 8184,
+      through (int u64) 16376,
+      through (array (int u8) 9) 2024,
+      through (array (int u16) 5) 4072,
+      through (array (int u32) 3) 8168,
+      through (array (int u64) 2) 16360,
+      worked_on u8 2040,
+      worked_on u16 4088,
+      worked_on u32 8184,
+      worked_on u64 16376
+    ] id;
+}

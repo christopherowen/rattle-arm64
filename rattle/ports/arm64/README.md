@@ -71,10 +71,10 @@ process doesn't go there. The proof picks one with each item that the linker put
 | ARM64's memory with several threads, and that an execution does nothing there that the machine of the proofs doesn't | `memory`, `overlay/build/mounts/linux/src/specs/{Effects,Parallel}.antt`, `…/specs/Lemmas` |
 | The theorem about whole programs, with ARM64's pages | Rattle's own `compiler/backend/refinement/threads` |
 
-The seven libraries that `merge.sh` changes have 383 files with 6,394 declarations, and Rattle's library
+The seven libraries that `merge.sh` changes have 384 files with 6,445 declarations, and Rattle's library
 about whole programs has 131 files with 2,575. Many of them are Rattle's own, which `merge.sh` and
 `shared.py` change only in their numbers, target or imports, in a few lines about where a function's frame
-has its locals, and for `pieces_never_clash`; 241 files are in `overlay/`. All of them were checked from nothing,
+has its locals, and for `pieces_never_clash`; 242 files are in `overlay/`. All of them were checked from nothing,
 without AnTT's cache.
 
 The system calls are those of Rattle's standard library that mean the same on both processors:
@@ -114,7 +114,11 @@ that Rattle's own compiler makes of the source. `cat` is Rattle's own, `greets`,
 - 9,568 instructions, each on random or extreme operands, against the model: no difference
   (`tests/compare_with_arm.py`).
 
-On an Apple M5, in a virtual machine with Linux 6.8 and pages of 4 KiB, with the code as it is now:
+Under QEMU 8.2, with the code as it is now: the 12 programs that `run_programs.sh` runs there, 6,458 instructions against
+the model and `tests/threads.c`. All passed. The processors and kernels below had the code as it was before homes were
+reached through `sp`, and haven't run it since.
+
+On an Apple M5, in a virtual machine with Linux 6.8 and pages of 4 KiB:
 
 - `tests/programs/Floats.antt`, by hand too: each operation on floats that the port has, in both formats. All gave what
   they should, also under QEMU 8.2 and 10.0, and in the x86-64 executable that Rattle's small backend makes of the program.
@@ -180,6 +184,11 @@ and stores its result. ARM64 has instructions that make this shorter, and these 
 A home is a place in the frame that MIR has no address of (`is_home` in `overlay/bootstrap/backend/src/Arm64/Words.antt`),
 so no other thread reaches it. All else is read and written as before, with the ordered accesses that are described below.
 
+The theorem would allow a wrong limit here: a function whose offsets don't fit in the instructions would only be left out, as
+described next. So `overlay/bootstrap/proof/src/Arm64/Reaching.antt` proves that they do fit, for each size and for copies, and
+`tests/programs/Homes.antt` has homes at the last offset in reach and at the first beyond it. Limits that are too large by one, for
+any of the four sizes or for copies, fail in both.
+
 ## What it can't compile
 
 - The operations on floats that Rattle's small backend lacks on x86-64 too, such as square roots, `min` and conversions
@@ -199,7 +208,9 @@ so no other thread reaches it. All else is read and written as before, with the 
   opening a file with `O_DIRECT`, which Rattle's own rule for `open` forbids.
 
 A function that needs one of these is replaced by one that reports a stack overflow, which the
-theorem allows. `assemble.sh` lists such functions in `stubs`, so look there before you rely on a program.
+theorem allows. Neither `assemble.sh` nor `recheck.sh` fails then: both only print how many functions this is, of all that
+`main` can reach, and list them in the file `stubs` of the folder that they work in (`WORK` for `recheck.sh`). So look there before
+you rely on a program, or have your build fail if that file isn't empty, as `tests/run_programs.sh` does.
 
 `std::env::consts::ARCH` still says `x86_64`.
 
