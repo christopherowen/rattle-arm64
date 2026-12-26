@@ -11,20 +11,23 @@ from Rattle.assembler.specs.Words use load as read, wrap
 use Rattle.assembler.specs.Words as Mini
 from RattleLemmas.Proofs.Tests use eqb_self
 from RattleMini.Arm64.Code use emit
-from Rattle.assembler.specs.Arm64.Instructions use add_imm, load, movk, movz, sub_imm, three
+from Rattle.assembler.specs.Arm64.Instructions use
+    add_imm, load, load_under, movk, movz, sub_imm, three
 use Rattle.assembler.specs.Arm64.Instructions as A64
-from Rattle.assembler.specs.Arm64.Machine use Around, Core, all_from, byte_count, set_register
+from Rattle.assembler.specs.Arm64.Machine use
+    Around, Core, all_from, at_under, byte_count, set_register
 from RattleMiniProof.Arm64.Running use Goal, Runs, assume_words, run, same_place
 from RattleMiniProof.Arm64.Station use
     Changed, IsAt, Station, all_allowed, is_multiple, read_same, still_at
 from RattleMini.Arm64.Words use
-    is_home, is_leaf, is_working, leaf_code, over_frame, put, put_part, size_for, under_frame
+    is_home, is_leaf, is_near, is_small, is_working, leaf_code, load_near, over_frame, put,
+    put_part, size_for, under_frame, with_small
 from RattleFunction.Proofs.Blocks use by_test
 from RattleMini.Code use Code, nothing, ◌++◌
 from RattleMini.Words use
-    Word, above, address_of, below, binary, choose, compare_bytes, long_quotient, long_remainder,
-    number, thread_pointer, unary
-from RattleMiniProof.Machine.Meaning use AllIn, CanCompute, value
+    Binary, Word, above, add, address_of, below, binary, choose, compare_bytes, long_quotient,
+    long_remainder, number, subtract, thread_pointer, unary
+from RattleMiniProof.Machine.Meaning use AllIn, CanCompute, apply, value
 from RattleMiniProof.Machine.Placed use At, first_of, past, past-join, rest_of, size_of-nothing
 from native.Bool use eqb, ltb
 from native.Nat use pow-succ'
@@ -304,8 +307,51 @@ mod _ {around : Around} (goal : Goal around) (station : Station around) {bytes :
       run (load (size_for w) r r 0) code (rw (not_sp, there, whole, allowed, owns) refl) refl
         (rest _ (sets_as (sets r _ s) (rw there (ap wrap same ∙ read_word w address bytes))))
 
+  -- `ldur r, [x29, #-offset]`.
+  pub near_loads : (w : Width) (address : Word) (r : ℕ) {from : ℕ} {s : Core}
+      → is_near w address ≡ true
+      → CanCompute station.frame station.rights bytes (Word.load w address)
+      → Standing s
+      → At around.text (load_near address r) from
+      → Runs goal (load_near address r) from s
+          (Sets r (value station.frame bytes (Word.load w address)) s)
+  unfolding is_near load_near value CanCompute
+  near_loads Bits64 (below offset) r {s = s} is (can, may) at_frame code rest =
+      let start = station.frame.pointer - offset in
+      let (own, is_whole, _) = is_own 8 Bits64 (below offset) (grind_qf only is) can in
+      let small : offset < 257 = grind_qf only is in
+      let there : at_under 29 offset s ≡ start =
+        rw at_frame.pointer (
+          omega only (can, small, station.fits.homes, station.fits.pointer)) in
+      let whole = is_multiple 8 start is_whole in
+      let allowed : all_from around.may_read 8 start ≡ true =
+        all_allowed around.may_read 8 start λ a above below. (station.reads a (may a above below)).0 in
+      let owns = all_allowed around.may_write 8 start own in
+      let same : read 8 start s.bytes ≡ read 8 start bytes =
+        read_same 8 start s.bytes bytes λ a above below.
+          at_frame.has_bytes a (station.reads a (may a above below)).1 in
+      run (load_under r 29 offset) code (rw (there, whole, allowed, owns) refl) refl
+        (rest _ (sets_as (sets r _ s) (rw there (ap wrap same ∙ read_word Bits64 start bytes))))
+  near_loads _ _ _ never _ _ _ _ = absurd (cc only never)
+
   twice : (n : ℕ) → n % 2 ^ 64 % 2 ^ 64 ≡ n % 2 ^ 64
   twice _ = omega
+
+  -- A sum or a difference with a number that is a part of the instruction.
+  pub small_runs : (op : Binary) (b' : Word) (r a : ℕ) {from : ℕ} {s : Core}
+      → is_small op b' ≡ true
+      → s.register r ≡ a
+      → At around.text (with_small op b' r) from
+      → Runs goal (with_small op b' r) from s
+          (Sets r (apply op a (value station.frame bytes b')) s)
+  unfolding is_small with_small value
+  small_runs add (number n) r _ {s = s} is has at rest =
+      let small : n < 2048 = grind_qf only is in
+      run (add_imm r r n) at refl refl (rest _ (sets_as (sets r _ s) (rw has (omega only small))))
+  small_runs subtract (number n) r _ {s = s} is has at rest =
+      let small : n < 2048 = grind_qf only is in
+      run (sub_imm r r n) at refl refl (rest _ (sets_as (sets r _ s) (rw has (omega only small))))
+  small_runs _ _ _ _ never _ _ _ = absurd (cc only never)
 
   -- What a leaf's code computes, in any register but those that hold the frame and the stack.
   pub leaf_runs : (word : Word) (r : ℕ) {from : ℕ} {s : Core}
@@ -326,16 +372,47 @@ mod _ {around : Around} (goal : Goal around) (station : Station around) {bytes :
   leaf_runs thread_pointer r {s = s} _ _ _ _ standing at rest = assume_words λ words.
       run (add_imm r 28 0) at refl refl
         (rest _ (sets_as (sets r _ s) (omega only (standing.thread, words 28))))
-  leaf_runs (Word.load w address) r leaf apart works (can, may) standing at rest =
-      let (own, is_whole, also_leaf) = is_own (Mini.byte_count w) w address leaf can in
-      chain goal (leaf_runs address r also_leaf apart works can standing (first_of at))
-        (λ t it after.
-          loads w r _ apart.1 (still_at standing (sets_changed {depth = 0} works it)) it.has may own
-            is_whole (rest_of at) λ u last. after u (sets_twice it last))
-        rest
+  leaf_runs (Word.load w address) r {from} {s} leaf apart works can standing at rest =
+      let (own, is_whole, also_leaf) = is_own (Mini.byte_count w) w address leaf can.0 in
+      by_near (is_near w address) refl own is_whole
+        (leaf_runs address r also_leaf apart works can.0 standing) at rest
+    where
+      Whole : Bool → Code
+      Whole test = elim test [
+        | true ↦ load_near address r
+        | false ↦ leaf_code address r ++ emit (load (size_for w) r r 0)
+      ]
+
+      start : ℕ
+      start = value station.frame bytes address
+
+      Loaded : Core → Type 0
+      Loaded = Sets r (value station.frame bytes (Word.load w address)) s
+
+      by_near : (test : Bool)
+          → is_near w address ≡ test
+          → AllIn around.may_write start (Mini.byte_count w)
+          → start % Mini.byte_count w ≡ 0
+          → (At around.text (leaf_code address r) from
+            → Runs goal (leaf_code address r) from s (Sets r start s))
+          → At around.text (Whole test) from
+          → Runs goal (Whole test) from s Loaded
+      by_near true is _ _ _ code rest = near_loads w address r is can standing code rest
+      by_near false _ own is_whole runs code rest =
+          chain goal (runs (first_of code))
+            (λ t it after.
+              loads w r _ apart.1 (still_at standing (sets_changed {depth = 0} works it)) it.has
+                can.1 own is_whole (rest_of code) λ u last. after u (sets_twice it last))
+            rest
   leaf_runs (address_of _) _ never _ _ _ _ _ _ = absurd (cc only never)
   leaf_runs (unary _ _) _ never _ _ _ _ _ _ = absurd (cc only never)
-  leaf_runs (binary _ _ _) _ never _ _ _ _ _ _ = absurd (cc only never)
+  leaf_runs (binary op a b') r is_it apart works can standing at rest =
+      chain goal
+        (leaf_runs a r (grind_qf only is_it) apart works can.0 standing (first_of at))
+        (λ t it after.
+          small_runs op b' r _ (grind_qf only is_it) it.has (rest_of at) λ u last.
+            after u (sets_twice it last))
+        rest
   leaf_runs (choose _ _ _) _ never _ _ _ _ _ _ = absurd (cc only never)
   leaf_runs (long_quotient _ _ _ _ _) _ never _ _ _ _ _ _ = absurd (cc only never)
   leaf_runs (long_remainder _ _ _ _ _) _ never _ _ _ _ _ _ = absurd (cc only never)

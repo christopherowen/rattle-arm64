@@ -8,6 +8,7 @@
 from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
 from Rattle.assembler.specs.Arm64.Instructions use Instruction, bits64, store
 use Rattle.assembler.specs.Arm64.Instructions as Arm64
+from Rattle.assembler.specs.Instructions use Bits64
 from Rattle.assembler.specs.Lemmas.Running use assume_valid, same_address
 from Rattle.assembler.specs.Loaded use Linked
 from Rattle.assembler.specs.Machine use Core, load, set_bytes, set_register, stored
@@ -34,23 +35,26 @@ from RattleLanguage.Value use Provenance, Value, any_bytes, no_provenance, unini
 from RattleMachine.Thread use Computation, Thread
 from RattleMemory.Memory use Memory
 from RattleMini.Arm64.Code use emit
-from RattleMini.Arm64.Words use leaf_code, under_frame
+from RattleMini.Arm64.Words use is_near, leaf_code, load_near, under_frame
 from RattleMini.Frames use Home, first_home
+from RattleMini.Words use below
 from RattleMini.Objects use size
-from RattleMini.Code use ◌++◌
+from RattleMini.Code use Code, ◌++◌
 from RattleMini.Statements.Calls use
     Passed, a_number, address_at, as_word, is_word, keep_result, put, word_at, word_in
 from RattleMiniProof.Activation.Changes use
     home_facts, is_even, is_ordered, is_unreachable, value_is_of, with_value
 from RattleMiniProof.Activation.Trees use assuming, unless_fault, world_on
-from RattleMiniProof.Arm64.Accesses use goes_under, loads, puts, set_twice, stores
+from RattleMiniProof.Arm64.Accesses use
+    goes_under, loads, loads_under, puts, set_twice, stores
 from RattleMiniProof.Arm64.Leaves use read_small
-from RattleMiniProof.Arm64.Worlds use run_code, then_mir
+from RattleMiniProof.Arm64.Worlds use around, run_code, then_mir
 from RattleMiniProof.Control.Claims use GoesOn, IsAt
 from RattleMiniProof.Host use runner_of
 from RattleMiniProof.Invariant use
     Activation, At, Described, HasValue, Heap, HoldsAt, IsFrame, IsLaidOut, Ready, Scope,
     encoding_in, frame_pointer
+from RattleMiniProof.Machine.Meaning use AllIn
 from RattleMiniProof.Machine.Placed use
     first_of, given_code, past, past-join, rest_of, size_of-nothing, was_given
 from RattleMiniProof.Objects.Claims use IsOf
@@ -58,7 +62,7 @@ from RattleMiniProof.Objects.Layouts use size_found
 from RattleMiniProof.Objects.Typing use address_is_word, is_of_type, same_passing, size_of_value
 from RattleTrees.Tree use ◌>>=◌
 from native.Bool use eqb
-from std.Bool use cond, false, true
+from std.Bool use Bool, cond, false, true
 from std.List use List
 from std.Logic use inl, inr, ◌⊎◌
 from std.Option use Option, none, some, some-injective
@@ -288,7 +292,7 @@ mod _ {linked : Linked} {this : Activation linked} {goal : Goal (runner_of this.
           (past (put r it) from)
           (set_register r (word_for this s.bytes it) s)
       → From goal (world_on this frames thread h) from s
-  unfolding put leaf_code
+  unfolding put leaf_code is_near load_near
   put_runs r (a_number n) _ code _ _ _ rest =
       run_code (
         puts r (n % 2 ^ 64) omega code (then_mir rest))
@@ -297,33 +301,63 @@ mod _ {linked : Linked} {this : Activation linked} {goal : Goal (runner_of this.
       run_code (
         goes_under r depth _ differs.0 has_rbp
           (omega only (inside, order.has_plan, order.has_frame)) code (then_mir rest))
-  put_runs r (word_at depth) differs code has_rbp frame inside rest = assume_valid λ valid.
+  put_runs {bytes} r (word_at depth) differs code has_rbp frame inside rest = assume_valid λ valid.
       let order = is_ordered this in
-      let place = frame_pointer this - depth in
-      let word = load 8 place s.bytes in
-      let small : word < 2 ^ 64 = omega only (read_small 8 place s.bytes) in
-      let found = set_register r place s in
-      let is_place : found.register r ≡ place =
-        let own : eqb r r ≡ true = grind_qf in rw own (omega only order.is_low) in
-      let first = under_frame r depth in
-      let second = emit (load_word r) in
-      let (passes, same) = was_given _ (first ++ second) code in
-      let own = given_code _ (first ++ second) code in
-      let is_whole : depth % 8 ≡ 0 = grind_qf only passes in
+      let whole = Whole (is_near Bits64 (below depth)) in
+      let (passes, same) = was_given _ whole code in
+      let is_whole : place % 8 ≡ 0 =
+        let even : depth % 8 ≡ 0 = grind_qf only passes in
+        omega only (even, inside, (is_even this), order.has_plan, order.has_frame) in
       let hidden = λ (a : ℕ) (low : place ≤ a) (high : a < place + 8).
         is_unreachable frame valid.well_formed a
           (inl (inl (omega only (low, high, inside, order.has_plan, order.has_frame)))) in
-      run_code (
-        goes_under r depth _ differs.0 has_rbp
-          (omega only (inside, order.has_plan, order.has_frame)) (first_of own) (
-          loads r r 0 place (rw differs.1 refl) (omega only is_place) (omega only order.is_low)
-            (omega only (is_whole, inside, (is_even this), order.has_plan, order.has_frame))
-            (λ a low high. grind_qf only (hidden a low high))
-            (λ a low high. grind_qf only (hidden a low high))
-            (rest_of own)
-            (rw (set_twice r place word s small)
-              (then_mir (
-                same_address (ap (λ code. past code from) same ∙ past-join first second from) rest)))))
+      by_near (is_near Bits64 (below depth)) refl is_whole
+        (λ a low high. grind_qf only (hidden a low high))
+        (λ a low high. grind_qf only (hidden a low high))
+        (given_code _ whole code)
+        (same_address (ap (λ code. past code from) same) rest)
+    where
+      place : ℕ
+      place = frame_pointer this - depth
+
+      word : ℕ
+      word = load 8 place s.bytes
+
+      Whole : Bool → Code
+      Whole test = elim test [
+        | true ↦ load_near (below depth) r
+        | false ↦ under_frame r depth ++ emit (load_word r)
+      ]
+
+      by_near : (test : Bool)
+          → is_near Bits64 (below depth) ≡ test
+          → place % 8 ≡ 0
+          → AllIn (around (runner_of this.host) (world_on this frames thread h)).may_read place 8
+          → AllIn (around (runner_of this.host) (world_on this frames thread h)).may_write place 8
+          → IsAt this (Whole test) from
+          → From goal (world_on this frames thread h) (past (Whole test) from) (set_register r word s)
+          → From goal (world_on this frames thread h) from s
+      by_near true is is_whole can_read is_own code rest =
+          let order = is_ordered this in
+          run_code (
+            loads_under r 29 depth place refl
+              (omega only (has_rbp, inside, order.has_plan, order.has_frame)) (grind_qf only is)
+              is_whole can_read is_own code (then_mir rest))
+      by_near false _ is_whole can_read is_own code rest =
+          let order = is_ordered this in
+          let small : word < 2 ^ 64 = omega only (read_small 8 place s.bytes) in
+          let found = set_register r place s in
+          let is_place : found.register r ≡ place =
+            let own : eqb r r ≡ true = grind_qf in rw own (omega only order.is_low) in
+          let first = under_frame r depth in
+          let second = emit (load_word r) in
+          run_code (
+            goes_under r depth _ differs.0 has_rbp
+              (omega only (inside, order.has_plan, order.has_frame)) (first_of code) (
+              loads r r 0 place (rw differs.1 refl) (omega only is_place) (omega only order.is_low)
+                is_whole can_read is_own (rest_of code)
+                (rw (set_twice r place word s small)
+                  (then_mir (same_address (past-join first second from) rest)))))
 
 mod _ {linked : Linked} {this : Activation linked} {goal : Goal (runner_of this.host)}
     {scope : Scope this} {locals : Locals} {h : Heap} {from : ℕ} {s : Core} where

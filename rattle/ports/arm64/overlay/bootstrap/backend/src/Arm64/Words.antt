@@ -230,6 +230,17 @@ comparison = emit (add_imm 4 0 0) ++ emit (movz 0 0 0) ++ until_zero 1 compariso
 
 -- ---- Words
 
+-- What an instruction takes as a part of itself.
+unfoldable pub is_small : Binary → Word → Bool
+is_small add (number n) = ltb n 2048
+is_small subtract (number n) = ltb n 2048
+is_small _ _ = false
+
+unfoldable pub with_small : Binary → Word → (r : ℕ) → Code
+with_small add (number n) r = emit (add_imm r r n)
+with_small subtract (number n) r = emit (sub_imm r r n)
+with_small _ _ _ = invalid
+
 -- It can be computed in any one register.
 unfoldable pub is_leaf : Word → Bool
 is_leaf (number _) = true
@@ -237,14 +248,32 @@ is_leaf (below _) = true
 is_leaf (above _) = true
 is_leaf thread_pointer = true
 is_leaf (load w address) = is_home (byte_count w) w address
+is_leaf (binary op a b) = is_small op b && is_leaf a
 is_leaf _ = false
+
+-- Eight bytes of a home that one instruction reaches from `x29`.
+unfoldable pub is_near : Width → Word → Bool
+is_near Bits64 (below offset) = is_home 8 Bits64 (below offset) && ltb offset 257
+is_near _ _ = false
+
+unfoldable pub load_near : Word → (r : ℕ) → Code
+load_near (below offset) r = emit (load_under r frame_register offset)
+load_near _ _ = invalid
+
+unfoldable pub store_near : Word → Code
+store_near (below offset) = emit (store_under 0 frame_register offset)
+store_near _ = invalid
 
 unfoldable pub leaf_code : Word → (r : ℕ) → Code
 leaf_code (number n) r = put r (n % 2 ^ 64)
 leaf_code (below offset) r = under_frame r offset
 leaf_code (above offset) r = over_frame r offset
 leaf_code thread_pointer r = emit (add_imm r thread_register 0)
-leaf_code (load w address) r = leaf_code address r ++ emit (A64.load (size_for w) r r 0)
+leaf_code (load w address) r = elim (is_near w address) [
+  | true ↦ load_near address r
+  | false ↦ leaf_code address r ++ emit (A64.load (size_for w) r r 0)
+]
+leaf_code (binary op a b) r = leaf_code a r ++ with_small op b r
 leaf_code _ _ = invalid
 
 mod _ (places : Places) where
@@ -269,13 +298,19 @@ mod _ (places : Places) where
     | false ↦ into address depth ++ load_ordered w
   ]
   into (unary op a) depth = into a depth ++ unary_code op
-  into (binary op a b) depth = elim (is_leaf b) [
-    | true ↦ into a depth ++ leaf_code b 16 ++ binary_code op 16
-    | false ↦
-        (into b depth ++ spill depth)
-        ++ into a (depth + 1)
-        ++ reload 1 depth
-        ++ binary_code op 1
+  into (binary op a b) depth = elim (is_small op b) [
+    | true ↦ into a depth ++ with_small op b 0
+    | false ↦ elim (is_leaf b) [
+      | true ↦ into a depth ++ leaf_code b 16 ++ binary_code op 16
+      | false ↦ elim (is_leaf a) [
+        | true ↦ into b depth ++ emit (add_imm 1 0 0) ++ leaf_code a 0 ++ binary_code op 1
+        | false ↦
+            (into b depth ++ spill depth)
+            ++ into a (depth + 1)
+            ++ reload 1 depth
+            ++ binary_code op 1
+      ]
+    ]
   ]
   into (choose test a b) depth =
       let first = into a depth in
