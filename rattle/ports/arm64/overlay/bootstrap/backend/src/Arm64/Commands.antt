@@ -93,15 +93,17 @@ is_private shared = false
 is_private at_home = true
 is_private (near _) = true
 
--- To and from `x3`, this far past a side's start.
+-- To and from `x3`, this far past a side's start. `ldapr` and `stlr` take no distance.
 unfoldable pub fetch_at : Side → Width → (done : ℕ) → Code
-fetch_at shared w done = emit (add_imm 5 0 done) ++ emit (ldapr (size_for w) 3 5)
+fetch_at shared w zero = emit (ldapr (size_for w) 3 0)
+fetch_at shared w (suc less) = emit (add_imm 5 0 (suc less)) ++ emit (ldapr (size_for w) 3 5)
 fetch_at at_home w done = emit (A64.load (size_for w) 3 0 (done / byte_count w))
 fetch_at (near offset) w done =
     emit (A64.load (size_for w) 3 A64.sp ((offset + done) / byte_count w))
 
 unfoldable pub put_at : Side → Width → (done : ℕ) → Code
-put_at shared w done = emit (add_imm 5 1 done) ++ emit (stlr (size_for w) 3 5)
+put_at shared w zero = emit (stlr (size_for w) 3 1)
+put_at shared w (suc less) = emit (add_imm 5 1 (suc less)) ++ emit (stlr (size_for w) 3 5)
 put_at at_home w done = emit (A64.store (size_for w) 3 1 (done / byte_count w))
 put_at (near offset) w done =
     emit (A64.store (size_for w) 3 A64.sp ((offset + done) / byte_count w))
@@ -117,11 +119,20 @@ mod _ (to from : Side) where
       ++ put_at to w done
       ++ moves fuel (done + byte_count w) (suc less - byte_count w)
 
-  unfoldable pub short_copy : (size : ℕ) → Code
-  short_copy size = elim (ltb size 2 || (is_private to && is_private from)) [
+  -- Leaves 0 in `x4` if each pointer is at a multiple of the width. A home always is.
+  unfoldable pub sides_excess : Width → Code
+  sides_excess w = elim (is_private to) [
+    | true ↦ excess 4 0 w
+    | false ↦ elim (is_private from) [ true ↦ excess 4 1 w | false ↦ way_excess up w ]
+  ]
+
+  -- `points` sets the pointers that only the copy of single bytes needs.
+  unfoldable pub short_copy : (points : Code) (size : ℕ) → Code
+  short_copy points size = elim (ltb size 2 || (is_private to && is_private from)) [
     | true ↦ moves size 0 size
     | false ↦
-        way_excess up (widest size) ++ if_zero 4 (moves size 0 size) (put 2 size ++ each_byte up)
+        sides_excess (widest size)
+        ++ if_zero 4 (moves size 0 size) (points ++ put 2 size ++ each_byte up)
   ]
 
 -- What the last of `moves` moves, which none moves less than.
@@ -237,10 +248,24 @@ mod _ (extent : ℕ) (places : Places) where
         ++ reload 0 1
   ]
 
-  -- Two near sides need no pointers.
-  unfoldable pub ends_of : (are_both_near : Bool) (to from : Word) → Code
-  ends_of true _ _ = nothing
-  ends_of false to from = two_words to from
+  unfoldable pub to_first : Word → Code
+  to_first word = elim (is_leaf word) [
+    | true ↦ leaf_code extent word 1
+    | false ↦ into extent places word 0 ++ emit (add_imm 1 0 0)
+  ]
+
+  -- A near side needs no pointer, at first.
+  unfoldable pub ends_of : (is_to_near is_from_near : Bool) (to from : Word) → Code
+  ends_of true true _ _ = nothing
+  ends_of true false _ from = into extent places from 0
+  ends_of false true to _ = to_first to
+  ends_of false false to from = two_words to from
+
+  -- A near side is a leaf.
+  unfoldable pub near_ends : (is_to_near is_from_near : Bool) (to from : Word) → Code
+  near_ends is_to_near is_from_near to from =
+      elim is_to_near [ true ↦ leaf_code extent to 1 | false ↦ nothing ]
+      ++ elim is_from_near [ true ↦ leaf_code extent from 0 | false ↦ nothing ]
 
   unfoldable pub command_code : Command → Code
   command_code skip = nothing
@@ -260,8 +285,11 @@ mod _ (extent : ℕ) (places : Places) where
   command_code (store_long to a b) = three_words to a b ++ store_two (is_home 16 Bits64 to)
   command_code (copy size to from) = elim (leb size 64) [
     | true ↦
-        ends_of (are_near extent size to && are_near extent size from) to from
-        ++ short_copy (side_of extent size to) (side_of extent size from) size
+        let is_to_near = are_near extent size to in
+        let is_from_near = are_near extent size from in
+        ends_of is_to_near is_from_near to from
+        ++ short_copy (side_of extent size to) (side_of extent size from)
+          (near_ends is_to_near is_from_near to from) size
     | false ↦ two_words to from ++ put 2 size ++ all up
   ]
   command_code (move_bytes to from count) = three_words to from count ++ either_way

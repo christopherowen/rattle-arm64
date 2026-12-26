@@ -12,15 +12,15 @@ from Rattle.assembler.specs.Words use byte_count
 from Rattle.x64_refinement.specs.Convention use word_bytes
 from RattleMini.Arm64.Code use ahead, ahead_if_zero, emit
 from RattleMini.Arm64.Commands use
-    Side, all, are_near, command_code, ends_of, is_private, short_copy, side_at, side_of, store_two,
-    store_word, three_words, two_words, up, widest
+    Side, all, are_near, command_code, ends_of, is_private, near_ends, short_copy, side_at, side_of,
+    store_two, store_word, three_words, to_first, two_words, up, widest
 from Rattle.assembler.specs.Arm64.Instructions use add_imm
 from Rattle.assembler.specs.Arm64.Machine use Around, Core
 from RattleMiniProof.Arm64.Bulk use
-    Sits, Writes, copies_up, fills, moves_either_way, part_of, short_copies, spreads
+    Gives, Sits, Writes, copies_up, fills, moves_either_way, part_of, short_copies, spreads
 from RattleMiniProof.Arm64.Jumps use ahead_size, jumps, jumps_if_zero
 from RattleMiniProof.Arm64.Leaves use
-    apart, chain, from_stack, is_own, leaf_runs, put_runs, runs_nothing, sets, sets_as, sets_changed
+    Sets, apart, chain, from_stack, is_own, leaf_runs, put_runs, runs_nothing, sets, sets_as, sets_changed
 from RattleMiniProof.Arm64.Ordered use stores_ordered
 from RattleMiniProof.Arm64.Running use
     AreWords, Goal, Runs, assume_bytes, assume_words, run, same_place
@@ -34,7 +34,7 @@ from RattleMini.Arm64.Words use
     into, is_home, is_leaf, is_near, is_working, leaf_code, put, reload, spill, store_near
 from RattleFunction.Proofs.Blocks use by_test
 from RattleLanguage.Bytes use in_range, range
-from RattleMini.Code use Code, size_of, ◌++◌
+from RattleMini.Code use Code, nothing, size_of, ◌++◌
 from RattleMini.Item use Places
 from RattleMini.Words use
     Command, Word, below, branch, copy, fill_bytes, move_bytes, skip, spread, store, store_long, ◌⨾◌
@@ -609,52 +609,140 @@ mod _ {around : Around} (goal : Goal around) (station : Station around) where
           (points is, λ _. (own, is_whole))
       by_place false false is _ = (points is, λ never. absurd (cc only never))
 
-  near_is_private : (size : ℕ) (word : Word)
-      → are_near station.extent size word ≡ true
-      → is_private (side_of station.extent size word) ≡ true
-  unfolding are_near side_of side_at is_private
-  near_is_private _ (below _) is = rw is refl
-  near_is_private _ _ never = absurd (cc only never)
+  near_is_leaf : (size : ℕ) (word : Word)
+      → are_near station.extent size word ≡ true → is_leaf word ≡ true
+  unfolding are_near is_leaf
+  near_is_leaf _ (below _) _ = refl
+  near_is_leaf _ _ never = absurd (cc only never)
 
-  -- Two sides that aren't both private aren't both near.
-  not_both : (size : ℕ) (to origin : Word)
-      → (is_private (side_of station.extent size to) && is_private (side_of station.extent size origin)) ≡ false
-      → (are_near station.extent size to && are_near station.extent size origin) ≡ false
-  not_both size to origin some =
-      by_test (are_near station.extent size to && are_near station.extent size origin)
-        (λ both.
-          let one = near_is_private size to (grind_qf only both) in
-          let other = near_is_private size origin (grind_qf only both) in
-          absurd (cc only (rw (one, other) at some)))
-        λ is_not. is_not
-
-  record Pointed (both : Bool) (first second : ℕ) (s t : Core) : Type 0 where
-    points : both ≡ false → (t.register 1 ≡ first) × (t.register 0 ≡ second)
+  -- The sides that aren't near have a pointer.
+  record Pointed (is_to_near is_from_near : Bool) (first second : ℕ) (s t : Core) : Type 0 where
+    first' : is_to_near ≡ false → t.register 1 ≡ first
+    second' : is_from_near ≡ false → t.register 0 ≡ second
     changed : Changed station.stack 0 s t
 
-  ends_run : (both : Bool) (to origin : Word) {bytes : ℕ → ℕ} {from : ℕ} {s : Core}
+  first_run : (word : Word) {bytes : ℕ → ℕ} {from : ℕ} {s : Core}
+      → CanCompute station.frame station.rights bytes word
+      → IsAt station.frame station.stack bytes s
+      → At around.text (to_first station.extent station.frame.places word) from
+      → Runs goal (to_first station.extent station.frame.places word) from s
+          λ t. (t.register 1 ≡ value station.frame bytes word) × Changed station.stack 0 s t
+  unfolding to_first
+  first_run word {bytes} {from} {s} can standing = by_leaf (is_leaf word) refl
+    where
+      Whole : Bool → Code
+      Whole test = elim test [
+        | true ↦ leaf_code station.extent word 1
+        | false ↦ into station.extent station.frame.places word 0 ++ emit (add_imm 1 0 0)
+      ]
+      by_leaf : (test : Bool)
+          → is_leaf word ≡ test
+          → At around.text (Whole test) from
+          → Runs goal (Whole test) from s
+              λ t. (t.register 1 ≡ value station.frame bytes word) × Changed station.stack 0 s t
+      by_leaf true is at rest =
+          leaf_runs goal station word 1 is (refl, refl) refl can standing at λ t it.
+            rest t (it.has, sets_changed refl it)
+      by_leaf false _ at rest =
+          chain goal (word_runs goal station word 0 can from s standing (first_of at))
+            (λ t one. moves_over goal station {bytes = bytes} one (rest_of at))
+            rest
+
+  ends_run : (is_to_near is_from_near : Bool) (to origin : Word) {bytes : ℕ → ℕ} {from : ℕ}
+      {s : Core}
+      → let code =
+          ends_of station.extent station.frame.places is_to_near is_from_near to origin in
+        CanCompute station.frame station.rights bytes to
+        × CanCompute station.frame station.rights bytes origin
+      → IsAt station.frame station.stack bytes s
+      → At around.text code from
+      → Runs goal code from s
+          (Pointed is_to_near is_from_near (value station.frame bytes to)
+            (value station.frame bytes origin) s)
+  unfolding ends_of
+  ends_run true true _ _ {bytes} {s = s} _ _ _ =
+      runs_nothing goal {Then = Pointed true true _ _ s} (record {
+        first' = λ never. absurd (cc only never);
+        second' = λ never. absurd (cc only never);
+        changed = record { registers = λ _ _. refl; bytes = λ _ _. refl };
+      })
+  ends_run true false _ origin {from = from} {s} can standing at = λ rest.
+      word_runs goal station origin 0 can.1 from s standing at λ t it.
+        rest t (record {
+          first' = λ never. absurd (cc only never);
+          second' = λ _. it.has;
+          changed = it.changed;
+        })
+  ends_run false true to _ can standing at = λ rest.
+      first_run to can.0 standing at λ t (has, changed).
+        rest t (record {
+          first' = λ _. has;
+          second' = λ never. absurd (cc only never);
+          changed = changed;
+        })
+  ends_run false false to origin {bytes} can standing at = λ rest.
+      two_run {bytes = bytes} to origin can standing at λ t held.
+        rest t
+          (record { first' = λ _. held.first'; second' = λ _. held.second'; changed = held.changed })
+
+  -- A pointer that a near side did without so far.
+  end_runs : (is : Bool) (word : Word) (r : ℕ) {bytes : ℕ → ℕ} {from : ℕ} {t : Core}
+      → let code : Code = elim is [ true ↦ leaf_code station.extent word r | false ↦ nothing ] in
+        (is ≡ true → is_leaf word ≡ true)
+      → (eqb 29 r ≡ false) × (eqb r 31 ≡ false)
+      → is_working r ≡ true
+      → CanCompute station.frame station.rights bytes word
+      → IsAt station.frame station.stack bytes t
+      → (is ≡ false → t.register r ≡ value station.frame bytes word)
+      → At around.text code from
+      → Runs goal code from t (Sets r (value station.frame bytes word) t)
+  end_runs true word r leaf differs works can standing _ at =
+      leaf_runs goal station word r (leaf refl) differs works can standing at
+  end_runs false word r {bytes} {t = t} _ _ _ _ _ has _ =
+      runs_nothing goal {Then = Sets r (value station.frame bytes word) t}
+        (record { has = has refl; others = λ _ _. refl; bytes = λ _. refl; flags = refl })
+
+  near_ends_give : (is_to_near is_from_near : Bool) (to origin : Word) {bytes : ℕ → ℕ} {s : Core}
+      → (is_to_near ≡ true → is_leaf to ≡ true) × (is_from_near ≡ true → is_leaf origin ≡ true)
       → CanCompute station.frame station.rights bytes to
         × CanCompute station.frame station.rights bytes origin
       → IsAt station.frame station.stack bytes s
-      → At around.text (ends_of station.extent station.frame.places both to origin) from
-      → Runs goal (ends_of station.extent station.frame.places both to origin) from s
-          (Pointed both (value station.frame bytes to) (value station.frame bytes origin) s)
-  unfolding ends_of
-  ends_run true _ _ {bytes} {s = s} _ _ _ =
-      runs_nothing goal {Then = Pointed true _ _ s} (record {
-        points = λ never. absurd (cc only never);
-        changed = record { registers = λ _ _. refl; bytes = λ _ _. refl };
-      })
-  ends_run false to origin {bytes} can standing at = λ rest.
-      two_run {bytes = bytes} to origin can standing at λ t held.
-        rest t (record { points = λ _. (held.first', held.second'); changed = held.changed })
+      → (is_to_near ≡ false → s.register 1 ≡ value station.frame bytes to)
+      → (is_from_near ≡ false → s.register 0 ≡ value station.frame bytes origin)
+      → Gives goal (near_ends station.extent station.frame.places is_to_near is_from_near to origin)
+          (value station.frame bytes to) (value station.frame bytes origin) s
+  unfolding near_ends
+  near_ends_give is_to_near is_from_near to origin {bytes} {s} leaves can standing first second
+      from t others same at rest =
+      let standing_t =
+        still_at {depth = 0} standing (record {
+          registers = λ r idle. others r (apart r 4 refl idle, apart r 5 refl idle);
+          bytes = λ a _. same a;
+        }) in
+      chain goal
+        (end_runs is_to_near to 1 {bytes = bytes} leaves.0 (refl, refl) refl can.0 standing_t
+          (λ is. others 1 (refl, refl) ∙ first is) (first_of at))
+        (λ u one last.
+          end_runs is_from_near origin 0 {bytes = bytes} leaves.1 (refl, refl) refl can.1
+            (still_at {depth = 0} standing_t (sets_changed refl one))
+            (λ is. one.others 0 refl ∙ others 0 (refl, refl) ∙ second is) (rest_of at)
+            λ v two'.
+              last v (record {
+                at_target = two'.others 1 refl ∙ one.has;
+                at_source = two'.has;
+                others = λ r differs. two'.others r differs.0 ∙ one.others r differs.1;
+                bytes = λ a. two'.bytes a ∙ one.bytes a;
+              }))
+        rest
 
   abbrev CopyCode : (is_short : Bool) (size : ℕ) (to origin : Word) → Code
   CopyCode is_short size to origin = elim is_short [
     | true ↦
-        ends_of station.extent station.frame.places
-          (are_near station.extent size to && are_near station.extent size origin) to origin
-        ++ short_copy (side_of station.extent size to) (side_of station.extent size origin) size
+        let is_to_near = are_near station.extent size to in
+        let is_from_near = are_near station.extent size origin in
+        ends_of station.extent station.frame.places is_to_near is_from_near to origin
+        ++ short_copy (side_of station.extent size to) (side_of station.extent size origin)
+          (near_ends station.extent station.frame.places is_to_near is_from_near to origin) size
     | false ↦ two_words station.extent station.frame.places to origin ++ put 2 size ++ all up
   ]
 
@@ -669,24 +757,31 @@ mod _ {around : Around} (goal : Goal around) (station : Station around) where
       rest =
       let target = value station.frame bytes to in
       let source = value station.frame bytes origin in
-      let both = are_near station.extent size to && are_near station.extent size origin in
+      let is_to_near = are_near station.extent size to in
+      let is_from_near = are_near station.extent size origin in
+      let points = near_ends station.extent station.frame.places is_to_near is_from_near to origin in
       chain goal
-        (ends_run both to origin {bytes = bytes} (can_to, can_from) standing (first_of at))
+        (ends_run is_to_near is_from_near to origin {bytes = bytes} (can_to, can_from) standing
+          (first_of at))
         (λ t held last. assume_bytes λ are_bytes.
           let can = can_write station target size may_write in
           let small : size ≤ 64 = grind_qf only is_short in
-          let is_stack = (still_at standing held.changed).stack_pointer in
+          let standing_t = still_at standing held.changed in
+          let is_stack = standing_t.stack_pointer in
           let (to_sits, to_own) = side_sits size 1 to {bytes = bytes} can_to is_stack
-            λ far. (held.points (rw far refl)).0 in
+            held.first' in
           let (from_sits, from_own) = side_sits size 0 origin {bytes = bytes} can_from is_stack
-            λ far. (held.points (grind_qf only far)).1 in
-          short_copies goal t target source size can (can_read station source size may_read)
+            held.second' in
+          short_copies goal t target source size points can (can_read station source size may_read)
             (omega only apart') _ _ (λ is. (to_own is).1) from_own (to_sits, from_sits)
-            (λ some. held.points (not_both size to origin some)) (omega only small) (rest_of at)
+            (near_ends_give is_to_near is_from_near to origin {bytes = bytes}
+              (near_is_leaf size to, near_is_leaf size origin) (can_to, can_from) standing_t
+              held.first' held.second')
+            (omega only small) (rest_of at)
             λ u done.
               last u (
                 ended {size = size} _ _ standing held.changed done may_write
-                  (λ i. finds source size i (still_at standing held.changed) are_bytes may_read)
+                  (λ i. finds source size i standing_t are_bytes may_read)
                   λ _. refl))
         rest
   copies false size to origin bytes from s is_long (can_to, can_from, may_write, may_read, apart') at

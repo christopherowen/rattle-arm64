@@ -206,20 +206,27 @@ add_is_valid rn imm n small =
     grind_qf only (n, small, low)
 
 ordered_are_valid : (size : Size)
-    → (is_valid (emit (ldapr size 3 5)) ≡ true) × (is_valid (emit (stlr size 3 5)) ≡ true)
+    → (is_valid (emit (ldapr size 3 0)) ≡ true)
+      × (is_valid (emit (ldapr size 3 5)) ≡ true)
+      × (is_valid (emit (stlr size 3 1)) ≡ true)
+      × (is_valid (emit (stlr size 3 5)) ≡ true)
 unfolding emit given is_valid
-ordered_are_valid bits8 = (refl, refl)
-ordered_are_valid bits16 = (refl, refl)
-ordered_are_valid bits32 = (refl, refl)
-ordered_are_valid bits64 = (refl, refl)
+ordered_are_valid bits8 = (refl, refl, refl, refl)
+ordered_are_valid bits16 = (refl, refl, refl, refl)
+ordered_are_valid bits32 = (refl, refl, refl, refl)
+ordered_are_valid bits64 = (refl, refl, refl, refl)
 
 mod _ {left end unit : ℕ} (w : Width) (done : ℕ) (is : IsUnit left unit)
     (no_less : unit ≤ byte_count w) (inside : done + byte_count w ≤ end) (short : end ≤ 64) where
   fetch_is_valid : (from : Side) → Reaches from end unit → is_valid (fetch_at from w done) ≡ true
   unfolding fetch_at
-  fetch_is_valid shared _ =
-      valid_join (emit (add_imm 5 0 done)) (emit (ldapr (size_for w) 3 5))
-        (add_is_valid 0 done omega (omega only (inside, short))) (ordered_are_valid (size_for w)).0
+  fetch_is_valid shared _ = shared_is_valid done (omega only (inside, short))
+    where
+      shared_is_valid : (done : ℕ) → done < 2048 → is_valid (fetch_at shared w done) ≡ true
+      shared_is_valid zero _ = (ordered_are_valid (size_for w)).0
+      shared_is_valid (suc less) small =
+          valid_join (emit (add_imm 5 0 (suc less))) (emit (ldapr (size_for w) 3 5))
+            (add_is_valid 0 (suc less) omega small) (ordered_are_valid (size_for w)).1
   fetch_is_valid at_home _ =
       load_is_valid (size_for w) 3 0 _ omega omega (few_units w done (omega only (inside, short)))
   fetch_is_valid (near offset) ends =
@@ -227,9 +234,13 @@ mod _ {left end unit : ℕ} (w : Width) (done : ℕ) (is : IsUnit left unit)
 
   put_is_valid : (to : Side) → Reaches to end unit → is_valid (put_at to w done) ≡ true
   unfolding put_at
-  put_is_valid shared _ =
-      valid_join (emit (add_imm 5 1 done)) (emit (stlr (size_for w) 3 5))
-        (add_is_valid 1 done omega (omega only (inside, short))) (ordered_are_valid (size_for w)).1
+  put_is_valid shared _ = shared_is_valid done (omega only (inside, short))
+    where
+      shared_is_valid : (done : ℕ) → done < 2048 → is_valid (put_at shared w done) ≡ true
+      shared_is_valid zero _ = (ordered_are_valid (size_for w)).2
+      shared_is_valid (suc less) small =
+          valid_join (emit (add_imm 5 1 (suc less))) (emit (stlr (size_for w) 3 5))
+            (add_is_valid 1 (suc less) omega small) (ordered_are_valid (size_for w)).3
   put_is_valid at_home _ =
       store_is_valid (size_for w) 3 1 _ omega omega (few_units w done (omega only (inside, short)))
   put_is_valid (near offset) ends =
