@@ -8,10 +8,10 @@
 -- program holds without it: a function whose code isn't valid is left out, and overflows if it is
 -- called.
 
-from Prim.Native.Nat use Ordering, compare, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from Prim.Native.Nat use Ordering, compare, suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
 from Rattle.assembler.specs.Arm64.Instructions use
-    Instruction, Size, add_imm, bits16, bits32, bits64, bits8, encode, fits, ldapr, load, movk, movz,
-    stlr, store, store_under, sub, sub_imm, three
+    Size, add_imm, bits16, bits32, bits64, bits8, encode, fits, ldapr, load, movk, movz, stlr,
+    store, store_under, sub, sub_imm, three
 from Rattle.assembler.specs.Instructions use Bits16, Bits32, Bits64, Bits8, Width
 from Rattle.assembler.specs.Words use byte_count
 from Rattle.x64_refinement.specs.Convention use word_register
@@ -24,14 +24,13 @@ from RattleMini.Arm64.Words use
 from RattleFunction.Proofs.Blocks use by_test
 from RattleMini.Code use
     Code, Parts, ahead_of, before, both, bytes_in, given, is_valid, longest_piece, merged, nothing,
-    of_size, parts_of, piece, size_of, ◌++◌
+    of_size, parts_of, piece, ◌++◌
 from RattleMini.Frames use Home, Plan, spare_depth
 from RattleMini.Statements.Calls use
     landing, lands_home, link, lower, note, spill_registers
 from RattleMini.Words use Word, below
 from native.Bool use eqb, ltb
-from std.Bool use Bool, false, true, ◌&&◌
-from std.Logic use inl, inr, ◌⊎◌
+from std.Bool use Bool, false, true
 from std.Option use Option, none, some
 from std.Path use refl, ◌≡◌
 

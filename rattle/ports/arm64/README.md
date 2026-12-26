@@ -74,7 +74,7 @@ process doesn't go there. The proof picks one with each item that the linker put
 The seven libraries that `merge.sh` changes have 384 files with 6,445 declarations, and Rattle's library
 about whole programs has 131 files with 2,575. Many of them are Rattle's own, which `merge.sh` and
 `shared.py` change only in their numbers, target or imports, in a few lines about where a function's frame
-has its locals, and for `pieces_never_clash`; 242 files are in `overlay/`. All of them were checked from nothing,
+has its locals and what it saves, and for `pieces_never_clash`; 242 files are in `overlay/`. All of them were checked from nothing,
 without AnTT's cache.
 
 The system calls are those of Rattle's standard library that mean the same on both processors:
@@ -177,8 +177,16 @@ and stores its result. ARM64 has instructions that make this shorter, and these 
 - A home is read or written by one `ldr` or `str` through `sp`, if it is at a multiple of the access's size and at most
   2,047 of these above `sp`. From a function's first instructions to its return, `sp` stays as far below `x29` as the
   frame is large. For any other home, `x29` minus its depth goes in a register first.
-- Copies of up to 64 bytes between two such homes need no pointers.
+- Copies of up to 64 bytes need no pointer to a side that is such a home, and test only the other side's. The byte by byte
+  way, which needs both, sets the one that is missing.
 - Numbers below 2,048 are a part of `add` and `sub`.
+- The address of an item is a number, as the executable is loaded at a fixed place. It goes in a register at once, also for
+  a call. Rattle's backend for x86-64 adds an offset to the image's address, which each function saves in its frame. Here
+  that place in the frame stays unused.
+- A function computes what `sp` will be once, compares that with the stack's limit, and saves `x29` and `x30` before it
+  moves `sp`.
+- A parameter that is a whole word goes from its register right to its home, if that is at most 256 bytes below `x29`, as
+  far as `stur` reaches. Others are put aside first, as all are on x86-64.
 - Of two operands, one is put aside below `sp` only if neither fits in one register while the other is computed.
 
 A home is a place in the frame that MIR has no address of (`is_home` in `overlay/bootstrap/backend/src/Arm64/Words.antt`),
@@ -187,7 +195,9 @@ so no other thread reaches it. All else is read and written as before, with the 
 The theorem would allow a wrong limit here: a function whose offsets don't fit in the instructions would only be left out, as
 described next. So `overlay/bootstrap/proof/src/Arm64/Reaching.antt` proves that they do fit, for each size and for copies, and
 `tests/programs/Homes.antt` has homes at the last offset in reach and at the first beyond it. Limits that are too large by one, for
-any of the four sizes or for copies, fail in both.
+any of the four sizes or for copies, fail in both. The same file has the lemmas for what a function does first, and the same
+program a frame at the last size that one `sub` takes from `sp`, one at the first beyond it, and parameters 256 and 264 bytes
+below `x29`. With 2,048 allowed for that `sub`, the theorem still holds, and the lemma and the program fail.
 
 ## What it can't compile
 
@@ -545,7 +555,8 @@ The compiler also writes an x86-64 executable. Don't use that one: its verdict i
 - The stack's shadow is `2 ^ 14` times as large as the stack, where x86-64 has `2 ^ 15`, so that it still ends below
   `2 ^ 64`.
 - The executable is loaded at a fixed address, `0x400000`, so the linker fills in all pointers, and the
-  start code has none to fill in. The file still has Rattle's list of pointers, which nothing reads.
+  start code has none to fill in, and functions have the addresses of items as numbers. The file still has Rattle's list of
+  pointers, which nothing reads.
 - A program finds its arguments and environment through addresses that the start code stores, as on x86-64.
 - `x29` is the frame pointer, `x28` the thread pointer and `x27` the stack's limit. The place for a
   result that goes by address is in `x8`.

@@ -6,8 +6,8 @@
 -- The code of a call, up to the callee's first instruction.
 
 from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
-from Rattle.assembler.specs.Arm64.Instructions use add_imm, call_to
-from Rattle.assembler.specs.Lemmas.Running use after_an_instruction, assume_valid, assume_words, same_address
+from Rattle.assembler.specs.Arm64.Instructions use call_to
+from Rattle.assembler.specs.Lemmas.Running use after_an_instruction, assume_valid, same_address
 from Rattle.assembler.specs.Loaded use Linked, Text
 from Rattle.assembler.specs.Machine use Core, set_register
 from Rattle.assembler.specs.Running use From, Goal
@@ -27,7 +27,7 @@ from RattleMiniProof.Activation.Changes use
     IsHome, is_ordered, with_scratch
 from RattleMiniProof.Activation.Trees use world_on
 from RattleMiniProof.Arm64.Accesses use goes_under
-from RattleMiniProof.Arm64.Running use emitted, run
+from RattleMiniProof.Arm64.Running use emitted
 from RattleMiniProof.Arm64.Worlds use counted, run_code, then_mir
 from RattleMiniProof.Control.Arguments.Filling use
     AreFilled, AreInside, passes_all, rank, sets_own

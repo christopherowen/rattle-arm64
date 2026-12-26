@@ -7,7 +7,7 @@
 
 from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
 from Rattle.assembler.specs.Follows use core_of
-from Rattle.assembler.specs.Arm64.Instructions use add_imm, call_to
+from Rattle.assembler.specs.Arm64.Instructions use call_to
 from Rattle.assembler.specs.Lemmas.Running use
     after_an_instruction, assume_valid, forget_instruction, from_state, same_address
 from Rattle.assembler.specs.Loaded use IsUserAddress, Linked
@@ -48,7 +48,6 @@ from RattleMiniProof.Activation.Changes use
     IsHome, arguments_top, home_facts, is_ordered, with_others_changes
 from RattleMiniProof.Activation.Trees use along, at_address, performing, world_on
 from RattleMiniProof.Arm64.Accesses use goes_under
-from RattleMiniProof.Arm64.Running use run
 from RattleMiniProof.Arm64.Worlds use counted, run_code, then_mir
 from RattleMiniProof.Control.Arguments.Calling use
     keeps_other, ready_to_go, size_of_call

@@ -24,8 +24,7 @@ from RattleMiniProof.Arm64.Leaves use
 from RattleMiniProof.Arm64.Ordered use stores_ordered
 from RattleMiniProof.Arm64.Running use
     AreWords, Goal, Runs, assume_bytes, assume_words, run, same_place
-from RattleMiniProof.Arm64.Station use
-    Changed, IsAt, Station, read_same, still_at, then_changed
+from RattleMiniProof.Arm64.Station use Changed, IsAt, Station, still_at, then_changed
 from RattleMiniProof.Arm64.Streams use
     CanTouch, IsWhole, can_read, can_write, go_store_at
 from RattleMiniProof.Arm64.Words use

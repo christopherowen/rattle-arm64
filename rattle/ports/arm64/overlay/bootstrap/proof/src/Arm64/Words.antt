@@ -5,17 +5,16 @@
 
 -- A word's code computes its value.
 
-from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
 from Rattle.assembler.specs.Words use byte_count, load as read
 from RattleMini.Arm64.Code use ahead, ahead_if_zero, emit
-from Rattle.assembler.specs.Arm64.Instructions use add_imm, load_under, three
-use Rattle.assembler.specs.Arm64.Instructions as A64
-from Rattle.assembler.specs.Arm64.Machine use Around, Core, all_from, at_under
+from Rattle.assembler.specs.Arm64.Instructions use add_imm
+from Rattle.assembler.specs.Arm64.Machine use Around, Core
 from RattleMiniProof.Arm64.Comparison use compares
 from RattleMiniProof.Arm64.Division use divides
 from RattleMiniProof.Arm64.Jumps use ahead_size, jumps, jumps_if_zero
 from RattleMiniProof.Arm64.Leaves use
-    Sets, apart, chain, leaf_runs, put_runs, sets, sets_as, sets_changed, small_runs
+    Sets, chain, leaf_runs, put_runs, sets, sets_as, sets_changed, small_runs
 from RattleMiniProof.Arm64.Operators use Gives, binary_runs, unary_runs
 from RattleMiniProof.Arm64.Ordered use loads_ordered
 from RattleMiniProof.Arm64.Running use From, Goal, Runs, assume_words, run, same_place
