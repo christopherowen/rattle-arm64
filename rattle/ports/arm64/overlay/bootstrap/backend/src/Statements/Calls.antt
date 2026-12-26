@@ -21,7 +21,7 @@ from RattleMini.Arm64.Words use into, is_near, item_address, leaf_code, store_ne
 use RattleMini.Arm64.Words as Arm64
 from RattleMini.Code use Code, given, invalid, mention, nothing, size_of, ◌++◌
 from RattleMini.Commands use command_code
-from RattleMini.Frames use Home, Plan, image_depth, result_depth, spare_depth
+from RattleMini.Frames use Home, Plan, result_depth, spare_depth
 from RattleMini.Item use Item, Places, routine_item
 from RattleMini.Objects use object, size
 use RattleMini.Operands
@@ -95,7 +95,7 @@ leave =
 
 mod _ (places : Places) where
   unfoldable pub go_to : Item → Code
-  go_to item = item_address places item ++ emit (jump_to 0)
+  go_to item = item_address places item 0 ++ emit (jump_to 0)
 
   -- It needs no frame, so it knows where the program is loaded.
   unfoldable pub jump_far : (target : Option ℕ) → Code
@@ -111,10 +111,14 @@ mod _ (places : Places) where
   unfoldable pub stub : (start : ℕ) → Code
   stub _ = to_overflow
 
+  -- Leaves in `x16` what is called.
+  unfoldable pub aim : (extent : ℕ) → (target : Word) → Code
+  aim _ (address_of item) = item_address places item 16
+  aim extent target = into extent places target 0 ++ emit (add_imm 16 0 0)
+
   unfoldable pub call_code : Plan → (target : Word) → List Passed → (result : Home) → Code
   call_code plan target passed result =
-      given (leb (plan.limit + 8 * (length passed - 6)) plan.size) (into plan.size places target 0)
-      ++ emit (add_imm 16 0 0)
+      given (leb (plan.limit + 8 * (length passed - 6)) plan.size) (aim plan.size target)
       ++ pass_all plan.size 0 passed
       ++ under_frame 8 result.depth
       ++ emit (call_to 16)
@@ -165,10 +169,7 @@ link =
     ++ emit (add_imm A64.sp 16 0)
 
 unfoldable pub note : Code
-note =
-    Arm64.put 16 image_start
-    ++ emit (store_under 16 29 image_depth)
-    ++ emit (store_under 8 29 result_depth)
+note = emit (store_under 8 29 result_depth)
 
 unfoldable pub prologue : Places → Plan → (parameters start : ℕ) → Code
 prologue places plan parameters _ =

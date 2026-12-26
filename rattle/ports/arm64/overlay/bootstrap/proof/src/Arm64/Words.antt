@@ -20,9 +20,9 @@ from RattleMiniProof.Arm64.Operators use Gives, binary_runs, unary_runs
 from RattleMiniProof.Arm64.Ordered use loads_ordered
 from RattleMiniProof.Arm64.Running use From, Goal, Runs, assume_words, run, same_place
 from RattleMiniProof.Arm64.Station use
-    Changed, IsAt, Station, all_allowed, is_multiple, read_same, reloads, set_changed, shallower, slot, spill_fits,
-    spills, still_aside, still_at, then_changed
+    Changed, IsAt, Station, read_same, reloads, set_changed, shallower, slot, spill_fits, spills, still_aside, still_at, then_changed
 from RattleMiniProof.Arm64.Streams use can_read
+from RattleMini.Arm64.Code use image_start
 from RattleMini.Arm64.Words use
     binary_code, dividing, in_half, into, is_home, is_leaf, is_small, is_working, item_address,
     leaf_code, load_ordered, comparison, put, reload, spill, with_small
@@ -35,7 +35,6 @@ from RattleMiniProof.Machine.Meaning use
     AllIn, CanApply, CanCompute, address_for, apply, compared, half_of, joined, value
 from RattleMiniProof.Machine.Placed use
     At, first_of, given_code, not_invalid, past, past-join, rest_of, was_given
-from RattleMini.Frames use image_depth
 from native.Bool use eqb
 from std.Bool use Bool, cond, false, true
 from std.Option use Option, none, some
@@ -142,61 +141,35 @@ mod _ {around : Around} (goal : Goal around) (station : Station around) {bytes :
       leaf_runs goal station word 0 is (refl, refl) refl can standing at λ t it.
         rest t (record { has = it.has; changed = sets_changed refl it })
 
-  finds_item : (item : Item) (depth : ℕ)
-      → Computes (item_address station.frame.places item) (address_for station.frame item) depth
+  -- `movz` and `movk` put the item's address in a register.
+  pub item_runs : (item : Item) (r : ℕ) {from : ℕ} {s : Core}
+      → At around.text (item_address station.frame.places item r) from
+      → Runs goal (item_address station.frame.places item r) from s
+          (Sets r (address_for station.frame item) s)
   unfolding item_address
-  finds_item item depth from s standing at rest = by_place (station.frame.places item) refl
+  item_runs item r {from} {s} at rest = by_place (station.frame.places item) refl
     where
       by_place : (place : Option ℕ) → station.frame.places item ≡ place → From goal from s
       by_place none is_place = absurd (not_invalid (rw is_place at (rest_of at)))
-      by_place (some offset) is_place = assume_words λ words.
+      by_place (some offset) is_place =
           let own = rw is_place at (rest_of at) in
-          let (passes, same) = was_given _ _ own in
-          let both = given_code _ _ own in
-          let second = rest_of both in
-          let (near, is_low) = station.fits.places item offset is_place in
-          let image = station.frame.image in
-          let pointer = station.frame.pointer in
-          let there : at_under 29 image_depth s ≡ pointer - image_depth =
-            rw standing.pointer (omega only (station.has_room, station.fits.pointer)) in
-          let whole =
-            is_multiple 8 (pointer - image_depth)
-              (omega only (station.is_even, station.has_room)) in
-          let owns : all_from around.may_write 8 (pointer - image_depth) ≡ true =
-            all_allowed around.may_write 8 _ station.writes_image in
-          let may : all_from around.may_read 8 (pointer - image_depth) ≡ true =
-            all_allowed around.may_read 8 _ station.reads_image in
-          let has_image : read 8 (pointer - image_depth) s.bytes ≡ image =
-            read_same 8 _ s.bytes bytes
-              (λ a above _. standing.has_bytes a (omega only (above, station.has_room)))
-            ∙ standing.image in
+          let (_, same) = was_given _ _ own in
+          let (_, is_low) = station.fits.places item offset is_place in
           let start : past (mention item) from ≡ from = omega only in
-          let ends : past (item_address station.frame.places item) from
-              ≡ past (emit (three A64.add 0 0 16))
-                  (past (put 16 offset)
-                    (past (emit (load_under 0 29 image_depth)) (past (mention item) from))) =
+          let ends : past (item_address station.frame.places item r) from
+              ≡ past (put r (image_start + offset)) (past (mention item) from) =
             past-join (mention item) _ from
-            ∙ rw is_place (
-                ap (λ it. past it (past (mention item) from)) same
-                ∙ past-join _ _ _
-                ∙ past-join _ _ _) in
+            ∙ rw is_place (ap (λ it. past it (past (mention item) from)) same) in
+          let is_address : (image_start + offset) % 2 ^ 64 ≡ address_for station.frame item =
+            rw is_place (omega only (is_low, station.is_placed)) in
           same_place start (
-            run (load_under 0 29 image_depth) (first_of both) (rw (there, whole, may, owns) refl) refl (
-              put_runs goal 16 offset (first_of second) λ t it.
-                let base : t.register 0 ≡ image =
-                  it.others 0 refl ∙ rw (there, has_image) (omega only is_low) in
-                run (three A64.add 0 0 16) (rest_of second) refl refl (
-                  same_place ends (
-                    rest _ (
-                      record {
-                        has = rw (base, it.has, is_place) (omega only (near, is_low));
-                        changed =
-                          then_changed (set_changed 0 _ refl)
-                            (then_changed (sets_changed refl it) (record {
-                              registers = λ r idle. rw (apart r 0 refl idle) refl;
-                              bytes = λ _ _. refl;
-                            }));
-                      })))))
+            put_runs goal r (image_start + offset) (given_code _ _ own) λ t it.
+              same_place ends (rest t (subst (λ n. Sets r n s t) is_address it)))
+
+  finds_item : (item : Item) (depth : ℕ)
+      → Computes (item_address station.frame.places item 0) (address_for station.frame item) depth
+  finds_item item depth _ _ _ at rest =
+      item_runs item 0 at λ t it. rest t (record { has = it.has; changed = sets_changed refl it })
 
   operand_leaf : (op : Binary) (a b' : Word) (depth : ℕ)
       → is_leaf b' ≡ true

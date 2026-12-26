@@ -16,14 +16,15 @@
 from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
 from Rattle.assembler.specs.Instructions use Bits16, Bits32, Bits64, Bits8, Width
 from Rattle.assembler.specs.Words use byte_count
-from RattleMini.Arm64.Code use ahead, ahead_if, ahead_if_zero, emit, if_zero, until_zero
+from RattleMini.Arm64.Code use
+    ahead, ahead_if, ahead_if_zero, emit, if_zero, image_start, until_zero
 from Rattle.assembler.specs.Arm64.Instructions use
     Size, adcs, add_imm, adds, asr, bits16, bits32, bits64, bits8, clz, cmp, cset, eor, eq, ldapr, lo,
     load_under, lsl, lsr, lt, movk, movz, msub, mul, orr, rbit, sbcs, store_under, sub_imm, subs,
     sxtb, sxth, sxtw, three, two, udiv, umulh, uxtb, uxth, uxtw
 use Rattle.assembler.specs.Arm64.Instructions as A64
 from RattleMini.Code use Code, given, invalid, mention, nothing, size_of, ◌++◌
-from RattleMini.Frames use image_depth, temporary_bytes
+from RattleMini.Frames use temporary_bytes
 from RattleMini.Item use Item, Places
 from RattleMini.Words use
     Binary, Half, Unary, Word, above, add, address_of, and, below, binary, choose, compare_bytes,
@@ -282,13 +283,10 @@ leaf_code extent (load w address) r = elim (is_near extent w address) [
 leaf_code extent (binary op a b) r = leaf_code extent a r ++ with_small op b r
 leaf_code _ _ _ = invalid
 
-unfoldable pub item_address : Places → Item → Code
-item_address places item = mention item ++ elim (places item) [
-  | some offset ↦
-      given (ltb offset (2 ^ 31))
-        (emit (load_under 0 frame_register image_depth)
-          ++ put 16 offset
-          ++ emit (three A64.add 0 0 16))
+-- A program always lies in the same place, so an item's address is a number.
+unfoldable pub item_address : Places → Item → (r : ℕ) → Code
+item_address places item r = mention item ++ elim (places item) [
+  | some offset ↦ given (ltb offset (2 ^ 31)) (put r (image_start + offset))
   | none ↦ invalid
 ]
 
@@ -298,7 +296,7 @@ mod _ (extent : ℕ) (places : Places) where
   into (below offset) _ = leaf_code extent (below offset) 0
   into (above offset) _ = leaf_code extent (above offset) 0
   into thread_pointer _ = leaf_code extent thread_pointer 0
-  into (address_of item) _ = item_address places item
+  into (address_of item) _ = item_address places item 0
   into (load w address) depth = elim (is_home (byte_count w) w address) [
     | true ↦ leaf_code extent (load w address) 0
     | false ↦ into address depth ++ load_ordered w

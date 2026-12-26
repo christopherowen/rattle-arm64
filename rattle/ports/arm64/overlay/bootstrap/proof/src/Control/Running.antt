@@ -6,24 +6,24 @@
 -- Running words and commands inside a function.
 
 from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
-from Rattle.assembler.specs.Arm64.Instructions use add, jump_to, load_under, three
-from Rattle.assembler.specs.Lemmas.Running use assume_valid, same_address
+from Rattle.assembler.specs.Arm64.Instructions use add_imm, jump_to
+from Rattle.assembler.specs.Lemmas.Running use assume_valid, assume_words, same_address
 from Rattle.assembler.specs.Loaded use IsUserAddress, Linked
-from Rattle.assembler.specs.Machine use Core, load
+from Rattle.assembler.specs.Machine use Core, set_register
 from Rattle.assembler.specs.Running use From, Goal, Runner, World
 from RattleDenotation.Expressions use Locals
 from RattleFunction.Agreement use IsWellFormed
 use RattleFunction.Frames as Stack
 from RattleFunction.Proofs.Blocks use by_test
 from RattleMachine.Thread use Thread
-from RattleMini.Arm64.Code use ahead_if_zero, emit, jump_over
+from RattleMini.Arm64.Code use ahead_if_zero, emit, image_start, jump_over
 from RattleMini.Arm64.Words use into, item_address, jump_if_zero, put
 from RattleMini.Code use given, invalid, ◌++◌
 from RattleMini.Commands use command_code
 from RattleFunction.Operations use is_writable
-from RattleMini.Frames use image_depth, temporary_bytes
+from RattleMini.Frames use temporary_bytes
 from RattleMini.Item use Item
-from RattleMini.Statements.Calls use go_to
+from RattleMini.Statements.Calls use aim, go_to
 from RattleMini.Words use Command, Word, address_of
 from RattleMiniProof.Activation.Changes use
     arguments_top, frame_fits, is_even, is_ordered, is_unreachable, with_scratch
@@ -32,9 +32,10 @@ use RattleMiniProof.Host as Host
 from RattleMiniProof.Host use is_code, runner_of
 from RattleMiniProof.Arm64.Commands use command_runs
 from RattleMiniProof.Arm64.Jumps use jumps, jumps_if_zero
-from RattleMiniProof.Arm64.Running use step_to
+from RattleMiniProof.Arm64.Leaves use sets_changed
+from RattleMiniProof.Arm64.Running use run, step_to
 from RattleMiniProof.Arm64.Station use Changed, IsAt, Station
-from RattleMiniProof.Arm64.Words use word_runs
+from RattleMiniProof.Arm64.Words use item_runs, word_runs
 from RattleMiniProof.Arm64.Worlds use
     around, code_goal, readable_is_low, run_code, then_mir, writable_is_low, writable_is_readable
 from RattleMiniProof.Invariant use
@@ -43,8 +44,8 @@ from RattleMiniProof.Invariant use
 from RattleMiniProof.Machine.Meaning use CanCompute, CanRun, address_for, after, value
 from RattleMiniProof.Machine.Placed use
     At, first_of, not_invalid, past, past-join, rest_of, size_of-nothing
-from RattleMiniProof.Machine.Processor use IsAside, KeepsSaved, Kept
-from native.Bool use ltb
+from RattleMiniProof.Machine.Processor use IsAside, KeepsSaved, Kept, is_saved
+from native.Bool use eqb, ltb
 from std.Bool use false, true
 from std.List use List
 from std.Logic use inl, inr
@@ -81,14 +82,11 @@ mod _ {linked : Linked} {this : Activation linked} where
   is_aside _ is_not = grind_qf only (is_not, (is_ordered this).has_reserve)
 
   pub is_at : {s : Core}
-      → HasRegisters this s
-      → load 8 (frame_pointer this - image_depth) s.bytes ≡ linked.start
-      → IsAt (the_frame this) (stack_pointer this) s.bytes s
-  is_at has image = record {
+      → HasRegisters this s → IsAt (the_frame this) (stack_pointer this) s.bytes s
+  is_at has = record {
     pointer = has.rbp;
     thread = has.others 28 refl;
     stack_pointer = has.rsp;
-    image = image;
     has_bytes = λ _ _. refl;
   }
 
@@ -113,13 +111,7 @@ mod _ {linked : Linked} {this : Activation linked} where
               writable_is_readable (world_on this frames thread h) address
                 (temporaries address low high);
           writes_temporaries = temporaries;
-          reads_image = λ address low high.
-              writable_is_readable (world_on this frames thread h) address (
-                own address (omega only (low, order.has_frame, order.has_plan))
-                  (omega only (high, order.has_return)));
-          writes_image = λ address low high.
-              own address (omega only (low, order.has_frame, order.has_plan))
-                (omega only (high, order.has_return));
+          is_placed = this.host.starts_there;
           writes_homes = λ address low high.
               own address (omega only (low, order.has_frame, order.has_plan))
                 (omega only (high, order.has_frame, order.has_plan, order.has_return));
@@ -160,18 +152,17 @@ mod _ {linked : Linked} {this : Activation linked} where
         → IsLaidOut this scope h.memory bytes
         → At linked.text (command_code this.plan.size this.host.places command) from
         → HasRegisters this s
-        → load 8 (frame_pointer this - image_depth) s.bytes ≡ linked.start
         → CanRun (the_frame this) (rights_in this h) s.bytes command
         → ((t : Core)
             → HasRegisters this t
             → AgreeOutside this t.bytes (after (the_frame this) command s.bytes)
             → Reaching (past (command_code this.plan.size this.host.places command) from) t)
         → Reaching from s
-    run_command command frame code has image can rest = assume_valid λ valid.
+    run_command command frame code has can rest = assume_valid λ valid.
         run_code (
           command_runs (code_goal goal (world_on this frames thread h))
             (station_of frames thread h frame valid.well_formed) command s.bytes from s can code
-            (is_at has image)
+            (is_at has)
             λ t ended. then_mir (
               rest t
                 (still_has_registers has λ r is. ended.registers r (grind_qf only is))
@@ -185,8 +176,7 @@ mod _ {linked : Linked} {this : Activation linked} where
             → Reaching (past (command_code this.plan.size this.host.places command) from) t)
         → Reaching from s
     run_owed command code owed rest =
-        run_command command (owed.gives _ λ _ _. refl).is_laid_out code owed.registers
-          owed.has_image owed.can_run
+        run_command command (owed.gives _ λ _ _. refl).is_laid_out code owed.registers owed.can_run
           λ t has same. rest t (record { registers = has; frame = owed.gives t.bytes same })
 
     mod _ {locals : Locals} (ready : Ready this scope locals h.memory s) where
@@ -220,7 +210,7 @@ mod _ {linked : Linked} {this : Activation linked} where
           run_code (
             word_runs (code_goal goal (world_on this frames thread h))
               (station_of frames thread h ready.frame.is_laid_out valid.well_formed) word 0 can from
-              s (is_at ready.registers ready.frame.is_laid_out.has_image) code
+              s (is_at ready.registers) code
               λ t it.
                 let (still, same) = still_ready valid.well_formed (was_kept it.changed) in
                 then_mir (rest t it.has still same))
@@ -254,24 +244,71 @@ mod _ {linked : Linked} {this : Activation linked} where
                     same_address (past-join first second from)
                       (if_not (λ is_zero. is_not (has ∙ is_zero)) t still)))
 
+      -- `x16` is what a call goes to.
+      abbrev Aims : (target : Word) → Type 0
+      Aims target =
+          At linked.text (aim this.host.places this.plan.size target) from
+          → CanCompute (the_frame this) (rights_in this h) s.bytes target
+          → ((t : Core)
+              → t.register 16 ≡ value (the_frame this) s.bytes target
+              → Ready this scope locals h.memory t
+              → AgreeOutside this t.bytes s.bytes
+              → Reaching (past (aim this.host.places this.plan.size target) from) t)
+          → Reaching from s
+
+      aims_at_word : (target : Word)
+          → let first = into this.plan.size this.host.places target 0 in
+            let code = first ++ emit (add_imm 16 0 0) in
+            At linked.text code from
+            → CanCompute (the_frame this) (rights_in this h) s.bytes target
+            → ((t : Core)
+                → t.register 16 ≡ value (the_frame this) s.bytes target
+                → Ready this scope locals h.memory t
+                → AgreeOutside this t.bytes s.bytes
+                → Reaching (past code from) t)
+            → Reaching from s
+      aims_at_word target code can rest =
+          let first = into this.plan.size this.host.places target 0 in
+          run_word target (first_of code) can λ t has still same. assume_words λ words.
+            run_code (
+              run (add_imm 16 0 0) (rest_of code) refl refl (then_mir (
+                same_address (past-join first (emit (add_imm 16 0 0)) from) (
+                  rest (set_register 16 (t.register 0 + 0) t) (omega only (has, words.register 0))
+                    (record {
+                      registers = still_has_registers still.registers λ r is. rw (is_other r is) refl;
+                      frame = still.frame;
+                    })
+                    same))))
+        where
+          is_other : (r : ℕ) → is_saved r ≡ true → eqb r 16 ≡ false
+          is_other r is = grind_qf only is
+
+      pub run_aim : (target : Word) → Aims target
+      unfolding aim value
+      run_aim (address_of item) code _ rest = assume_valid λ valid.
+          run_code (
+            item_runs (code_goal goal (world_on this frames thread h))
+              (station_of frames thread h ready.frame.is_laid_out valid.well_formed) {bytes = s.bytes}
+              item 16 code
+              λ t it.
+                let (still, same) =
+                  still_ready valid.well_formed (was_kept (sets_changed {depth = 0} refl it)) in
+                then_mir (rest t it.has still same))
+      run_aim target code can rest = aims_at_word target code can rest
+
       -- Code that names an item is valid only if the item has a place.
-      pub has_place : (item : Item) {at : ℕ}
-          → At linked.text (into this.plan.size this.host.places (address_of item) 0) at
+      pub has_place : (item : Item) (r : ℕ) {at : ℕ}
+          → At linked.text (item_address this.host.places item r) at
           → Host.IsAt linked.start this.host.places item
               (value (the_frame this) s.bytes (address_of item))
-      unfolding into item_address value
-      has_place item code = by_place (this.host.places item) refl (rest_of code)
+      unfolding item_address value
+      has_place item r code = by_place (this.host.places item) refl (rest_of code)
         where
           by_place : {at : ℕ} (found : Option ℕ)
               → this.host.places item ≡ found
               → At linked.text
                   (elim found [
-                    | some offset ↦
-                        given
-                          (ltb offset (2 ^ 31))
-                          (emit (load_under 0 29 image_depth)
-                            ++ put 16 offset
-                            ++ emit (three add 0 0 16))
+                    | some offset ↦ given (ltb offset (2 ^ 31)) (put r (image_start + offset))
                     | none ↦ invalid
                   ])
                   at
@@ -288,7 +325,7 @@ mod _ {linked : Linked} {this : Activation linked} where
           → Reaching from s
       unfolding go_to CanCompute into item_address
       run_go_to item is_code code rest =
-          let placed = has_place item (first_of code) in
+          let placed = has_place item 0 (first_of code) in
           run_word (address_of item) (first_of code) tt λ t has _ _.
             let is_whole = this.host.code_is_whole item _ is_code placed in
             run_code (

@@ -17,14 +17,13 @@ from RattleFunction.Agreement use has_byte, is_private
 from RattleFunction.Proofs.Blocks use any_at
 from RattleFunction.Proofs.Frame use InFrame, frame_at_start, is_spill, no_slots
 from RattleMachine.Thread use Thread
-from RattleMini.Arm64.Code use emit, image_start
-from RattleMini.Arm64.Words use put
+from RattleMini.Arm64.Code use emit
 from RattleMini.Code use Code, nothing
-from RattleMini.Frames use image_depth, result_depth, spare_depth
+from RattleMini.Frames use result_depth, spare_depth
 from RattleMini.Statements.Calls use link, note, spill_registers
 from RattleMiniProof.Activation.Changes use arguments_top, is_even, is_ordered, same_load
 from RattleMiniProof.Activation.Trees use world_on
-from RattleMiniProof.Arm64.Accesses use puts, stores_under
+from RattleMiniProof.Arm64.Accesses use stores_under
 from RattleMiniProof.Arm64.Running use run, same_place
 from RattleMiniProof.Arm64.Worlds use run_code, then_mir
 from RattleMiniProof.Control.Entering.Start use outermost
@@ -114,7 +113,6 @@ mod _ {linked : Linked} (this : Activation linked) where
     pub has_return_address :
         load 8 (frame_pointer this + 8) s.bytes ≡ (entry_core this).register 30
     pub saves_rbp : load 8 (frame_pointer this) s.bytes ≡ (entry_core this).register 29
-    pub has_image : load 8 (frame_pointer this - image_depth) s.bytes ≡ linked.start
     pub has_result :
         load 8 (frame_pointer this - result_depth) s.bytes ≡ (entry_core this).register 8
     pub spilled : (index : ℕ)
@@ -130,7 +128,6 @@ mod _ {linked : Linked} (this : Activation linked) where
     in_frame = in_frame s.bytes opened.keeps_rest;
     has_return_address = opened.has_return_address;
     saves_rbp = opened.saves_rbp;
-    has_image = opened.has_image;
     has_result_address = opened.has_result;
   }
 
@@ -185,7 +182,6 @@ mod _ {linked : Linked} (this : Activation linked) where
               keeps_rest = now.keeps_rest;
               has_return_address = now.has_return_address;
               saves_rbp = now.saves_rbp;
-              has_image = now.has_image;
               has_result = now.has_result;
               spilled = λ other _ is_register.
                   now.spilled other (grind_qf only (fails, is_register)) is_register;
@@ -215,7 +211,6 @@ mod _ {linked : Linked} (this : Activation linked) where
                     writes.keeps a (omega only (outside, facts)) ∙ now.keeps_rest a outside;
                 has_return_address = still _ (omega only facts) ∙ now.has_return_address;
                 saves_rbp = still _ (omega only facts) ∙ now.saves_rbp;
-                has_image = still _ (omega only facts) ∙ now.has_image;
                 has_result = still _ (omega only facts) ∙ now.has_result;
                 spilled = λ other inside is_register.
                     let cases : (other < index) ⊎ (other ≡ index) = omega only inside in
@@ -247,17 +242,14 @@ mod _ {linked : Linked} (this : Activation linked) where
         let old = lowered.has_old in
         let after_one = rest_of linking in
         let after_two = rest_of after_one in
-        let after_put = rest_of noting in
         let base = s.register 29 in
         let back = s.register 30 in
         let place = s.register 8 in
         let one = stored 8 top base s.bytes in
         let two = stored 8 (top + 8) back one in
-        let three = stored 8 (top - 8) image_start two in
         let first = stored_writes 8 top base s.bytes in
         let second = stored_writes 8 (top + 8) back one in
-        let third = stored_writes 8 (top - 8) image_start two in
-        let fourth = stored_writes 8 (top - 16) place three in
+        let third = stored_writes 8 (top - 16) place two in
         saves 17 29 16 top base from s refl refl (first_of linking) (omega only (old, is_deep)) omega
           whole (omega only is_deep) (
           saves 17 30 8 (top + 8) back _ _ refl refl (first_of after_one) (omega only (old, is_deep))
@@ -265,62 +257,50 @@ mod _ {linked : Linked} (this : Activation linked) where
             run_code (
               run (sub_imm 29 17 16) (first_of after_two) refl refl (
                 run (add_imm 31 16 0) (rest_of after_two) refl refl (
-                  same_place (link_ends from) (
-                    puts 16 image_start omega (first_of noting) (then_mir (
-                      let is_top : (s.register 17 + (2 ^ 64 - 16)) % 2 ^ 64 ≡ top =
-                        omega only (old, is_deep, order.is_low) in
-                      saves 29 16 8 (top - 8) image_start _ _ refl refl (first_of after_put)
-                        (omega only (is_top, is_deep)) omega (omega only whole) (omega only is_deep) (
-                        saves 29 8 16 (top - 16) place _ _ refl refl (rest_of after_put)
-                          (omega only (is_top, is_deep)) omega (omega only whole) (omega only is_deep) (
-                          same_address (note_ends from) (
-                            rest _ (record {
-                              registers = record {
-                                rsp = omega only (lowered.has_low, order.is_low, order.has_frame);
-                                rbp = is_top;
-                                others = λ r is_kept.
-                                    let differs : (eqb r 16 ≡ false) × (eqb r 17 ≡ false)
-                                        × (eqb r 31 ≡ false) × (eqb r 29 ≡ false) =
-                                      grind_qf only is_kept in
-                                    rw (differs.0, differs.2, differs.3)
-                                      (lowered.others r differs.0 differs.1);
-                              };
-                              keeps_incoming = λ r is_in.
-                                  let differs : (eqb r 16 ≡ false) × (eqb r 17 ≡ false)
-                                      × (eqb r 31 ≡ false) × (eqb r 29 ≡ false) =
-                                    grind_qf only is_in in
-                                  rw (differs.0, differs.2, differs.3)
-                                    (lowered.others r differs.0 differs.1);
-                              keeps_rest = λ a outside.
-                                  fourth.keeps a (omega only (outside, is_deep))
-                                  ∙ third.keeps a (omega only (outside, is_deep))
-                                  ∙ second.keeps a (omega only (outside, is_deep))
-                                  ∙ first.keeps a (omega only outside)
-                                  ∙ λ i. lowered.bytes i a;
-                              has_return_address =
-                                  load_unchanged 8 (top + 8) fourth (omega only is_deep)
-                                  ∙ load_unchanged 8 (top + 8) third (omega only is_deep)
-                                  ∙ omega only
-                                      (load-stored 8 (top + 8) back one, words.register 30,
-                                        lowered.others 30 refl refl);
-                              saves_rbp =
-                                  load_unchanged 8 top fourth (omega only is_deep)
-                                  ∙ load_unchanged 8 top third (omega only is_deep)
-                                  ∙ load_unchanged 8 top second (omega only is_deep)
-                                  ∙ omega only
-                                      (load-stored 8 top base s.bytes, words.register 29,
-                                        lowered.others 29 refl refl);
-                              has_image =
-                                  load_unchanged 8 (top - 8) fourth (omega only is_deep)
-                                  ∙ omega only
-                                      (load-stored 8 (top - 8) image_start two,
-                                        this.host.starts_there);
-                              has_result =
-                                  omega only
-                                    (load-stored 8 (top - 16) place three, words.register 8,
-                                      lowered.others 8 refl refl);
-                              spilled = λ _ never. absurd (omega only never);
-                            }))))))))))))
+                  same_place (link_ends from) (then_mir (
+                    let is_top : (s.register 17 + (2 ^ 64 - 16)) % 2 ^ 64 ≡ top =
+                      omega only (old, is_deep, order.is_low) in
+                    saves 29 8 16 (top - 16) place _ _ refl refl noting
+                      (omega only (is_top, is_deep)) omega (omega only whole) (omega only is_deep) (
+                        rest _ (record {
+                          registers = record {
+                            rsp = omega only (lowered.has_low, order.is_low, order.has_frame);
+                            rbp = is_top;
+                            others = λ r is_kept.
+                                let differs : (eqb r 16 ≡ false) × (eqb r 17 ≡ false)
+                                    × (eqb r 31 ≡ false) × (eqb r 29 ≡ false) =
+                                  grind_qf only is_kept in
+                                rw (differs.2, differs.3)
+                                  (lowered.others r differs.0 differs.1);
+                          };
+                          keeps_incoming = λ r is_in.
+                              let differs : (eqb r 16 ≡ false) × (eqb r 17 ≡ false)
+                                  × (eqb r 31 ≡ false) × (eqb r 29 ≡ false) =
+                                grind_qf only is_in in
+                              rw (differs.2, differs.3)
+                                (lowered.others r differs.0 differs.1);
+                          keeps_rest = λ a outside.
+                              third.keeps a (omega only (outside, is_deep))
+                              ∙ second.keeps a (omega only (outside, is_deep))
+                              ∙ first.keeps a (omega only outside)
+                              ∙ λ i. lowered.bytes i a;
+                          has_return_address =
+                              load_unchanged 8 (top + 8) third (omega only is_deep)
+                              ∙ omega only
+                                  (load-stored 8 (top + 8) back one, words.register 30,
+                                    lowered.others 30 refl refl);
+                          saves_rbp =
+                              load_unchanged 8 top third (omega only is_deep)
+                              ∙ load_unchanged 8 top second (omega only is_deep)
+                              ∙ omega only
+                                  (load-stored 8 top base s.bytes, words.register 29,
+                                    lowered.others 29 refl refl);
+                          has_result =
+                              omega only
+                                (load-stored 8 (top - 16) place two, words.register 8,
+                                  lowered.others 8 refl refl);
+                          spilled = λ _ never. absurd (omega only never);
+                        })))))))))
       where
         link_ends : (from : ℕ)
             → past link from
@@ -330,11 +310,3 @@ mod _ {linked : Linked} (this : Activation linked) where
             past-join (emit (store_under 29 17 16)) _ from
             ∙ past-join (emit (store_under 30 17 8)) _ _
             ∙ past-join (emit (sub_imm 29 17 16)) _ _
-        note_ends : (from : ℕ)
-            → past note (past link from)
-              ≡ past (emit (store_under 8 29 result_depth)) (
-                past (emit (store_under 16 29 image_depth))
-                  (past (put 16 image_start) (past link from)))
-        note_ends from =
-            past-join (put 16 image_start) _ _
-            ∙ past-join (emit (store_under 16 29 image_depth)) _ _

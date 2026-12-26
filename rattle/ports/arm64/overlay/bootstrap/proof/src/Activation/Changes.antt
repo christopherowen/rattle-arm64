@@ -294,10 +294,6 @@ mod _ {linked : Linked} {this : Activation linked} {scope : Scope this} {memory 
         saves_rbp =
             same_load 8 _ new bytes (λ a low high. same a (omega only low) (omega only high))
             ∙ frame.saves_rbp;
-        has_image =
-            same_load 8 _ new bytes
-              (λ a low high. same a (omega only (low, is_deep)) (omega only (high, is_deep)))
-            ∙ frame.has_image;
         has_result_address =
             same_load 8 _ new bytes
               (λ a low high. same a (omega only (low, is_deep)) (omega only (high, is_deep)))

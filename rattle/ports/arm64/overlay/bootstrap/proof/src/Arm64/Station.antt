@@ -7,7 +7,7 @@
 
 from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
 from Rattle.assembler.specs.Words use load as read, stored
-from RattleMini.Arm64.Code use emit
+from RattleMini.Arm64.Code use emit, image_start
 from Rattle.assembler.specs.Arm64.Instructions use load_under, store_under
 from Rattle.assembler.specs.Arm64.Machine use Around, Core, all_from, at_under, set_bytes, set_register
 from RattleMiniProof.Arm64.Running use AreWords, From, Goal, Runs, assume_words, run, same_place
@@ -36,8 +36,7 @@ pub record Station (around : Around) : Type 0 where
   pub has_room : temporary_bytes ≤ stack × stack + image_depth ≤ frame.pointer
   pub reads_temporaries : AllIn around.may_read (stack - temporary_bytes) temporary_bytes
   pub writes_temporaries : AllIn around.may_write (stack - temporary_bytes) temporary_bytes
-  pub reads_image : AllIn around.may_read (frame.pointer - image_depth) 8
-  pub writes_image : AllIn around.may_write (frame.pointer - image_depth) 8
+  pub is_placed : frame.image ≡ image_start
   pub writes_homes : AllIn around.may_write (frame.pointer - frame.homes) frame.homes
   pub is_even : frame.pointer % 16 ≡ 0
   pub reads : (address : ℕ)
@@ -56,7 +55,6 @@ pub record IsAt (frame : Frame) (stack : ℕ) (bytes : ℕ → ℕ) (s : Core) :
   pub pointer : s.register 29 ≡ frame.pointer
   pub thread : s.register 28 ≡ frame.thread
   pub stack_pointer : s.register 31 ≡ stack
-  pub image : read 8 (frame.pointer - image_depth) bytes ≡ frame.image
   pub has_bytes : (address : ℕ) → IsAside stack 0 address → s.bytes address ≡ bytes address
 
 pub record Changed (stack depth : ℕ) (s t : Core) : Type 0 where
@@ -91,7 +89,6 @@ still_at at it = record {
   pointer = it.registers 29 refl ∙ at.pointer;
   thread = it.registers 28 refl ∙ at.thread;
   stack_pointer = it.registers 31 refl ∙ at.stack_pointer;
-  image = at.image;
   has_bytes = λ address aside. it.bytes address (omega only aside) ∙ at.has_bytes address aside;
 }
 

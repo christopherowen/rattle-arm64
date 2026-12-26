@@ -211,7 +211,7 @@ mod _ {linked : Linked} (host : Host linked) (site : CallSite)
             let (can_run, frame) = receives_all this typed t now valid.well_formed command found in
             run_command command (is_laid_out this now)
               (subst (λ it. Placed.At linked.text it middle) same (rest_of code)) now.registers
-              now.has_image can_run
+              can_run
               λ u registers agrees.
                 same_address (past-join _ _ from ∙ ap (λ it. past it middle) same) (
                   rest u (record {

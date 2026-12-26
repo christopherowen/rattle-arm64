@@ -35,7 +35,6 @@ from RattleMini.Arm64.Words use
 from RattleFunction.Proofs.Blocks use by_test
 from RattleLanguage.Bytes use in_range, range
 from RattleMini.Code use Code, size_of, ◌++◌
-from RattleMini.Frames use image_depth
 from RattleMini.Item use Places
 from RattleMini.Words use
     Command, Word, below, branch, copy, fill_bytes, move_bytes, skip, spread, store, store_long, ◌⨾◌
@@ -68,22 +67,12 @@ mod _ {around : Around} (goal : Goal around) (station : Station around) where
       let outside : (a : ℕ) → in_range (range target size) a ≡ false → result a ≡ bytes a =
         λ a is_outside.
           is_result a ∙ ap (λ test. cond test (new (a - target)) (bytes a)) is_outside in
-      let word = station.frame.pointer - image_depth in
       record {
         stands =
           record {
             pointer = whole.registers 29 refl ∙ before.pointer;
             thread = whole.registers 28 refl ∙ before.thread;
             stack_pointer = whole.registers 31 refl ∙ before.stack_pointer;
-            image =
-              read_same 8 word result bytes (λ a above below.
-                outside a (
-                  by_test (in_range (range target size) a)
-                    (λ is_inside. absurd (
-                      omega only (above, below, station.has_room,
-                        (station.writes a (all' a (grind_qf only is_inside) (grind_qf only is_inside))).2)))
-                    λ is_outside. is_outside))
-              ∙ at.image;
             has_bytes = λ a aside.
                 by_test (in_range (range target size) a)
                   (λ inside.

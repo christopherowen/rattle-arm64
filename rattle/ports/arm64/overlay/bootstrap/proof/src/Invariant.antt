@@ -183,7 +183,6 @@ mod _ {linked : Linked} (this : Activation linked) where
     pub in_frame : InFrame the_start Described scope.blocks memory bytes
     pub has_return_address : load 8 (frame_pointer + 8) bytes ≡ entry_core.register 30
     pub saves_rbp : load 8 frame_pointer bytes ≡ entry_core.register 29
-    pub has_image : load 8 (frame_pointer - image_depth) bytes ≡ linked.start
     pub has_result_address : load 8 (frame_pointer - result_depth) bytes ≡ entry_core.register 8
 
   pub record HasValue (memory : Memory) (bytes : ℕ → ℕ) (local : Local) (value : Value)
@@ -224,7 +223,6 @@ mod _ {linked : Linked} (this : Activation linked) where
   pub record IsOwed (scope : Scope) (command : Command) (changed : Locals) (h : Heap) (s : Core)
       : Type 0 where
     pub registers : HasRegisters s
-    pub has_image : load 8 (frame_pointer - image_depth) s.bytes ≡ linked.start
     pub can_run : CanRun the_frame (rights_in h) s.bytes command
     pub gives : (bytes : ℕ → ℕ)
         → AgreeOutside bytes (after the_frame command s.bytes)

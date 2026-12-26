@@ -54,6 +54,10 @@ sed -i '/^is_from_linux (Static id) = /d; s/^-- These two lie on Linux.s stack\.
   sed -i 's/^abbrev pub after_return : Home/abbrev pub after_return : (extent : ℕ) → Home/
     s/^after_return home = \(.*\)keep_result home/after_return extent home = \1keep_result extent home/
     s/(after_return home)/(after_return this.plan.size home)/' Control/Returned.antt)
+# An item's address is a number in the code, so no frame keeps the address of the program's first byte.
+(cd "$out.new/bootstrap/proof/src" &&
+  sed -i '/^ *has_image = .*is_laid_out\.has_image;$/d; s/\w[a-z._]*\.has_image \(it\.can_run\|(omega\)/\1/' \
+    Activation/Assigning.antt Simple/Bulk.antt Simple/Memory/Stores.antt Control/{Storage,Arguments/Laying}.antt)
 # The scripts that check a verdict again. Ours go over them below.
 cp -R "$rattle/bootstrap/recheck" "$out.new/bootstrap/recheck"
 # The scripts that run the backend, and check its theorem for each program.

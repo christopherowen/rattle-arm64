@@ -384,7 +384,7 @@ mod _ {linked : Linked} (this : Activation linked) (goal : Goal (runner_of this.
                   | inr within ↦ inr (inr within)
                 ]
           ] in
-        run_command command frame (first_of code) it.ready.registers frame.has_image
+        run_command command frame (first_of code) it.ready.registers
           done.changes.can_run
           λ t registers agrees.
             let keeps : (a : ℕ)
