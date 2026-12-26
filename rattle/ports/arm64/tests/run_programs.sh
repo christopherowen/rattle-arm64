@@ -70,7 +70,7 @@ for name; do
     descriptors) check descriptors 0 '' < /dev/null ;;
     floats) check floats 0 '' < /dev/null ;;
     frames) check frames 0 hello < /dev/null ;;
-    homes) check homes 0 AABABCDABCDEFGHABCDEFGHIABCDEFGHIJABCDEFGHIJKLABCDEFGHIJKLMNOPAABABCDABCDEFGH < /dev/null ;;
+    homes) check homes 0 AABABCDABCDEFGHABCDEFGHIABCDEFGHIJABCDEFGHIJKLABCDEFGHIJKLMNOPAABABCDABCDEFGHABCDEFGHABCDEFGHABCDEFGH < /dev/null ;;
     # A thread that nobody wakes would wait for ever.
     threads | waits) (run=(timeout 60 "${run[@]}"); check "$name" 7 '' < /dev/null) ;;
     # A few hundred threads fill this memory. If they don't give it back, `main` asks for it for ever.

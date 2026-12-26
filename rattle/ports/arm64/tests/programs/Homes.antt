@@ -1,15 +1,16 @@
 -- Copyright 2026 Anthropic PBC
 -- SPDX-License-Identifier: Apache-2.0
 
--- Homes at the ends of what one `ldr` or `str` reaches from `sp`: 2,047 times its size.
+-- Homes at the ends of what one `ldr` or `str` reaches from `sp`: 2,047 times its size. And parameters
+-- at the end of what `stur` reaches from `x29`, and frames at the end of what one `sub` takes from `sp`.
 -- `tests/run_programs.sh` runs it.
 
 from Build.Small use plain, text, with_main, word
 from Prim.Native.Nat use ℕ
 from RattleLanguage.Syntax use
-    Body, Function, IntTy, Ty, aggregate_constant, array, assign, binary, bit_xor, call, constant, copy, deref, function,
-    i32, int, intrinsic, isize, load, operand, raw_pointer, return, skip, static_pointer, store,
-    system_call, u16, u32, u64, u8, unaligned, usize, with_storage, ◌⨾◌
+    Body, Function, IntTy, Ty, aggregate_constant, array, assign, binary, bit_xor, call, constant, copy,
+    deref, function, i32, int, intrinsic, isize, load, maybe_uninit, operand, raw_pointer, return,
+    skip, static_pointer, store, system_call, u16, u32, u64, u8, unaligned, usize, with_storage, ◌⨾◌
 from RattleMini.Source use Source
 from native.List use get_elem?
 from std.Bool use false
@@ -40,12 +41,29 @@ worked_on type above =
         ⨾ return (constant (int u8) 0)
         ⨾ skip)
 
+-- The first parameter fills the frame, so that the second is 256 bytes below `x29` and the third 264.
+-- Moves 8 letters from the third's address to the second's.
+abbrev pub filler : Ty
+filler = maybe_uninit (array (int u8) 184)
+
+abbrev pub landed : Function
+landed =
+    plain [ filler, raw_pointer, raw_pointer ] [ word ] (int u8)
+      (assign 3 (load (unaligned (deref (copy 2) word)))
+        ⨾ store (unaligned (deref (copy 1) word)) (copy 3)
+        ⨾ return (constant (int u8) 0)
+        ⨾ skip)
+
+abbrev pub printed : (count : ℕ) → Body → Body
+printed count rest =
+    assign 2 (intrinsic (system_call "write") [ constant (int i32) 1, copy 1, constant usize count ])
+    ⨾ rest
+
 -- Has function `id` move this many letters, and prints them.
 abbrev pub moved : (id count : ℕ) → Body → Body
 moved id count rest =
     call 3 (function id []) [ copy 1, copy 0 ]
-    ⨾ assign 2 (intrinsic (system_call "write") [ constant (int i32) 1, copy 1, constant usize count ])
-    ⨾ rest
+    ⨾ printed count rest
 
 abbrev pub letters : Ty
 letters = array (int u8) 16
@@ -67,7 +85,10 @@ homes = record (with_main skip) {
         ⨾ with_storage 1 letters (
             moved 1 1 (moved 2 2 (moved 3 4 (moved 4 8
               (moved 5 9 (moved 6 10 (moved 7 12 (moved 8 16
-                (moved 9 1 (moved 10 2 (moved 11 4 (moved 12 8 skip))))))))))))
+                (moved 9 1 (moved 10 2 (moved 11 4 (moved 12 8
+                  (moved 13 8 (moved 14 8
+                    (call 3 (function 15 []) [ constant filler 0, copy 1, copy 0 ]
+                      ⨾ printed 8 skip)))))))))))))))
         ⨾ return (constant (int u8) 0)
         ⨾ skip),
       through (int u8) 2040,
@@ -81,6 +102,10 @@ homes = record (with_main skip) {
       worked_on u8 2040,
       worked_on u16 4088,
       worked_on u32 8184,
-      worked_on u64 16376
+      worked_on u64 16376,
+      -- With these, a frame and its two saved registers take 2,032 bytes, and 2,048.
+      through word 1912,
+      through word 1928,
+      landed
     ] id;
 }

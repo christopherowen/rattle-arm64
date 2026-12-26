@@ -135,7 +135,9 @@ incoming index = elim (ltb index 6) [
 -- reaches it.
 unfoldable pub lands_home : Home → Bool
 lands_home home =
-    is_word home.type && (ltb 0 home.size && (leb home.depth 256 && eqb (home.depth % 8) 0))
+    is_word home.type
+    && (ltb 0 home.size
+      && (ltb 0 home.depth && (leb home.depth 256 && eqb (home.depth % 8) 0)))
 
 -- How deep it puts it.
 unfoldable pub landing : Plan → (index : ℕ) → ℕ

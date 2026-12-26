@@ -3,27 +3,36 @@
 --
 -- New for ARM64.
 
--- `ldr` and `str` reach each home that `is_near` and `are_near` take for near, so that this code is
--- valid. The theorem about a program holds without it: a function whose code isn't valid is left out,
--- and overflows if it is called.
+-- `ldr` and `str` reach each home that `is_near` and `are_near` take for near, and what a function
+-- does first fits in its instructions for any plan, so that this code is valid. The theorem about a
+-- program holds without it: a function whose code isn't valid is left out, and overflows if it is
+-- called.
 
 from Prim.Native.Nat use Ordering, compare, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
 from Rattle.assembler.specs.Arm64.Instructions use
-    Instruction, Size, add_imm, bits16, bits32, bits64, bits8, encode, fits, ldapr, load, stlr, store
+    Instruction, Size, add_imm, bits16, bits32, bits64, bits8, encode, fits, ldapr, load, movk, movz,
+    stlr, store, store_under, sub, sub_imm, three
 from Rattle.assembler.specs.Instructions use Bits16, Bits32, Bits64, Bits8, Width
 from Rattle.assembler.specs.Words use byte_count
+from Rattle.x64_refinement.specs.Convention use word_register
 from RattleMini.Arm64.Code use emit
 from RattleMini.Arm64.Commands use
     Side, are_near, at_home, fetch_at, least, moves, near, put_at, shared, side_at,
     side_of, widest
-from RattleMini.Arm64.Words use is_home, is_near, load_near, size_for, store_near
+from RattleMini.Arm64.Words use
+    is_home, is_near, load_near, put, put_part, size_for, store_near
+from RattleFunction.Proofs.Blocks use by_test
 from RattleMini.Code use
     Code, Parts, ahead_of, before, both, bytes_in, given, is_valid, longest_piece, merged, nothing,
     of_size, parts_of, piece, size_of, ◌++◌
+from RattleMini.Frames use Home, Plan, spare_depth
+from RattleMini.Statements.Calls use
+    landing, lands_home, link, lower, note, spill_registers
 from RattleMini.Words use Word, below
 from native.Bool use eqb, ltb
 from std.Bool use Bool, false, true, ◌&&◌
 from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
 from std.Path use refl, ◌≡◌
 
 -- ---- Joined code
@@ -288,3 +297,99 @@ pub copy_is_valid : (extent size : ℕ) (to from : Word)
 copy_is_valid extent size to from short =
     moves_are_valid (side_of extent size to) (side_of extent size from) size 0 size omega short
       (least_divides size) (side_reaches extent size to short) (side_reaches extent size from short)
+
+-- ---- Entering
+
+part_is_valid : (r place part : ℕ)
+    → r < 31
+    → place < 4
+    → part < 0x10000
+    → (is_valid (emit (movz r part place)) ≡ true) × (is_valid (emit (movk r part place)) ≡ true)
+unfolding emit given is_valid
+part_is_valid r place part small few half =
+    let low : (encode (movz r part place) < 0x100000000) × (encode (movk r part place) < 0x100000000) =
+      omega only (small, few, half) in
+    (grind_qf only (small, few, half, low.0), grind_qf only (small, few, half, low.1))
+
+number_is_valid : (r n : ℕ) → r < 31 → is_valid (put r n) ≡ true
+unfolding put put_part nothing is_valid
+number_is_valid r n small =
+    valid_join (emit (movz r (n % 0x10000) 0)) _ (part_is_valid r 0 (n % 0x10000) small omega omega).0
+      (valid_join (put_part r 1 (n / 0x10000 % 0x10000)) _ (one 1 _ omega omega)
+        (valid_join (put_part r 2 (n / 0x100000000 % 0x10000)) _ (one 2 _ omega omega)
+          (one 3 (n / 0x1000000000000 % 0x10000) omega omega)))
+  where
+    one : (place part : ℕ) → place < 4 → part < 0x10000 → is_valid (put_part r place part) ≡ true
+    one place part few half = by_test (eqb part 0) (λ is. rw is refl)
+        λ is. rw is (part_is_valid r place part small few half).1
+
+less_is_valid : (n : ℕ) → n < 2048 → is_valid (emit (sub_imm 16 31 n)) ≡ true
+unfolding emit given is_valid
+less_is_valid n small =
+    let low : encode (sub_imm 16 31 n) < 0x100000000 = omega only small in grind_qf only (small, low)
+
+fixed_are_valid :
+    (is_valid (emit (add_imm 17 31 0)) ≡ true) × (is_valid (emit (three sub 16 17 16)) ≡ true)
+unfolding emit given is_valid
+fixed_are_valid = (refl, refl)
+
+pub lower_is_valid : (n : ℕ) → is_valid (lower n) ≡ true
+unfolding lower
+lower_is_valid n =
+    by_test (ltb n 2048)
+      (λ is. rw is (
+        let small : n < 2048 = grind_qf only is in
+        less_is_valid n small))
+      λ is. rw is (
+        valid_join (emit (add_imm 17 31 0)) (put 16 n ++ emit (three sub 16 17 16)) fixed_are_valid.0
+          (valid_join (put 16 n) (emit (three sub 16 17 16)) (number_is_valid 16 n omega)
+            fixed_are_valid.1))
+
+under_is_valid : (rt rn under : ℕ)
+    → rt < 31
+    → rn < 32
+    → (0 < under) × (under ≤ 256)
+    → is_valid (emit (store_under rt rn under)) ≡ true
+unfolding emit given is_valid
+under_is_valid rt rn under t n reach =
+    let low : encode (store_under rt rn under) < 0x100000000 = omega only (t, n, reach) in
+    grind_qf only (t, n, reach, low)
+
+-- A home that a register goes to at once is in reach.
+landing_reaches : (plan : Plan) (index : ℕ)
+    → index < 6
+    → (0 < landing plan index) × (landing plan index ≤ 256)
+unfolding landing lands_home
+landing_reaches plan index few = by_home (plan.home index)
+  where
+    by_home : (found : Option Home)
+        → let depth : ℕ = elim found [
+            | some home ↦ elim (lands_home home) [
+              | true ↦ home.depth
+              | false ↦ spare_depth index
+            ]
+            | none ↦ spare_depth index
+          ] in
+          (0 < depth) × (depth ≤ 256)
+    by_home none = omega only few
+    by_home (some home) = by_test (lands_home home)
+        (λ is. rw is (grind_qf only is))
+        λ is. rw is (omega only few)
+
+pub spills_are_valid : (plan : Plan) (count : ℕ) → is_valid (spill_registers plan count) ≡ true
+unfolding spill_registers nothing is_valid
+spills_are_valid _ zero = refl
+spills_are_valid plan (suc index) =
+    by_test (ltb index 6)
+      (λ is. rw is (
+        let few : index < 6 = grind_qf only is in
+        valid_join (spill_registers plan index)
+          (emit (store_under (word_register index) 29 (landing plan index)))
+          (spills_are_valid plan index)
+          (under_is_valid (word_register index) 29 (landing plan index) (omega only few) omega
+            (landing_reaches plan index few))))
+      λ is. rw is (valid_join (spill_registers plan index) nothing (spills_are_valid plan index) refl)
+
+pub link_is_valid : is_valid (link ++ note) ≡ true
+unfolding link note is_valid ◌++◌ parts_of emit given before
+link_is_valid = refl
