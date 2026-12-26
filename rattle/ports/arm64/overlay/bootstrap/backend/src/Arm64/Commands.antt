@@ -124,11 +124,21 @@ mod _ (to from : Side) where
         way_excess up (widest size) ++ if_zero 4 (moves size 0 size) (put 2 size ++ each_byte up)
   ]
 
+-- What the last of `moves` moves, which none moves less than.
+unfoldable pub least : (size : ℕ) → ℕ
+least size = elim (eqb (size % 8) 0) [
+  | true ↦ 8
+  | false ↦ elim (eqb (size % 4) 0) [
+    | true ↦ 4
+    | false ↦ elim (eqb (size % 2) 0) [ true ↦ 2 | false ↦ 1 ]
+  ]
+]
+
 -- Whether each move of a copy reaches this home from `sp`.
 unfoldable pub are_near : (extent size : ℕ) → Word → Bool
 are_near extent size (below offset) =
     is_home size (widest size) (below offset)
-    && (leb offset extent && ltb (extent - offset + size) 4097)
+    && (leb offset extent && ltb ((extent - offset + size) / least size) 2049)
 are_near _ _ _ = false
 
 unfoldable pub side_at : (extent : ℕ) (is_near is_home : Bool) → Word → Side

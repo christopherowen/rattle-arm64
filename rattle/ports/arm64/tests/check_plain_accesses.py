@@ -33,6 +33,9 @@ CASES = [  # the code, and what the one line has that says why it fails, or None
     (LINK + 'ldr x0, [sp]; str w0, [sp, #16380]; str x0, [sp, #32760]', None),
     (LINK + 'bl 1f; ldr x0, [sp]; b 2f; 1: ret; 2: nop', None),
     (LINK + 'b 2f; 1: ldr x0, [sp]; b 3f; 2: bl 1b; 3: nop', HOME),  # another function
+    (LINK + 'b 1f; ldr x1, [sp]; 1: ldr x0, [sp]', None),
+    (LINK + '1: ldr x0, [sp]; b 2f; b 1b; 2: nop', None),
+    (LINK + 'sub sp, x19, #16; b 1f; ldr x0, [sp]; 1: nop', HOME),
     (LINK + 'cbz x0, 1f; add sp, x29, #16; 1: ldr x0, [sp]', HOME),
     (LINK + 'sub x29, x29, #16; ldr x0, [sp]', HOME),
     (LINK.replace('sub x29, x17, #16', 'sub x29, x17, #32') + 'ldr x0, [sp]', HOME),

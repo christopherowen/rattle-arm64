@@ -165,6 +165,21 @@ On real kernels in an emulated computer, with pages of 64 KiB, which is what the
 Not yet run: programs that Rattle's compiler made on an ARM64 processor, and one of those with floats,
 threads or `println!` anywhere.
 
+## What the code is like
+
+As in Rattle's small backend for x86-64, each local has a home in the frame, and each statement of MIR loads what it needs
+and stores its result. ARM64 has instructions that make this shorter, and these are used:
+
+- A home is read or written by one `ldr` or `str` through `sp`, if it is at a multiple of the access's size and at most
+  2,047 of these above `sp`. From a function's first instructions to its return, `sp` stays as far below `x29` as the
+  frame is large. For any other home, `x29` minus its depth goes in a register first.
+- Copies of up to 64 bytes between two such homes need no pointers.
+- Numbers below 2,048 are a part of `add` and `sub`.
+- Of two operands, one is put aside below `sp` only if neither fits in one register while the other is computed.
+
+A home is a place in the frame that MIR has no address of (`is_home` in `overlay/bootstrap/backend/src/Arm64/Words.antt`),
+so no other thread reaches it. All else is read and written as before, with the ordered accesses that are described below.
+
 ## What it can't compile
 
 - The operations on floats that Rattle's small backend lacks on x86-64 too, such as square roots, `min` and conversions
@@ -374,7 +389,10 @@ private stack, and to what its MIR wrote since it last synchronized (`is_writabl
 may be on the heap too. `pieces_never_clash` follows from it for the whole program. The proof about each routine keeps
 them below the stack pointer. So `assemble.sh` also runs `tests/plain_accesses.py`, which looks where each `ldr` and
 `str` of the finished program gets its address, and fails if that isn't the frame. Inside the frame, only the proof
-about each function keeps them out of storage that MIR hasn't written since then.
+about each function keeps them out of storage that MIR hasn't written since then. The script is a second look, and no
+part of the proof. For homes above `sp` it learns from a function's first instructions how far `sp` is below `x29`, and it
+takes for granted that a call leaves both as they were, and that code after a jump, where it sees nothing go to, belongs
+to the same function. The theorem takes neither for granted.
 
 - `ldapr` and `stlr` may fault at other addresses: FEAT_LSE2 allows some, but not every processor has it. So the code
   tests a pointer first, and goes byte by byte if it has to.
@@ -386,13 +404,14 @@ about each function keeps them out of storage that MIR hasn't written since then
 - A `casal` that fails lets a later `str` pass the `ldr` of its expected value, which no store buffer does. So a `cbz`
   on that value goes right before it, to the next instruction. herd7 shows both, but `tests/litmus` doesn't have these
   programs. The processor of the proofs runs no `casal` without it, so by the theorem it is there.
-- The price, on an Apple M5: programs that sort, sieve, follow pointers, move structs and call themselves took 0.98 to
-  1.03 times as long as before. But a loop that only moves a `[u32; 3]` took 4 times as long if that isn't at a multiple
-  of 8, and one with a `[u32; 6]` 8 times, as they go byte by byte. Copies of 32 KiB took 1.7 times as long, and 10
-  times from or to such an address. A function with 100 loads and additions grew from 6,612 to 13,012 bytes. A move to a
-  higher address that overlaps goes from the end down, so it tests the ends and not the starts: 32,769 bytes up by 8
-  took 6 to 9 times as long as 32,768. On a DGX Spark, the programs took 0.8 to 1.2 times as long, the copies up to 1.1
-  times, and those that aren't at a multiple of 8 took 7 to 8 times.
+- The price, measured before homes were reached through `sp`, on an Apple M5: programs that sort, sieve, follow
+  pointers, move structs and call themselves took 0.98 to 1.03 times as long as before. But a loop that only moves a
+  `[u32; 3]` took 4 times as long if that isn't at a multiple of 8, and one with a `[u32; 6]` 8 times, as they go byte
+  by byte. Copies of 32 KiB took 1.7 times as long, and 10 times from or to such an address. A function with 100 loads
+  and additions grew from 6,612 to 13,012 bytes. A move to a higher address that overlaps goes from the end down, so it
+  tests the ends and not the starts: 32,769 bytes up by 8 took 6 to 9 times as long as 32,768. On a DGX Spark, the
+  programs took 0.8 to 1.2 times as long, the copies up to 1.1 times, and those that aren't at a multiple of 8 took 7 to
+  8 times.
 
 *Proved, for finite executions:*
 

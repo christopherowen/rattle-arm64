@@ -252,12 +252,12 @@ is_leaf (binary op a b) = is_small op b && is_leaf a
 is_leaf _ = false
 
 -- A home that one instruction reaches from `sp`, which is `extent` below `x29`. The instruction
--- counts in units of what it moves.
+-- counts in units of what it moves, up to 2,047 of them.
 unfoldable pub is_near : (extent : ℕ) → Width → Word → Bool
 is_near extent w (below offset) =
     is_home (byte_count w) w (below offset)
     && (leb offset extent
-      && (eqb ((extent - offset) % byte_count w) 0 && ltb ((extent - offset) / byte_count w) 4096))
+      && (eqb ((extent - offset) % byte_count w) 0 && ltb ((extent - offset) / byte_count w) 2048))
 is_near _ _ _ = false
 
 unfoldable pub load_near : (extent : ℕ) → Width → Word → (r : ℕ) → Code

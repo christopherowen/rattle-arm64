@@ -12,7 +12,8 @@ lies deep enough below `x29` for them. It also fails at an `svc` without a `dmb 
 without a `cbz` to it right before that tests all 64 bits of what it compares, and at a jump past the first `dmb ish`
 or the `cbz`. It can't see where `br` and `blr` go, or whether a store through a pointer changes a spilled address.
 It is made for what this backend writes, and other code could get past it: it takes `x29` for the frame wherever that
-is set, takes it that a call leaves `sp` and `x29` as they were, and doesn't look where the program starts.
+is set, takes it that a call leaves `sp` and `x29` as they were, and that code after a jump, where it sees nothing go
+to, has the frame of the function before it. And it doesn't look where the program starts.
 
 usage: plain_accesses.py PROGRAM...
 """
@@ -89,9 +90,10 @@ def places(code):
     """Each access that isn't ordered, with its place."""
     arriving = {}  # what `computed` says of registers and spilled words, and `x29 - sp`, where a jump goes to
     while True:    # until what a loop's end knows changes nothing at its start
-        found, before, known = [], dict(arriving), {}  # `known` is None after a jump
+        found, before, known, own = [], dict(arriving), {}, None  # `known` is None after a jump, `own` what the last frame has
         for i, word in enumerate(code):
             if i in arriving: known = arriving[i] if known is None else meet(known, arriving[i])
+            elif known is None and own is not None: known = {'frame': own}  # after a jump, and nothing is seen to go here
             known = dict(known or {})
             if is_a(word, (0x0A000000, 0x08000000)) and not is_a(word, *ORDERED): found.append((i, place(word, known)))
             rd, rn, (size, distance) = word & 31, word >> 5 & 31, reach(word)
@@ -103,8 +105,11 @@ def places(code):
             if is_a(word, *CALLS, SVC): known = {'frame': known['frame']} if 'frame' in known else {}
             elif word == SET_FP and code[i - 2:i] == LINKS and known.get(17) == (SP, 0) and (known.get(16) or (0,))[0] == SP:
                 known = {'new frame': known[16][1] - 16}
-            elif word == SET_SP and code[i - 1] == SET_FP and 'new frame' in known: known = {'frame': known['new frame']}
-            elif is_a(word, ADD_IMM, SUB_IMM) and rd in (FP, SP): known = {}
+            elif word == SET_SP and code[i - 1] == SET_FP and 'new frame' in known:
+                own = known['new frame']; known = {'frame': own}
+            elif is_a(word, ADD_IMM, SUB_IMM) and rd in (FP, SP):
+                known = {}
+                if rn != FP: own = None  # not where a function returns
             elif (to := target(i, word)) is not None: arriving[to] = meet(known, arriving.get(to, known))
             elif is_a(word, SPILL): known[slot] = known.get(rd)
             elif is_a(word, RELOAD): known[rd] = known.get(slot)
