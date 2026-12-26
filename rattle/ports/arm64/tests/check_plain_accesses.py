@@ -14,15 +14,17 @@ SPILL, RELOAD = 'sub x9, x29, #64; stur x9, [sp, #-16]; ', '; ldur x9, [sp, #-16
 MINUS_16 = 'movz x10, #0xFFF0; movk x10, #0xFFFF, lsl #16; movk x10, #0xFFFF, lsl #32; movk x10, #0xFFFF, lsl #48; '
 LOAD = '0xf9400120'  # ldr x0, [x9]
 # `sp` is 65,520 below `x29`.
-LINK = ('add x17, sp, #0; movz x16, #1, lsl #16; sub x16, x17, x16; stur x29, [x17, #-16]; stur x30, [x17, #-8]; '
-        'sub x29, x17, #16; add sp, x16, #0; ')
+LARGE = 'add x17, sp, #0; movz x16, #1, lsl #16; sub x16, x17, x16; '
+LINK = LARGE + 'stur x29, [sp, #-16]; stur x30, [sp, #-8]; sub x29, sp, #16; add sp, x16, #0; '
+SMALL = LINK.replace(LARGE, 'sub x16, sp, #32; ')
 HOME = '0xf94003e0'  # ldr x0, [sp]
 CASES = [  # the code, and what the one line has that says why it fails, or None if it should pass
     ('ldr x0, [x9]', LOAD),
     (SPILL + 'stur x0, [sp, #-24]' + RELOAD, None),
     (SPILL + 'stur w0, [sp, #-16]' + RELOAD, LOAD),  # half of the spilled address is another now
     (SPILL + 'stur w0, [sp, #-12]' + RELOAD, LOAD),
-    (SPILL + 'add x17, sp, #0; stur x29, [x17, #-16]' + RELOAD, LOAD),
+    (SPILL + 'stur x29, [sp, #-16]' + RELOAD, LOAD),
+    ('add x17, sp, #0; stur x0, [x17, #-16]', '0xf81f0220'),
     ('stur x0, [sp, #-4]', '0xf81fc3e0'),
     ('movz x10, #0xFFF0; sub x9, x29, x10; ldr x0, [x9]', None),
     (MINUS_16 + 'sub x9, x29, x10; ldr x0, [x9]', LOAD),  # x29 + 16
@@ -38,12 +40,16 @@ CASES = [  # the code, and what the one line has that says why it fails, or None
     (LINK + 'sub sp, x19, #16; b 1f; ldr x0, [sp]; 1: nop', HOME),
     (LINK + 'cbz x0, 1f; add sp, x29, #16; 1: ldr x0, [sp]', HOME),
     (LINK + 'sub x29, x29, #16; ldr x0, [sp]', HOME),
-    (LINK.replace('sub x29, x17, #16', 'sub x29, x17, #32') + 'ldr x0, [sp]', HOME),
-    (LINK.replace('stur x30, [x17, #-8]; ', '') + 'ldr x0, [sp]', HOME),
+    (LINK.replace('sub x29, sp, #16', 'sub x29, sp, #32') + 'ldr x0, [sp]', HOME),
+    (LINK.replace('stur x30, [sp, #-8]; ', '') + 'ldr x0, [sp]', HOME),
     (LINK.replace('movz x16, #1, lsl #16; ', '') + 'ldr x0, [sp]', HOME),
     (LINK.replace('#1, lsl #16', '#32') + 'ldr x0, [sp, #8]', None),
     (LINK.replace('#1, lsl #16', '#32') + 'ldr x0, [sp, #16]', '0xf9400be0'),  # the caller's `x29`
     (LINK.replace('#1, lsl #16', '#32') + 'ldr x0, [sp, #24]', '0xf9400fe0'),
+    (SMALL + 'ldr x0, [sp, #8]', None),
+    (SMALL + 'ldr x0, [sp, #16]', '0xf9400be0'),
+    (SMALL.replace('sub x16, sp', 'sub x16, x19') + 'ldr x0, [sp, #8]', '0xf94007e0'),
+    (SMALL.replace('add sp, x16', 'add sp, x15') + 'ldr x0, [sp, #8]', '0xf94007e0'),
     ('dmb ish; svc #0; dmb ish', None),
     ('svc #0; dmb ish', 'without its two'),
     ('dmb ish; svc #0', 'without its two'),

@@ -28,8 +28,8 @@ ADD_IMM, SUB_IMM, SUB = (0xFF800000, 0x91000000), (0xFF800000, 0xD1000000), (0xF
 JUMPS = [(0xFC000000, 0x14000000), (0xFFFFFC1F, 0xD61F0000), (0xFFFFFC1F, 0xD65F0000)]    # b, br, ret
 CALLS = [(0xFC000000, 0x94000000), (0xFFFFFC1F, 0xD63F0000)]                              # bl, blr
 MOVZ, MOVK, ARGUMENT = (0xFF800000, 0xD2800000), (0xFF800000, 0xF2800000), (0xFFC003FF, 0xF90003F1)  # the last is str x17
-LINKS, UNLINKS = (0xF81F023D, 0xF81F823E), (0xF94003BD, 0xF94007BE)                       # x29 and x30, at x17 and from x29
-SET_FP, SET_SP = 0xD100423D, 0x9100021F                                                   # sub x29, x17, #16; add sp, x16, #0
+LINKS, UNLINKS = (0xF81F03FD, 0xF81F83FE), (0xF94003BD, 0xF94007BE)                       # x29 and x30, at sp and from x29
+SET_FP, SET_SP = 0xD10043FD, 0x9100021F                                                   # sub x29, sp, #16; add sp, x16, #0
 SVC, DMB = (0xFFE0001F, 0xD4000001), 0xD5033BBF
 CBZ_NEXT = 0xB4000020                                                                     # of x0, to the next instruction
 FP, SP = 29, 31
@@ -60,7 +60,7 @@ def computed(word, known):
     before, taken = known.get(word & 31), known.get(word >> 16 & 31)
     if is_a(word, MOVZ): return 0, half << at
     if is_a(word, MOVK) and before and before[0] == 0: return 0, before[1] & ~(0xFFFF << at) | half << at
-    if is_a(word, SUB_IMM) and rn == FP: return FP, imm
+    if is_a(word, SUB_IMM) and rn in (FP, SP): return rn, imm
     if is_a(word, SUB) and rn == FP and taken and taken[0] == 0: return FP, taken[1]
     if is_a(word, SUB) and known.get(rn) == (SP, 0) and taken and taken[0] == 0: return SP, taken[1]
     if is_a(word, ADD_IMM) and rn == SP and imm == 0: return SP, 0
@@ -77,9 +77,9 @@ def place(word, known):
     """What a plain access touches, or None if another thread may reach it."""
     if not is_a(word, UNDER, SCALED): return None
     rn, (size, distance) = word >> 5 & 31, reach(word)
+    if word in LINKS + UNLINKS: return 'saved x29 and x30'
     if rn == SP and distance + size <= 0: return 'words below sp'
     if rn == SP and is_a(word, ARGUMENT): return 'arguments on the stack'
-    if word in LINKS and known.get(17) == (SP, 0) or word in UNLINKS: return 'saved x29 and x30'
     if rn == SP: base, depth = (FP, known['frame']) if 'frame' in known and distance >= 0 else (None, 0)
     else: base, depth = (FP, 0) if rn == FP else known.get(rn) or (None, 0)
     depth = (depth - distance) % (1 << 64)
@@ -98,12 +98,12 @@ def places(code):
             if is_a(word, (0x0A000000, 0x08000000)) and not is_a(word, *ORDERED): found.append((i, place(word, known)))
             rd, rn, (size, distance) = word & 31, word >> 5 & 31, reach(word)
             slot = 'sp', distance
-            if is_a(word, UNDER, SCALED) and not word >> 22 & 3 and (rn == SP or known.get(rn) == (SP, 0)):
+            if is_a(word, UNDER, SCALED) and not word >> 22 & 3 and rn == SP:
                 for of in [of for of in known if type(of) is tuple and of[1] < distance + size and distance < of[1] + 8]:
                     del known[of]  # A store changes each spilled word that it touches.
             if is_a(word, CALLS[0]): arriving[target(i, word)] = {}
             if is_a(word, *CALLS, SVC): known = {'frame': known['frame']} if 'frame' in known else {}
-            elif word == SET_FP and code[i - 2:i] == LINKS and known.get(17) == (SP, 0) and (known.get(16) or (0,))[0] == SP:
+            elif word == SET_FP and code[i - 2:i] == LINKS and (known.get(16) or (0,))[0] == SP:
                 known = {'new frame': known[16][1] - 16}
             elif word == SET_SP and code[i - 1] == SET_FP and 'new frame' in known:
                 own = known['new frame']; known = {'frame': own}

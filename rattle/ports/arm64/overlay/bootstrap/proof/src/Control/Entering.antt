@@ -195,18 +195,18 @@ mod _ {linked : Linked} (host : Host linked) (site : CallSite)
           → let count = length planned.f.parameters in
             let last = receiving (receive_all planned.plan count) in
             have_types planned.context site.arguments planned.f.parameters ≡ true
-            → Placed.At linked.text (spill_registers count ++ last) from
+            → Placed.At linked.text (spill_registers planned.plan count ++ last) from
             → IsOpen this 0 s
             → ((t : Core)
                 → Ready this (outermost this) (get_elem? site.arguments) start.memory t
-                → Running tree (past (spill_registers count ++ last) from) t)
+                → Running tree (past (spill_registers planned.plan count ++ last) from) t)
             → Running tree from s
       receives from s _ typed code opened rest =
           let count = length planned.f.parameters in
           let order = is_ordered this in
           let (command, found) = has_command _ (rest_of code) in
           let same = ap receiving found in
-          let middle = past (spill_registers count) from in
+          let middle = past (spill_registers planned.plan count) from in
           runs_spills this count from s (first_of code) opened λ t now. assume_valid λ valid.
             let (can_run, frame) = receives_all this typed t now valid.well_formed command found in
             run_command command (is_laid_out this now)
