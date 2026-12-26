@@ -71,7 +71,7 @@ process doesn't go there. The proof picks one with each item that the linker put
 | ARM64's memory with several threads, and that an execution does nothing there that the machine of the proofs doesn't | `memory`, `overlay/build/mounts/linux/src/specs/{Effects,Parallel}.antt`, `…/specs/Lemmas` |
 | The theorem about whole programs, with ARM64's pages | Rattle's own `compiler/backend/refinement/threads` |
 
-The seven libraries that `merge.sh` changes have 384 files with 6,445 declarations, and Rattle's library
+The seven libraries that `merge.sh` changes have 384 files with 6,485 declarations, and Rattle's library
 about whole programs has 131 files with 2,575. Many of them are Rattle's own, which `merge.sh` and
 `shared.py` change only in their numbers, target or imports, in a few lines about where a function's frame
 has its locals and what it saves, and for `pieces_never_clash`; 242 files are in `overlay/`. All of them were checked from nothing,
