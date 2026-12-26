@@ -43,12 +43,17 @@ sed -i '/^is_from_linux (Static id) = /d; s/^-- These two lie on Linux.s stack\.
     s/(fits, same, is_near, scene.fits.pointer)/(fits, same, is_near, scene.fits.pointer, scene.fits.homes)/' Objects/Addresses.antt &&
   sed -i 's/(below depth) own/(deep depth) own/
     s/^from RattleMini.Statements.Calls use$/& deep,/
+    s/command_code this.host.places/command_code this.plan.size this.host.places/
     s/has_value = refl;/has_value = omega only (bounds, order.has_frame, order.has_plan, order.is_low);/' Control/Arguments/Laying.antt &&
   sed -i 's/(below (\(.*\)))/(deep (\1))/; s/^from RattleMini.Words use Word,/from RattleMini.Statements.Calls use deep\n&/
     s/can_compute = λ _ _. fits;/can_compute = λ _ _. (omega, tt, tt);/
     s/has_value = λ _. refl;/has_value = λ _. omega only (fits, is_low);/
     s/^  *let is_less = .*/&\n      let is_highest : value frame (λ _. 0) (deep (top + bytes)) ≡ highest = omega only (fits, is_low) in/
-    s/rw is_word (omega/rw (is_word, is_highest) (omega/' Control/Storage.antt)
+    s/rw is_word (omega/rw (is_word, is_highest) (omega/
+    s/command_code this.host.places/command_code this.plan.size this.host.places/' Control/Storage.antt &&
+  sed -i 's/^abbrev pub after_return : Home/abbrev pub after_return : (extent : ℕ) → Home/
+    s/^after_return home = \(.*\)keep_result home/after_return extent home = \1keep_result extent home/
+    s/(after_return home)/(after_return this.plan.size home)/' Control/Returned.antt)
 # The scripts that check a verdict again. Ours go over them below.
 cp -R "$rattle/bootstrap/recheck" "$out.new/bootstrap/recheck"
 # The scripts that run the backend, and check its theorem for each program.

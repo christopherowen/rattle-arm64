@@ -251,59 +251,65 @@ is_leaf (load w address) = is_home (byte_count w) w address
 is_leaf (binary op a b) = is_small op b && is_leaf a
 is_leaf _ = false
 
--- Eight bytes of a home that one instruction reaches from `x29`.
-unfoldable pub is_near : Width → Word → Bool
-is_near Bits64 (below offset) = is_home 8 Bits64 (below offset) && ltb offset 257
-is_near _ _ = false
+-- A home that one instruction reaches from `sp`, which is `extent` below `x29`. The instruction
+-- counts in units of what it moves.
+unfoldable pub is_near : (extent : ℕ) → Width → Word → Bool
+is_near extent w (below offset) =
+    is_home (byte_count w) w (below offset)
+    && (leb offset extent
+      && (eqb ((extent - offset) % byte_count w) 0 && ltb ((extent - offset) / byte_count w) 4096))
+is_near _ _ _ = false
 
-unfoldable pub load_near : Word → (r : ℕ) → Code
-load_near (below offset) r = emit (load_under r frame_register offset)
-load_near _ _ = invalid
+unfoldable pub load_near : (extent : ℕ) → Width → Word → (r : ℕ) → Code
+load_near extent w (below offset) r =
+    emit (A64.load (size_for w) r A64.sp ((extent - offset) / byte_count w))
+load_near _ _ _ _ = invalid
 
-unfoldable pub store_near : Word → Code
-store_near (below offset) = emit (store_under 0 frame_register offset)
-store_near _ = invalid
+unfoldable pub store_near : (extent : ℕ) → Width → Word → Code
+store_near extent w (below offset) =
+    emit (A64.store (size_for w) 0 A64.sp ((extent - offset) / byte_count w))
+store_near _ _ _ = invalid
 
-unfoldable pub leaf_code : Word → (r : ℕ) → Code
-leaf_code (number n) r = put r (n % 2 ^ 64)
-leaf_code (below offset) r = under_frame r offset
-leaf_code (above offset) r = over_frame r offset
-leaf_code thread_pointer r = emit (add_imm r thread_register 0)
-leaf_code (load w address) r = elim (is_near w address) [
-  | true ↦ load_near address r
-  | false ↦ leaf_code address r ++ emit (A64.load (size_for w) r r 0)
+unfoldable pub leaf_code : (extent : ℕ) → Word → (r : ℕ) → Code
+leaf_code _ (number n) r = put r (n % 2 ^ 64)
+leaf_code _ (below offset) r = under_frame r offset
+leaf_code _ (above offset) r = over_frame r offset
+leaf_code _ thread_pointer r = emit (add_imm r thread_register 0)
+leaf_code extent (load w address) r = elim (is_near extent w address) [
+  | true ↦ load_near extent w address r
+  | false ↦ leaf_code extent address r ++ emit (A64.load (size_for w) r r 0)
 ]
-leaf_code (binary op a b) r = leaf_code a r ++ with_small op b r
-leaf_code _ _ = invalid
+leaf_code extent (binary op a b) r = leaf_code extent a r ++ with_small op b r
+leaf_code _ _ _ = invalid
 
-mod _ (places : Places) where
-  unfoldable pub item_address : Item → Code
-  item_address item = mention item ++ elim (places item) [
-    | some offset ↦
-        given (ltb offset (2 ^ 31))
-          (emit (load_under 0 frame_register image_depth)
-            ++ put 16 offset
-            ++ emit (three A64.add 0 0 16))
-    | none ↦ invalid
-  ]
+unfoldable pub item_address : Places → Item → Code
+item_address places item = mention item ++ elim (places item) [
+  | some offset ↦
+      given (ltb offset (2 ^ 31))
+        (emit (load_under 0 frame_register image_depth)
+          ++ put 16 offset
+          ++ emit (three A64.add 0 0 16))
+  | none ↦ invalid
+]
 
+mod _ (extent : ℕ) (places : Places) where
   unfoldable pub into : Word → (depth : ℕ) → Code
-  into (number n) _ = leaf_code (number n) 0
-  into (below offset) _ = leaf_code (below offset) 0
-  into (above offset) _ = leaf_code (above offset) 0
-  into thread_pointer _ = leaf_code thread_pointer 0
-  into (address_of item) _ = item_address item
+  into (number n) _ = leaf_code extent (number n) 0
+  into (below offset) _ = leaf_code extent (below offset) 0
+  into (above offset) _ = leaf_code extent (above offset) 0
+  into thread_pointer _ = leaf_code extent thread_pointer 0
+  into (address_of item) _ = item_address places item
   into (load w address) depth = elim (is_home (byte_count w) w address) [
-    | true ↦ leaf_code (load w address) 0
+    | true ↦ leaf_code extent (load w address) 0
     | false ↦ into address depth ++ load_ordered w
   ]
   into (unary op a) depth = into a depth ++ unary_code op
   into (binary op a b) depth = elim (is_small op b) [
     | true ↦ into a depth ++ with_small op b 0
     | false ↦ elim (is_leaf b) [
-      | true ↦ into a depth ++ leaf_code b 16 ++ binary_code op 16
+      | true ↦ into a depth ++ leaf_code extent b 16 ++ binary_code op 16
       | false ↦ elim (is_leaf a) [
-        | true ↦ into b depth ++ emit (add_imm 1 0 0) ++ leaf_code a 0 ++ binary_code op 1
+        | true ↦ into b depth ++ emit (add_imm 1 0 0) ++ leaf_code extent a 0 ++ binary_code op 1
         | false ↦
             (into b depth ++ spill depth)
             ++ into a (depth + 1)

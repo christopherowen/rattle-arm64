@@ -22,6 +22,7 @@ from RattleDenotation.Denotation use Flow, finish_with, normally
 from RattleDenotation.Expressions use Locals, read, scalar_value, update
 from RattleFunction.Agreement use Encodes, IsWellFormed
 use RattleFunction.Frames as Stack
+from RattleFunction.Operations use is_writable
 from RattleIeee.Float use binary32, binary64
 from RattleLanguage.Layout.Scalars use Layout, scalar_layout
 from RattleLanguage.Operators use constant_value
@@ -35,7 +36,7 @@ from RattleLanguage.Value use Provenance, Value, any_bytes, no_provenance, unini
 from RattleMachine.Thread use Computation, Thread
 from RattleMemory.Memory use Memory
 from RattleMini.Arm64.Code use emit
-from RattleMini.Arm64.Words use is_near, leaf_code, load_near, under_frame
+from RattleMini.Arm64.Words use is_near, leaf_code, load_near, store_near, under_frame
 from RattleMini.Frames use Home, first_home
 from RattleMini.Words use below
 from RattleMini.Objects use size
@@ -45,15 +46,14 @@ from RattleMini.Statements.Calls use
 from RattleMiniProof.Activation.Changes use
     home_facts, is_even, is_ordered, is_unreachable, value_is_of, with_value
 from RattleMiniProof.Activation.Trees use assuming, unless_fault, world_on
-from RattleMiniProof.Arm64.Accesses use
-    goes_under, loads, loads_under, puts, set_twice, stores
-from RattleMiniProof.Arm64.Leaves use read_small
+from RattleMiniProof.Arm64.Accesses use goes_under, loads, puts, set_twice, stores
+from RattleMiniProof.Arm64.Leaves use from_stack, read_small
 from RattleMiniProof.Arm64.Worlds use around, run_code, then_mir
 from RattleMiniProof.Control.Claims use GoesOn, IsAt
 from RattleMiniProof.Host use runner_of
 from RattleMiniProof.Invariant use
     Activation, At, Described, HasValue, Heap, HoldsAt, IsFrame, IsLaidOut, Ready, Scope,
-    encoding_in, frame_pointer
+    encoding_in, frame_pointer, stack_pointer
 from RattleMiniProof.Machine.Meaning use AllIn
 from RattleMiniProof.Machine.Placed use
     first_of, given_code, past, past-join, rest_of, size_of-nothing, was_given
@@ -66,7 +66,7 @@ from std.Bool use Bool, cond, false, true
 from std.List use List
 from std.Logic use inl, inr, ◌⊎◌
 from std.Option use Option, none, some, some-injective
-from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
 abbrev pub FitsWord : Value → Type 0
 FitsWord value = is_word (type_of value) ≡ true
@@ -283,39 +283,40 @@ mod _ {linked : Linked} {this : Activation linked} {goal : Goal (runner_of this.
   -- Any register but `x29` and `sp`.
   pub put_runs : {bytes : ℕ → ℕ} (r : ℕ) (it : Passed)
       → (eqb 29 r ≡ false) × (eqb r 31 ≡ false)
-      → IsAt this (put r it) from
-      → s.register 29 ≡ frame_pointer this
+      → IsAt this (put this.plan.size r it) from
+      → (s.register 29 ≡ frame_pointer this) × (s.register 31 ≡ stack_pointer this)
       → IsLaidOut this scope h.memory bytes
       → IsInside this it
       → From goal
           (world_on this frames thread h)
-          (past (put r it) from)
+          (past (put this.plan.size r it) from)
           (set_register r (word_for this s.bytes it) s)
       → From goal (world_on this frames thread h) from s
   unfolding put leaf_code is_near load_near
   put_runs r (a_number n) _ code _ _ _ rest =
       run_code (
         puts r (n % 2 ^ 64) omega code (then_mir rest))
-  put_runs r (address_at depth) differs code has_rbp _ inside rest =
+  put_runs r (address_at depth) differs code has _ inside rest =
       let order = is_ordered this in
       run_code (
-        goes_under r depth _ differs.0 has_rbp
+        goes_under r depth _ differs.0 has.0
           (omega only (inside, order.has_plan, order.has_frame)) code (then_mir rest))
-  put_runs {bytes} r (word_at depth) differs code has_rbp frame inside rest = assume_valid λ valid.
-      let order = is_ordered this in
-      let whole = Whole (is_near Bits64 (below depth)) in
-      let (passes, same) = was_given _ whole code in
-      let is_whole : place % 8 ≡ 0 =
-        let even : depth % 8 ≡ 0 = grind_qf only passes in
-        omega only (even, inside, (is_even this), order.has_plan, order.has_frame) in
-      let hidden = λ (a : ℕ) (low : place ≤ a) (high : a < place + 8).
-        is_unreachable frame valid.well_formed a
-          (inl (inl (omega only (low, high, inside, order.has_plan, order.has_frame)))) in
-      by_near (is_near Bits64 (below depth)) refl is_whole
-        (λ a low high. grind_qf only (hidden a low high))
-        (λ a low high. grind_qf only (hidden a low high))
-        (given_code _ whole code)
-        (same_address (ap (λ code. past code from) same) rest)
+  put_runs {bytes = bytes} r (word_at depth) differs code has frame inside rest =
+      assume_valid λ valid.
+        let order = is_ordered this in
+        let whole = Whole (is_near this.plan.size Bits64 (below depth)) in
+        let (passes, same) = was_given _ whole code in
+        let is_whole : place % 8 ≡ 0 =
+          let even : depth % 8 ≡ 0 = grind_qf only passes in
+          omega only (even, inside, (is_even this), order.has_plan, order.has_frame) in
+        let hidden = λ (a : ℕ) (low : place ≤ a) (high : a < place + 8).
+          is_unreachable frame valid.well_formed a
+            (inl (inl (omega only (low, high, inside, order.has_plan, order.has_frame)))) in
+        by_near (is_near this.plan.size Bits64 (below depth)) refl is_whole
+          (λ a low high. grind_qf only (hidden a low high))
+          (λ a low high. grind_qf only (hidden a low high))
+          (given_code _ whole code)
+          (same_address (ap (λ code. past code from) same) rest)
     where
       place : ℕ
       place = frame_pointer this - depth
@@ -325,12 +326,12 @@ mod _ {linked : Linked} {this : Activation linked} {goal : Goal (runner_of this.
 
       Whole : Bool → Code
       Whole test = elim test [
-        | true ↦ load_near (below depth) r
+        | true ↦ load_near this.plan.size Bits64 (below depth) r
         | false ↦ under_frame r depth ++ emit (load_word r)
       ]
 
       by_near : (test : Bool)
-          → is_near Bits64 (below depth) ≡ test
+          → is_near this.plan.size Bits64 (below depth) ≡ test
           → place % 8 ≡ 0
           → AllIn (around (runner_of this.host) (world_on this frames thread h)).may_read place 8
           → AllIn (around (runner_of this.host) (world_on this frames thread h)).may_write place 8
@@ -340,8 +341,8 @@ mod _ {linked : Linked} {this : Activation linked} {goal : Goal (runner_of this.
       by_near true is is_whole can_read is_own code rest =
           let order = is_ordered this in
           run_code (
-            loads_under r 29 depth place refl
-              (omega only (has_rbp, inside, order.has_plan, order.has_frame)) (grind_qf only is)
+            loads r 31 ((this.plan.size - depth) / 8) place (rw has.1 (grind_qf only order.is_whole))
+              (rw has.1 (from_stack Bits64 depth is order.has_frame)) (omega only order.is_low)
               is_whole can_read is_own code (then_mir rest))
       by_near false _ is_whole can_read is_own code rest =
           let order = is_ordered this in
@@ -352,7 +353,7 @@ mod _ {linked : Linked} {this : Activation linked} {goal : Goal (runner_of this.
           let first = under_frame r depth in
           let second = emit (load_word r) in
           run_code (
-            goes_under r depth _ differs.0 has_rbp
+            goes_under r depth _ differs.0 has.0
               (omega only (inside, order.has_plan, order.has_frame)) (first_of code) (
               loads r r 0 place (rw differs.1 refl) (omega only is_place) (omega only order.is_low)
                 is_whole can_read is_own (rest_of code)
@@ -367,38 +368,38 @@ mod _ {linked : Linked} {this : Activation linked} {goal : Goal (runner_of this.
       → (eqb 29 r ≡ false) × (eqb r 31 ≡ false)
       → as_word this.context this.plan a ≡ some it
       → read this.context locals a ≡ some value
-      → IsAt this (put r it) from
-      → s.register 29 ≡ frame_pointer this
+      → IsAt this (put this.plan.size r it) from
+      → (s.register 29 ≡ frame_pointer this) × (s.register 31 ≡ stack_pointer this)
       → IsFrame this scope locals h.memory s.bytes
       → ((word : ℕ)
           → Holds this.context.declarations (encoding_in this h.memory) value (word_bytes word)
           → word < 2 ^ 64
           → From goal
               (world_on this frames thread h)
-              (past (put r it) from)
+              (past (put this.plan.size r it) from)
               (set_register r word s))
       → From goal (world_on this frames thread h) from s
-  puts_word r a it value differs found is_read code has_rbp frame rest = assume_valid λ valid.
+  puts_word r a it value differs found is_read code has frame rest = assume_valid λ valid.
       let (inside, holds, _) =
         word_found this a it value found is_read frame valid.well_formed.has_bytes in
-      put_runs r it differs code has_rbp frame.is_laid_out inside
+      put_runs r it differs code has frame.is_laid_out inside
         (rest _ holds (is_small_word this s.bytes it))
 
   -- MIR faults unless the value has the local's type. It has to fit a word if it does.
   pub keeps_typed : (target : Local) (home : Home) (value : Value) (rest : Flow → Computation)
       → this.plan.home target ≡ some home
-      → IsAt this (keep_result home) from
+      → IsAt this (keep_result this.plan.size home) from
       → Ready this scope locals h.memory s
       → Holds this.context.declarations
           (encoding_in this h.memory)
           value
           (word_bytes (s.register 0))
       → (IsOf this.context.declarations value home.type → FitsWord value)
-      → GoesOn this goal scope (past (keep_result home) from) rest
+      → GoesOn this goal scope (past (keep_result this.plan.size home) from) rest
       → At this goal scope.frames
           (finish_with this.context (local_types this.f) locals target value >>= rest)
           h from s
-  unfolding keep_result
+  unfolding keep_result emit store_near
   keeps_typed target home value rest is_home code ready holds fits goes_on =
       unless_fault _ λ flow gives.
         let (changed, writes, is_flow) = bind_found _ _ gives in
@@ -451,9 +452,88 @@ mod _ {linked : Linked} {this : Activation linked} {goal : Goal (runner_of this.
                     | inr inside ↦ inr (inl inside)
                   ])
     where
+      Storing : (near : Bool) → Code
+      Storing near = elim near [
+        | true ↦ store_near this.plan.size Bits64 (below home.depth)
+        | false ↦ under_frame 1 home.depth ++ emit (store bits64 0 1 0)
+      ]
+
+      address : ℕ
+      address = frame_pointer this - home.depth
+
+      -- The home may be written.
+      is_ours : 0 < home.size
+          → IsWellFormed this.host.setting h.memory s.bytes
+          → AllIn (is_writable this.host.setting h.memory h.touched) address 8
+      is_ours has_room well_formed a low high =
+          let order = is_ordered this in
+          let facts = home_facts this target home is_home in
+          let is_hidden = is_unreachable ready.frame.is_laid_out well_formed a (
+            inl (inl (omega only (low, high, facts.is_inside, has_room, order.has_plan,
+              order.has_frame)))) in
+          grind_qf only is_hidden
+
+      by_near : (near : Bool)
+          → is_near this.plan.size Bits64 (below home.depth) ≡ near
+          → 0 < home.size
+          → address % 8 ≡ 0
+          → IsAt this (Storing near) from
+          → GoesOn this goal scope (past (Storing near) from) rest
+          → (IsWellFormed this.host.setting h.memory s.bytes
+              → IsFrame this scope
+                  (update locals target value)
+                  h.memory
+                  (stored 8 address (s.register 0) s.bytes))
+          → At this goal scope.frames (rest (normally (update locals target value))) h from s
+      by_near true is has_room is_whole code goes_on if_not = assuming λ well_formed _.
+          let order = is_ordered this in
+          let next =
+            goes_on _ h (set_bytes 8 address (s.register 0) s) (record {
+              registers = record {
+                rsp = ready.registers.rsp;
+                rbp = ready.registers.rbp;
+                others = ready.registers.others;
+              };
+              frame = if_not well_formed;
+            }) in
+          record {
+            from =
+                run_code (
+                  stores 0 31 ((this.plan.size - home.depth) / 8) address (s.register 0) refl
+                    (rw ready.registers.rsp (grind_qf only order.is_whole))
+                    (rw ready.registers.rsp (from_stack Bits64 home.depth is order.has_frame))
+                    (omega only order.is_low) is_whole (is_ours has_room well_formed) code
+                    (then_mir next.from));
+          }
+      by_near false _ has_room is_whole code goes_on if_not = assuming λ well_formed _.
+          let order = is_ordered this in
+          let facts = home_facts this target home is_home in
+          let word = s.register 0 in
+          let next =
+            goes_on _ h (set_bytes 8 address word (set_register 1 address s)) (record {
+              registers = record {
+                rsp = ready.registers.rsp;
+                rbp = ready.registers.rbp;
+                others = λ r is_kept.
+                    let differs : eqb r 1 ≡ false = grind_qf only is_kept in
+                    rw differs (ready.registers.others r is_kept);
+              };
+              frame = if_not well_formed;
+            }) in
+          record {
+            from =
+                run_code (
+                  goes_under 1 home.depth _ refl ready.registers.rbp
+                    (omega only (facts.is_inside, order.has_plan, order.has_frame)) (first_of code)
+                    (stores 0 1 0 address word refl refl (omega only order.is_low) (omega only order.is_low)
+                      is_whole (is_ours has_room well_formed) (rest_of code)
+                      (then_mir (
+                        same_address (past-join (under_frame 1 home.depth) _ from) next.from))));
+          }
+
       by_size : (room : ℕ)
           → home.size ≡ room
-          → IsAt this (keep_result home) from
+          → IsAt this (keep_result this.plan.size home) from
           → (home.size ≡ 0
               → IsWellFormed this.host.setting h.memory s.bytes
               → IsFrame this scope (update locals target value) h.memory s.bytes)
@@ -472,57 +552,30 @@ mod _ {linked : Linked} {this : Activation linked} {goal : Goal (runner_of this.
                 frame = if_empty is_room well_formed;
               })).from;
       }
-      by_size (suc _) is_room at _ if_not = assuming λ well_formed _.
+      by_size (suc _) is_room at _ if_not =
           let order = is_ordered this in
           let facts = home_facts this target home is_home in
-          let address = frame_pointer this - home.depth in
-          let word = s.register 0 in
-          let found = set_register 1 address s in
-          let next =
-            goes_on _ h (set_bytes 8 address word found) (record {
-              registers = record {
-                rsp = ready.registers.rsp;
-                rbp = ready.registers.rbp;
-                others = λ r is_kept.
-                    let differs : eqb r 1 ≡ false = grind_qf only is_kept in
-                    rw differs (ready.registers.others r is_kept);
-              };
-              frame = if_not (omega only is_room) well_formed;
-            }) in
-          let both = under_frame 1 home.depth ++ emit (store bits64 0 1 0) in
-          let (passes, same) = was_given (eqb (home.depth % 8) 0) both (rw is_room at at) in
-          let own = given_code (eqb (home.depth % 8) 0) both (rw is_room at at) in
-          let is_whole : home.depth % 8 ≡ 0 = grind_qf only passes in
-          record {
-            from =
-                run_code (
-                  goes_under 1 home.depth _ refl ready.registers.rbp
-                    (omega only (facts.is_inside, order.has_plan, order.has_frame)) (first_of own)
-                    (stores 0 1 0 address word refl refl (omega only order.is_low) (omega only order.is_low)
-                      (omega only (is_whole, facts.is_inside, is_even this, order.has_plan, order.has_frame))
-                      (λ a low high.
-                        let is_hidden = is_unreachable ready.frame.is_laid_out well_formed a (
-                          inl (inl (omega only (low, high, facts.is_inside, is_room, order.has_plan,
-                            order.has_frame)))) in
-                        grind_qf only is_hidden)
-                      (rest_of own)
-                      (then_mir (
-                        same_address
-                          (ap (λ code. past code from) same
-                            ∙ past-join (under_frame 1 home.depth) _ from)
-                          (rw is_room at next.from)))));
-          }
+          let chosen = Storing (is_near this.plan.size Bits64 (below home.depth)) in
+          let (passes, same) = was_given (eqb (home.depth % 8) 0) chosen (rw is_room at at) in
+          let is_whole : address % 8 ≡ 0 =
+            let even : home.depth % 8 ≡ 0 = grind_qf only passes in
+            omega only (even, facts.is_inside, is_even this, order.has_plan, order.has_frame) in
+          by_near (is_near this.plan.size Bits64 (below home.depth)) refl (omega only is_room) is_whole
+            (given_code (eqb (home.depth % 8) 0) chosen (rw is_room at at))
+            (subst (λ next. GoesOn this goal scope next rest) (ap (λ code. past code from) same)
+              (rw is_room at goes_on))
+            (if_not (omega only is_room))
 
   pub keeps_result : (target : Local) (home : Home) (value : Value) (rest : Flow → Computation)
       → this.plan.home target ≡ some home
-      → IsAt this (keep_result home) from
+      → IsAt this (keep_result this.plan.size home) from
       → Ready this scope locals h.memory s
       → Holds this.context.declarations
           (encoding_in this h.memory)
           value
           (word_bytes (s.register 0))
       → FitsWord value
-      → GoesOn this goal scope (past (keep_result home) from) rest
+      → GoesOn this goal scope (past (keep_result this.plan.size home) from) rest
       → At this goal scope.frames
           (finish_with this.context (local_types this.f) locals target value >>= rest)
           h from s

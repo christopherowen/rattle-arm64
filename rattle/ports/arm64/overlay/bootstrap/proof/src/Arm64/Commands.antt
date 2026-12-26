@@ -6,8 +6,8 @@
 
 -- A command's code does what the command means.
 
-from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
-from Rattle.assembler.specs.Instructions use Bits16, Bits32, Bits64, Bits8, Width
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.assembler.specs.Instructions use Bits64, Width
 from Rattle.assembler.specs.Words use byte_count
 from Rattle.x64_refinement.specs.Convention use word_bytes
 from RattleMini.Arm64.Code use ahead, ahead_if_zero, emit
@@ -16,12 +16,11 @@ from RattleMini.Arm64.Commands use
     store_word, three_words, two_words, up, widest
 from Rattle.assembler.specs.Arm64.Instructions use add_imm
 from Rattle.assembler.specs.Arm64.Machine use Around, Core
-from RattleMiniProof.Arm64.Accesses use stores_under
 from RattleMiniProof.Arm64.Bulk use
     Sits, Writes, copies_up, fills, moves_either_way, part_of, short_copies, spreads
 from RattleMiniProof.Arm64.Jumps use ahead_size, jumps, jumps_if_zero
 from RattleMiniProof.Arm64.Leaves use
-    apart, chain, is_own, leaf_runs, put_runs, runs_nothing, sets, sets_as, sets_changed
+    apart, chain, from_stack, is_own, leaf_runs, put_runs, runs_nothing, sets, sets_as, sets_changed
 from RattleMiniProof.Arm64.Ordered use stores_ordered
 from RattleMiniProof.Arm64.Running use
     AreWords, Goal, Runs, assume_bytes, assume_words, run, same_place
@@ -141,8 +140,8 @@ mod _ {around : Around} (goal : Goal around) (station : Station around) where
     two_run : (first second : Word) {from : ℕ} {s : Core}
         → Can first × Can second
         → IsAt station.frame station.stack bytes s
-        → At around.text (two_words station.frame.places first second) from
-        → Runs goal (two_words station.frame.places first second) from s (Two (the first) (the second) s)
+        → At around.text (two_words station.extent station.frame.places first second) from
+        → Runs goal (two_words station.extent station.frame.places first second) from s (Two (the first) (the second) s)
     unfolding two_words
     two_run first second {from} {s} (can_first, can_second) standing =
         by_leaf (is_leaf first) (is_leaf second) refl refl
@@ -151,10 +150,13 @@ mod _ {around : Around} (goal : Goal around) (station : Station around) where
         places = station.frame.places
         Whole : (is_first is_second : Bool) → Code
         Whole is_first is_second = elim is_first [
-          | true ↦ into places second 0 ++ leaf_code first 1
+          | true ↦ into station.extent places second 0 ++ leaf_code station.extent first 1
           | false ↦ elim is_second [
-            | true ↦ into places first 0 ++ emit (add_imm 1 0 0) ++ leaf_code second 0
-            | false ↦ (into places first 0 ++ spill 0) ++ into places second 1 ++ reload 1 0
+            | true ↦ into station.extent places first 0 ++ emit (add_imm 1 0 0) ++ leaf_code station.extent second 0
+            | false ↦
+                (into station.extent places first 0 ++ spill 0)
+                ++ into station.extent places second 1
+                ++ reload 1 0
           ]
         ]
         by_leaf : (is_first is_second : Bool)
@@ -213,8 +215,8 @@ mod _ {around : Around} (goal : Goal around) (station : Station around) where
     three_run : (first second third : Word) {from : ℕ} {s : Core}
         → Can first × Can second × Can third
         → IsAt station.frame station.stack bytes s
-        → At around.text (three_words station.frame.places first second third) from
-        → Runs goal (three_words station.frame.places first second third) from s
+        → At around.text (three_words station.extent station.frame.places first second third) from
+        → Runs goal (three_words station.extent station.frame.places first second third) from s
             (Three (the first) (the second) (the third) s)
     unfolding three_words
     three_run first second third {from} {s} (can_first, can_second, can_third) standing =
@@ -224,11 +226,15 @@ mod _ {around : Around} (goal : Goal around) (station : Station around) where
         places = station.frame.places
         Whole : Bool → Code
         Whole test = elim test [
-          | true ↦ into places third 0 ++ emit (add_imm 2 0 0) ++ leaf_code first 1 ++ leaf_code second 0
+          | true ↦
+              into station.extent places third 0
+              ++ emit (add_imm 2 0 0)
+              ++ leaf_code station.extent first 1
+              ++ leaf_code station.extent second 0
           | false ↦
-              (into places first 0 ++ spill 0)
-              ++ (into places second 1 ++ spill 1)
-              ++ into places third 2
+              (into station.extent places first 0 ++ spill 0)
+              ++ (into station.extent places second 1 ++ spill 1)
+              ++ into station.extent places third 2
               ++ emit (add_imm 2 0 0)
               ++ reload 1 0
               ++ reload 0 1
@@ -240,10 +246,12 @@ mod _ {around : Around} (goal : Goal around) (station : Station around) where
         by_leaves true are at rest =
             let to_move = rest_of at in
             let to_first = rest_of to_move in
-            let after_move = emit (add_imm 2 0 0) ++ leaf_code first 1 ++ leaf_code second 0 in
+            let after_move =
+              emit (add_imm 2 0 0) ++ leaf_code station.extent first 1 ++ leaf_code station.extent second 0 in
             chain goal (word_runs goal station third 0 can_third _ s standing (first_of at))
               (λ t last'. assume_all {code = after_move} λ words.
-                chain goal {a = emit (add_imm 2 0 0)} {b = leaf_code first 1 ++ leaf_code second 0}
+                chain goal {a = emit (add_imm 2 0 0)}
+                  {b = leaf_code station.extent first 1 ++ leaf_code station.extent second 0}
                   (λ next.
                     run (add_imm 2 0 0) (first_of to_move) refl refl (
                       next _
@@ -323,16 +331,16 @@ mod _ {around : Around} (goal : Goal around) (station : Station around) where
   Performs command =
       (bytes : ℕ → ℕ) (from : ℕ) (s : Core)
       → CanRun station.frame station.rights bytes command
-      → At around.text (command_code station.frame.places command) from
+      → At around.text (command_code station.extent station.frame.places command) from
       → IsAt station.frame station.stack bytes s
-      → Runs goal (command_code station.frame.places command) from s
+      → Runs goal (command_code station.extent station.frame.places command) from s
           (Ended (after station.frame command bytes) s)
 
   branches : (test : Word) (a b' : Command) → Performs a → Performs b' → Performs (branch test a b')
   unfolding command_code CanRun after
   branches test a b' runs_a runs_b bytes from s can at standing rest =
-      let first = command_code station.frame.places a in
-      let second = command_code station.frame.places b' in
+      let first = command_code station.extent station.frame.places a in
+      let second = command_code station.extent station.frame.places b' in
       let value' = value station.frame bytes test in
       let to_skip = rest_of at in
       let to_first = rest_of to_skip in
@@ -398,37 +406,37 @@ mod _ {around : Around} (goal : Goal around) (station : Station around) where
   stores_at false w target s can _ has at rest = stores_ordered goal w target s can has at λ t it.
       rest t (record { registers = λ r idle. it.others r (not_used r idle); written = it.written })
 
-  -- `stur x0, [x29, #-offset]`.
+  -- `str x0, [sp, #offset]`.
   near_stores : (width : Width) (to : Word) {bytes : ℕ → ℕ} {from : ℕ} {t : Core}
-      → is_near width to ≡ true
+      → is_near station.extent width to ≡ true
       → CanCompute station.frame station.rights bytes to
       → CanTouch around.may_write (value station.frame bytes to) (byte_count width)
-      → t.register 29 ≡ station.frame.pointer
-      → At around.text (store_near to) from
-      → Runs goal (store_near to) from t
+      → t.register 31 ≡ station.stack
+      → At around.text (store_near station.extent width to) from
+      → Runs goal (store_near station.extent width to) from t
           (Writes (value station.frame bytes to) (byte_count width) (word_bytes (t.register 0)) t)
   unfolding is_near store_near value CanCompute
-  near_stores Bits64 (below offset) {bytes} {t = t} is inside can pointer code rest =
+  near_stores w (below offset) {bytes} {t = t} is inside can is_stack code rest =
       let target = station.frame.pointer - offset in
       let word = t.register 0 in
-      let same : target + 0 ≡ target = omega in
       let (_, is_whole, _) =
-        is_own goal station {bytes = bytes} 8 Bits64 (below offset) (grind_qf only is) inside in
-      stores_under 0 29 offset target word refl refl
-        (omega only (pointer, inside, station.fits.homes)) (grind_qf only is) is_whole can.each code
+        is_own goal station {bytes = bytes} (byte_count w) w (below offset) (grind_qf only is) inside in
+      go_store_at w 0 31 ((station.extent - offset) / byte_count w) 0
+        (rw is_stack (grind_qf only station.is_whole)) code can
+        (ap (λ a. a % byte_count w) omega ∙ is_whole) omega
+        (rw is_stack (from_stack w offset is station.is_framed ∙ omega))
         (rest _ (record {
           registers = λ _ _. refl;
           written =
-              rw same at
-                (written_more (nothing_written target 0 0 (word_bytes word) t.bytes omega) 0
-                  8 word 0 8 omega λ i _. ap (word_bytes word) omega);
+              written_more (nothing_written target 0 0 (word_bytes word) t.bytes omega) 0
+                (byte_count w) word 0 (byte_count w) omega λ i _. ap (word_bytes word) omega;
         }))
   near_stores _ _ never _ _ _ _ _ = absurd (cc only never)
 
   stores : (width : Width) (to a : Word) → Performs (store width to a)
   unfolding command_code CanRun after
   stores width to a bytes from s (can_to, can_a, may) at standing =
-      by_near (is_near width to) refl at
+      by_near (is_near station.extent width to) refl at
     where
       places : Places
       places = station.frame.places
@@ -444,8 +452,8 @@ mod _ {around : Around} (goal : Goal around) (station : Station around) where
 
       Whole : Bool → Code
       Whole test = elim test [
-        | true ↦ into places a 0 ++ store_near to
-        | false ↦ two_words places to a ++ store_word (is_home size width to) width
+        | true ↦ into station.extent places a 0 ++ store_near station.extent width to
+        | false ↦ two_words station.extent places to a ++ store_word (is_home size width to) width
       ]
 
       ends : (t u : Core)
@@ -458,14 +466,14 @@ mod _ {around : Around} (goal : Goal around) (station : Station around) where
             (rw has at done) may (λ _ _. refl) (stored_is_written size target word bytes)
 
       by_near : (test : Bool)
-          → is_near width to ≡ test
+          → is_near station.extent width to ≡ test
           → At around.text (Whole test) from
           → Runs goal (Whole test) from s (Ended (after station.frame (store width to a) bytes) s)
       by_near true is code rest =
           chain goal (word_runs goal station {bytes = bytes} a 0 can_a from s standing (first_of code))
             (λ t held last.
               near_stores width to {bytes = bytes} is can_to (can_write station target size may)
-                (still_at standing held.changed).pointer (rest_of code)
+                (still_at standing held.changed).stack_pointer (rest_of code)
                 λ u done. last u (ends t u held.changed held.has done))
             rest
       by_near false _ code rest =
@@ -565,54 +573,47 @@ mod _ {around : Around} (goal : Goal around) (station : Station around) where
                 (stored_is_written 16 target both bytes)))
         rest
 
-  whole_for : (w : Width) (a : ℕ) → a % 8 ≡ 0 → IsWhole w a
-  whole_for Bits8 _ _ = omega
-  whole_for Bits16 _ it = omega only it
-  whole_for Bits32 _ it = omega only it
-  whole_for Bits64 _ it = it
-
   -- What a short copy asks of a side that isn't open to other threads.
   abbrev Owns : Side → (base size : ℕ) → Type 0
   Owns side base size =
       is_private side ≡ true → AllIn around.may_write base size × IsWhole (widest size) base
 
   near_side : (size r : ℕ) (word : Word) {bytes : ℕ → ℕ} {t : Core} (home : Bool)
-      → are_near size word ≡ true
+      → are_near station.extent size word ≡ true
       → CanCompute station.frame station.rights bytes word
-      → t.register 29 ≡ station.frame.pointer
-      → let side = side_at true home word in
+      → t.register 31 ≡ station.stack
+      → let side = side_at station.extent true home word in
         let base = value station.frame bytes word in
-        Sits goal side r base size t × Owns side base size
-  unfolding are_near is_home side_at value CanCompute
-  near_side size r (below offset) {bytes} home is can pointer =
+        Sits goal side r base t × Owns side base size
+  unfolding are_near side_at value CanCompute
+  near_side size r (below offset) {bytes} home is can is_stack =
       let (own, is_whole, _) =
-        is_own goal station {bytes = bytes} size Bits64 (below offset) (grind_qf only is) can in
-      let (small, words) : (offset < 257) × (size % 8 ≡ 0) = grind_qf only is in
-      let inside : size ≤ offset = grind_qf only is in
-      ((omega only (pointer, can, station.fits.homes), inside, omega only small, words),
-        λ _. (own, whole_for (widest size) _ is_whole))
+        is_own goal station {bytes = bytes} size (widest size) (below offset) (grind_qf only is) can in
+      let inside : offset ≤ station.extent = grind_qf only is in
+      ((rw is_stack (omega only (station.is_framed, inside)), rw is_stack station.is_whole),
+        λ _. (own, is_whole))
   near_side _ _ _ _ never _ _ = absurd (cc only never)
 
   side_sits : (size r : ℕ) (word : Word) {bytes : ℕ → ℕ} {t : Core}
       → CanCompute station.frame station.rights bytes word
-      → t.register 29 ≡ station.frame.pointer
-      → (are_near size word ≡ false → t.register r ≡ value station.frame bytes word)
-      → let side = side_of size word in
+      → t.register 31 ≡ station.stack
+      → (are_near station.extent size word ≡ false → t.register r ≡ value station.frame bytes word)
+      → let side = side_of station.extent size word in
         let base = value station.frame bytes word in
-        Sits goal side r base size t × Owns side base size
+        Sits goal side r base t × Owns side base size
   unfolding side_of side_at is_private
-  side_sits size r word {bytes} {t} can pointer points =
-      by_place (are_near size word) (is_home size (widest size) word) refl refl
+  side_sits size r word {bytes} {t} can is_stack points =
+      by_place (are_near station.extent size word) (is_home size (widest size) word) refl refl
     where
       base : ℕ
       base = value station.frame bytes word
 
       by_place : (near' home : Bool)
-          → are_near size word ≡ near'
+          → are_near station.extent size word ≡ near'
           → is_home size (widest size) word ≡ home
-          → Sits goal (side_at near' home word) r base size t
-            × Owns (side_at near' home word) base size
-      by_place true home is _ = near_side size r word {bytes = bytes} home is can pointer
+          → Sits goal (side_at station.extent near' home word) r base t
+            × Owns (side_at station.extent near' home word) base size
+      by_place true home is _ = near_side size r word {bytes = bytes} home is can is_stack
       by_place false true is is_there =
           let (own, is_whole, _) =
             is_own goal station {bytes = bytes} size (widest size) word is_there can in
@@ -620,18 +621,18 @@ mod _ {around : Around} (goal : Goal around) (station : Station around) where
       by_place false false is _ = (points is, λ never. absurd (cc only never))
 
   near_is_private : (size : ℕ) (word : Word)
-      → are_near size word ≡ true
-      → is_private (side_of size word) ≡ true
+      → are_near station.extent size word ≡ true
+      → is_private (side_of station.extent size word) ≡ true
   unfolding are_near side_of side_at is_private
   near_is_private _ (below _) is = rw is refl
   near_is_private _ _ never = absurd (cc only never)
 
   -- Two sides that aren't both private aren't both near.
   not_both : (size : ℕ) (to origin : Word)
-      → (is_private (side_of size to) && is_private (side_of size origin)) ≡ false
-      → (are_near size to && are_near size origin) ≡ false
+      → (is_private (side_of station.extent size to) && is_private (side_of station.extent size origin)) ≡ false
+      → (are_near station.extent size to && are_near station.extent size origin) ≡ false
   not_both size to origin some =
-      by_test (are_near size to && are_near size origin)
+      by_test (are_near station.extent size to && are_near station.extent size origin)
         (λ both.
           let one = near_is_private size to (grind_qf only both) in
           let other = near_is_private size origin (grind_qf only both) in
@@ -646,8 +647,8 @@ mod _ {around : Around} (goal : Goal around) (station : Station around) where
       → CanCompute station.frame station.rights bytes to
         × CanCompute station.frame station.rights bytes origin
       → IsAt station.frame station.stack bytes s
-      → At around.text (ends_of station.frame.places both to origin) from
-      → Runs goal (ends_of station.frame.places both to origin) from s
+      → At around.text (ends_of station.extent station.frame.places both to origin) from
+      → Runs goal (ends_of station.extent station.frame.places both to origin) from s
           (Pointed both (value station.frame bytes to) (value station.frame bytes origin) s)
   unfolding ends_of
   ends_run true _ _ {bytes} {s = s} _ _ _ =
@@ -662,9 +663,10 @@ mod _ {around : Around} (goal : Goal around) (station : Station around) where
   abbrev CopyCode : (is_short : Bool) (size : ℕ) (to origin : Word) → Code
   CopyCode is_short size to origin = elim is_short [
     | true ↦
-        ends_of station.frame.places (are_near size to && are_near size origin) to origin
-        ++ short_copy (side_of size to) (side_of size origin) size
-    | false ↦ two_words station.frame.places to origin ++ put 2 size ++ all up
+        ends_of station.extent station.frame.places
+          (are_near station.extent size to && are_near station.extent size origin) to origin
+        ++ short_copy (side_of station.extent size to) (side_of station.extent size origin) size
+    | false ↦ two_words station.extent station.frame.places to origin ++ put 2 size ++ all up
   ]
 
   copies : (is_short : Bool) (size : ℕ) (to origin : Word) (bytes : ℕ → ℕ) (from : ℕ) (s : Core)
@@ -678,16 +680,16 @@ mod _ {around : Around} (goal : Goal around) (station : Station around) where
       rest =
       let target = value station.frame bytes to in
       let source = value station.frame bytes origin in
-      let both = are_near size to && are_near size origin in
+      let both = are_near station.extent size to && are_near station.extent size origin in
       chain goal
         (ends_run both to origin {bytes = bytes} (can_to, can_from) standing (first_of at))
         (λ t held last. assume_bytes λ are_bytes.
           let can = can_write station target size may_write in
           let small : size ≤ 64 = grind_qf only is_short in
-          let pointer = (still_at standing held.changed).pointer in
-          let (to_sits, to_own) = side_sits size 1 to {bytes = bytes} can_to pointer
+          let is_stack = (still_at standing held.changed).stack_pointer in
+          let (to_sits, to_own) = side_sits size 1 to {bytes = bytes} can_to is_stack
             λ far. (held.points (rw far refl)).0 in
-          let (from_sits, from_own) = side_sits size 0 origin {bytes = bytes} can_from pointer
+          let (from_sits, from_own) = side_sits size 0 origin {bytes = bytes} can_from is_stack
             λ far. (held.points (grind_qf only far)).1 in
           short_copies goal t target source size can (can_read station source size may_read)
             (omega only apart') _ _ (λ is. (to_own is).1) from_own (to_sits, from_sits)

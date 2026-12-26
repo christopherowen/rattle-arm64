@@ -7,13 +7,13 @@
 
 from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
 from Rattle.assembler.specs.Arm64.Instructions use
-    bits64, ldapr, load, load_under, stlr, store, store_under
+    bits64, ldapr, load, stlr, store, store_under
 from Rattle.assembler.specs.Arm64.Machine use Around, Core, set_bytes, set_register
 from Rattle.assembler.specs.Words use load as read
 from RattleMini.Arm64.Code use emit
 from RattleMini.Arm64.Words use put, under_frame
 from RattleMini.Code use Code
-from RattleMiniProof.Arm64.Leaves use Sets, sets, sets_as, sets_is, sets_twice
+from RattleMiniProof.Arm64.Leaves use IsBase, Sets, sets, sets_as, sets_is, sets_twice
 use RattleMiniProof.Arm64.Leaves as Leaves
 from RattleMiniProof.Arm64.Running use From, Goal, assume_words, run
 from RattleMiniProof.Arm64.Station use all_allowed, is_multiple
@@ -28,10 +28,6 @@ pub set_twice : (r m n : ℕ) (s : Core) → n < 2 ^ 64
 set_twice r m n s small =
     sets_is r n small
       (sets_twice (sets r m s) (sets_as (sets r n (set_register r m s)) (omega only small)))
-
--- `ldr` and `str` through `sp` want it to be a multiple of 16.
-abbrev pub IsBase : (rn : ℕ) → Core → Type 0
-IsBase rn s = (not (eqb rn 31) || eqb (s.register 31 % 16) 0) ≡ true
 
 mod _ {around : Around} {goal : Goal around} {from : ℕ} {s : Core} where
   becomes : {code : Code} (r n : ℕ) → n < 2 ^ 64
@@ -79,26 +75,6 @@ mod _ {around : Around} {goal : Goal around} {from : ℕ} {s : Core} where
       let may = all_allowed around.may_read 8 address all in
       let owns = all_allowed around.may_write 8 address own in
       run (load bits64 rt rn units) code (rw (is_base, there, is_whole, may, owns) refl) refl
-        (rw there rest)
-
-  pub loads_under : (rt rn under address : ℕ)
-      → IsBase rn s
-      → address + under ≡ s.register rn
-      → under ≤ 256
-      → address % 8 ≡ 0
-      → AllIn around.may_read address 8
-      → AllIn around.may_write address 8
-      → At around.text (emit (load_under rt rn under)) from
-      → From goal (past (emit (load_under rt rn under)) from)
-          (set_register rt (read 8 address s.bytes) s)
-      → From goal from s
-  loads_under rt rn under address is_base lands small whole all own code rest = assume_words λ words.
-      let there : (s.register rn + (2 ^ 64 - under)) % 2 ^ 64 ≡ address =
-        omega only (lands, small, words rn) in
-      let is_whole = is_multiple 8 address whole in
-      let may = all_allowed around.may_read 8 address all in
-      let owns = all_allowed around.may_write 8 address own in
-      run (load_under rt rn under) code (rw (is_base, there, is_whole, may, owns) refl) refl
         (rw there rest)
 
   pub stores : (rt rn units address word : ℕ)

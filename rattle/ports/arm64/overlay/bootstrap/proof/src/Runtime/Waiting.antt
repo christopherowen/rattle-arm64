@@ -24,8 +24,9 @@ from RattleMini.Arm64.Words use put
 from RattleMini.Code use size_of, ◌++◌
 from RattleMini.Runtime use
     ask, back, find_time, need_time, sleep_code, store_time, wait_code, wake_code, yield_code
-from RattleMiniProof.Arm64.Accesses use IsBase, puts, stores_under
+from RattleMiniProof.Arm64.Accesses use puts, stores_under
 from RattleMiniProof.Arm64.Jumps use jumps_if_zero
+from RattleMiniProof.Arm64.Leaves use IsBase
 from RattleMiniProof.Arm64.Running use From, assume_words, run, same_place
 from RattleMiniProof.Machine.Placed use At, first_of, past, past-join, rest_of
 from RattleMiniProof.Runtime.Report use HasFrame, untouched

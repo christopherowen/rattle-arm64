@@ -13,6 +13,10 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 SPILL, RELOAD = 'sub x9, x29, #64; stur x9, [sp, #-16]; ', '; ldur x9, [sp, #-16]; ldr x0, [x9]'
 MINUS_16 = 'movz x10, #0xFFF0; movk x10, #0xFFFF, lsl #16; movk x10, #0xFFFF, lsl #32; movk x10, #0xFFFF, lsl #48; '
 LOAD = '0xf9400120'  # ldr x0, [x9]
+# `sp` is 65,520 below `x29`.
+LINK = ('add x17, sp, #0; movz x16, #1, lsl #16; sub x16, x17, x16; stur x29, [x17, #-16]; stur x30, [x17, #-8]; '
+        'sub x29, x17, #16; add sp, x16, #0; ')
+HOME = '0xf94003e0'  # ldr x0, [sp]
 CASES = [  # the code, and what the one line has that says why it fails, or None if it should pass
     ('ldr x0, [x9]', LOAD),
     (SPILL + 'stur x0, [sp, #-24]' + RELOAD, None),
@@ -25,6 +29,18 @@ CASES = [  # the code, and what the one line has that says why it fails, or None
     (MINUS_16 + 'sub x9, x29, x10; ldur x0, [x9, #-32]', None),
     ('movz x10, #64; sub x9, x29, x10; ldr x0, [x9]', None),
     ('bl 1f; movz x10, #64; 1: sub x9, x29, x10; ldr x0, [x9]', LOAD),
+    ('ldr x0, [sp]', HOME),
+    (LINK + 'ldr x0, [sp]; str w0, [sp, #16380]; str x0, [sp, #32760]', None),
+    (LINK + 'bl 1f; ldr x0, [sp]; b 2f; 1: ret; 2: nop', None),
+    (LINK + 'b 2f; 1: ldr x0, [sp]; b 3f; 2: bl 1b; 3: nop', HOME),  # another function
+    (LINK + 'cbz x0, 1f; add sp, x29, #16; 1: ldr x0, [sp]', HOME),
+    (LINK + 'sub x29, x29, #16; ldr x0, [sp]', HOME),
+    (LINK.replace('sub x29, x17, #16', 'sub x29, x17, #32') + 'ldr x0, [sp]', HOME),
+    (LINK.replace('stur x30, [x17, #-8]; ', '') + 'ldr x0, [sp]', HOME),
+    (LINK.replace('movz x16, #1, lsl #16; ', '') + 'ldr x0, [sp]', HOME),
+    (LINK.replace('#1, lsl #16', '#32') + 'ldr x0, [sp, #8]', None),
+    (LINK.replace('#1, lsl #16', '#32') + 'ldr x0, [sp, #16]', '0xf9400be0'),  # the caller's `x29`
+    (LINK.replace('#1, lsl #16', '#32') + 'ldr x0, [sp, #24]', '0xf9400fe0'),
     ('dmb ish; svc #0; dmb ish', None),
     ('svc #0; dmb ish', 'without its two'),
     ('dmb ish; svc #0', 'without its two'),

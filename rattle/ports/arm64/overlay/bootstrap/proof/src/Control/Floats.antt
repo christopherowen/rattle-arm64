@@ -248,9 +248,9 @@ mod _ {linked : Linked} {this : Activation linked} {goal : Goal (runner_of this.
   is_for_arm64 =
       ap (λ (it : Declarations). it.target) this.same_declarations ∙ this.host.is_for_arm64
 
-  mod _ {from : ℕ} {s : Core} (code : IsAt this (keep_result home) from)
+  mod _ {from : ℕ} {s : Core} (code : IsAt this (keep_result this.plan.size home) from)
       (ready : Ready this scope locals h.memory s)
-      (goes_on : GoesOn this goal scope (past (keep_result home) from) rest) where
+      (goes_on : GoesOn this goal scope (past (keep_result this.plan.size home) from) rest) where
     keeps : (value : Value)
         → Represents (PublicIn this h.memory) (s.register 0) value
         → At this goal scope.frames (assigning value) h from s
@@ -299,8 +299,8 @@ mod _ {linked : Linked} {this : Activation linked} {goal : Goal (runner_of this.
       let (it, is_word, same) = bind_found (as_word this.context this.plan a) _ is_code in
       let is_it = some-injective _ code same in
       let whole = subst⁻¹ (λ own. IsAt this own from) is_it at in
-      puts_word 0 a it value (refl, refl) is_word reads (first_of whole) ready.registers.rbp
-        ready.frame
+      puts_word 0 a it value (refl, refl) is_word reads (first_of whole)
+        (ready.registers.rbp, ready.registers.rsp) ready.frame
         λ word holds is_small.
           let (forgets, operand) =
             operand_in this.context.declarations is_for_arm64 (Described this) h.memory p word value
@@ -315,8 +315,8 @@ mod _ {linked : Linked} {this : Activation linked} {goal : Goal (runner_of this.
                       as_it_is operand)))))
 
   finishes : {from : ℕ} {s t : Core} (listed : Code) (mode : Mode) (result : Value)
-      → IsAt this (listed ++ keep_result home) from
-      → GoesOn this goal scope (past (listed ++ keep_result home) from) rest
+      → IsAt this (listed ++ keep_result this.plan.size home) from
+      → GoesOn this goal scope (past (listed ++ keep_result this.plan.size home) from) rest
       → Ready this scope locals h.memory s
       → Leaves (λ word. Represents (PublicIn this h.memory) word result) s t
       → At this goal scope.frames
@@ -354,7 +354,7 @@ mod _ {linked : Linked} (this : Activation linked) (scope : Scope this) (target 
       → loaded_in this.context this.plan 1 b ≡ some second
       → IsRunBy this scope
           (assign target (binary op ty a b))
-          (first ++ second ++ listed ++ keep_result home)
+          (first ++ second ++ listed ++ keep_result this.plan.size home)
   binary_runs op ty a b p listed first second has_precision is_listed is_first is_second goal locals
         h from s rest code ready goes_on =
       let next =
@@ -396,7 +396,7 @@ mod _ {linked : Linked} (this : Activation linked) (scope : Scope this) (target 
       → loaded_in this.context this.plan 0 a ≡ some first
       → IsRunBy this scope
           (assign target (rounding_cast mode old new a))
-          (first ++ conversion p q ++ keep_result home)
+          (first ++ conversion p q ++ keep_result this.plan.size home)
   cast_runs mode old new a p q first has_old has_new is_first goal locals h from s rest code ready
         goes_on =
       let next =

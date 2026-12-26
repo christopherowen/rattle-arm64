@@ -274,7 +274,7 @@ mod _ {linked : Linked} (this : Activation linked) (goal : Goal (runner_of this.
 
     by_word :
         is_word this.site.result_type ≡ true
-        → bind (as_word this.context this.plan it.source) (λ own. some (put 0 own ++ leave))
+        → bind (as_word this.context this.plan it.source) (λ own. some (put this.plan.size 0 own ++ leave))
           ≡ some it.code
         → Reaching pc s
     by_word is found =
@@ -282,7 +282,7 @@ mod _ {linked : Linked} (this : Activation linked) (goal : Goal (runner_of this.
         let code = subst⁻¹ (λ c. IsAt this c pc) (some-injective _ _ same) it.is_at in
         let frame = it.ready.frame.is_laid_out in
         puts_word {scope = scope} 0 it.source own value (refl, refl) is_own it.reads (first_of code)
-          it.ready.registers.rbp it.ready.frame
+          (it.ready.registers.rbp, it.ready.registers.rsp) it.ready.frame
           λ word holds small.
             leaves _ (set_register 0 word s) (rest_of code)
               (record {
@@ -323,7 +323,7 @@ mod _ {linked : Linked} (this : Activation linked) (goal : Goal (runner_of this.
         → bind
             (write this.context this.plan this.host.places it.source
               (object (load Bits64 (below result_depth)) this.site.result_type))
-            (λ writes. some (command_code this.host.places writes ++ leave))
+            (λ writes. some (command_code this.plan.size this.host.places writes ++ leave))
           ≡ some it.code
         → Reaching pc s
     by_place is found =

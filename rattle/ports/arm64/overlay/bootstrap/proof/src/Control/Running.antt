@@ -103,6 +103,8 @@ mod _ {linked : Linked} {this : Activation linked} where
           fits = frame_fits this;
           rights = rights_in this h;
           stack = stack_pointer this;
+          extent = this.plan.size;
+          is_framed = order.has_frame;
           is_whole = order.is_whole;
           has_room = omega only (order.has_reserve, order.has_frame, order.has_plan);
           is_low = readable_is_low (world_on this frames thread h) well_formed;
@@ -156,14 +158,14 @@ mod _ {linked : Linked} {this : Activation linked} where
     -- `frame` only says where MIR's blocks are.
     pub run_command : (command : Command) {bytes : ℕ → ℕ}
         → IsLaidOut this scope h.memory bytes
-        → At linked.text (command_code this.host.places command) from
+        → At linked.text (command_code this.plan.size this.host.places command) from
         → HasRegisters this s
         → load 8 (frame_pointer this - image_depth) s.bytes ≡ linked.start
         → CanRun (the_frame this) (rights_in this h) s.bytes command
         → ((t : Core)
             → HasRegisters this t
             → AgreeOutside this t.bytes (after (the_frame this) command s.bytes)
-            → Reaching (past (command_code this.host.places command) from) t)
+            → Reaching (past (command_code this.plan.size this.host.places command) from) t)
         → Reaching from s
     run_command command frame code has image can rest = assume_valid λ valid.
         run_code (
@@ -176,11 +178,11 @@ mod _ {linked : Linked} {this : Activation linked} where
                 λ address is_not. ended.stands.has_bytes address (is_aside address is_not)))
 
     pub run_owed : (command : Command) {changed : Locals}
-        → At linked.text (command_code this.host.places command) from
+        → At linked.text (command_code this.plan.size this.host.places command) from
         → IsOwed this scope command changed h s
         → ((t : Core)
             → Ready this scope changed h.memory t
-            → Reaching (past (command_code this.host.places command) from) t)
+            → Reaching (past (command_code this.plan.size this.host.places command) from) t)
         → Reaching from s
     run_owed command code owed rest =
         run_command command (owed.gives _ λ _ _. refl).is_laid_out code owed.registers
@@ -206,13 +208,13 @@ mod _ {linked : Linked} {this : Activation linked} where
             λ address is_not. kept.bytes address (is_aside address is_not))
 
       pub run_word : (word : Word)
-          → At linked.text (into this.host.places word 0) from
+          → At linked.text (into this.plan.size this.host.places word 0) from
           → CanCompute (the_frame this) (rights_in this h) s.bytes word
           → ((t : Core)
               → t.register 0 ≡ value (the_frame this) s.bytes word
               → Ready this scope locals h.memory t
               → AgreeOutside this t.bytes s.bytes
-              → Reaching (past (into this.host.places word 0) from) t)
+              → Reaching (past (into this.plan.size this.host.places word 0) from) t)
           → Reaching from s
       run_word word code can rest = assume_valid λ valid.
           run_code (
@@ -224,7 +226,7 @@ mod _ {linked : Linked} {this : Activation linked} where
                 then_mir (rest t it.has still same))
 
       pub run_test : (test : Word) (distance : ℕ)
-          → let code = jump_if_zero this.host.places test 0 distance in
+          → let code = jump_if_zero this.plan.size this.host.places test 0 distance in
             At linked.text code from
             → IsUserAddress (past code from + distance)
             → CanCompute (the_frame this) (rights_in this h) s.bytes test
@@ -238,7 +240,7 @@ mod _ {linked : Linked} {this : Activation linked} where
             → Reaching from s
       unfolding jump_if_zero
       run_test test distance code _ can if_zero if_not =
-          let first = into this.host.places test 0 in
+          let first = into this.plan.size this.host.places test 0 in
           let second = ahead_if_zero 0 distance in
           run_word test (first_of code) can λ t has still same.
             run_code (
@@ -254,7 +256,7 @@ mod _ {linked : Linked} {this : Activation linked} where
 
       -- Code that names an item is valid only if the item has a place.
       pub has_place : (item : Item) {at : ℕ}
-          → At linked.text (into this.host.places (address_of item) 0) at
+          → At linked.text (into this.plan.size this.host.places (address_of item) 0) at
           → Host.IsAt linked.start this.host.places item
               (value (the_frame this) s.bytes (address_of item))
       unfolding into item_address value
@@ -284,7 +286,7 @@ mod _ {linked : Linked} {this : Activation linked} where
               → Host.IsAt linked.start this.host.places item address
               → Reaching address t)
           → Reaching from s
-      unfolding go_to CanCompute
+      unfolding go_to CanCompute into item_address
       run_go_to item is_code code rest =
           let placed = has_place item (first_of code) in
           run_word (address_of item) (first_of code) tt λ t has _ _.

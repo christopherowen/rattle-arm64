@@ -23,12 +23,15 @@ from std.Bool use Bool, false, true, ◌&&◌
 from std.Logic use ◌⊎◌
 from std.Path use ap, refl, ◌∙◌, ◌≡◌
 
--- What stays true while MIR stands still. `stack` is `sp`.
+-- What stays true while MIR stands still. `stack` is `sp`, and `extent` is what the frame has between it
+-- and `x29`.
 pub record Station (around : Around) : Type 0 where
   pub frame : Frame
   pub fits : Fits frame
   pub rights : Rights
   pub stack : ℕ
+  pub extent : ℕ
+  pub is_framed : stack + extent ≡ frame.pointer
   pub is_whole : stack % 16 ≡ 0
   pub has_room : temporary_bytes ≤ stack × stack + image_depth ≤ frame.pointer
   pub reads_temporaries : AllIn around.may_read (stack - temporary_bytes) temporary_bytes

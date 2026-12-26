@@ -103,14 +103,14 @@ mod _ {linked : Linked} {this : Activation linked} {goal : Goal (runner_of this.
   HasFrame s = (s.register 29 ≡ frame_pointer this) × (s.register 31 ≡ stack_pointer this)
 
   passes_one : (index from : ℕ) (it : Passed) (s : Core)
-      → IsAt this (pass index it) from
+      → IsAt this (pass this.plan.size index it) from
       → HasFrame s
       → IsInside this it
       → this.plan.limit + 8 * (suc index - 6) ≤ this.plan.size
       → ((t : Core)
           → slot this t index ≡ word_for this s.bytes it
           → HasFilled this index (suc index) s t
-          → Reaching (past (pass index it) from) t)
+          → Reaching (past (pass this.plan.size index it) from) t)
       → Reaching from s
   unfolding pass
   passes_one index from it s code has inside fits rest =
@@ -122,7 +122,7 @@ mod _ {linked : Linked} {this : Activation linked} {goal : Goal (runner_of this.
             registers = λ r done. sets_other _ r _ s (grind_qf only (done, own, is));
             bytes = λ _ _. refl;
           }) in
-          put_runs (word_register index) it (grind_qf only is, grind_qf only is) (rw is at code) has.0 frame inside (rw is at next))
+          put_runs (word_register index) it (grind_qf only is, grind_qf only is) (rw is at code) has frame inside (rw is at next))
         λ is_not. assume_valid λ valid.
           let order = is_ordered this in
           let is_late : 6 ≤ index = grind_qf only is_not in
@@ -131,7 +131,7 @@ mod _ {linked : Linked} {this : Activation linked} {goal : Goal (runner_of this.
           let both = rw is_not at code in
           let small = is_small_word this s.bytes it in
           let store_it = emit (store bits64 17 31 (index - 6)) in
-          put_runs 17 it (refl, refl) (first_of both) has.0 frame inside (
+          put_runs 17 it (refl, refl) (first_of both) has frame inside (
             assume_words λ words.
               let held = sets_own 17 word s small in
               let next =
@@ -155,10 +155,10 @@ mod _ {linked : Linked} {this : Activation linked} {goal : Goal (runner_of this.
                     grind_qf only is_hidden)
                   (rest_of both)
                   (then_mir (
-                    same_address (past-join (put 17 it) store_it from) (rw is_not at next)))))
+                    same_address (past-join (put this.plan.size 17 it) store_it from) (rw is_not at next)))))
 
   pub passes_all : (passed : List Passed) (index from : ℕ) (s : Core) (old : ℕ → ℕ)
-      → IsAt this (pass_all index passed) from
+      → IsAt this (pass_all this.plan.size index passed) from
       → HasFrame s
       → AreInside this passed
       → SameAbove this s.bytes old
@@ -166,7 +166,7 @@ mod _ {linked : Linked} {this : Activation linked} {goal : Goal (runner_of this.
       → ((t : Core)
           → AreFilled this old t index passed
           → HasFilled this index (index + length passed) s t
-          → Reaching (past (pass_all index passed) from) t)
+          → Reaching (past (pass_all this.plan.size index passed) from) t)
       → Reaching from s
   unfolding pass_all
   passes_all [] _ _ s _ _ _ _ _ _ rest =

@@ -179,7 +179,7 @@ mod _ {linked : Linked} (host : Host linked) (site : CallSite)
                             (rest (is_result ∙ ap some is_expected) typed)))))))
 
     abbrev receiving : Option Command → Code
-    receiving found = or_invalid (bind found λ it. some (command_code host.places it))
+    receiving found = or_invalid (bind found λ it. some (command_code planned.plan.size host.places it))
 
     has_command : (found : Option Command) {from : ℕ}
         → Placed.At linked.text (receiving found) from

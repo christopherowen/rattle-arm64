@@ -18,12 +18,10 @@ from Rattle.assembler.specs.Instructions use Bits16, Bits32, Bits64, Bits8, Widt
 from Rattle.assembler.specs.Words use byte_count
 from RattleMini.Arm64.Code use ahead, ahead_if, ahead_if_zero, emit, if_zero, until_zero
 from Rattle.assembler.specs.Arm64.Instructions use
-    add_imm, bits8, cmp, ldapr, lo, load_under, lsr, movz, mul, stlr, store_under, sub_imm, three,
-    two, uxtb
+    add_imm, bits8, cmp, ldapr, lo, lsr, movz, mul, stlr, sub_imm, three, two, uxtb
 use Rattle.assembler.specs.Arm64.Instructions as A64
 from RattleMini.Arm64.Words use
-    excess, frame_register, into, is_home, is_leaf, is_near, leaf_code, put, reload, size_for, spill,
-    store_near
+    excess, into, is_home, is_leaf, is_near, leaf_code, put, reload, size_for, spill, store_near
 from RattleMini.Code use Code, nothing, size_of, ◌++◌
 from RattleMini.Item use Places
 from RattleMini.Words use
@@ -85,7 +83,7 @@ widest left = elim (ltb left 4) [
 ]
 
 -- Where one side of a short copy is: at a pointer, to where another thread may reach or to a home,
--- or in a home this far below `x29`.
+-- or in a home this far above `sp`.
 pub data Side : Type 0 where
   shared at_home : Side
   near : ℕ → Side
@@ -99,12 +97,14 @@ is_private (near _) = true
 unfoldable pub fetch_at : Side → Width → (done : ℕ) → Code
 fetch_at shared w done = emit (add_imm 5 0 done) ++ emit (ldapr (size_for w) 3 5)
 fetch_at at_home w done = emit (A64.load (size_for w) 3 0 (done / byte_count w))
-fetch_at (near offset) _ done = emit (load_under 3 frame_register (offset - done))
+fetch_at (near offset) w done =
+    emit (A64.load (size_for w) 3 A64.sp ((offset + done) / byte_count w))
 
 unfoldable pub put_at : Side → Width → (done : ℕ) → Code
 put_at shared w done = emit (add_imm 5 1 done) ++ emit (stlr (size_for w) 3 5)
 put_at at_home w done = emit (A64.store (size_for w) 3 1 (done / byte_count w))
-put_at (near offset) _ done = emit (store_under 3 frame_register (offset - done))
+put_at (near offset) w done =
+    emit (A64.store (size_for w) 3 A64.sp ((offset + done) / byte_count w))
 
 mod _ (to from : Side) where
   -- Copies `left` bytes from `done` on, in at most that many moves.
@@ -124,19 +124,21 @@ mod _ (to from : Side) where
         way_excess up (widest size) ++ if_zero 4 (moves size 0 size) (put 2 size ++ each_byte up)
   ]
 
--- Whole words of a home that single instructions reach from `x29`.
-unfoldable pub are_near : (size : ℕ) → Word → Bool
-are_near size (below offset) =
-    is_home size Bits64 (below offset) && (ltb offset 257 && eqb (size % 8) 0)
-are_near _ _ = false
+-- Whether each move of a copy reaches this home from `sp`.
+unfoldable pub are_near : (extent size : ℕ) → Word → Bool
+are_near extent size (below offset) =
+    is_home size (widest size) (below offset)
+    && (leb offset extent && ltb (extent - offset + size) 4097)
+are_near _ _ _ = false
 
-unfoldable pub side_at : (is_near is_home : Bool) → Word → Side
-side_at true _ (below offset) = near offset
-side_at _ true _ = at_home
-side_at _ false _ = shared
+unfoldable pub side_at : (extent : ℕ) (is_near is_home : Bool) → Word → Side
+side_at extent true _ (below offset) = near (extent - offset)
+side_at _ _ true _ = at_home
+side_at _ _ false _ = shared
 
-unfoldable pub side_of : (size : ℕ) → Word → Side
-side_of size word = side_at (are_near size word) (is_home size (widest size) word) word
+unfoldable pub side_of : (extent size : ℕ) → Word → Side
+side_of extent size word =
+    side_at extent (are_near extent size word) (is_home size (widest size) word) word
 
 unfoldable pub downward : Code
 downward = emit (three A64.add 0 0 2) ++ emit (three A64.add 1 1 2) ++ all down
@@ -196,15 +198,15 @@ store_two false =
 
 -- ---- Commands
 
-mod _ (places : Places) where
+mod _ (extent : ℕ) (places : Places) where
   -- The first word ends in `x1`, and the second in `x0`. A leaf needs only its own register, so it
   -- can wait until the other is there.
   unfoldable pub two_words : (first second : Word) → Code
   two_words first second = elim (is_leaf first) [
-    | true ↦ into places second 0 ++ leaf_code first 1
+    | true ↦ into extent places second 0 ++ leaf_code extent first 1
     | false ↦ elim (is_leaf second) [
-      | true ↦ into places first 0 ++ emit (add_imm 1 0 0) ++ leaf_code second 0
-      | false ↦ (into places first 0 ++ spill 0) ++ into places second 1 ++ reload 1 0
+      | true ↦ into extent places first 0 ++ emit (add_imm 1 0 0) ++ leaf_code extent second 0
+      | false ↦ (into extent places first 0 ++ spill 0) ++ into extent places second 1 ++ reload 1 0
     ]
   ]
 
@@ -212,11 +214,14 @@ mod _ (places : Places) where
   unfoldable pub three_words : (first second third : Word) → Code
   three_words first second third = elim (is_leaf first && is_leaf second) [
     | true ↦
-        into places third 0 ++ emit (add_imm 2 0 0) ++ leaf_code first 1 ++ leaf_code second 0
+        into extent places third 0
+        ++ emit (add_imm 2 0 0)
+        ++ leaf_code extent first 1
+        ++ leaf_code extent second 0
     | false ↦
-        (into places first 0 ++ spill 0)
-        ++ (into places second 1 ++ spill 1)
-        ++ into places third 2
+        (into extent places first 0 ++ spill 0)
+        ++ (into extent places second 1 ++ spill 1)
+        ++ into extent places third 2
         ++ emit (add_imm 2 0 0)
         ++ reload 1 0
         ++ reload 0 1
@@ -233,22 +238,22 @@ mod _ (places : Places) where
   command_code (branch test a b) =
       let first = command_code a in
       let second = command_code b in
-      into places test 0
+      into extent places test 0
       ++ ahead_if_zero 0 (size_of first + 4)
       ++ first
       ++ ahead (size_of second)
       ++ second
-  command_code (store w to a) = elim (is_near w to) [
-    | true ↦ into places a 0 ++ store_near to
+  command_code (store w to a) = elim (is_near extent w to) [
+    | true ↦ into extent places a 0 ++ store_near extent w to
     | false ↦ two_words to a ++ store_word (is_home (byte_count w) w to) w
   ]
   command_code (store_long to a b) = three_words to a b ++ store_two (is_home 16 Bits64 to)
   command_code (copy size to from) = elim (leb size 64) [
     | true ↦
-        ends_of (are_near size to && are_near size from) to from
-        ++ short_copy (side_of size to) (side_of size from) size
+        ends_of (are_near extent size to && are_near extent size from) to from
+        ++ short_copy (side_of extent size to) (side_of extent size from) size
     | false ↦ two_words to from ++ put 2 size ++ all up
   ]
   command_code (move_bytes to from count) = three_words to from count ++ either_way
   command_code (fill_bytes to byte count) = three_words to byte count ++ filling
-  command_code (spread to size count) = into places to 0 ++ spreading size count
+  command_code (spread to size count) = into extent places to 0 ++ spreading size count

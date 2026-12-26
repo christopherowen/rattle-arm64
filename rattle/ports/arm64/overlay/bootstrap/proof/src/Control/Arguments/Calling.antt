@@ -121,7 +121,7 @@ mod _ {linked : Linked} {this : Activation linked} {goal : Goal (runner_of this.
       assume_valid λ valid.
         let order = is_ordered this in
         let test = leb (this.plan.limit + 8 * (length passed - 6)) this.plan.size in
-        let first = into this.host.places target 0 in
+        let first = into this.plan.size this.host.places target 0 in
         let (passes, is_first) = was_given test first (first_of code) in
         let fits : this.plan.limit + 8 * (0 + length passed - 6) ≤ this.plan.size =
           grind_qf only passes in
@@ -130,7 +130,7 @@ mod _ {linked : Linked} {this : Activation linked} {goal : Goal (runner_of this.
         let back = past whole from in
         let place = frame_pointer this - result.depth in
         let holds_it = emit (add_imm 16 0 0) in
-        let fills = pass_all 0 passed in
+        let fills = pass_all this.plan.size 0 passed in
         let points = under_frame 8 result.depth in
         let goes = emit (call_to 16) in
         let at_second = rest_of code in

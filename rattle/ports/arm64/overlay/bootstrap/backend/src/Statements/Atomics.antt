@@ -42,26 +42,26 @@ mod _ (context : Context) (plan : Plan) (ty : Ty) (result : Home) where
   at_pointer pointer next = do
     address ← as_word context plan pointer
     code ← atomic_width >>= next
-    some (put 1 address ++ code)
+    some (put plan.size 1 address ++ code)
 
   unfoldable pub load_code : (pointer : Operand) → Option Code
   load_code pointer =
-      at_pointer pointer λ w. some (emit_atomic (at_address ldar 31 0 w) ++ keep_result result)
+      at_pointer pointer λ w. some (emit_atomic (at_address ldar 31 0 w) ++ keep_result plan.size result)
 
   -- A store is a swap whose result has no bytes.
   unfoldable pub update_code : Sharing → (pointer new : Operand) → Option Code
   update_code op pointer new = at_pointer pointer λ w.
       bind (as_word context plan new)
-        λ it. some (put 0 it ++ emit_atomic (at_address op 0 0 w) ++ keep_result result)
+        λ it. some (put plan.size 0 it ++ emit_atomic (at_address op 0 0 w) ++ keep_result plan.size result)
 
   unfoldable pub subtract_code : (pointer amount : Operand) → Option Code
   subtract_code pointer amount = at_pointer pointer λ w. bind (as_word context plan amount) λ it.
       some (
-        put 2 it
+        put plan.size 2 it
         ++ emit (movz 0 0 0)
         ++ emit (three sub 0 0 2)
         ++ emit_atomic (at_address ldaddal 0 0 w)
-        ++ keep_result result)
+        ++ keep_result plan.size result)
 
   -- The branch goes to the `casal` either way. It makes a later `str` wait for the load of the
   -- expected value, as on x86-64. A `casal` that fails doesn't do that.
@@ -70,11 +70,11 @@ mod _ (context : Context) (plan : Plan) (ty : Ty) (result : Home) where
     old ← as_word context plan expected
     it ← as_word context plan new
     some (
-      put 0 old
-      ++ put 2 it
+      put plan.size 0 old
+      ++ put plan.size 2 it
       ++ ahead_if_zero 0 0
       ++ emit_atomic (at_address casal 0 2 w)
-      ++ keep_result result)
+      ++ keep_result plan.size result)
 
   abbrev pub fetch_code : BinaryOp → (pointer operand : Operand) → Option Code
   fetch_code (plus wrapping) pointer operand = update_code ldaddal pointer operand

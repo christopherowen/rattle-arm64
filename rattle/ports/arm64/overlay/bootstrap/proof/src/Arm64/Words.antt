@@ -51,7 +51,7 @@ mod _ {around : Around} (goal : Goal around) (station : Station around) {bytes :
     pub changed : Changed station.stack depth s t
 
   abbrev pub Code' : Word → (depth : ℕ) → Code
-  Code' = into station.frame.places
+  Code' = into station.extent station.frame.places
 
   abbrev pub value' : Word → ℕ
   value' = value station.frame bytes
@@ -137,7 +137,7 @@ mod _ {around : Around} (goal : Goal around) (station : Station around) {bytes :
   leaf : (word : Word) (depth : ℕ)
       → is_leaf word ≡ true
       → CanCompute station.frame station.rights bytes word
-      → Computes (leaf_code word 0) (value' word) depth
+      → Computes (leaf_code station.extent word 0) (value' word) depth
   leaf word depth is can from s standing at rest =
       leaf_runs goal station word 0 is (refl, refl) refl can standing at λ t it.
         rest t (record { has = it.has; changed = sets_changed refl it })
@@ -203,7 +203,7 @@ mod _ {around : Around} (goal : Goal around) (station : Station around) {bytes :
       → CanCompute station.frame station.rights bytes b'
       → CanApply op (value' b')
       → Computes (Code' a depth) (value' a) depth
-      → Computes (Code' a depth ++ leaf_code b' 16 ++ binary_code op 16)
+      → Computes (Code' a depth ++ leaf_code station.extent b' 16 ++ binary_code op 16)
           (apply op (value' a) (value' b')) depth
   operand_leaf op a b' depth is can can_apply runs_a from s standing at rest =
       let second = rest_of at in
@@ -249,7 +249,7 @@ mod _ {around : Around} (goal : Goal around) (station : Station around) {bytes :
       → CanCompute station.frame station.rights bytes a
       → CanApply op (value' b')
       → Computes (Code' b' depth) (value' b') depth
-      → Computes (Code' b' depth ++ emit (add_imm 1 0 0) ++ leaf_code a 0 ++ binary_code op 1)
+      → Computes (Code' b' depth ++ emit (add_imm 1 0 0) ++ leaf_code station.extent a 0 ++ binary_code op 1)
           (apply op (value' a) (value' b')) depth
   operand_first op a b' depth is can can_apply runs_b from s standing at rest =
       let second = rest_of at in
@@ -528,7 +528,7 @@ mod _ {around : Around} (goal : Goal around) (station : Station around) {bytes :
     where
       Whole : Bool → Code
       Whole test = elim test [
-        | true ↦ leaf_code (Word.load w address) 0
+        | true ↦ leaf_code station.extent (Word.load w address) 0
         | false ↦ Code' address depth ++ load_ordered w
       ]
       by_home : (test : Bool)
@@ -560,9 +560,9 @@ mod _ {around : Around} (goal : Goal around) (station : Station around) {bytes :
       Whole small second first = elim small [
         | true ↦ Code' a depth ++ with_small op b' 0
         | false ↦ elim second [
-          | true ↦ Code' a depth ++ leaf_code b' 16 ++ binary_code op 16
+          | true ↦ Code' a depth ++ leaf_code station.extent b' 16 ++ binary_code op 16
           | false ↦ elim first [
-            | true ↦ Code' b' depth ++ emit (add_imm 1 0 0) ++ leaf_code a 0 ++ binary_code op 1
+            | true ↦ Code' b' depth ++ emit (add_imm 1 0 0) ++ leaf_code station.extent a 0 ++ binary_code op 1
             | false ↦
                 (Code' b' depth ++ spill depth) ++ Code' a (depth + 1) ++ reload 1 depth
                 ++ binary_code op 1

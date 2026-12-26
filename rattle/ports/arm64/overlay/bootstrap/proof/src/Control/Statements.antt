@@ -137,7 +137,7 @@ mod _ {linked : Linked} (this : Activation linked) where
       by_command : (found : Option Command)
           → simple this.context this.plan this.host.places statement ≡ found
           → IsRunBy this scope statement (elim found [
-            | some command ↦ command_code this.host.places command
+            | some command ↦ command_code this.plan.size this.host.places command
             | none ↦ or_invalid (other tt)
           ])
       by_command (some command) is_simple = λ goal locals h from s rest code ready goes_on.
@@ -270,7 +270,7 @@ mod _ {linked : Linked} (this : Activation linked)
       let distance = size_of second in
       let first = body_code this here body (position + distance + size_of (jump_over distance)) in
       let both = first ++ jump_over distance in
-      let jumps = jump_if_zero this.host.places test 0 (size_of both) in
+      let jumps = jump_if_zero this.plan.size this.host.places test 0 (size_of both) in
       let sizes : (from + size_of jumps + size_of both + distance + position ≡ here.end)
           × (size_of both ≡ size_of first + size_of (jump_over distance)) =
         omega only (code.ends, size_of-join jumps (both ++ second), size_of-join both second,

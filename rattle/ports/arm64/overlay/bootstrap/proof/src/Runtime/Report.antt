@@ -21,7 +21,8 @@ from RattleLanguage.Value use fits, from_bits
 from RattleLinux.Proofs use by_list
 from RattleLinux.Vectored use with_flags
 from RattleMini.Runtime use report_code
-from RattleMiniProof.Arm64.Accesses use IsBase, stores_under
+from RattleMiniProof.Arm64.Accesses use stores_under
+from RattleMiniProof.Arm64.Leaves use IsBase
 from RattleMiniProof.Arm64.Running use run
 from RattleMiniProof.Machine.Placed use At, first_of, rest_of
 from RattleMiniProof.Runtime.Running use

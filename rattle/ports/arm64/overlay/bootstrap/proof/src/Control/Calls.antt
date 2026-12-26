@@ -166,8 +166,8 @@ mod _ {linked : Linked} (this : Activation linked) (goal : Goal (runner_of this.
       → this.plan.home target ≡ some home
       → this.host.setting.image.entry (function callee home.type 1) ≡ some address
       → HasCalled this scope locals h.memory values home back s
-      → IsAt this (after_return home) back
-      → past (after_return home) back ≡ to
+      → IsAt this (after_return this.plan.size home) back
+      → past (after_return this.plan.size home) back ≡ to
       → ((next : State (the_processor (runner_of this.host)))
           → (goal.steps < next.steps) × (goal.instructions < next.instructions)
           → CallsThen
@@ -268,14 +268,14 @@ mod _ {linked : Linked} (this : Activation linked) (goal : Goal (runner_of this.
       let (laid, is_laid, fourth) =
         bind_found (lay context this.plan this.host.places arguments scope.top)
           (λ (it : Laid). some (
-            command_code this.host.places it.command
+            command_code this.plan.size this.host.places it.command
             ++ call_code this.host.places this.plan word it.passed home
-            ++ after_return home))
+            ++ after_return this.plan.size home))
           third in
-      let first = command_code this.host.places laid.command in
+      let first = command_code this.plan.size this.host.places laid.command in
       let call_part = call_code this.host.places this.plan word laid.passed home in
-      let is_code : first ++ call_part ++ after_return home ≡ code = some-injective _ _ fourth in
-      let whole : IsAt this (first ++ call_part ++ after_return home) from = rw is_code at in
+      let is_code : first ++ call_part ++ after_return this.plan.size home ≡ code = some-injective _ _ fourth in
+      let whole : IsAt this (first ++ call_part ++ after_return this.plan.size home) from = rw is_code at in
       let facts = home_facts this target home is_home in
       let with_callee : Callee → Tree (Op ⊕ Operations.Call) Flow = λ callee.
         or_fault (traverse (read context locals) arguments) >>= λ values.
@@ -322,8 +322,8 @@ mod _ {linked : Linked} (this : Activation linked) (goal : Goal (runner_of this.
                                   enters target home locals callee values h address _ _ u is_home
                                     (is_entry home.type) called (rest_of (rest_of whole))
                                     (omega only (ap size_of is_code,
-                                      size_of-join first (call_part ++ after_return home),
-                                      size_of-join call_part (after_return home)))
+                                      size_of-join first (call_part ++ after_return this.plan.size home),
+                                      size_of-join call_part (after_return this.plan.size home)))
                                     arrived)))))))
 
   pub after_call : (to : ℕ) (now : State (the_processor (runner_of this.host)))
