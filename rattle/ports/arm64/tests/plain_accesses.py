@@ -7,8 +7,10 @@ Only places in the frame that MIR has no address of may have them. All else need
 `ldaddal` or `casal`, since another thread may reach it. So this follows the addresses that are computed from `sp`
 and `x29`, and fails at a plain access through any other, and at an instruction on memory that it doesn't know. How
 far `sp` is below `x29` it learns where a function sets both, and it fails at a plain access above `sp` where it
-doesn't know that, or that goes past `x29`. It can't see where the locals' homes end in a frame, and takes all that
-lies deep enough below `x29` for them. It also fails at an `svc` without a `dmb ish` on both sides, at a `casal`
+doesn't know that, or that goes past `x29`. A loop may move such an address by the same distance each turn, if it
+counts a register down to 0 from a number that is known: then an access has to be right in the first turn and in the
+last, and so it is in all between them. It can't see where the locals' homes end in a frame, and takes all that lies
+deep enough below `x29` for them. It also fails at an `svc` without a `dmb ish` on both sides, at a `casal`
 without a `cbz` to it right before that tests all 64 bits of what it compares, and at a jump past the first `dmb ish`
 or the `cbz`. It can't see where `br` and `blr` go, or whether a store through a pointer changes a spilled address.
 It is made for what this backend writes, and other code could get past it: it takes `x29` for the frame wherever that
@@ -24,7 +26,8 @@ ORDERED = [(0x3FFFFC00, 0x38BFC000), (0x3FFFFC00, 0x08DFFC00), (0x3FFFFC00, 0x08
 CASAL = ORDERED[-1]
 SCALED, UNDER = (0x3F000000, 0x39000000), (0x3F200C00, 0x38000000)                        # ldr and str, ldur and stur
 SPILL, RELOAD = (0xFFE00FE0, 0xF80003E0), (0xFFE00FE0, 0xF84003E0)                        # x0 to x30, through sp
-ADD_IMM, SUB_IMM, SUB = (0xFF800000, 0x91000000), (0xFF800000, 0xD1000000), (0xFFE0FC00, 0xCB000000)
+ADD_IMM, SUB_IMM = (0xFF800000, 0x91000000), (0xFF800000, 0xD1000000)
+ADD, SUB = (0xFFE0FC00, 0x8B000000), (0xFFE0FC00, 0xCB000000)
 JUMPS = [(0xFC000000, 0x14000000), (0xFFFFFC1F, 0xD61F0000), (0xFFFFFC1F, 0xD65F0000)]    # b, br, ret
 CALLS = [(0xFC000000, 0x94000000), (0xFFFFFC1F, 0xD63F0000)]                              # bl, blr
 MOVZ, MOVK, ARGUMENT = (0xFF800000, 0xD2800000), (0xFF800000, 0xF2800000), (0xFFC003FF, 0xF90003F1)  # the last is str x17
@@ -32,6 +35,7 @@ LINKS, UNLINKS = (0xF81F03FD, 0xF81F83FE), (0xF94003BD, 0xF94007BE)             
 SET_FP, SET_SP = 0xD10043FD, 0x9100021F                                                   # sub x29, sp, #16; add sp, x16, #0
 SVC, DMB = (0xFFE0001F, 0xD4000001), 0xD5033BBF
 CBZ_NEXT = 0xB4000020                                                                     # of x0, to the next instruction
+CBZ = (0xFF000000, 0xB4000000)                                                            # of all 64 bits
 FP, SP = 29, 31
 
 def is_a(word, *forms): return any(word & mask == bits for mask, bits in forms)
@@ -53,19 +57,58 @@ def target(i, word):
     else: return None
     return i + distance - (distance >> bits - 1 << bits)
 
+def added(word):
+    """What an `add` or `sub` of a constant adds."""
+    imm = (word >> 10 & 4095) << 12 * (word >> 22 & 1)
+    return imm if is_a(word, ADD_IMM) else -imm
+
 def computed(word, known):
-    """What the result is: `(x29, n)` for `x29 - n`, `(sp, n)` for `sp - n`, `(0, n)` for a number, or None for all else."""
-    rn, imm = word >> 5 & 31, (word >> 10 & 4095) << 12 * (word >> 22 & 1)
+    """What the result is: `(x29, n)` for `x29 - n`, `(sp, n)` for `sp - n`, `(0, n)` for a number, or None for all else.
+
+    In a loop, `(x29, n, m)` is `x29 - n` in the first turn and `x29 - m` in the last."""
+    rn, imm = word >> 5 & 31, added(word)
     half, at = word >> 5 & 0xFFFF, 16 * (word >> 21 & 3)
-    before, taken = known.get(word & 31), known.get(word >> 16 & 31)
+    before, first, taken = known.get(word & 31), known.get(rn), known.get(word >> 16 & 31)
     if is_a(word, MOVZ): return 0, half << at
     if is_a(word, MOVK) and before and before[0] == 0: return 0, before[1] & ~(0xFFFF << at) | half << at
-    if is_a(word, SUB_IMM) and rn in (FP, SP): return rn, imm
+    if is_a(word, SUB_IMM) and rn in (FP, SP): return rn, -imm
     if is_a(word, SUB) and rn == FP and taken and taken[0] == 0: return FP, taken[1]
     if is_a(word, SUB) and known.get(rn) == (SP, 0) and taken and taken[0] == 0: return SP, taken[1]
     if is_a(word, ADD_IMM) and rn == SP and imm == 0: return SP, 0
+    if is_a(word, ADD_IMM, SUB_IMM) and first and first[0] == FP: return FP, *[n - imm for n in first[1:]]
+    if is_a(word, ADD) and first and first[0] == FP and taken and taken[0] == 0: return FP, *[n - taken[1] for n in first[1:]]
 
 def meet(a, b): return dict(a.items() & b.items())
+
+def counted(i, code, jumps, known):
+    """For the loop that starts at this `cbz`: where it ends, how often it turns, and what a turn adds to the registers.
+
+    That is None for a register which it changes in another way. The answer is None unless the loop is known to turn
+    that often. So it counts a register down by 1, from a known number to 0, and from the `cbz` to the jump back there
+    is no other jump, no call, and nowhere that a jump goes to."""
+    if not is_a(code[i], CBZ): return None
+    counter, end = code[i] & 31, target(i, code[i])
+    kind, turns, *_ = known.get(counter) or (None, 0)
+    if kind != 0 or not turns or not i + 1 < end <= len(code): return None
+    body = code[i + 1:end - 1]
+    if not is_a(code[end - 1], JUMPS[0]) or target(end - 1, code[end - 1]) != i: return None
+    if jumps[i] != 1 or any(jumps[at] for at in range(i + 1, end)): return None
+    if any(target(0, word) is not None or is_a(word, *JUMPS, *CALLS, SVC, CASAL) for word in body): return None
+    if any(is_a(word, ADD_IMM, SUB_IMM) and word & 31 in (FP, SP) for word in body): return None
+    steps = {word & 31: 0 for word in body}
+    for word in body:
+        rd = word & 31
+        if rd != word >> 5 & 31 or not is_a(word, ADD_IMM, SUB_IMM): steps[rd] = None
+        elif steps[rd] is not None: steps[rd] += added(word)
+    return (end, turns, steps) if [word & 31 for word in body].count(counter) == 1 and steps[counter] == -1 else None
+
+def moved(known, steps, *turns):
+    """What is known after so many turns of a loop. It may have changed each spilled word."""
+    after = {}
+    for of, it in known.items():
+        if of == 'frame' or type(of) is int and it and of not in steps: after[of] = it
+        elif type(of) is int and it and it[0] == FP and steps[of] is not None: after[of] = FP, *[it[1] - steps[of] * n for n in turns]
+    return after
 
 def reach(word):
     """The size of a plain access, and its distance from its register."""
@@ -80,17 +123,19 @@ def place(word, known):
     if word in LINKS + UNLINKS: return 'saved x29 and x30'
     if rn == SP and distance + size <= 0: return 'words below sp'
     if rn == SP and is_a(word, ARGUMENT): return 'arguments on the stack'
-    if rn == SP: base, depth = (FP, known['frame']) if 'frame' in known and distance >= 0 else (None, 0)
-    else: base, depth = (FP, 0) if rn == FP else known.get(rn) or (None, 0)
-    depth = (depth - distance) % (1 << 64)
-    if base != FP or not size <= depth < 1 << 48: return None
-    return "locals' homes" if depth > 64 else 'slots below x29'
+    if rn == SP: base, *depths = (FP, known['frame']) if 'frame' in known and distance >= 0 else (None, 0)
+    else: base, *depths = (FP, 0) if rn == FP else known.get(rn) or (None, 0)
+    around = depths[0] - distance >> 64 << 64  # the same for all turns, so that none goes around
+    depths = [depth - distance - around for depth in depths]
+    if base != FP or not all(size <= depth < 1 << 48 for depth in depths): return None
+    return "locals' homes" if min(depths) > 64 else 'slots below x29'
 
 def places(code):
     """Each access that isn't ordered, with its place."""
+    jumps = collections.Counter(target(i, word) for i, word in enumerate(code))
     arriving = {}  # what `computed` says of registers and spilled words, and `x29 - sp`, where a jump goes to
     while True:    # until what a loop's end knows changes nothing at its start
-        found, before, known, own = [], dict(arriving), {}, None  # `known` is None after a jump, `own` what the last frame has
+        found, before, known, own, back = [], dict(arriving), {}, None, set()  # `known` is None after a jump, `own` what the last frame has
         for i, word in enumerate(code):
             if i in arriving: known = arriving[i] if known is None else meet(known, arriving[i])
             elif known is None and own is not None: known = {'frame': own}  # after a jump, and nothing is seen to go here
@@ -101,6 +146,12 @@ def places(code):
             if is_a(word, UNDER, SCALED) and not word >> 22 & 3 and rn == SP:
                 for of in [of for of in known if type(of) is tuple and of[1] < distance + size and distance < of[1] + 8]:
                     del known[of]  # A store changes each spilled word that it touches.
+            if loop := counted(i, code, jumps, known):
+                end, turns, steps = loop
+                back.add(end - 1)  # Its jump back needs nothing more, as `known` is now what holds in the first turn and the last.
+                after = {**moved(known, steps, turns), word & 31: (0, 0)}
+                arriving[end] = meet(after, arriving.get(end, after)); known = moved(known, steps, 0, turns - 1)
+                continue
             if is_a(word, CALLS[0]): arriving[target(i, word)] = {}
             if is_a(word, *CALLS, SVC): known = {'frame': known['frame']} if 'frame' in known else {}
             elif word == SET_FP and code[i - 2:i] == LINKS and (known.get(16) or (0,))[0] == SP:
@@ -110,6 +161,7 @@ def places(code):
             elif is_a(word, ADD_IMM, SUB_IMM) and rd in (FP, SP):
                 known = {}
                 if rn != FP: own = None  # not where a function returns
+            elif i in back: pass
             elif (to := target(i, word)) is not None: arriving[to] = meet(known, arriving.get(to, known))
             elif is_a(word, SPILL): known[slot] = known.get(rd)
             elif is_a(word, RELOAD): known[rd] = known.get(slot)

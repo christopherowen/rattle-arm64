@@ -3,10 +3,10 @@
 --
 -- New for ARM64.
 
--- `ldr` and `str` reach each home that `is_near` and `are_near` take for near, and what a function
--- does first fits in its instructions for any plan, so that this code is valid. The theorem about a
--- program holds without it: a function whose code isn't valid is left out, and overflows if it is
--- called.
+-- `ldr` and `str` reach each home that `is_near` and `are_near` take for near, and all that a turn of
+-- a longer copy or fill moves, and what a function does first fits in its instructions for any plan,
+-- so that this code is valid. The theorem about a program holds without it: a function whose code
+-- isn't valid is left out, and overflows if it is called.
 
 from Prim.Native.Nat use Ordering, compare, suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
 from Rattle.assembler.specs.Arm64.Instructions use
@@ -15,13 +15,14 @@ from Rattle.assembler.specs.Arm64.Instructions use
 from Rattle.assembler.specs.Instructions use Bits16, Bits32, Bits64, Bits8, Width
 from Rattle.assembler.specs.Words use byte_count
 from Rattle.x64_refinement.specs.Convention use word_register
-from RattleMini.Arm64.Code use emit
+from RattleMini.Arm64.Code use ahead_if_zero, behind, emit, until_zero
 from RattleMini.Arm64.Commands use
-    Side, are_near, at_home, fetch_at, least, moves, near, put_at, shared, side_at,
-    side_of, widest
+    Side, are_near, at_home, by_blocks, fetch_at, fetch_from, least, moves, near, next_block, put_at,
+    shared, side_at, side_of, widest
 from RattleMini.Arm64.Words use
     is_home, is_near, load_near, put, put_part, size_for, store_near
 from RattleFunction.Proofs.Blocks use by_test
+from RattleMiniProof.Arm64.Blocks use HasPointer
 from RattleMini.Code use
     Code, Parts, ahead_of, before, both, bytes_in, given, is_valid, longest_piece, merged, nothing,
     of_size, parts_of, piece, ◌++◌
@@ -178,6 +179,10 @@ Reaches shared end _ = end ≤ 64
 Reaches at_home end _ = end ≤ 64
 Reaches (near offset) end unit = (offset + end) / unit ≤ 2048
 
+abbrev ReachesFrom : Option Side → (end unit : ℕ) → Type 0
+ReachesFrom (some side) end unit = Reaches side end unit
+ReachesFrom none _ _ = Unit
+
 units_below : (offset done : ℕ) {left end unit : ℕ} (w : Width)
     → IsUnit left unit
     → unit ≤ byte_count w
@@ -240,6 +245,12 @@ mod _ {left end unit : ℕ} (w : Width) (done : ℕ) (is : IsUnit left unit)
   fetch_is_valid (near offset) ends =
       load_is_valid (size_for w) 3 31 _ omega omega (units_below offset done w is no_less inside ends)
 
+  from_is_valid : (from : Option Side)
+      → ReachesFrom from end unit → is_valid (fetch_from from w done) ≡ true
+  unfolding fetch_from nothing is_valid
+  from_is_valid (some side) reaches = fetch_is_valid side reaches
+  from_is_valid none _ = refl
+
   put_is_valid : (to : Side) → Reaches to end unit → is_valid (put_at to w done) ≡ true
   unfolding put_at
   put_is_valid shared _ = shared_is_valid done (omega only (inside, short))
@@ -254,12 +265,12 @@ mod _ {left end unit : ℕ} (w : Width) (done : ℕ) (is : IsUnit left unit)
   put_is_valid (near offset) ends =
       store_is_valid (size_for w) 3 31 _ omega omega (units_below offset done w is no_less inside ends)
 
-moves_are_valid : (to from : Side) (fuel done left : ℕ) {end unit : ℕ}
+moves_are_valid : (to : Side) (from : Option Side) (fuel done left : ℕ) {end unit : ℕ}
     → done + left ≡ end
     → end ≤ 64
     → IsUnit left unit
     → Reaches to end unit
-    → Reaches from end unit
+    → ReachesFrom from end unit
     → is_valid (moves to from fuel done left) ≡ true
 unfolding moves nothing is_valid
 moves_are_valid _ _ _ _ zero _ _ _ _ _ = refl
@@ -268,13 +279,12 @@ moves_are_valid to from (suc fuel) done (suc less) ends short is to_reaches from
     let w = widest (suc less) in
     let (_, no_less, fits, next) = goes_on less _ is in
     let inside : done + byte_count w ≤ _ = omega only (ends, fits) in
-    valid_join (fetch_at from w done) (put_at to w done ++ moves to from fuel _ _)
-      (fetch_is_valid w done is no_less inside short from from_reaches)
+    valid_join (fetch_from from w done) (put_at to w done ++ moves to from fuel _ _)
+      (from_is_valid w done is no_less inside short from from_reaches)
       (valid_join (put_at to w done) (moves to from fuel _ _)
         (put_is_valid w done is no_less inside short to to_reaches)
         (moves_are_valid to from fuel (done + byte_count w) (suc less - byte_count w)
           (omega only (ends, fits)) short next to_reaches from_reaches))
-
 side_reaches : (extent size : ℕ) (word : Word)
     → size ≤ 64
     → Reaches (side_of extent size word) size (least size)
@@ -292,12 +302,12 @@ side_reaches _ _ _ short = short
 
 pub copy_is_valid : (extent size : ℕ) (to from : Word)
     → size ≤ 64
-    → is_valid (moves (side_of extent size to) (side_of extent size from) size 0 size) ≡ true
+    → is_valid (moves (side_of extent size to) (some (side_of extent size from)) size 0 size) ≡ true
 copy_is_valid extent size to from short =
-    moves_are_valid (side_of extent size to) (side_of extent size from) size 0 size omega short
+    moves_are_valid (side_of extent size to) (some (side_of extent size from)) size 0 size omega short
       (least_divides size) (side_reaches extent size to short) (side_reaches extent size from short)
 
--- ---- Entering
+-- ---- Numbers
 
 part_is_valid : (r place part : ℕ)
     → r < 31
@@ -321,6 +331,59 @@ number_is_valid r n small =
     one : (place part : ℕ) → place < 4 → part < 0x10000 → is_valid (put_part r place part) ≡ true
     one place part few half = by_test (eqb part 0) (λ is. rw is refl)
         λ is. rw is (part_is_valid r place part small few half).1
+
+-- ---- Longer copies and fills
+
+abbrev pub PointsFrom : Option Side → Type 0
+PointsFrom (some side) = HasPointer side
+PointsFrom none = Unit
+
+-- The jumps of the loop reach over a turn, and each move of a turn is in reach of its pointers.
+turns_are_valid : (to : Side) (from : Option Side)
+    → HasPointer to × PointsFrom from
+    → is_valid (until_zero 4 (moves to from 64 0 64 ++ next_block to from)) ≡ true
+unfolding until_zero ahead_if_zero behind next_block moves widest fetch_from fetch_at put_at nothing is_valid
+    ◌++◌ parts_of emit given before ahead_of
+turns_are_valid shared (some shared) _ = refl
+turns_are_valid shared (some at_home) _ = refl
+turns_are_valid at_home (some shared) _ = refl
+turns_are_valid at_home (some at_home) _ = refl
+turns_are_valid shared none _ = refl
+turns_are_valid at_home none _ = refl
+turns_are_valid (near _) _ (never, _) = absurd never
+turns_are_valid shared (some (near _)) (_, never) = absurd never
+turns_are_valid at_home (some (near _)) (_, never) = absurd never
+
+reaches_to : (side : Side) (end : ℕ) → HasPointer side → end ≤ 64 → Reaches side end (least end)
+reaches_to shared _ _ short = short
+reaches_to at_home _ _ short = short
+reaches_to (near _) _ never _ = absurd never
+
+reaches_from : (from : Option Side) (end : ℕ) → PointsFrom from → end ≤ 64 → ReachesFrom from end (least end)
+reaches_from (some side) end points short = reaches_to side end points short
+reaches_from none _ _ _ = tt
+
+pub blocks_are_valid : (to : Side) (from : Option Side) (size : ℕ)
+    → HasPointer to × PointsFrom from
+    → is_valid (by_blocks to from size) ≡ true
+unfolding by_blocks
+blocks_are_valid to from size points = by_test (ltb size 64)
+    (λ few.
+      let short : size ≤ 64 = grind_qf only few in
+      rw few
+        (moves_are_valid to from 64 0 size omega short (least_divides size)
+          (reaches_to to size points.0 short) (reaches_from from size points.1 short)))
+    λ many.
+      let left = size % 64 in
+      let short : left ≤ 64 = omega only in
+      rw many
+        (valid_join (put 4 (size / 64)) _ (number_is_valid 4 (size / 64) omega) (
+          valid_join (until_zero 4 (moves to from 64 0 64 ++ next_block to from)) _
+            (turns_are_valid to from points)
+            (moves_are_valid to from 64 0 left omega short (least_divides left)
+              (reaches_to to left points.0 short) (reaches_from from left points.1 short))))
+
+-- ---- Entering
 
 less_is_valid : (n : ℕ) → n < 2048 → is_valid (emit (sub_imm 16 31 n)) ≡ true
 unfolding emit given is_valid

@@ -18,21 +18,21 @@ here=$(cd "$(dirname "$0")" && pwd) tree=$(realpath "$1") work=$(realpath "$2");
 native=(reports inputs any_call last_pages crowd)
 if [ "$(uname -m)" = aarch64 ]; then run=(); else run=(qemu-aarch64); fi
 if [ $# = 0 ]; then
-  set -- all_parts overflows panics copies shifts atomics descriptors floats frames homes threads waits
+  set -- all_parts overflows panics copies shifts atomics descriptors floats frames homes slots blocks threads waits
   if [ ${#run[@]} = 0 ]; then set -- "$@" "${native[@]}"; else echo "not run, as they need an ARM64 machine: ${native[*]}"; fi
 fi
 
 build() {
   local folder=$work/$1 module=Small
   case $1 in
-    descriptors) module=Descriptors ;; any_call) module=Calls ;; floats) module=Floats ;; frames) module=Frames ;; homes) module=Homes ;; slots) module=Slots ;;
+    descriptors) module=Descriptors ;; any_call) module=Calls ;; floats) module=Floats ;; frames) module=Frames ;; homes) module=Homes ;; blocks) module=Moves ;; slots) module=Slots ;;
     threads | waits) module=Threads ;; crowd) module=Crowd ;;
   esac
   mkdir -p "$folder/src"; rm -f "$folder/program"
   sed "s|\"\.\./\.\./|\"$tree/|; s|\"name\": \"RattleMiniProof\",|\"name\": \"Build\",|; s|\"mounts\": {|\"mounts\": { \"RattleMiniProof\": \"$tree/bootstrap/proof\",|" \
     "$tree/bootstrap/proof/antt-project.json" > "$folder/antt-project.json"
   cp "$here"/programs/* "$folder/src"
-  printf 'pub mod %s\n' Small Descriptors Calls Floats Frames Homes Slots Threads Crowd Whole > "$folder/src/Lib.antt"
+  printf 'pub mod %s\n' Small Descriptors Calls Floats Frames Homes Moves Slots Threads Crowd Whole > "$folder/src/Lib.antt"
   printf 'from Build.%s use %s\nfrom RattleMini.Source use Source\nabbrev pub value : Source\nvalue = %s\n' "$module" "$1" "$1" > "$folder/src/Whole.antt"
   (cd "$folder" && "$ANTT" check src/Whole.antt) > "$folder/check" 2>&1 ||
     { echo "$1: isn't well formed"; grep -v 'warning:\|note:' "$folder/check" | cut -c1-500 | head -20; return 1; }
@@ -84,6 +84,7 @@ for name; do
     frames) check frames 0 hello < /dev/null ;;
     homes) check homes 0 AABABCDABCDEFGHABCDEFGHIABCDEFGHIJABCDEFGHIJKLABCDEFGHIJKLMNOPAABABCDABCDEFGHABCDEFGHABCDEFGHABCDEFGH < /dev/null ;;
     slots) check_slots ;;
+    blocks) "$here/check_moves.py" "${run[@]}" "$work/blocks/program" ;;
     # A thread that nobody wakes would wait for ever.
     threads | waits) (run=(timeout 60 "${run[@]}"); check "$name" 7 '' < /dev/null) ;;
     # A few hundred threads fill this memory. If they don't give it back, `main` asks for it for ever.

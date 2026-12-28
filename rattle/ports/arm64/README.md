@@ -72,10 +72,10 @@ process doesn't go there. The proof picks one with each item that the linker put
 | ARM64's memory with several threads, and that an execution does nothing there that the machine of the proofs doesn't | `memory`, `overlay/build/mounts/linux/src/specs/{Effects,Parallel}.antt`, `…/specs/Lemmas` |
 | The theorem about whole programs, with ARM64's pages | Rattle's own `compiler/backend/refinement/threads` |
 
-The seven libraries that `merge.sh` changes have 385 files with 6,488 declarations, and Rattle's library
+The seven libraries that `merge.sh` changes have 386 files with 6,523 declarations, and Rattle's library
 about whole programs has 131 files with 2,575. Many of them are Rattle's own, which `merge.sh` and
 `shared.py` change only in their numbers, target or imports, in a few lines about where a function's frame
-has its locals and what it saves, and for `pieces_never_clash`; 243 files are in `overlay/`. All of them were checked from nothing,
+has its locals and what it saves, and for `pieces_never_clash`; 244 files are in `overlay/`. All of them were checked from nothing,
 without AnTT's cache.
 
 The system calls are those of Rattle's standard library that mean the same on both processors:
@@ -115,7 +115,7 @@ that Rattle's own compiler makes of the source. `cat` is Rattle's own, `greets`,
 - 9,568 instructions, each on random or extreme operands, against the model: no difference
   (`tests/compare_with_arm.py`).
 
-Under QEMU 8.2, with the code as it is now: the 13 programs that `run_programs.sh` runs there, 6,458 instructions against
+Under QEMU 8.2, with the code as it is now: the 14 programs that `run_programs.sh` runs there, 6,458 instructions against
 the model and `tests/threads.c`. All passed. The processors and kernels below had the code as it was before homes were
 reached through `sp`, and haven't run it since.
 
@@ -180,6 +180,9 @@ and stores its result. ARM64 has instructions that make this shorter, and these 
   frame is large. For any other home, `x29` minus its depth goes in a register first.
 - Copies of up to 64 bytes need no pointer to a side that is such a home, and test only the other side's. The byte by byte
   way, which needs both, sets the one that is missing.
+- Longer copies of a known size move 64 bytes a turn, as eight words, and what is left after the last turn. Arrays that are
+  filled with one byte, or with an element whose size is a multiple of 8, go the same way. Homes are always at a multiple of
+  8. A pointer to anything else is tested once, and if it isn't at one, all goes byte by byte.
 - Numbers below 2,048 are a part of `add` and `sub`.
 - The address of an item is a number, as the executable is loaded at a fixed place. It goes in a register at once, also for
   a call. Rattle's backend for x86-64 adds an offset to the image's address, which each function saves in its frame. Here
@@ -199,6 +202,12 @@ described next. So `overlay/bootstrap/proof/src/Arm64/Reaching.antt` proves that
 any of the four sizes or for copies, fail in both. The same file has the lemmas for what a function does first, and the same
 program a frame at the last size that one `sub` takes from `sp`, one at the first beyond it, and parameters 256 and 264 bytes
 below `x29`. With 2,048 allowed for that `sub`, the theorem still holds, and the lemma and the program fail.
+
+`Reaching.antt` has the turns of 64 bytes too, for every size and both kinds of sides, with the jumps around them. What they
+move is a part of the theorem, so a wrong number there is refused. `tests/programs/Moves.antt` has 414 copies and fills, of
+sizes at, next to and between the first multiples of 64. They go from and to addresses at a multiple of 8 and others, within
+one buffer where the two ends overlap, and from a home onto itself. After each, `tests/check_moves.py` compares all of the
+buffer around it.
 
 `tests/programs/Slots.antt` puts guards around such homes. It writes one of 48 words again, 256 and then 264 bytes below `x29`,
 and words at the last offset in reach from `sp` and from `x29`, and at the first beyond each. `tests/trace_slots.py` runs it in
@@ -419,7 +428,8 @@ them below the stack pointer. So `assemble.sh` also runs `tests/plain_accesses.p
 about each function keeps them out of storage that MIR hasn't written since then. The script is a second look, and no
 part of the proof. For homes above `sp` it learns from a function's first instructions how far `sp` is below `x29`, and it
 takes for granted that a call leaves both as they were, and that code after a jump, where it sees nothing go to, belongs
-to the same function. The theorem takes neither for granted.
+to the same function. The theorem takes neither for granted. In a loop it follows an address only if it can
+tell how often the loop turns, from a number that is counted down, and then it looks at the first turn and at the last.
 
 - `ldapr` and `stlr` may fault at other addresses: FEAT_LSE2 allows some, but not every processor has it. So the code
   tests a pointer first, and goes byte by byte if it has to.

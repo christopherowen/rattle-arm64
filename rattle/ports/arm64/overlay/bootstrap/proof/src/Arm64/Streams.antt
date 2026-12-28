@@ -266,7 +266,7 @@ mod _ {around : Around} (goal : Goal around) (first : Core) (target size source 
         ≡ wanted (next_start way size count more + i)
 
   abbrev pub CanGo : Way → (more : ℕ) → Type 0
-  CanGo fill _ = (i j : ℕ) → i < 8 → word_bytes source i ≡ wanted j
+  CanGo fill more = (i j : ℕ) → i < more → word_bytes source i ≡ wanted j
   CanGo up more = CanTouch around.may_read source size × Finds up more
   CanGo down more = CanTouch around.may_read source size × Finds down more
 
@@ -442,7 +442,7 @@ mod _ {around : Around} (goal : Goal around) (first : Core) (target size source 
                           written_more it.written count more (s.register 0) _ _
                             (next_joins fill size count more fits) λ i inside.
                               ap (λ word. word_bytes word i) it.has_source
-                              ∙ repeats i (count + i) (omega only (inside, range));
+                              ∙ repeats i (count + i) inside;
                       };
                     whole = rw (is_counter.2, new_target) (next_whole w _ to_whole);
                     less =

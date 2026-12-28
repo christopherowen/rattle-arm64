@@ -1,0 +1,151 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Copies and fills at the ends of what a turn of 64 bytes moves, at each distance from a multiple of 8.
+-- `tests/run_programs.sh` runs it, and `tests/check_moves.py` has the same list of them.
+
+from Build.Small use expect, plain, text, with_main, word
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌
+from RattleLanguage.Syntax use
+    Body, Function, Statement, Ty, aggregate_constant, array, assign, block, bool, bulk, call,
+    constant, copy, copy_nonoverlapping, deref, fill_bytes, function, i32, int, intrinsic, isize,
+    load, offset, operand, raw_pointer, repeat, return, skip, static_pointer, store, system_call,
+    u16, u32, u8, unaligned, unit, usize, with_storage, ◌⨾◌
+from RattleMini.Source use Source
+from native.List use get_elem?
+from std.Bool use false
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use some
+
+abbrev pub byte : Ty
+byte = int u8
+
+-- A turn that takes its bytes from another one shows, as the numbers start again after 251 of them.
+abbrev pub numbers : (count next : ℕ) → List ℕ
+numbers zero _ = []
+numbers (suc count) next = next % 251 ∷ numbers count (suc next)
+
+abbrev pub room : ℕ
+room = 640
+
+abbrev pub guard : ℕ
+guard = 0xcafefeed01234567
+
+-- Local 1 is for `expect`. The homes 4 and 6 are each between two of the guards.
+abbrev pub guarded : (first second : Ty) → Body → Function
+guarded first second body =
+    plain [ raw_pointer, bool, raw_pointer ] [ word, first, word, second, word ] byte
+      (assign 3 (operand (constant word guard))
+        ⨾ assign 5 (operand (constant word guard))
+        ⨾ assign 7 (operand (constant word guard))
+        ⨾ block body
+        ⨾ expect 3 guard (expect 5 guard (expect 7 guard (return (constant byte 0) ⨾ skip))))
+
+-- From local 2's address to a home, onto itself, to the other one, and to local 0's address.
+abbrev pub moves : (size : ℕ) → Function
+moves size =
+    let type = array byte size in
+    guarded type type
+      (assign 6 (load (unaligned (deref (copy 2) type)))
+        ⨾ assign 6 (operand (copy 6))
+        ⨾ assign 4 (operand (copy 6))
+        ⨾ store (unaligned (deref (copy 0) type)) (copy 4)
+        ⨾ skip)
+
+-- Fills a home with copies of what is at local 2's address, and copies it to local 0's.
+abbrev pub fills : (element : Ty) (count : ℕ) → Function
+fills element count =
+    let type = array element count in
+    guarded element type
+      (assign 4 (load (unaligned (deref (copy 2) element)))
+        ⨾ assign 6 (intrinsic (repeat type) [ copy 4 ])
+        ⨾ store (unaligned (deref (copy 0) type)) (copy 6)
+        ⨾ skip)
+
+abbrev pub all_moves : List Function
+all_moves = [
+  moves 63, moves 64, moves 65, moves 71, moves 72, moves 79, moves 127, moves 128, moves 129,
+  moves 191, moves 192, moves 193, moves 255, moves 256, moves 257
+]
+
+abbrev pub all_fills : List Function
+all_fills = [
+  fills byte 1, fills byte 7, fills byte 8, fills byte 63, fills byte 64, fills byte 65,
+  fills byte 127, fills byte 128, fills byte 129, fills byte 200,
+  fills (int u16) 31, fills (int u16) 32, fills (int u16) 33, fills (int u32) 17,
+  fills word 1, fills word 2, fills word 8, fills word 9, fills word 10, fills word 16,
+  fills word 17, fills word 18, fills word 25,
+  fills (array word 3) 3, fills (array word 7) 4, fills (array word 8) 2, fills (array word 8) 3,
+  fills (array word 9) 2, fills (array word 9) 3, fills (array word 17) 2,
+  fills (array byte 5) 13, fills (array byte 8) 9, fills (array byte 63) 2, fills (array byte 65) 3
+]
+
+-- Where a case writes and where it reads, past a multiple of 8.
+abbrev pub distances : List (List ℕ)
+distances = [ [ 0, 0 ], [ 8, 16 ], [ 1, 0 ], [ 0, 1 ], [ 4, 4 ], [ 7, 3 ] ]
+
+-- The same for both in one buffer, with less than a copy between them.
+abbrev pub overlaps : List (List ℕ)
+overlaps = [ [ 0, 0 ], [ 0, 8 ], [ 8, 0 ], [ 0, 64 ], [ 64, 0 ], [ 3, 0 ], [ 0, 3 ], [ 5, 5 ] ]
+
+-- Calls function `id` for each pair, and prints all of the buffer after each. Local 0 has the address of
+-- the numbers, and 1 that of the buffer.
+abbrev pub cases : (id source : ℕ) (before : Statement) → List (List ℕ) → Body
+cases id source before [] = skip
+cases id source before ([ to, from ] ∷ rest) =
+    before
+    ⨾ assign 2 (intrinsic offset [ copy 1, constant isize to ])
+    ⨾ assign 3 (intrinsic offset [ copy source, constant isize from ])
+    ⨾ call 5 (function id []) [ copy 2, constant bool 0, copy 3 ]
+    ⨾ assign 6
+        (intrinsic (system_call "write") [ constant (int i32) 1, copy 1, constant usize room ])
+    ⨾ cases id source before rest
+cases id source before (_ ∷ rest) = cases id source before rest
+
+abbrev pub blank : Statement
+blank = bulk 4 fill_bytes [ copy 1, constant byte 0xee, constant usize room ]
+
+abbrev pub numbered : Statement
+numbered = bulk 4 copy_nonoverlapping [ copy 1, copy 0, constant usize room ]
+
+abbrev pub tried : (overlaps : List (List ℕ)) (id : ℕ) → Function
+tried overlaps id =
+    plain [ raw_pointer, raw_pointer ] [ raw_pointer, raw_pointer, unit, byte, isize ] byte
+      (block (cases id 0 blank distances)
+        ⨾ block (cases id 1 numbered overlaps)
+        ⨾ return (constant byte 0)
+        ⨾ skip)
+
+abbrev pub from : (first count : ℕ) (it : ℕ → Function) → List Function
+from _ zero _ = []
+from first (suc count) it = it first ∷ from (suc first) count it
+
+abbrev pub calls : (first count : ℕ) → Body
+calls _ zero = skip
+calls first (suc count) = call 3 (function first []) [ copy 0, copy 1 ] ⨾ calls (suc first) count
+
+abbrev pub buffer : Ty
+buffer = array word 80
+
+abbrev pub blocks : Source
+blocks = record (with_main skip) {
+  statics = λ id. some (record {
+    id = id;
+    terms = [];
+    type = array byte room;
+    initial = aggregate_constant (array byte room) 0 (text (numbers room 0));
+    writable = false;
+  });
+  functions = λ id. get_elem?
+    ([ plain [] [ raw_pointer, raw_pointer, raw_pointer, byte, unit ] byte
+         (with_storage 0 buffer
+             (with_storage 1 buffer
+                 (assign 2 (static_pointer 5)
+                   ⨾ bulk 4 copy_nonoverlapping [ copy 0, copy 2, constant usize room ]
+                   ⨾ calls 50 49)
+               ⨾ skip)
+           ⨾ return (constant byte 0)
+           ⨾ skip) ]
+      ++ all_moves ++ all_fills ++ from 1 15 (tried overlaps) ++ from 16 34 (tried []))
+    id;
+}

@@ -4,6 +4,7 @@
 -- New for ARM64, and in part follows Rattle's code and proofs for x86-64.
 
 pub mod Accesses
+pub mod Blocks
 pub mod Bulk
 pub mod Commands
 pub mod Comparison

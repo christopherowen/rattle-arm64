@@ -18,6 +18,11 @@ LARGE = 'add x17, sp, #0; movz x16, #1, lsl #16; sub x16, x17, x16; '
 LINK = LARGE + 'stur x29, [sp, #-16]; stur x30, [sp, #-8]; sub x29, sp, #16; add sp, x16, #0; '
 SMALL = LINK.replace(LARGE, 'sub x16, sp, #32; ')
 HOME = '0xf94003e0'  # ldr x0, [sp]
+# A loop of `turns` turns, which moves `x1` from `depth` below `x29` by `step` a turn, and `x4` counts.
+def loop(depth, turns, step=64, body='str x3, [x1, #56]; ', count='sub x4, x4, #1; ', rest='nop'):
+    return f'sub x1, x29, #{depth}; {turns}; 1: cbz x4, 2f; {body}add x1, x1, #{step}; {count}b 1b; 2: {rest}'
+FAR = '0xf9001c23'  # str x3, [x1, #56]
+THREE, UNKNOWN = 'movz x4, #3', 'ldar x4, [x4]'
 CASES = [  # the code, and what the one line has that says why it fails, or None if it should pass
     ('ldr x0, [x9]', LOAD),
     (SPILL + 'stur x0, [sp, #-24]' + RELOAD, None),
@@ -50,6 +55,35 @@ CASES = [  # the code, and what the one line has that says why it fails, or None
     (SMALL + 'ldr x0, [sp, #16]', '0xf9400be0'),
     (SMALL.replace('sub x16, sp', 'sub x16, x19') + 'ldr x0, [sp, #8]', '0xf94007e0'),
     (SMALL.replace('add sp, x16', 'add sp, x15') + 'ldr x0, [sp, #8]', '0xf94007e0'),
+    ('sub x0, x29, #80; add x0, x0, #72; ldr x0, [x0]', None),
+    ('sub x0, x29, #80; add x0, x0, #73; ldr x0, [x0]', '0xf9400000'),
+    ('sub x0, x29, #80; movz x1, #72; add x0, x0, x1; ldr x0, [x0]', None),
+    ('sub x0, x29, #80; movz x1, #80; add x0, x0, x1; ldr x0, [x0]', '0xf9400000'),
+    ('add x0, x9, #64; ldr x0, [x0]', '0xf9400000'),
+    (loop(192, THREE), None),
+    (loop(191, THREE), FAR),  # the last turn stores one byte above `x29`
+    (loop(192, 'movz x4, #4'), FAR),
+    (loop(192, 'movz x4, #3; movk x4, #1, lsl #16'), FAR),
+    (loop(192, 'movz x4, #1; movk x4, #0x400, lsl #48'), FAR),  # 2^58 turns and one more
+    (loop(192, UNKNOWN), FAR),
+    (loop(192, THREE, step=65), FAR),
+    (loop(192, THREE, body='sub x1, x1, #64; str x3, [x1, #56]; '), None),
+    (loop(192, 'movz x4, #4', body='str x3, [x1, #56]; sub x1, x1, #64; add x1, x1, #0; '), None),
+    (loop(192, THREE, body='str x3, [x1, #56]; add x1, x2, #0; '), FAR),
+    (loop(192, THREE, body='str x3, [x1, #56]; add x4, x4, #1; '), FAR),
+    (loop(192, THREE, count=''), FAR),
+    (loop(192, THREE, count='sub w4, w4, #1; '), FAR),
+    (loop(192, THREE, count='sub x4, x4, #2; '), FAR),
+    (loop(192, THREE, body='bl 3f; 3: str x3, [x1, #56]; '), FAR),
+    (loop(192, THREE, body='cbz x5, 3f; 3: str x3, [x1, #56]; '), FAR),
+    ('cbz x5, 3f; ' + loop(192, THREE, body='3: str x3, [x1, #56]; '), FAR),
+    ('cbz x5, 1f; ' + loop(192, THREE), FAR),
+    (loop(192, THREE).replace('b 1b', 'b 3f; 3: b 1b'), FAR),
+    (loop(192, THREE).replace('cbz x4', 'cbz w4'), FAR),
+    (loop(192, THREE).replace('cbz x4', 'cbnz x4'), FAR),
+    (loop(256, THREE, rest='str x3, [x1, #56]'), None),
+    (loop(255, THREE, rest='str x3, [x1, #56]'), FAR),
+    (SPILL + loop(192, THREE, body='stur x0, [sp, #-16]; str x3, [x1, #56]; ', rest='nop') + RELOAD, LOAD),
     ('dmb ish; svc #0; dmb ish', None),
     ('svc #0; dmb ish', 'without its two'),
     ('dmb ish; svc #0', 'without its two'),

@@ -28,6 +28,7 @@ from RattleMini.Words use
     Command, Word, below, branch, copy, fill_bytes, move_bytes, skip, spread, store, store_long, ◌⨾◌
 from native.Bool use eqb, leb, ltb
 from std.Bool use Bool, false, true, ◌&&◌, ◌||◌
+from std.Option use Option, none, some
 
 -- ---- Loops
 
@@ -108,17 +109,37 @@ put_at at_home w done = emit (A64.store (size_for w) 3 1 (done / byte_count w))
 put_at (near offset) w done =
     emit (A64.store (size_for w) 3 A64.sp ((offset + done) / byte_count w))
 
-mod _ (to from : Side) where
-  -- Copies `left` bytes from `done` on, in at most that many moves.
+-- A fill fetches nothing, as `x3` has the same bytes for every place.
+unfoldable pub fetch_from : Option Side → Width → (done : ℕ) → Code
+fetch_from (some side) w done = fetch_at side w done
+fetch_from none _ _ = nothing
+
+mod _ (to : Side) (from : Option Side) where
+  -- Moves `left` bytes from `done` on, in at most that many moves.
   unfoldable pub moves : (fuel done left : ℕ) → Code
   moves _ _ zero = nothing
   moves zero _ _ = nothing
   moves (suc fuel) done (suc less) =
       let w = widest (suc less) in
-      fetch_at from w done
+      fetch_from from w done
       ++ put_at to w done
       ++ moves fuel (done + byte_count w) (suc less - byte_count w)
 
+  unfoldable pub next_block : Code
+  next_block =
+      elim from [ some _ ↦ emit (add_imm 0 0 64) | none ↦ nothing ]
+      ++ emit (add_imm 1 1 64)
+      ++ emit (sub_imm 4 4 1)
+
+  -- 64 bytes a turn, and then the few that are left. Neither side is one above `sp`.
+  unfoldable pub by_blocks : (size : ℕ) → Code
+  by_blocks size = elim (ltb size 64) [
+    | true ↦ moves 64 0 size
+    | false ↦
+        put 4 (size / 64) ++ until_zero 4 (moves 64 0 64 ++ next_block) ++ moves 64 0 (size % 64)
+  ]
+
+mod _ (to from : Side) where
   -- Leaves 0 in `x4` if each pointer is at a multiple of the width. A home always is.
   unfoldable pub sides_excess : Width → Code
   sides_excess w = elim (is_private to) [
@@ -129,11 +150,26 @@ mod _ (to from : Side) where
   -- `points` sets the pointers that only the copy of single bytes needs.
   unfoldable pub short_copy : (points : Code) (size : ℕ) → Code
   short_copy points size = elim (ltb size 2 || (is_private to && is_private from)) [
-    | true ↦ moves size 0 size
+    | true ↦ moves to (some from) size 0 size
     | false ↦
         sides_excess (widest size)
-        ++ if_zero 4 (moves size 0 size) (points ++ put 2 size ++ each_byte up)
+        ++ if_zero 4 (moves to (some from) size 0 size) (points ++ put 2 size ++ each_byte up)
   ]
+
+  unfoldable pub long_copy : (size : ℕ) → Code
+  long_copy size = elim (is_private to && is_private from) [
+    | true ↦ by_blocks to (some from) size
+    | false ↦
+        sides_excess Bits64 ++ if_zero 4 (by_blocks to (some from) size) (put 2 size ++ each_byte up)
+  ]
+
+-- With one byte in `x0`, and eight times the same in `x3`.
+unfoldable pub long_fill : (to : Side) (size : ℕ) → Code
+long_fill to size = elim (is_private to) [
+  | true ↦ by_blocks to none size
+  | false ↦
+      excess 4 1 Bits64 ++ if_zero 4 (by_blocks to none size) (put 2 size ++ each_byte fill)
+]
 
 -- What the last of `moves` moves, which none moves less than.
 unfoldable pub least : (size : ℕ) → ℕ
@@ -161,6 +197,10 @@ unfoldable pub side_of : (extent size : ℕ) → Word → Side
 side_of extent size word =
     side_at extent (are_near extent size word) (is_home size (widest size) word) word
 
+-- A longer copy moves its pointers, so it needs them for homes too.
+unfoldable pub long_side : (size : ℕ) → Word → Side
+long_side size word = elim (is_home size Bits64 word) [ true ↦ at_home | false ↦ shared ]
+
 unfoldable pub downward : Code
 downward = emit (three A64.add 0 0 2) ++ emit (three A64.add 1 1 2) ++ all down
 
@@ -177,15 +217,23 @@ either_way =
 unfoldable pub filling : Code
 filling = emit (two uxtb 0 0) ++ put 3 0x0101010101010101 ++ emit (three mul 0 0 3) ++ all fill
 
--- The first copy is at `x0`. A turn never reads more than one copy back.
-unfoldable pub spreading : (size count : ℕ) → Code
-spreading size count = elim (eqb size 1) [
-  | true ↦ emit (add_imm 1 0 0) ++ emit (ldapr bits8 0 0) ++ put 2 count ++ filling
+-- The first copy is at `x0`. A move never reads more than one copy back.
+unfoldable pub spreading : (side : Side) (size count : ℕ) → Code
+spreading side size count = elim (eqb size 1) [
+  | true ↦
+      emit (add_imm 1 0 0)
+      ++ emit (ldapr bits8 0 0)
+      ++ put 3 0x0101010101010101
+      ++ emit (three mul 3 0 3)
+      ++ long_fill side count
   | false ↦
+      let left = size * (count - 1) in
       put 1 size
       ++ emit (three A64.add 1 0 1)
-      ++ put 2 (size * (count - 1))
-      ++ elim (ltb size 8) [ true ↦ each_byte up | false ↦ all up ]
+      ++ elim (eqb (size % 8) 0) [
+        | true ↦ long_copy side side left
+        | false ↦ put 2 left ++ each_byte up
+      ]
 ]
 
 -- ---- Stores
@@ -290,8 +338,9 @@ mod _ (extent : ℕ) (places : Places) where
         ends_of is_to_near is_from_near to from
         ++ short_copy (side_of extent size to) (side_of extent size from)
           (near_ends is_to_near is_from_near to from) size
-    | false ↦ two_words to from ++ put 2 size ++ all up
+    | false ↦ two_words to from ++ long_copy (long_side size to) (long_side size from) size
   ]
   command_code (move_bytes to from count) = three_words to from count ++ either_way
   command_code (fill_bytes to byte count) = three_words to byte count ++ filling
-  command_code (spread to size count) = into extent places to 0 ++ spreading size count
+  command_code (spread to size count) =
+      into extent places to 0 ++ spreading (long_side (size * count) to) size count
