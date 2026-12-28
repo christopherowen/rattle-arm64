@@ -114,7 +114,7 @@ that Rattle's own compiler makes of the source. `cat` is Rattle's own, `greets`,
 - 9,568 instructions, each on random or extreme operands, against the model: no difference
   (`tests/compare_with_arm.py`).
 
-Under QEMU 8.2, with the code as it is now: the 12 programs that `run_programs.sh` runs there, 6,458 instructions against
+Under QEMU 8.2, with the code as it is now: the 13 programs that `run_programs.sh` runs there, 6,458 instructions against
 the model and `tests/threads.c`. All passed. The processors and kernels below had the code as it was before homes were
 reached through `sp`, and haven't run it since.
 
@@ -198,6 +198,10 @@ described next. So `overlay/bootstrap/proof/src/Arm64/Reaching.antt` proves that
 any of the four sizes or for copies, fail in both. The same file has the lemmas for what a function does first, and the same
 program a frame at the last size that one `sub` takes from `sp`, one at the first beyond it, and parameters 256 and 264 bytes
 below `x29`. With 2,048 allowed for that `sub`, the theorem still holds, and the lemma and the program fail.
+
+`tests/programs/Slots.antt` puts guards around such homes. It writes one of 48 words again, 256 and then 264 bytes below `x29`,
+and words at the last offset in reach from `sp` and from `x29`, and at the first beyond each. `tests/trace_slots.py` runs it in
+QEMU one instruction at a time, compares the whole frame after each, and shows which instruction wrote which word.
 
 ## What it can't compile
 

@@ -1,0 +1,92 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Stack slots at the ends of what one instruction reaches, with guards around them. `tests/run_programs.sh`
+-- runs it, and `tests/trace_slots.py` shows which instruction writes which slot.
+
+from Build.Small use plain, with_main, word
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌*◌
+from RattleLanguage.Syntax use
+    Body, Function, Ty, array, assign, call, constant, copy, deref, element_of, function, i32, int,
+    intrinsic, isize, maybe_uninit, operand, raw_pointer, return, skip, store, system_call, u8,
+    usize, with_storage, ◌⨾◌
+from RattleMini.Source use Source
+from native.List use get_elem?
+from std.Bool use false
+from std.List use List, [], ◌∷◌
+
+abbrev pub slots_type : Ty
+slots_type = array word 48
+
+abbrev pub words : ℕ → List Ty
+words zero = []
+words (suc count) = word ∷ words count
+
+-- Local 0 is the pointer. Local i is 72 + 8 i bytes below x29: local 23 is 256 below, and 24 is 264.
+abbrev pub guards : (count : ℕ) → Body → Body
+guards zero rest = rest
+guards (suc i) rest = guards i (assign (suc i) (operand (constant word (0xcafefeed00000000 + suc i))) ⨾ rest)
+
+abbrev pub shown : (count : ℕ) → Body → Body
+shown zero rest = rest
+shown (suc i) rest =
+    shown i (store (element_of (deref (copy 0) slots_type) (constant usize i)) (copy (suc i)) ⨾ rest)
+
+-- Sets 48 slots, writes one of them again, and gives all to the caller.
+abbrev pub one_of : (local : ℕ) → Function
+one_of local =
+    plain [ raw_pointer ] (words 48) (int u8)
+      (guards 48 (assign local (operand (constant word 0x0123456789abcdef))
+        ⨾ shown 48 (return (constant (int u8) 0) ⨾ skip)))
+
+-- The first parameter fills the frame, so that the second is 256 bytes below `x29` and the third 264.
+abbrev pub filler : Ty
+filler = maybe_uninit (array (int u8) 184)
+
+abbrev pub parameters : Function
+parameters =
+    plain [ filler, word, word, raw_pointer ] [] (int u8)
+      (store (element_of (deref (copy 3) slots_type) (constant usize 0)) (copy 1)
+        ⨾ store (element_of (deref (copy 3) slots_type) (constant usize 1)) (copy 2)
+        ⨾ return (constant (int u8) 0)
+        ⨾ skip)
+
+-- Two words with `above` bytes between the lower one and `sp`, and `before` bytes above the upper one.
+abbrev pub two : (before above : ℕ) → Function
+two before above =
+    plain [ raw_pointer ] [ array (int u8) before, word, word, array (int u8) above ] (int u8)
+      (assign 2 (operand (constant word 0x1111111111111111))
+        ⨾ assign 3 (operand (constant word 0x2222222222222222))
+        ⨾ store (element_of (deref (copy 0) slots_type) (constant usize 0)) (copy 2)
+        ⨾ store (element_of (deref (copy 0) slots_type) (constant usize 1)) (copy 3)
+        ⨾ return (constant (int u8) 0)
+        ⨾ skip)
+
+abbrev pub printed : (count : ℕ) → Body → Body
+printed count rest =
+    assign 2 (intrinsic (system_call "write") [ constant (int i32) 1, copy 0, constant usize count ])
+    ⨾ rest
+
+abbrev pub slots : Source
+slots = record (with_main skip) {
+  functions = λ id. get_elem? [
+      plain [] [ raw_pointer, int u8, isize ] (int u8) (
+        with_storage 0 slots_type (
+          call 1 (function 1 []) [ copy 0 ] ⨾ printed 384
+          (call 1 (function 2 []) [ copy 0 ] ⨾ printed 384
+          (call 1 (function 3 [])
+              [ constant filler 0, constant word 0x0123456789abcdef, constant word 0xfedcba9876543210, copy 0 ]
+            ⨾ printed 16
+          (call 1 (function 4 []) [ copy 0 ] ⨾ printed 16
+          (call 1 (function 5 []) [ copy 0 ] ⨾ printed 16 skip)))))
+        ⨾ return (constant (int u8) 0)
+        ⨾ skip),
+      one_of 23,
+      one_of 24,
+      parameters,
+      -- 16,384 and 16,376 bytes above `sp`: 2,048 and 2,047 words.
+      two 16 16376,
+      -- 2,040 and 2,048 bytes below `x29`, and both too far from `sp` for one instruction.
+      two 1960 16384
+    ] id;
+}

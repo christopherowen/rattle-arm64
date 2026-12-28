@@ -25,14 +25,14 @@ fi
 build() {
   local folder=$work/$1 module=Small
   case $1 in
-    descriptors) module=Descriptors ;; any_call) module=Calls ;; floats) module=Floats ;; frames) module=Frames ;; homes) module=Homes ;;
+    descriptors) module=Descriptors ;; any_call) module=Calls ;; floats) module=Floats ;; frames) module=Frames ;; homes) module=Homes ;; slots) module=Slots ;;
     threads | waits) module=Threads ;; crowd) module=Crowd ;;
   esac
   mkdir -p "$folder/src"; rm -f "$folder/program"
   sed "s|\"\.\./\.\./|\"$tree/|; s|\"name\": \"RattleMiniProof\",|\"name\": \"Build\",|; s|\"mounts\": {|\"mounts\": { \"RattleMiniProof\": \"$tree/bootstrap/proof\",|" \
     "$tree/bootstrap/proof/antt-project.json" > "$folder/antt-project.json"
   cp "$here"/programs/* "$folder/src"
-  printf 'pub mod %s\n' Small Descriptors Calls Floats Frames Homes Threads Crowd Whole > "$folder/src/Lib.antt"
+  printf 'pub mod %s\n' Small Descriptors Calls Floats Frames Homes Slots Threads Crowd Whole > "$folder/src/Lib.antt"
   printf 'from Build.%s use %s\nfrom RattleMini.Source use Source\nabbrev pub value : Source\nvalue = %s\n' "$module" "$1" "$1" > "$folder/src/Whole.antt"
   (cd "$folder" && "$ANTT" check src/Whole.antt) > "$folder/check" 2>&1 ||
     { echo "$1: isn't well formed"; grep -v 'warning:\|note:' "$folder/check" | cut -c1-500 | head -20; return 1; }
@@ -54,6 +54,18 @@ check() {
   fi
 }
 
+# `slots` prints 48 words twice, after it has written the 23rd and then the 24th again, and three pairs.
+check_slots() {
+  local again k words=() status=0
+  for again in 23 24; do
+    for k in {1..48}; do if [ "$k" = "$again" ]; then words+=(0123456789abcdef); else words+=("$(printf 'cafefeed%08x' "$k")"); fi; done
+  done
+  words+=(0123456789abcdef fedcba9876543210 1111111111111111 2222222222222222 1111111111111111 2222222222222222)
+  "${run[@]}" "$work/slots/program" < /dev/null > "$work/slots/words" || status=$?
+  if [ "$status" = 0 ] && [ "$(od -An -v -tx8 -w8 "$work/slots/words" | tr -d ' ')" = "$(printf '%s\n' "${words[@]}")" ]; then echo "slots: ok, status 0"
+  else echo "slots: FAILED with status $status"; od -An -v -tx8 -w8 "$work/slots/words"; return 1; fi
+}
+
 # errors_of COMMAND...: what goes to the standard error, which is a pipe here
 errors_of() { "$@" 2>&1 > /dev/null; }
 
@@ -71,6 +83,7 @@ for name; do
     floats) check floats 0 '' < /dev/null ;;
     frames) check frames 0 hello < /dev/null ;;
     homes) check homes 0 AABABCDABCDEFGHABCDEFGHIABCDEFGHIJABCDEFGHIJKLABCDEFGHIJKLMNOPAABABCDABCDEFGHABCDEFGHABCDEFGHABCDEFGH < /dev/null ;;
+    slots) check_slots ;;
     # A thread that nobody wakes would wait for ever.
     threads | waits) (run=(timeout 60 "${run[@]}"); check "$name" 7 '' < /dev/null) ;;
     # A few hundred threads fill this memory. If they don't give it back, `main` asks for it for ever.
