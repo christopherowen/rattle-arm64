@@ -133,6 +133,7 @@ cp claim.cache/Claim.Wanted.oantt claim.only.cache
   echo '"Final.is_proved" : "Prim.Unit" {0}'
   echo '"Final.is_proved" = let it : "Build.Result.Wanted" "Claim.Wanted.claim" = "Final.theorem" in record {}'
 } > final.core.antt
+# Only this step ties the program and its `main` to what was proved. All before it passes for another `main` too.
 core --show Listing.claim --show Final.is_proved build.cache "${caches[@]}" claim.only.cache {claim,final}.core.antt > final.listing
 
 # The caches have their own copies of the crates' specs, which the claim now cites.

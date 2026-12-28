@@ -34,19 +34,20 @@ The theorem is `pieces_meet_claim`, in `overlay/bootstrap/proof/src/Theorem.antt
   `overlay/build/mounts/linux/src/specs/Inputs.antt`), and the claim may speak of them.
 
 `assemble.sh` checks `pieces_are_compiled` for each program, and `recheck.sh` checks its claim too, through
-`pieces_meet_claim`. Both hold for the pieces that the backend computes (`AreComputed`).
+`pieces_meet_claim` and `pieces_run_well_on_arm`. All three hold for the pieces that the backend computes (`AreComputed`).
 
 `pieces_never_clash` stands beside them, for a program whose MIR is safe. In every state that it reaches on store
 buffers, until it ends, what a thread may write with `ldr` or `str` is touched by no other thread, and Linux doesn't
 look at it for another thread's wait. ARM64's memory needs that ("Threads").
 
 **`pieces_run_well_on_arm` is about ARM64's own memory**, however many threads there are. It has the premises of
-`pieces_meet_claim` and no others, so it holds for what `recheck.sh` has checked, though the script doesn't state it.
-In each finite execution that Arm's rules allow, the process keeps to `RunsWellOnArm` ("A process on ARM64"). No thread
-uses memory that it doesn't have, and none traps, but where the runtime ends the process: with `brk #0` on an overflow,
-as when the stack or memory runs out, and with `udf #0` on a panic. The claim holds for the trace and the exit status.
-It always allows an overflow, and a panic if the contract does. While the process runs, some run of its MIR explains
-what shows. The theorem rests on what Arm and Linux are taken to do ("What is trusted"), and it doesn't promise
+`pieces_meet_claim` and no others, and `recheck.sh` states both for the program that it checks (`Wanted`, in
+`overlay/bootstrap/recheck/Result.antt`). In each finite execution that Arm's rules allow, the process keeps to
+`RunsWellOnArm` ("A process on ARM64"). No thread uses memory that it doesn't have, and none traps, but where the
+runtime ends the process: with `brk #0` on an overflow, as when the stack or memory runs out, and with `udf #0` on a
+panic. The claim holds for the trace and the exit status. It always allows an overflow, and a panic if the contract
+does. While the process runs, some run of its MIR explains what shows. The theorem rests on what Arm and Linux are
+taken to do ("What is trusted"), and it doesn't promise
 
 - that the process ends when the contract says so. Only `pieces_meet_claim` does, with memory ordered as on x86-64;
 - that nobody can tell in which order Linux uses the bytes of a call. The statement leaves it less free than Linux 6.8
@@ -71,10 +72,10 @@ process doesn't go there. The proof picks one with each item that the linker put
 | ARM64's memory with several threads, and that an execution does nothing there that the machine of the proofs doesn't | `memory`, `overlay/build/mounts/linux/src/specs/{Effects,Parallel}.antt`, `…/specs/Lemmas` |
 | The theorem about whole programs, with ARM64's pages | Rattle's own `compiler/backend/refinement/threads` |
 
-The seven libraries that `merge.sh` changes have 384 files with 6,485 declarations, and Rattle's library
+The seven libraries that `merge.sh` changes have 385 files with 6,488 declarations, and Rattle's library
 about whole programs has 131 files with 2,575. Many of them are Rattle's own, which `merge.sh` and
 `shared.py` change only in their numbers, target or imports, in a few lines about where a function's frame
-has its locals and what it saves, and for `pieces_never_clash`; 242 files are in `overlay/`. All of them were checked from nothing,
+has its locals and what it saves, and for `pieces_never_clash`; 243 files are in `overlay/`. All of them were checked from nothing,
 without AnTT's cache.
 
 The system calls are those of Rattle's standard library that mean the same on both processors:
@@ -272,7 +273,8 @@ A mistake in one of these, or in a definition that they use, could make the theo
   probe within 8 MiB of the stack pointer grows the stack, or is refused.
 - `AreComputed`, `file_from`, `program_of` and `usual_config`, which both theorems speak of, as in Rattle's
   [`BACKEND.md`](../../bootstrap/BACKEND.md).
-- For `pieces_run_well_on_arm`, also `Effects.antt` and `Parallel.antt` beside `Claim.antt`, `memory/src/Arm.antt`, and
+- For `pieces_run_well_on_arm`, also `RunWellOnArm` in `overlay/bootstrap/proof/src/Theorem.antt` and `RunsWell` in
+  `Threads.antt` beside it, `Effects.antt` and `Parallel.antt` beside `Claim.antt`, `memory/src/Arm.antt`, and
   `IsEnd`, `IsSettled`, `AreApart` and `is_plain` in `memory/src/Runs.antt`: what ARM64's memory and Linux do with
   several threads. For `pieces_never_clash`, `Apart` of `RattleThreads`, and `NeverClashes` in
   `overlay/bootstrap/proof/src/Theorem/Executable.antt`.

@@ -77,12 +77,14 @@ def main():
             ("x86_64", "aarch64"),
             ("(file_of (file_from pieces))", "(file_from pieces)"),
             ("(Inputs → Claim {0, 0}) → Type 0\n", "(Inputs → Claim {0, 0}) → Type 1\n"),
+            ("\n  is_linked :\n", "\n  pub is_linked :\n"),
         ):
             assert old in text, old
             text = text.replace(old, new)
         return text
 
-    write("bootstrap/proof/src/Index.antt", "bootstrap/proof/src/Index.antt", "its target.", index)
+    write("bootstrap/proof/src/Index.antt", "bootstrap/proof/src/Index.antt",
+          "its target, and `is_linked` is public.", index)
 
     # What a run of MIR means for a claim. The process's own part is `Claim.antt`.
     def meaning(text):

@@ -1,9 +1,10 @@
 -- Copyright 2026 Anthropic PBC
 -- SPDX-License-Identifier: Apache-2.0
 --
--- Changed for ARM64 from Rattle's `bootstrap/recheck/Result.antt`: its target.
+-- Changed for ARM64 from Rattle's `bootstrap/recheck/Result.antt`: its target, and what holds with ARM64's own memory.
 
--- The executable that the backend makes of these crates meets any claim that is proved of them.
+-- The executable that the backend makes of these crates meets any claim that is proved of them, and so
+-- does each execution that ARM64's memory allows of its threads.
 
 from Build.Crates use value as crates
 from Build.Indices use value as indices
@@ -17,6 +18,7 @@ from RattleLinuxInputs.Inputs use Inputs, linux_loader
 from RattleMini.Index use find
 from RattleMini.Linker.Directory use Hints
 from RattleMiniProof.Index use AreIndices, Meets, meets_claim
+from RattleMiniProof.Threads use RunsWell, runs_well
 from std.Path use fun_ext, refl, subst, ◌≡◌
 
 are_indices : AreIndices limits crates indices main statics
@@ -28,6 +30,7 @@ abbrev pub Wanted : (Inputs → Claim {0, 0}) → Type 1
 Wanted claim =
     IsVerified aarch64 limits linux_calls linux_loader crates main claim
     × ((hints : Hints) → Meets limits crates indices main statics hints claim)
+    × ((hints : Hints) → RunsWell limits crates indices main statics hints claim)
 
 pub result : (proved claim : Inputs → Claim {0, 0})
     → proved ≡ claim
@@ -35,7 +38,9 @@ pub result : (proved claim : Inputs → Claim {0, 0})
     → Wanted claim
 result _ claim same verified =
     let moved = subst (IsVerified aarch64 limits linux_calls linux_loader crates main) same verified in
-    (moved, λ hints. meets_claim limits crates indices main statics are_indices hints claim moved)
+    (moved,
+      λ hints. meets_claim limits crates indices main statics are_indices hints claim moved,
+      λ hints. runs_well limits crates indices main statics are_indices hints claim moved)
 
 pub for_each_input : (a b : Inputs → Claim {0, 0}) → ((inputs : Inputs) → a inputs ≡ b inputs) → a ≡ b
 for_each_input _ _ = fun_ext
