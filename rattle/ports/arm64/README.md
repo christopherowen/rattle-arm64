@@ -117,7 +117,9 @@ that Rattle's own compiler makes of the source. `cat` is Rattle's own, `greets`,
 
 Under QEMU 8.2, with the code as it is now: the 14 programs that `run_programs.sh` runs there, 6,458 instructions against
 the model and `tests/threads.c`. All passed. The processors and kernels below had the code as it was before homes were
-reached through `sp`, and haven't run it since.
+reached through `sp`, and haven't run it since. One program of the newer code has run on an Apple M2 Max, in a virtual
+machine with ARM64 Linux and pages of 4 KiB: parasxos built `tests/programs/Slots.antt` of ec9fd4e37 there, and it printed the
+same 816 bytes as under QEMU ([their record](https://github.com/parasxos/rattle-arm64/tree/main/community/stack/owen)).
 
 On an Apple M5, in a virtual machine with Linux 6.8 and pages of 4 KiB:
 
