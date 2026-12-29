@@ -1,0 +1,220 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Each comparison of each kind of integer, for a branch: with numbers from homes, with ones that
+-- are computed on the way, with zero, and the other way round. Then sums and differences that stop
+-- at a type's ends. `tests/run_programs.sh` runs it.
+
+from Build.Small use plain, with_main, word
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌^◌
+from RattleLanguage.Syntax use
+    BinaryOp, Body, Function, IntTy, Local, Operand, Rvalue, Ty, add, assign, binary, bool, call,
+    cast, cond, constant, copy, eq, function, ge, gt, i128, i64, i8, int, le, lt, ne, not, operand,
+    return, saturating, skip, sub, u128, u64, u8, unary, wrapping, ◌⨾◌
+from RattleMini.Source use Source
+from native.Bool use eqb, ltb
+from native.List use get_elem?
+from std.Bool use Bool, false, true, ◌||◌
+from std.List use List, [], map, ◌++◌, ◌∷◌
+
+abbrev number : ℕ → Operand
+number = constant word
+
+-- Five numbers of a type, from its least to its largest, and which of them is 0.
+pub record Kind : Type 0 where
+  type : IntTy
+  numbers : List ℕ
+  zero_at : ℕ
+
+abbrev without_sign : (type : IntTy) (bits : ℕ) → Kind
+without_sign type bits = record {
+  type = type;
+  numbers = [ 0, 1, 2 ^ (bits - 1) - 1, 2 ^ (bits - 1), 2 ^ bits - 1 ];
+  zero_at = 0;
+}
+
+abbrev with_sign : (type : IntTy) (bits : ℕ) → Kind
+with_sign type bits = record {
+  type = type;
+  numbers = [ 2 ^ (bits - 1), 2 ^ bits - 1, 0, 1, 2 ^ (bits - 1) - 1 ];
+  zero_at = 2;
+}
+
+abbrev kinds : List Kind
+kinds = [
+  without_sign u8 8,
+  with_sign i8 8,
+  without_sign u64 64,
+  with_sign i64 64,
+  without_sign u128 128,
+  with_sign i128 128
+]
+
+abbrev operators : List BinaryOp
+operators = [ eq, ne, lt, le, gt, ge ]
+
+-- ---- What a function of one kind of integer does
+
+-- Locals 0 and 1 are the numbers, 2 is 0, and 3 is the sum of what holds.
+abbrev adds : (what : ℕ) → Body
+adds what = assign 3 (binary (add wrapping) word (copy 3) (number what)) ⨾ skip
+
+abbrev plus_zero : IntTy → Local → Rvalue
+plus_zero type a = binary (add wrapping) (int type) (copy a) (copy 2)
+
+-- Seven locals of an operator's own start at `new`, and what it adds are multiples of `unit`.
+abbrev asks : IntTy → BinaryOp → (new unit : ℕ) → Body → Body
+asks type op new unit rest =
+    assign new (binary op (int type) (copy 0) (copy 1))
+    ⨾ cond (copy new) (adds unit) skip
+    ⨾ assign (new + 1) (binary op (int type) (copy 0) (copy 1))
+    ⨾ assign (new + 2) (unary not bool (copy (new + 1)))
+    ⨾ cond (copy (new + 2)) (adds (2 * unit)) skip
+    ⨾ assign (new + 3) (plus_zero type 0)
+    ⨾ assign (new + 4) (binary op (int type) (copy (new + 3)) (copy 1))
+    ⨾ cond (copy (new + 4)) (adds (4 * unit)) skip
+    ⨾ assign (new + 5) (plus_zero type 1)
+    ⨾ assign (new + 6) (binary op (int type) (copy 0) (copy (new + 5)))
+    ⨾ cond (copy (new + 6)) (adds (8 * unit)) skip
+    ⨾ assign (new + 7) (plus_zero type 0)
+    ⨾ assign (new + 8) (plus_zero type 1)
+    ⨾ assign (new + 9) (binary op (int type) (copy (new + 7)) (copy (new + 8)))
+    ⨾ cond (copy (new + 9)) (adds (16 * unit)) skip
+    ⨾ assign (new + 10) (binary op (int type) (copy 0) (constant (int type) 0))
+    ⨾ cond (copy (new + 10)) (adds (32 * unit)) skip
+    ⨾ rest
+
+abbrev all_of : IntTy → List BinaryOp → (new unit : ℕ) → Body
+all_of _ [] _ _ = return (copy 3) ⨾ skip
+all_of type (op ∷ rest) new unit = asks type op new unit (all_of type rest (new + 11) (64 * unit))
+
+abbrev compares : Kind → Function
+compares it =
+    plain [ int it.type, int it.type, int it.type ]
+      ([ word ] ++ (own ++ (own ++ (own ++ (own ++ (own ++ own))))))
+      word
+      (assign 3 (operand (number 0)) ⨾ all_of it.type operators 4 1)
+  where
+    own : List Ty
+    own = [
+      bool, bool, bool, int it.type, bool, int it.type, bool, int it.type, int it.type, bool, bool
+    ]
+
+-- ---- What it has to give
+
+-- For the numbers at these places.
+abbrev holds : BinaryOp → (i j : ℕ) → Bool
+holds eq i j = eqb i j
+holds ne i j = ltb i j || ltb j i
+holds lt i j = ltb i j
+holds le i j = ltb i (suc j)
+holds gt i j = ltb j i
+holds ge i j = ltb j (suc i)
+holds _ _ _ = false
+
+abbrev if_so : Bool → ℕ → ℕ
+if_so true what = what
+if_so false _ = 0
+
+abbrev sum_of : List BinaryOp → (i j zero_at unit : ℕ) → ℕ
+sum_of [] _ _ _ _ = 0
+sum_of (op ∷ rest) i j zero_at unit =
+    if_so (holds op i j) (29 * unit)
+    + if_so (eqb (if_so (holds op i j) 1) 0) (2 * unit)
+    + if_so (holds op i zero_at) (32 * unit)
+    + sum_of rest i j zero_at (64 * unit)
+
+-- ---- Sums and differences
+
+pub record Sum : Type 0 where
+  op : BinaryOp
+  type : IntTy
+  left : ℕ
+  right : ℕ
+  result : ℕ
+
+abbrev sums : List Sum
+sums = [
+  record { op = add saturating; type = u8; left = 200; right = 55; result = 255 },
+  record { op = add saturating; type = u8; left = 200; right = 56; result = 255 },
+  record { op = add saturating; type = u8; left = 200; right = 54; result = 254 },
+  record { op = sub saturating; type = u8; left = 3; right = 5; result = 0 },
+  record { op = sub saturating; type = u8; left = 5; right = 3; result = 2 },
+  record { op = add saturating; type = i8; left = 100; right = 100; result = 127 },
+  record { op = add saturating; type = i8; left = 156; right = 156; result = 128 },
+  record { op = add saturating; type = i8; left = 100; right = 156; result = 0 },
+  record { op = sub saturating; type = i8; left = 156; right = 100; result = 128 },
+  record { op = sub saturating; type = i8; left = 100; right = 156; result = 127 },
+  record { op = add saturating; type = u64; left = 2 ^ 64 - 2; right = 3; result = 2 ^ 64 - 1 },
+  record { op = add saturating; type = u64; left = 2 ^ 64 - 4; right = 3; result = 2 ^ 64 - 1 },
+  record { op = add saturating; type = u64; left = 2 ^ 64 - 5; right = 3; result = 2 ^ 64 - 2 },
+  record { op = sub saturating; type = u64; left = 2; right = 3; result = 0 },
+  record { op = sub saturating; type = u64; left = 2 ^ 63; right = 1; result = 2 ^ 63 - 1 },
+  record { op = add saturating; type = i64; left = 2 ^ 63 - 2; right = 3; result = 2 ^ 63 - 1 },
+  record { op = add saturating; type = i64; left = 2 ^ 63; right = 2 ^ 64 - 1; result = 2 ^ 63 },
+  record { op = add saturating; type = i64; left = 5; right = 2 ^ 64 - 7; result = 2 ^ 64 - 2 },
+  record { op = sub saturating; type = i64; left = 2 ^ 63 + 1; right = 3; result = 2 ^ 63 },
+  record { op = sub saturating; type = i64; left = 2; right = 2 ^ 63 + 1; result = 2 ^ 63 - 1 }
+]
+
+abbrev reckons : Sum → Function
+reckons it =
+    plain [ int it.type, int it.type ] [ int it.type, bool, word ] word
+      (assign 2 (binary it.op (int it.type) (copy 0) (copy 1))
+        ⨾ assign 3 (binary eq (int it.type) (copy 2) (constant (int it.type) it.result))
+        ⨾ assign 4 (cast bool word (copy 3))
+        ⨾ return (copy 4)
+        ⨾ skip)
+
+-- ---- The program
+
+pub record Call : Type 0 where
+  callee : ℕ
+  arguments : List Operand
+  result : ℕ
+
+abbrev pairs : (callee : ℕ) → List Kind → List Call
+pairs _ [] = []
+pairs callee (it ∷ rest) = over 0 it.numbers ++ pairs (suc callee) rest
+  where
+    with_left : (i left j : ℕ) → List ℕ → List Call
+    with_left _ _ _ [] = []
+    with_left i left j (right ∷ others) =
+        record {
+          callee = callee;
+          arguments =
+            [ constant (int it.type) left, constant (int it.type) right, constant (int it.type) 0 ];
+          result = sum_of operators i j it.zero_at 1;
+        }
+        ∷ with_left i left (suc j) others
+    over : (i : ℕ) → List ℕ → List Call
+    over _ [] = []
+    over i (left ∷ others) = with_left i left 0 it.numbers ++ over (suc i) others
+
+abbrev of_sums : (callee : ℕ) → List Sum → List Call
+of_sums _ [] = []
+of_sums callee (it ∷ rest) =
+    record {
+      callee = callee;
+      arguments = [ constant (int it.type) it.left, constant (int it.type) it.right ];
+      result = 1;
+    }
+    ∷ of_sums (suc callee) rest
+
+-- `main` gives the number of the first call whose result is wrong, or 0.
+abbrev calls : (count : ℕ) → List Call → Body
+calls _ [] = return (constant (int u8) 0) ⨾ skip
+calls count (first ∷ rest) =
+    call 0 (function first.callee []) first.arguments
+    ⨾ assign 1 (binary ne word (copy 0) (number first.result))
+    ⨾ cond (copy 1) (return (constant (int u8) count) ⨾ skip) skip
+    ⨾ calls (suc count) rest
+
+abbrev pub compared : Source
+compared = record (with_main skip) {
+  functions = λ id.
+      get_elem?
+        (plain [] [ word, bool ] (int u8) (calls 1 (pairs 1 kinds ++ of_sums 7 sums))
+          ∷ (map compares kinds ++ map reckons sums))
+        id;
+}

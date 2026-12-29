@@ -73,7 +73,7 @@ process doesn't go there. The proof picks one with each item that the linker put
 | ARM64's memory with several threads, and that an execution does nothing there that the machine of the proofs doesn't | `memory`, `overlay/build/mounts/linux/src/specs/{Effects,Parallel}.antt`, `…/specs/Lemmas` |
 | The theorem about whole programs, with ARM64's pages | Rattle's own `compiler/backend/refinement/threads` |
 
-The seven libraries that `merge.sh` changes have 393 files with 6,676 declarations, the passes have 23 with
+The seven libraries that `merge.sh` changes have 393 files with 6,713 declarations, the passes have 23 with
 469, and Rattle's library about whole programs has 131 with 2,575. Many of them are Rattle's own, which `merge.sh` and
 `shared.py` change only in their numbers, target or imports, in a few lines about where a function's frame has its locals
 and what it saves, for `pieces_never_clash`, and so that an address keeps the alignment that MIR gives it; 285 files are
@@ -116,7 +116,7 @@ that Rattle's own compiler makes of the source. `cat` is Rattle's own, `greets`,
 - 9,568 instructions, each on random or extreme operands, against the model: no difference
   (`tests/compare_with_arm.py`).
 
-Under QEMU 8.2, with the code as it is now: the 16 programs that `run_programs.sh` runs there, 6,458 instructions against
+Under QEMU 8.2, with the code as it is now: the 17 programs that `run_programs.sh` runs there, 6,458 instructions against
 the model and `tests/threads.c`. All passed. The processors and kernels below had the code as it was before homes were
 reached through `sp`, and haven't run it since. One program of the newer code has run on an Apple M2 Max, in a virtual
 machine with ARM64 Linux and pages of 4 KiB: parasxos built `tests/programs/Slots.antt` of ec9fd4e37 there, and it printed the
@@ -211,7 +211,12 @@ and stores its result. ARM64 has instructions that make this shorter, and these 
   moves `sp`.
 - A parameter that is a whole word goes from its register right to its home, if that is at most 256 bytes below `x29`, as
   far as `stur` reaches. Others are put aside first, as all are on x86-64.
-- Of two operands, one is put aside below `sp` only if neither fits in one register while the other is computed.
+- Of two operands, one is put aside below `sp` only if neither can be computed in a single register. If one can, it goes
+  in `x16`, and the other stays in `x0`, where it was computed.
+- Where code branches on a comparison of integers with up to 64 bits, that is a `cmp` and its jump, with no 0 or 1 in a
+  register in between, and just a `cbz` or `cbnz` for a comparison with 0. MIR's own branches do so also if a `not` turns
+  the test around, and so do the choices that a statement's code makes, such as in a sum that stops at the type's largest
+  number.
 
 A home is a place in the frame that MIR has no address of (`is_home` in `overlay/bootstrap/backend/src/Arm64/Words.antt`),
 so no other thread reaches it. All else is read with ordered accesses, and what MIR stores plainly goes with `str`
@@ -239,6 +244,10 @@ a multiple of its size. An `str` doesn't, so only the proof finds a store that l
 and words at the last offset in reach from `sp` and from `x29`, and at the first beyond each. `tests/trace_slots.py` runs it in
 QEMU one instruction at a time, compares the whole frame after each, and shows which instruction wrote which word.
 
+`tests/programs/Compared.antt` is about branches on comparisons: all six, of integers with 8, 64 and 128 bits, with and
+without a sign, for 25 pairs of numbers each. Both numbers come from homes, or one or both are computed on the way, or the
+second is a 0, or a `not` turns the test around. It also has 20 sums and differences at the ends of their types.
+
 ### Values that wait
 
 MIR has a statement for each step of `x * 8 + y < z`, and so a local for each result, which one later statement reads.
@@ -247,6 +256,9 @@ and the statement that reads it computes it, into the register where it's needed
 other, until a statement has code. That one takes them all, and nothing waits past it. A load never waits, and neither
 does anything that could change what others see. So no instruction runs between the place where MIR computes a value and the
 one where the code does. The frame still has room for each of these locals, which stays unused.
+
+What waits is what a home would give back. So a result is cut to its type's bits, unless the words that it comes from show
+that it fits (`is_within`), such as the 0 or 1 of a comparison, also with a `not` around it.
 
 `Choice.antt` beside it chooses these locals, with a look at the whole function. **Nothing is proved about the choice**, as
 nothing depends on it: for any list of locals without a home, either the function's code does what MIR says, or there is no
@@ -309,9 +321,9 @@ For the server under "What was run", with 8,060 functions and the code as it is 
 | | Without the passes | With them |
 |---|---|---|
 | Functions in the executable | 8,060 | 1,082 |
-| Instructions for one step of its work, with 1, 8 and 16 streams | 1.74, 3.37 and 5.94 million | 0.76, 1.37 and 2.34 million |
-| Instructions to read a prompt of 112 KB | 270 million | 85 million |
-| Bytes of the executable | 4.6 million | 4.3 million |
+| Instructions for one step of its work, with 1, 8 and 16 streams | 1.69, 3.29 and 5.77 million | 0.71, 1.24 and 2.13 million |
+| Instructions to read a prompt of 112 KB | 261 million | 76 million |
+| Bytes of the executable | 4.5 million | 4.0 million |
 | The largest frame | 169,104 bytes | 162,096 bytes |
 | The deepest chain of calls, with one round of each recursion | 465,920 bytes | 472,224 bytes |
 | Processor time of `recheck.sh`, before values waited | 17 minutes | 17 minutes |

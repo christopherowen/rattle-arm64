@@ -8,7 +8,8 @@
 
 from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌/◌
 from Rattle.assembler.specs.Arm64.Atomics use Atomic, encode_atomic, fits_atomic
-from Rattle.assembler.specs.Arm64.Instructions use Condition, Instruction, cbz, encode, fits, jump, jump_if
+from Rattle.assembler.specs.Arm64.Instructions use
+    Condition, Instruction, cbnz, cbz, encode, fits, jump, jump_if
 from RattleMini.Code use Code, given, nothing, piece, size_of, ◌++◌
 from native.Bool use eqb, ltb
 from std.Bool use ◌&&◌
@@ -39,6 +40,11 @@ unfoldable pub ahead_if_zero : (r distance : ℕ) → Code
 ahead_if_zero r distance =
     given (eqb (distance % 4) 0 && ltb (distance / 4 + 1) 0x40000)
       (emit (cbz r (distance / 4 + 1)))
+
+unfoldable pub ahead_unless_zero : (r distance : ℕ) → Code
+ahead_unless_zero r distance =
+    given (eqb (distance % 4) 0 && ltb (distance / 4 + 1) 0x40000)
+      (emit (cbnz r (distance / 4 + 1)))
 
 unfoldable pub behind : (distance : ℕ) → Code
 behind distance =

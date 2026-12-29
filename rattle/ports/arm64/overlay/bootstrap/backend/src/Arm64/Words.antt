@@ -18,10 +18,10 @@ from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^�
 from Rattle.assembler.specs.Instructions use Bits16, Bits32, Bits64, Bits8, Width
 from Rattle.assembler.specs.Words use byte_count
 from RattleMini.Arm64.Code use
-    ahead, ahead_if, ahead_if_zero, emit, if_zero, image_start, until_zero
+    ahead, ahead_if, ahead_if_zero, ahead_unless_zero, emit, if_zero, image_start, until_zero
 from Rattle.assembler.specs.Arm64.Instructions use
-    Size, adcs, add_imm, adds, asr, bits16, bits32, bits64, bits8, clz, cmp, cset, eor, eq, ldapr, lo,
-    load_under, lsl, lsr, lt, movk, movz, msub, mul, orr, rbit, sbcs, store_under, sub_imm, subs,
+    Condition, Size, adcs, add_imm, adds, asr, bits16, bits32, bits64, bits8, clz, cmp, cset, eor,
+    eq, ldapr, lo, load_under, lsl, lsr, lt, movk, movz, msub, mul, orr, rbit, sbcs, store_under, sub_imm, subs,
     sxtb, sxth, sxtw, three, two, udiv, umulh, uxtb, uxth, uxtw
 use Rattle.assembler.specs.Arm64.Instructions as A64
 from RattleMini.Code use Code, given, invalid, mention, nothing, size_of, ◌++◌
@@ -36,7 +36,7 @@ from RattleMini.Words use
     zero_extend
 from native.Bool use eqb, leb, ltb
 from std.Bool use Bool, false, true, ◌&&◌, ◌||◌
-from std.Option use none, some
+from std.Option use Option, none, some
 
 -- ---- Registers
 
@@ -149,23 +149,23 @@ unary_code leading_zeros = emit (two clz 0 0)
 unary_code trailing_zeros = emit (two rbit 0 0) ++ emit (two clz 0 0)
 unary_code count_ones = counting
 
--- `x0` op the register, in `x0`.
-unfoldable pub binary_code : Binary → (r : ℕ) → Code
-binary_code add r = emit (three A64.add 0 0 r)
-binary_code subtract r = emit (three A64.sub 0 0 r)
-binary_code multiply r = emit (three mul 0 0 r)
-binary_code multiply_high r = emit (three umulh 0 0 r)
-binary_code divide r = emit (three udiv 0 0 r)
-binary_code remainder r = emit (three udiv 17 0 r) ++ emit (msub 0 17 r 0)
-binary_code and r = emit (three A64.and 0 0 r)
-binary_code or r = emit (three orr 0 0 r)
-binary_code xor r = emit (three eor 0 0 r)
-binary_code shift_left r = emit (three lsl 0 0 r)
-binary_code shift_right r = emit (three lsr 0 0 r)
-binary_code shift_right_signed r = emit (three asr 0 0 r)
-binary_code is_equal r = emit (cmp 0 r) ++ emit (cset eq 0)
-binary_code is_below r = emit (cmp 0 r) ++ emit (cset lo 0)
-binary_code is_less r = emit (cmp 0 r) ++ emit (cset lt 0)
+-- The first register op the second, in `x0`.
+unfoldable pub binary_code : Binary → (n r : ℕ) → Code
+binary_code add n r = emit (three A64.add 0 n r)
+binary_code subtract n r = emit (three A64.sub 0 n r)
+binary_code multiply n r = emit (three mul 0 n r)
+binary_code multiply_high n r = emit (three umulh 0 n r)
+binary_code divide n r = emit (three udiv 0 n r)
+binary_code remainder n r = emit (three udiv 17 n r) ++ emit (msub 0 17 r n)
+binary_code and n r = emit (three A64.and 0 n r)
+binary_code or n r = emit (three orr 0 n r)
+binary_code xor n r = emit (three eor 0 n r)
+binary_code shift_left n r = emit (three lsl 0 n r)
+binary_code shift_right n r = emit (three lsr 0 n r)
+binary_code shift_right_signed n r = emit (three asr 0 n r)
+binary_code is_equal n r = emit (cmp n r) ++ emit (cset eq 0)
+binary_code is_below n r = emit (cmp n r) ++ emit (cset lo 0)
+binary_code is_less n r = emit (cmp n r) ++ emit (cset lt 0)
 
 -- ---- Loops
 
@@ -296,12 +296,99 @@ leaf_code extent (load w address) r = elim (is_near extent w address) [
 leaf_code extent (binary op a b) r = leaf_code extent a r ++ with_small op b r
 leaf_code _ _ _ = invalid
 
+-- Computes `a` and `b`, and tells what comes last which registers they are in. The pieces compute
+-- `a`, `b`, and `a` once `b` is spilled.
+unfoldable pub in_registers :
+    (extent : ℕ) (a b : Word) (first second first_deeper : Code) (depth : ℕ)
+    (last : (n r : ℕ) → Code) → Code
+in_registers extent a b first second first_deeper depth last = elim (is_leaf b) [
+  | true ↦ first ++ leaf_code extent b 16 ++ last 0 16
+  | false ↦ elim (is_leaf a) [
+    | true ↦ second ++ leaf_code extent a 16 ++ last 16 0
+    | false ↦ (second ++ spill depth) ++ first_deeper ++ reload 1 depth ++ last 0 1
+  ]
+]
+
+-- What a jump asks of two words: whether the first is zero, or isn't, or whether they compare so.
+pub data When : Type 0 where
+  when_zero when_nonzero : When
+  when_compared : Condition → When
+
+-- Jumps this far past its end if the answer is yes. The pieces are those of `in_registers`.
+unfoldable pub jump_when :
+    (extent : ℕ) → When → (a b : Word) (first second first_deeper : Code) (depth distance : ℕ)
+    → Code
+jump_when _ when_zero _ _ first _ _ _ distance = first ++ ahead_if_zero 0 distance
+jump_when _ when_nonzero _ _ first _ _ _ distance = first ++ ahead_unless_zero 0 distance
+jump_when extent (when_compared condition) a b first second first_deeper depth distance =
+    in_registers extent a b first second first_deeper depth
+      λ n r. emit (cmp n r) ++ ahead_if condition distance
+
+unfoldable pub is_number : ℕ → Word → Bool
+is_number n (number m) = eqb m n
+is_number _ _ = false
+
+-- Of a comparison with this second word, whether it comes out as expected.
+unfoldable pub when_test : (expected : Bool) → Binary → (b : Word) → Option When
+when_test expected is_equal b = some (elim (is_number 0 b) [
+  | true ↦ elim expected [ true ↦ when_zero | false ↦ when_nonzero ]
+  | false ↦ when_compared (elim expected [ true ↦ eq | false ↦ A64.ne ])
+])
+when_test expected is_below _ =
+    some (when_compared (elim expected [ true ↦ lo | false ↦ A64.hs ]))
+when_test expected is_less _ =
+    some (when_compared (elim expected [ true ↦ lt | false ↦ A64.ge ]))
+when_test _ _ _ = none
+
+pub record Question : Type 0 where
+  pub asks : When
+  pub left : Word
+  pub right : Word
+
+unfoldable pub when_word : (expected : Bool) → Word → Option Question
+when_word expected (binary op a b) = elim (when_test expected op b) [
+  | some it ↦ some (record { asks = it; left = a; right = b })
+  | none ↦ none
+]
+when_word _ _ = none
+
+-- `x ^ 1` turns a test around.
+unfoldable pub when_opposite : Word → Option Question
+when_opposite (binary xor test b) = elim (is_number 1 b) [
+  | true ↦ when_word true test
+  | false ↦ none
+]
+when_opposite _ = none
+
+-- What to ask to know whether a word is zero.
+unfoldable pub zero_when : Word → Question
+zero_when word = elim (when_word false word) [
+  | some it ↦ it
+  | none ↦ elim (when_opposite word) [
+    | some it ↦ it
+    | none ↦ record { asks = when_zero; left = word; right = word }
+  ]
+]
+
 -- A program always lies in the same place, so an item's address is a number.
 unfoldable pub item_address : Places → Item → (r : ℕ) → Code
 item_address places item r = mention item ++ elim (places item) [
   | some offset ↦ given (ltb offset (2 ^ 31)) (put r (image_start + offset))
   | none ↦ invalid
 ]
+
+-- The first word op the second, in `x0`.
+unfoldable pub operate :
+    (extent : ℕ) → Binary → (a b : Word) (first second first_deeper : Code) (depth : ℕ) → Code
+operate extent op a b first second first_deeper depth = elim (is_small op b) [
+  | true ↦ first ++ with_small op b 0
+  | false ↦ in_registers extent a b first second first_deeper depth (binary_code op)
+]
+
+-- What `jump` reaches with this distance is `second`.
+unfoldable pub either : (jump : (distance : ℕ) → Code) (first second : Code) → Code
+either jump first second =
+    jump (size_of first + 4) ++ first ++ ahead (size_of second) ++ second
 
 mod _ (extent : ℕ) (places : Places) where
   unfoldable pub into : Word → (depth : ℕ) → Code
@@ -316,28 +403,24 @@ mod _ (extent : ℕ) (places : Places) where
     | false ↦ into address depth ++ load_word (is_aligned w address) w
   ]
   into (unary op a) depth = into a depth ++ unary_code op
-  into (binary op a b) depth = elim (is_small op b) [
-    | true ↦ into a depth ++ with_small op b 0
-    | false ↦ elim (is_leaf b) [
-      | true ↦ into a depth ++ leaf_code extent b 16 ++ binary_code op 16
-      | false ↦ elim (is_leaf a) [
-        | true ↦ into b depth ++ emit (add_imm 1 0 0) ++ leaf_code extent a 0 ++ binary_code op 1
-        | false ↦
-            (into b depth ++ spill depth)
-            ++ into a (depth + 1)
-            ++ reload 1 depth
-            ++ binary_code op 1
+  into (binary op a b) depth =
+      operate extent op a b (into a depth) (into b depth) (into a (depth + 1)) depth
+  into (choose (binary op x y) a b) depth =
+      let first = into x depth in
+      let second = into y depth in
+      let first_deeper = into x (depth + 1) in
+      elim (when_test false op y) [
+        | some it ↦
+            either (jump_when extent it x y first second first_deeper depth) (into a depth)
+              (into b depth)
+        | none ↦
+            either
+              (λ distance.
+                operate extent op x y first second first_deeper depth ++ ahead_if_zero 0 distance)
+              (into a depth) (into b depth)
       ]
-    ]
-  ]
   into (choose test a b) depth =
-      let first = into a depth in
-      let second = into b depth in
-      into test depth
-      ++ ahead_if_zero 0 (size_of first + 4)
-      ++ first
-      ++ ahead (size_of second)
-      ++ second
+      either (λ distance. into test depth ++ ahead_if_zero 0 distance) (into a depth) (into b depth)
   into (long_quotient half a b c d) depth =
       (into d depth ++ spill depth)
       ++ (into c (depth + 1) ++ spill (depth + 1))
@@ -362,4 +445,7 @@ mod _ (extent : ℕ) (places : Places) where
 
   -- Jumps this far past its end if the word is zero.
   unfoldable pub jump_if_zero : Word → (depth distance : ℕ) → Code
-  jump_if_zero test depth distance = into test depth ++ ahead_if_zero 0 distance
+  jump_if_zero test depth distance =
+      let it = zero_when test in
+      jump_when extent it.asks it.left it.right (into it.left depth) (into it.right depth)
+        (into it.left (depth + 1)) depth distance

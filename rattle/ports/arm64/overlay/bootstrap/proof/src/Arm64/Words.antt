@@ -5,15 +5,17 @@
 
 -- A word's code computes its value.
 
-from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Prim.Native.Nat use bit_xor, suc, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
 from Rattle.assembler.specs.Instructions use Width
-from Rattle.assembler.specs.Words use byte_count, load as read
-from RattleMini.Arm64.Code use ahead, ahead_if_zero, emit
-from Rattle.assembler.specs.Arm64.Instructions use add_imm
-from Rattle.assembler.specs.Arm64.Machine use Around, Core
+from Rattle.assembler.specs.Words use byte_count, flip_sign, invert, load as read
+from RattleMini.Arm64.Code use ahead, ahead_if, ahead_if_zero, ahead_unless_zero, emit
+from Rattle.assembler.specs.Arm64.Instructions use add_imm, cmp, eq, ne
+from Rattle.assembler.specs.Arm64.Machine use Around, Core, bit, execute, flags_of, holds
 from RattleMiniProof.Arm64.Comparison use compares
 from RattleMiniProof.Arm64.Division use divides
-from RattleMiniProof.Arm64.Jumps use ahead_size, jumps, jumps_if_zero
+from RattleMiniProof.Arm64.Jumps use
+    ahead_size, jumps, jumps_if, jumps_if_zero, jumps_unless_zero
+from RattleMiniProof.Arm64.Numbers use tests_below, tests_equal, tests_less
 from RattleMiniProof.Arm64.Leaves use
     Sets, chain, leaf_runs, put_runs, sets, sets_as, sets_changed, small_runs
 from RattleMiniProof.Arm64.Operators use Gives, binary_runs, unary_runs
@@ -25,20 +27,22 @@ from RattleMiniProof.Arm64.Streams use IsWhole, can_read
 from RattleMiniProof.Arm64.Widths use whole_narrower
 from RattleMini.Arm64.Code use image_start
 from RattleMini.Arm64.Words use
-    binary_code, dividing, in_half, into, is_aligned, is_home, is_leaf, is_small, is_working,
-    item_address,
-    leaf_code, load_word, comparison, put, reload, spill, with_small
+    Question, When, binary_code, comparison, dividing, either, in_half, in_registers, into,
+    is_aligned, is_home, is_leaf, is_number, is_small, is_working, item_address, jump_if_zero,
+    jump_when, leaf_code, load_word, operate, put, reload, spill, when_compared, when_nonzero,
+    when_opposite, when_test, when_word, when_zero, with_small, zero_when
 from RattleMini.Code use Code, mention, size_of, ◌++◌
 from RattleMini.Item use Item
 from RattleMini.Words use
     Binary, Half, Word, above, address_of, aligned, below, binary, choose, compare_bytes, high,
-    long_quotient, long_remainder, low, number, thread_pointer, unary
+    is_below, is_equal, is_less, long_quotient, long_remainder, low, number, thread_pointer, unary,
+    xor
 from RattleMiniProof.Machine.Meaning use
-    AllIn, CanApply, CanCompute, address_for, apply, compared, half_of, joined, value
+    AllIn, CanCompute, address_for, apply, compared, half_of, joined, value
 from RattleMiniProof.Machine.Placed use
     At, first_of, given_code, not_invalid, past, past-join, rest_of, was_given
-from native.Bool use eqb
-from std.Bool use Bool, cond, false, true
+from native.Bool use eqb, ltb
+from std.Bool use Bool, cond, false, not, true
 from std.Option use Option, none, some
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
@@ -53,6 +57,9 @@ mod _ {around : Around} (goal : Goal around) (station : Station around) {bytes :
 
   abbrev pub Code' : Word → (depth : ℕ) → Code
   Code' = into station.extent station.frame.places
+
+  abbrev pub Can : Word → Type 0
+  Can = CanCompute station.frame station.rights bytes
 
   abbrev pub value' : Word → ℕ
   value' = value station.frame bytes
@@ -137,7 +144,7 @@ mod _ {around : Around} (goal : Goal around) (station : Station around) {bytes :
 
   leaf : (word : Word) (depth : ℕ)
       → is_leaf word ≡ true
-      → CanCompute station.frame station.rights bytes word
+      → Can word
       → Computes (leaf_code station.extent word 0) (value' word) depth
   leaf word depth is can from s standing at rest =
       leaf_runs goal station word 0 is (refl, refl) refl can standing at λ t it.
@@ -173,32 +180,10 @@ mod _ {around : Around} (goal : Goal around) (station : Station around) {bytes :
   finds_item item depth _ _ _ at rest =
       item_runs item 0 at λ t it. rest t (record { has = it.has; changed = sets_changed refl it })
 
-  operand_leaf : (op : Binary) (a b' : Word) (depth : ℕ)
-      → is_leaf b' ≡ true
-      → CanCompute station.frame station.rights bytes b'
-      → CanApply op (value' b')
-      → Computes (Code' a depth) (value' a) depth
-      → Computes (Code' a depth ++ leaf_code station.extent b' 16 ++ binary_code op 16)
-          (apply op (value' a) (value' b')) depth
-  operand_leaf op a b' depth is can can_apply runs_a from s standing at rest =
-      let second = rest_of at in
-      chain goal (runs_a from s standing (first_of at))
-        (λ t one.
-          chain goal
-            (leaf_runs goal station b' 16 is (refl, refl) refl can (still_at standing one.changed)
-              (first_of second))
-            λ u two' after.
-              let left : u.register 0 ≡ value' a = two'.others 0 refl ∙ one.has in
-              binary_runs goal op 16 u refl refl (rw two'.has can_apply) (rest_of second) λ v it.
-                after v
-                  (computed_gives (then_changed one.changed (sets_changed refl two')) it
-                    (rw (left, two'.has) refl)))
-        rest
-
-  operand_small : (op : Binary) (a b' : Word) (depth : ℕ)
+  operand_small : {first : Code} (op : Binary) (a b' : Word) (depth : ℕ)
       → is_small op b' ≡ true
-      → Computes (Code' a depth) (value' a) depth
-      → Computes (Code' a depth ++ with_small op b' 0) (apply op (value' a) (value' b')) depth
+      → Computes first (value' a) depth
+      → Computes (first ++ with_small op b' 0) (apply op (value' a) (value' b')) depth
   operand_small op a b' depth is runs_a from s standing at rest =
       chain goal (runs_a from s standing (first_of at))
         (λ t one after.
@@ -219,100 +204,364 @@ mod _ {around : Around} (goal : Goal around) (station : Station around) {bytes :
       run (add_imm 1 0 0) at refl refl
         (rest _ (omega only (words 0) ∙ it.has, then_changed it.changed (set_changed 1 _ refl)))
 
-  operand_first : (op : Binary) (a b' : Word) (depth : ℕ)
-      → is_leaf a ≡ true
-      → CanCompute station.frame station.rights bytes a
-      → CanApply op (value' b')
-      → Computes (Code' b' depth) (value' b') depth
-      → Computes (Code' b' depth ++ emit (add_imm 1 0 0) ++ leaf_code station.extent a 0 ++ binary_code op 1)
-          (apply op (value' a) (value' b')) depth
-  operand_first op a b' depth is can can_apply runs_b from s standing at rest =
-      let second = rest_of at in
-      let third = rest_of second in
-      chain goal (runs_b from s standing (first_of at))
-        (λ t one.
-          chain goal (moves_over one (first_of second)) λ u (has_right, changed).
-            chain goal
-              (leaf_runs goal station a 0 is (refl, refl) refl can (still_at standing changed)
-                (first_of third))
-              λ v left after.
-                let right : v.register 1 ≡ value' b' = left.others 1 refl ∙ has_right in
-                binary_runs goal op 1 v refl refl (rw right can_apply) (rest_of third) λ w it.
-                  after w
-                    (computed_gives (then_changed changed (sets_changed refl left)) it
-                      (rw (left.has, right) refl)))
-        rest
+  -- Both operands are in registers, and only working registers and deeper temporaries are changed.
+  record Both (a b' depth n r : ℕ) (s t : Core) : Type 0 where
+    left : t.register n ≡ a
+    right : t.register r ≡ b'
+    apart_left : eqb n 17 ≡ false
+    apart_right : eqb r 17 ≡ false
+    changed : Changed station.stack depth s t
 
-  operand_aside : (op : Binary) (a b' : Word) (depth : ℕ)
-      → CanApply op (value' b')
-      → Computes (Code' a (depth + 1)) (value' a) (depth + 1)
-      → Computes (Code' b' depth) (value' b') depth
-      → Computes
-          ((Code' b' depth ++ spill depth) ++ Code' a (depth + 1) ++ reload 1 depth ++ binary_code op 1)
-          (apply op (value' a) (value' b')) depth
-  operand_aside op a b' depth can_apply runs_a runs_b from s standing at rest =
-      let second = rest_of at in
-      let third = rest_of second in
-      chain goal (puts_aside runs_b standing (first_of at))
-        (λ t one.
-          let standing_t = still_at standing one.changed in
-          chain goal (runs_a _ t standing_t (first_of second)) λ u two'.
-            let kept = later omega one two'.changed in
-            let is_stack = (still_at standing_t two'.changed).stack_pointer in
-            chain goal (takes_back 1 kept is_stack (first_of third)) λ v back after.
-              let left : v.register 0 ≡ value' a = back.others 0 refl ∙ two'.has in
-              binary_runs goal op 1 v refl refl (rw back.has can_apply) (rest_of third) λ w it.
-                after w
-                  (computed_gives (then_changed kept.changed (sets_changed refl back)) it
-                    (rw (left, back.has) refl)))
-        rest
+  -- What comes last runs with both.
+  gets_both : {first second first_deeper : Code} (a b' : Word) (depth : ℕ)
+      (last : (n r : ℕ) → Code) {from : ℕ} {s : Core}
+      → Can a
+      → Can b'
+      → Computes first (value' a) depth
+      → Computes second (value' b') depth
+      → Computes first_deeper (value' a) (depth + 1)
+      → Standing s
+      → let code = in_registers station.extent a b' first second first_deeper depth last in
+        At around.text code from
+        → ((n r at : ℕ) (t : Core)
+            → Both (value' a) (value' b') depth n r s t
+            → At around.text (last n r) at
+            → past code from ≡ past (last n r) at
+            → From goal at t)
+        → From goal from s
+  unfolding in_registers
+  gets_both {first} {second} {first_deeper} a b' depth last {from} {s} can_a can_b runs_first
+      runs_second runs_deeper standing =
+      by_leaf (is_leaf b') (is_leaf a) refl refl
+    where
+      Whole : (is_second is_first : Bool) → Code
+      Whole is_second is_first = elim is_second [
+        | true ↦ first ++ leaf_code station.extent b' 16 ++ last 0 16
+        | false ↦ elim is_first [
+          | true ↦ second ++ leaf_code station.extent a 16 ++ last 16 0
+          | false ↦ (second ++ spill depth) ++ first_deeper ++ reload 1 depth ++ last 0 1
+        ]
+      ]
+      by_leaf : (is_second is_first : Bool)
+          → is_leaf b' ≡ is_second
+          → is_leaf a ≡ is_first
+          → At around.text (Whole is_second is_first) from
+          → ((n r at : ℕ) (t : Core)
+              → Both (value' a) (value' b') depth n r s t
+              → At around.text (last n r) at
+              → past (Whole is_second is_first) from ≡ past (last n r) at
+              → From goal at t)
+          → From goal from s
+      by_leaf true _ is _ at next =
+          let to_leaf = rest_of at in
+          runs_first from s standing (first_of at) λ t one.
+            leaf_runs goal station b' 16 is (refl, refl) refl can_b (still_at standing one.changed)
+              (first_of to_leaf)
+              λ u two'.
+                next 0 16 _ u
+                  (record {
+                    left = two'.others 0 refl ∙ one.has;
+                    right = two'.has;
+                    apart_left = refl;
+                    apart_right = refl;
+                    changed = then_changed one.changed (sets_changed refl two');
+                  })
+                  (rest_of to_leaf) (past-join first _ from ∙ past-join _ (last 0 16) _)
+      by_leaf false true _ is at next =
+          let to_leaf = rest_of at in
+          runs_second from s standing (first_of at) λ t one.
+            leaf_runs goal station a 16 is (refl, refl) refl can_a (still_at standing one.changed)
+              (first_of to_leaf)
+              λ u two'.
+                next 16 0 _ u
+                  (record {
+                    left = two'.has;
+                    right = two'.others 0 refl ∙ one.has;
+                    apart_left = refl;
+                    apart_right = refl;
+                    changed = then_changed one.changed (sets_changed refl two');
+                  })
+                  (rest_of to_leaf) (past-join second _ from ∙ past-join _ (last 16 0) _)
+      by_leaf false false _ _ at next =
+          let to_first = rest_of at in
+          let to_back = rest_of to_first in
+          puts_aside runs_second standing (first_of at) λ t one.
+            let standing_t = still_at standing one.changed in
+            runs_deeper _ t standing_t (first_of to_first) λ u two'.
+              let kept = later omega one two'.changed in
+              let is_stack = (still_at standing_t two'.changed).stack_pointer in
+              takes_back 1 kept is_stack (first_of to_back) λ v back.
+                next 0 1 _ v
+                  (record {
+                    left = back.others 0 refl ∙ two'.has;
+                    right = back.has;
+                    apart_left = refl;
+                    apart_right = refl;
+                    changed = then_changed kept.changed (sets_changed refl back);
+                  })
+                  (rest_of to_back)
+                  (past-join (second ++ spill depth) _ from
+                    ∙ past-join first_deeper _ _
+                    ∙ past-join (reload 1 depth) (last 0 1) _)
 
-  chooses : (test : Word) (first second : Code) (one other depth : ℕ)
-      → Computes (Code' test depth) (value' test) depth
-      → (¬ (value' test ≡ 0) → Computes first one depth)
-      → (value' test ≡ 0 → Computes second other depth)
+  operand_both : {first second first_deeper : Code} (op : Binary) (a b' : Word) (depth : ℕ)
+      → Can (binary op a b')
+      → Computes first (value' a) depth
+      → Computes second (value' b') depth
+      → Computes first_deeper (value' a) (depth + 1)
       → Computes
-          (Code' test depth
-            ++ ahead_if_zero 0 (size_of first + 4)
-            ++ first
-            ++ ahead (size_of second)
-            ++ second)
-          (cond (eqb (value' test) 0) other one) depth
-  chooses test first second one other depth runs_test runs_first runs_second from s standing at rest =
-      let to_skip = rest_of at in
-      let to_first = rest_of to_skip in
+          (in_registers station.extent a b' first second first_deeper depth (binary_code op))
+          (apply op (value' a) (value' b')) depth
+  unfolding CanCompute
+  operand_both op a b' depth can runs_first runs_second runs_deeper from s standing at rest =
+      gets_both a b' depth (binary_code op) can.0 can.1 runs_first runs_second runs_deeper standing
+        at
+        λ n r _ t it code ends.
+          binary_runs goal op n r t it.apart_left it.apart_right (rw it.right can.2) code λ u last.
+            same_place ends (
+              rest u (computed_gives it.changed last (rw (it.left, it.right) refl)))
+
+  operates : {first second first_deeper : Code} (op : Binary) (a b' : Word) (depth : ℕ)
+      → Can (binary op a b')
+      → Computes first (value' a) depth
+      → Computes second (value' b') depth
+      → Computes first_deeper (value' a) (depth + 1)
+      → Computes (operate station.extent op a b' first second first_deeper depth)
+          (apply op (value' a) (value' b')) depth
+  unfolding operate
+  operates {first} {second} {first_deeper} op a b' depth can runs_first runs_second runs_deeper =
+      by_small (is_small op b') refl
+    where
+      by_small : (test : Bool)
+          → is_small op b' ≡ test
+          → Computes
+              (elim test [
+                | true ↦ first ++ with_small op b' 0
+                | false ↦
+                    in_registers station.extent a b' first second first_deeper depth
+                      (binary_code op)
+              ])
+              (apply op (value' a) (value' b')) depth
+      by_small true is = operand_small op a b' depth is runs_first
+      by_small false _ = operand_both op a b' depth can runs_first runs_second runs_deeper
+
+  -- ---- Jumps
+
+  -- This code jumps so far past its end if `Yes` holds, and if not, `No` holds.
+  abbrev Jumps : Code → (Yes No : Type 0) (depth distance : ℕ) → Type 0
+  Jumps code Yes No depth distance =
+      (from : ℕ) (s : Core)
+      → Standing s
+      → At around.text code from
+      → (Yes
+          → (t : Core) → Changed station.stack depth s t
+          → From goal (past code from + distance) t)
+      → (No → (t : Core) → Changed station.stack depth s t → From goal (past code from) t)
+      → From goal from s
+
+  -- The answer for these two numbers.
+  abbrev answer : When → (a b' : ℕ) → Bool
+  answer when_zero a _ = eqb a 0
+  answer when_nonzero a _ = not (eqb a 0)
+  answer (when_compared c) a b' = holds c (flags_of a (invert b') 1)
+
+  abbrev AreSmall : When → (a b' : ℕ) → Type 0
+  AreSmall (when_compared _) a b' = (a < 2 ^ 64) × (b' < 2 ^ 64)
+  AreSmall _ _ _ = Unit
+
+  abbrev Answers : When → (a b' : ℕ) → Bool → Type 0
+  Answers it a b' said = AreSmall it a b' × (answer it a b' ≡ said)
+
+  jumps_when : {first second first_deeper : Code}
+      (it : When) (a b' : Word) (depth distance : ℕ)
+      → Can a
+      → Can b'
+      → Computes first (value' a) depth
+      → Computes second (value' b') depth
+      → Computes first_deeper (value' a) (depth + 1)
+      → Jumps (jump_when station.extent it a b' first second first_deeper depth distance)
+          (Answers it (value' a) (value' b') true) (Answers it (value' a) (value' b') false)
+          depth distance
+  unfolding jump_when
+  jumps_when {first} when_zero a b' depth distance _ _ runs _ _ from s standing code if_so
+      if_not =
+      let ends = past-join first (ahead_if_zero 0 distance) from in
+      runs from s standing (first_of code) λ t it.
+        jumps_if_zero 0 distance (rest_of code)
+          (λ is_zero.
+            same_place (ap (◌+ distance) ends)
+              (if_so (tt, grind_qf only (it.has, is_zero)) t it.changed))
+          λ is_not. same_place ends (if_not (tt, grind_qf only (it.has, is_not)) t it.changed)
+  jumps_when {first} when_nonzero a b' depth distance _ _ runs _ _ from s standing code if_so
+      if_not =
+      let ends = past-join first (ahead_unless_zero 0 distance) from in
+      runs from s standing (first_of code) λ t it.
+        jumps_unless_zero 0 distance (rest_of code)
+          (λ is_not.
+            same_place (ap (◌+ distance) ends)
+              (if_so (tt, grind_qf only (it.has, is_not)) t it.changed))
+          λ is_zero. same_place ends (if_not (tt, grind_qf only (it.has, is_zero)) t it.changed)
+  jumps_when (when_compared c) a b' depth distance can_a can_b runs_first runs_second runs_deeper
+      _ s standing code if_so if_not =
+      gets_both a b' depth (λ n r. emit (cmp n r) ++ ahead_if c distance) can_a can_b
+        runs_first runs_second runs_deeper standing code
+        λ n r at t it last ends. assume_words λ words.
+          let small : (value' a < 2 ^ 64) × (value' b' < 2 ^ 64) =
+            rw⁻¹ (it.left, it.right) (words n, words r) in
+          let answers : holds c (flags_of (t.register n) (invert (t.register r)) 1)
+              ≡ answer (when_compared c) (value' a) (value' b') =
+            rw (it.left, it.right) refl in
+          let arrives = ends ∙ past-join (emit (cmp n r)) (ahead_if c distance) at in
+          let changed : Changed station.stack depth s (execute (cmp n r) at t) =
+            record { registers = it.changed.registers; bytes = it.changed.bytes } in
+          run (cmp n r) (first_of last) refl refl (
+            jumps_if c distance (rest_of last)
+              (λ is.
+                same_place (ap (◌+ distance) arrives)
+                  (if_so (small, sym answers ∙ is) _ changed))
+              λ is. same_place arrives (if_not (small, sym answers ∙ is) _ changed))
+
+  -- This number is 1 or 0, and the answer says whether it is as expected.
+  abbrev Tells : (expected : Bool) (n : ℕ) → When → (a b' : ℕ) → Type 0
+  Tells expected n it a b' =
+      AreSmall it a b'
+      → (test : Bool) × (n ≡ bit test) × (answer it a b' ≡ cond expected test (not test))
+
+  abbrev IsTest : (expected : Bool) (n a b' : ℕ) → Option When → Type 0
+  IsTest _ _ _ _ none = Unit
+  IsTest expected n a b' (some it) = Tells expected n it a b'
+
+  has_number : (n : ℕ) (word : Word) → is_number n word ≡ true → value' word ≡ n % 2 ^ 64
+  unfolding is_number value
+  has_number n (number m) is = ap (λ k. k % 2 ^ 64) (grind_qf only is)
+  has_number _ _ never = absurd (cc only never)
+
+  turned : (a b' : Bool) → not a ≡ b' → a ≡ not b'
+  turned true _ same = ap not same
+  turned false _ same = ap not same
+
+  is_test : (expected : Bool) (op : Binary) (a : ℕ) (b' : Word)
+      → IsTest expected (apply op a (value' b')) a (value' b') (when_test expected op b')
+  unfolding when_test
+  is_test expected is_equal a b' = by_number (is_number 0 b') refl
+    where
+      by_number : (test : Bool)
+          → is_number 0 b' ≡ test
+          → IsTest expected (apply is_equal a (value' b')) a (value' b')
+              (some (elim test [
+                | true ↦ elim expected [ true ↦ when_zero | false ↦ when_nonzero ]
+                | false ↦ when_compared (elim expected [ true ↦ eq | false ↦ ne ])
+              ]))
+      by_number true is = by_expected expected
+        where
+          is_zero : value' b' ≡ 0
+          is_zero = has_number 0 b' is
+          by_expected : (expected : Bool)
+              → Tells expected (apply is_equal a (value' b'))
+                  (elim expected [ true ↦ when_zero | false ↦ when_nonzero ]) a (value' b')
+          by_expected true _ = (eqb a 0, rw is_zero refl, refl)
+          by_expected false _ = (eqb a 0, rw is_zero refl, refl)
+      by_number false _ = by_expected expected
+        where
+          by_expected : (expected : Bool)
+              → Tells expected (apply is_equal a (value' b'))
+                  (when_compared (elim expected [ true ↦ eq | false ↦ ne ])) a (value' b')
+          by_expected true (x, y) = (eqb a (value' b'), refl, tests_equal _ _ x y)
+          by_expected false (x, y) = (eqb a (value' b'), refl, ap not (tests_equal _ _ x y))
+  is_test true is_below a b' = λ (x, y). (ltb a (value' b'), refl, tests_below _ _ x y)
+  is_test false is_below a b' =
+      λ (x, y). (ltb a (value' b'), refl, turned _ _ (tests_below _ _ x y))
+  is_test true is_less a b' =
+      λ (x, y). (ltb (flip_sign a) (flip_sign (value' b')), refl, tests_less _ _ x y)
+  is_test false is_less a b' =
+      λ (x, y). (ltb (flip_sign a) (flip_sign (value' b')), refl, turned _ _ (tests_less _ _ x y))
+  is_test _ _ _ _ = tt
+
+  is_fail : (test : Bool) → not test ≡ eqb (bit test) 0
+  is_fail true = refl
+  is_fail false = refl
+
+  -- `into` asks so before it chooses.
+  jumps_if_fails : {first second first_deeper : Code} (op : Binary) (a b' : Word) (depth : ℕ)
+      (it : When)
+      → Can (binary op a b')
+      → Computes first (value' a) depth
+      → Computes second (value' b') depth
+      → Computes first_deeper (value' a) (depth + 1)
+      → Tells false (apply op (value' a) (value' b')) it (value' a) (value' b')
+      → (distance : ℕ)
+      → let n = apply op (value' a) (value' b') in
+        Jumps (jump_when station.extent it a b' first second first_deeper depth distance)
+          (n ≡ 0) (¬ (n ≡ 0)) depth distance
+  unfolding CanCompute
+  jumps_if_fails op a b' depth it can runs_first runs_second runs_deeper tells distance from s
+      standing at if_so if_not =
+      jumps_when it a b' depth distance can.0 can.1 runs_first runs_second runs_deeper from s
+        standing at (λ (small, is). if_so (grind_qf only (asks_zero small, is)))
+        λ (small, is). if_not (grind_qf only (asks_zero small, is))
+    where
+      asks_zero : AreSmall it (value' a) (value' b')
+          → answer it (value' a) (value' b') ≡ eqb (apply op (value' a) (value' b')) 0
+      asks_zero small =
+          let (test, has, same) = tells small in
+          same ∙ rw has (is_fail test)
+
+  jumps_if_none : {code : Code} {n depth : ℕ}
+      → Computes code n depth
+      → (distance : ℕ)
+      → Jumps (code ++ ahead_if_zero 0 distance) (n ≡ 0) (¬ (n ≡ 0)) depth distance
+  jumps_if_none {code} runs distance from s standing at if_so if_not =
+      let ends = past-join code (ahead_if_zero 0 distance) from in
+      runs from s standing (first_of at) λ t it.
+        jumps_if_zero 0 distance (rest_of at)
+          (λ is_zero.
+            same_place (ap (◌+ distance) ends) (if_so (sym it.has ∙ is_zero) t it.changed))
+          λ is_not. same_place ends (if_not (λ same. is_not (it.has ∙ same)) t it.changed)
+
+  chooses : {jump : ℕ → Code} {n : ℕ} (first second : Code) (one other depth : ℕ)
+      → ((distance : ℕ) → Jumps (jump distance) (n ≡ 0) (¬ (n ≡ 0)) depth distance)
+      → (¬ (n ≡ 0) → Computes first one depth)
+      → (n ≡ 0 → Computes second other depth)
+      → Computes (either jump first second) (cond (eqb n 0) other one) depth
+  unfolding either
+  chooses {jump} {n} first second one other depth asks runs_first runs_second from s standing at
+      rest =
+      let to_first = rest_of at in
       let to_over = rest_of to_first in
       let to_second = rest_of to_over in
-      let skip = ahead_if_zero 0 (size_of first + 4) in
+      let code = jump (size_of first + 4) in
       let over = ahead (size_of second) in
-      chain goal (runs_test from s standing (first_of at))
-        (λ t it after.
-          let standing_t = still_at standing it.changed in
-          let start = past (Code' test depth) from in
-          let ends = past-join skip _ start ∙ past-join first _ _ ∙ past-join over second _ in
-          jumps_if_zero 0 (size_of first + 4) (first_of to_skip)
-            (λ is_zero.
-              let holds : value' test ≡ 0 = sym it.has ∙ is_zero in
-              same_place (omega only (ahead_size _ (first_of to_over))) (
-                runs_second holds _ t standing_t to_second λ u last.
-                  same_place ends (
-                    after u (
-                      record {
-                        has = last.has ∙ rw holds refl;
-                        changed = then_changed it.changed last.changed;
-                      }))))
-            λ is_not.
-              let fails : ¬ (value' test ≡ 0) = λ same. is_not (it.has ∙ same) in
-              let test_fails : eqb (value' test) 0 ≡ false = grind_qf only fails in
-              runs_first fails _ t standing_t (first_of to_first) λ u last.
-                jumps (size_of second) (first_of to_over) (
-                  same_place (ends ∙ omega only) (
-                    after u (
-                      record {
-                        has = last.has ∙ rw test_fails refl;
-                        changed = then_changed it.changed last.changed;
-                      }))))
-        rest
+      let ends = past-join code _ from ∙ past-join first _ _ ∙ past-join over second _ in
+      asks (size_of first + 4) from s standing (first_of at)
+        (λ holds t changed.
+          same_place (omega only (ahead_size _ (first_of to_over))) (
+            runs_second holds _ t (still_at standing changed) to_second λ u last.
+              same_place ends (
+                rest u (
+                  record {
+                    has = last.has ∙ rw holds refl;
+                    changed = then_changed changed last.changed;
+                  }))))
+        λ fails t changed.
+          let test_fails : eqb n 0 ≡ false = grind_qf only fails in
+          runs_first fails _ t (still_at standing changed) (first_of to_first) λ u last.
+            jumps (size_of second) (first_of to_over) (
+              same_place (ends ∙ omega only) (
+                rest u (
+                  record {
+                    has = last.has ∙ rw test_fails refl;
+                    changed = then_changed changed last.changed;
+                  })))
+
+  -- If the test is no operator, its code comes first, and then the jump.
+  chooses_by : {test first second : Code} {n one other depth : ℕ}
+      → Computes test n depth
+      → (¬ (n ≡ 0) → Computes first one depth)
+      → (n ≡ 0 → Computes second other depth)
+      → Computes (either (λ distance. test ++ ahead_if_zero 0 distance) first second)
+          (cond (eqb n 0) other one) depth
+  chooses_by {first = first} {second} {one = one} {other} {depth} runs =
+      chooses first second one other depth (jumps_if_none runs)
 
   -- ---- Long division
 
@@ -492,14 +741,14 @@ mod _ {around : Around} (goal : Goal around) (station : Station around) {bytes :
   -- What is known of an address is so wherever it is computed.
   pub is_multiple : (w : Width) (address : Word)
       → is_aligned w address ≡ true
-      → CanCompute station.frame station.rights bytes address
+      → Can address
       → IsWhole w (value' address)
   unfolding is_aligned value CanCompute
   is_multiple w (aligned known _) is can = whole_narrower w known _ (grind_qf only is) can.1
   is_multiple _ _ never _ = absurd (cc only never)
 
   pub word_runs : (word : Word) (depth : ℕ)
-      → CanCompute station.frame station.rights bytes word
+      → Can word
       → Computes (Code' word depth) (value' word) depth
   unfolding into value CanCompute is_leaf
   word_runs (number n) depth can = leaf (number n) depth refl can
@@ -539,37 +788,82 @@ mod _ {around : Around} (goal : Goal around) (station : Station around) {bytes :
             after u (computed_gives it.changed last (rw it.has refl)))
         rest
   word_runs (binary op a b') depth can =
-      by_leaf (is_small op b') (is_leaf b') (is_leaf a) refl refl refl (word_runs a depth can.0)
-        (word_runs a (depth + 1) can.0) (word_runs b' depth can.1)
+      operates op a b' depth can (word_runs a depth can.0) (word_runs b' depth can.1)
+        (word_runs a (depth + 1) can.0)
+  word_runs (choose (binary op x y) a b') depth can =
+      by_test (when_test false op y) (is_test false op (value' x) y) (word_runs x depth can.0.0)
+        (word_runs y depth can.0.1) (word_runs x (depth + 1) can.0.0)
+        (λ is_not. word_runs a depth (can.1 is_not)) λ is_zero. word_runs b' depth (can.2 is_zero)
     where
-      Whole : (small second first : Bool) → Code
-      Whole small second first = elim small [
-        | true ↦ Code' a depth ++ with_small op b' 0
-        | false ↦ elim second [
-          | true ↦ Code' a depth ++ leaf_code station.extent b' 16 ++ binary_code op 16
-          | false ↦ elim first [
-            | true ↦ Code' b' depth ++ emit (add_imm 1 0 0) ++ leaf_code station.extent a 0 ++ binary_code op 1
-            | false ↦
-                (Code' b' depth ++ spill depth) ++ Code' a (depth + 1) ++ reload 1 depth
-                ++ binary_code op 1
-          ]
-        ]
-      ]
-      by_leaf : (small second first : Bool)
-          → is_small op b' ≡ small
-          → is_leaf b' ≡ second
-          → is_leaf a ≡ first
-          → Computes (Code' a depth) (value' a) depth
-          → Computes (Code' a (depth + 1)) (value' a) (depth + 1)
-          → Computes (Code' b' depth) (value' b') depth
-          → Computes (Whole small second first) (apply op (value' a) (value' b')) depth
-      by_leaf true _ _ is _ _ runs_a _ _ = operand_small op a b' depth is runs_a
-      by_leaf false true _ _ is _ runs_a _ _ = operand_leaf op a b' depth is can.1 can.2 runs_a
-      by_leaf false false true _ _ is _ _ runs_b = operand_first op a b' depth is can.0 can.2 runs_b
-      by_leaf false false false _ _ _ _ runs_a runs_b = operand_aside op a b' depth can.2 runs_a runs_b
-  word_runs (choose test a b') depth can =
-      chooses test (Code' a depth) (Code' b' depth) (value' a) (value' b') depth
-        (word_runs test depth can.0) (λ is_not. word_runs a depth (can.1 is_not))
+      n : ℕ
+      n = apply op (value' x) (value' y)
+      first : Code
+      first = Code' x depth
+      second : Code
+      second = Code' y depth
+      first_deeper : Code
+      first_deeper = Code' x (depth + 1)
+      by_test : (found : Option When)
+          → IsTest false n (value' x) (value' y) found
+          → Computes first (value' x) depth
+          → Computes second (value' y) depth
+          → Computes first_deeper (value' x) (depth + 1)
+          → (¬ (n ≡ 0) → Computes (Code' a depth) (value' a) depth)
+          → (n ≡ 0 → Computes (Code' b' depth) (value' b') depth)
+          → Computes
+              (elim found [
+                | some it ↦
+                    either (jump_when station.extent it x y first second first_deeper depth)
+                      (Code' a depth) (Code' b' depth)
+                | none ↦
+                    either
+                      (λ distance.
+                        operate station.extent op x y first second first_deeper depth
+                        ++ ahead_if_zero 0 distance)
+                      (Code' a depth) (Code' b' depth)
+              ])
+              (cond (eqb n 0) (value' b') (value' a)) depth
+      by_test none _ runs_x runs_y runs_deeper =
+          chooses (Code' a depth) (Code' b' depth) (value' a) (value' b') depth
+            (jumps_if_none (operates op x y depth can.0 runs_x runs_y runs_deeper))
+      by_test (some it) tells runs_x runs_y runs_deeper =
+          chooses (Code' a depth) (Code' b' depth) (value' a) (value' b') depth
+            (jumps_if_fails op x y depth it can.0 runs_x runs_y runs_deeper tells)
+  word_runs (choose (number n) a b') depth can =
+      chooses_by (word_runs (number n) depth can.0) (λ is_not. word_runs a depth (can.1 is_not))
+        λ is_zero. word_runs b' depth (can.2 is_zero)
+  word_runs (choose (below n) a b') depth can =
+      chooses_by (word_runs (below n) depth can.0) (λ is_not. word_runs a depth (can.1 is_not))
+        λ is_zero. word_runs b' depth (can.2 is_zero)
+  word_runs (choose (above n) a b') depth can =
+      chooses_by (word_runs (above n) depth can.0) (λ is_not. word_runs a depth (can.1 is_not))
+        λ is_zero. word_runs b' depth (can.2 is_zero)
+  word_runs (choose thread_pointer a b') depth can =
+      chooses_by (word_runs thread_pointer depth can.0) (λ is_not. word_runs a depth (can.1 is_not))
+        λ is_zero. word_runs b' depth (can.2 is_zero)
+  word_runs (choose (address_of item) a b') depth can =
+      chooses_by (word_runs (address_of item) depth can.0) (λ is_not. word_runs a depth (can.1 is_not))
+        λ is_zero. word_runs b' depth (can.2 is_zero)
+  word_runs (choose (aligned known address) a b') depth can =
+      chooses_by (word_runs (aligned known address) depth can.0) (λ is_not. word_runs a depth (can.1 is_not))
+        λ is_zero. word_runs b' depth (can.2 is_zero)
+  word_runs (choose (Word.load w address) a b') depth can =
+      chooses_by (word_runs (Word.load w address) depth can.0) (λ is_not. word_runs a depth (can.1 is_not))
+        λ is_zero. word_runs b' depth (can.2 is_zero)
+  word_runs (choose (unary op x) a b') depth can =
+      chooses_by (word_runs (unary op x) depth can.0) (λ is_not. word_runs a depth (can.1 is_not))
+        λ is_zero. word_runs b' depth (can.2 is_zero)
+  word_runs (choose (choose x y z) a b') depth can =
+      chooses_by (word_runs (choose x y z) depth can.0) (λ is_not. word_runs a depth (can.1 is_not))
+        λ is_zero. word_runs b' depth (can.2 is_zero)
+  word_runs (choose (long_quotient half x y z v) a b') depth can =
+      chooses_by (word_runs (long_quotient half x y z v) depth can.0) (λ is_not. word_runs a depth (can.1 is_not))
+        λ is_zero. word_runs b' depth (can.2 is_zero)
+  word_runs (choose (long_remainder half x y z v) a b') depth can =
+      chooses_by (word_runs (long_remainder half x y z v) depth can.0) (λ is_not. word_runs a depth (can.1 is_not))
+        λ is_zero. word_runs b' depth (can.2 is_zero)
+  word_runs (choose (compare_bytes x y z) a b') depth can =
+      chooses_by (word_runs (compare_bytes x y z) depth can.0) (λ is_not. word_runs a depth (can.1 is_not))
         λ is_zero. word_runs b' depth (can.2 is_zero)
   word_runs (long_quotient half a b' c d) depth can =
       let m = joined (value' a) (value' b') / joined (value' c) (value' d) in
@@ -587,3 +881,113 @@ mod _ {around : Around} (goal : Goal around) (station : Station around) {bytes :
       bytes_compared (value' left) (value' right) (value' count) depth can.3 can.4
         (word_runs left (depth + 2) can.0) (word_runs right depth can.1)
         (word_runs count (depth + 1) can.2)
+
+  -- ---- What `jump_if_zero` asks
+
+  abbrev IsQuestion : (expected : Bool) → Word → Option Question → Type 0
+  IsQuestion _ _ none = Unit
+  IsQuestion expected word (some it) =
+      Can it.left
+      × Can it.right
+      × Tells expected (value' word) it.asks (value' it.left) (value' it.right)
+
+  is_question : (expected : Bool) (word : Word)
+      → Can word
+      → IsQuestion expected word (when_word expected word)
+  unfolding when_word value CanCompute
+  is_question expected (binary op a b') can =
+      by_test (when_test expected op b') (is_test expected op (value' a) b')
+    where
+      by_test : (found : Option When)
+          → IsTest expected (apply op (value' a) (value' b')) (value' a) (value' b') found
+          → IsQuestion expected (binary op a b') (elim found [
+            | some it ↦ some (record { asks = it; left = a; right = b' })
+            | none ↦ none
+          ])
+      by_test none _ = tt
+      by_test (some _) tells = (can.0, can.1, tells)
+  is_question _ _ _ = tt
+
+  -- The jump asks whether this word is zero.
+  abbrev AsksZero : Word → Question → Type 0
+  AsksZero word it =
+      Can it.left
+      × Can it.right
+      × (AreSmall it.asks (value' it.left) (value' it.right)
+        → answer it.asks (value' it.left) (value' it.right) ≡ eqb (value' word) 0)
+
+  abbrev MayAskZero : Word → Option Question → Type 0
+  MayAskZero _ none = Unit
+  MayAskZero word (some it) = AsksZero word it
+
+  is_opposite : (word : Word) → Can word → MayAskZero word (when_opposite word)
+  unfolding when_opposite value CanCompute
+  is_opposite (binary xor test b') can = by_number (is_number 1 b') refl
+    where
+      by_number : (is_one : Bool)
+          → is_number 1 b' ≡ is_one
+          → MayAskZero (binary xor test b')
+              (elim is_one [ true ↦ when_word true test | false ↦ none ])
+      by_number false _ = tt
+      by_number true is = by_test (when_word true test) (is_question true test can.0)
+        where
+          around_one : (b : Bool) → b ≡ eqb (bit_xor (bit b) 1) 0
+          around_one true = refl
+          around_one false = refl
+          by_test : (found : Option Question)
+              → IsQuestion true test found
+              → MayAskZero (binary xor test b') found
+          by_test none _ = tt
+          by_test (some it) (can_left, can_right, tells) =
+              (can_left, can_right,
+                λ small.
+                  let (b, has, same) = tells small in
+                  same ∙ rw (has, has_number 1 b' is) (around_one b))
+  is_opposite _ _ = tt
+
+  asks_zero : (word : Word) → Can word → AsksZero word (zero_when word)
+  unfolding zero_when
+  asks_zero word can = by_test (when_word false word) (is_question false word can)
+    where
+      itself : Question
+      itself = record { asks = when_zero; left = word; right = word }
+      by_opposite : (found : Option Question)
+          → MayAskZero word found
+          → AsksZero word (elim found [ some it ↦ it | none ↦ itself ])
+      by_opposite none _ = (can, can, λ _. refl)
+      by_opposite (some _) asks = asks
+      by_test : (found : Option Question)
+          → IsQuestion false word found
+          → AsksZero word (elim found [
+            | some it ↦ it
+            | none ↦ elim (when_opposite word) [ some it ↦ it | none ↦ itself ]
+          ])
+      by_test none _ = by_opposite (when_opposite word) (is_opposite word can)
+      by_test (some it) (can_left, can_right, tells) =
+          (can_left, can_right,
+            λ small.
+              let (b, has, same) = tells small in
+              same ∙ rw has (is_fail b))
+
+  -- What follows a jump if a word is zero.
+  pub test_runs : (test : Word) (depth distance : ℕ) {from : ℕ} {s : Core}
+      → Can test
+      → Standing s
+      → let code = jump_if_zero station.extent station.frame.places test depth distance in
+        At around.text code from
+        → (value' test ≡ 0
+            → (t : Core) → Changed station.stack depth s t
+            → From goal (past code from + distance) t)
+        → (¬ (value' test ≡ 0)
+            → (t : Core) → Changed station.stack depth s t
+            → From goal (past code from) t)
+        → From goal from s
+  unfolding jump_if_zero
+  test_runs test depth distance {from} {s} can standing at if_zero if_not =
+      let it = zero_when test in
+      let (can_left, can_right, same) = asks_zero test can in
+      jumps_when it.asks it.left it.right depth distance can_left can_right
+        (word_runs it.left depth can_left) (word_runs it.right depth can_right)
+        (word_runs it.left (depth + 1) can_left) from s standing at
+        (λ (small, is). if_zero (grind_qf only (same small, is)))
+        λ (small, is). if_not (grind_qf only (same small, is))

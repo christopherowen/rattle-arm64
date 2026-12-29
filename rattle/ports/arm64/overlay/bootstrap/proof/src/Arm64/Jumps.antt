@@ -6,8 +6,9 @@
 -- Jumps by a distance in bytes, from their own end.
 
 from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
-from RattleMini.Arm64.Code use ahead, ahead_if, ahead_if_zero, behind, emit
-from Rattle.assembler.specs.Arm64.Instructions use Condition, Instruction, cbz, jump, jump_if
+from RattleMini.Arm64.Code use
+    ahead, ahead_if, ahead_if_zero, ahead_unless_zero, behind, emit
+from Rattle.assembler.specs.Arm64.Instructions use Condition, Instruction, cbnz, cbz, jump, jump_if
 from Rattle.assembler.specs.Arm64.Machine use Around, Core, holds, next, target
 from RattleMiniProof.Arm64.Running use From, Goal, emitted, step_to
 from RattleFunction.Proofs.Blocks use by_test
@@ -147,6 +148,26 @@ mod _ {around : Around} {goal : Goal around} {from : ℕ} {s : Core} where
         λ no.
           step_to i own refl (rw no (omega only size)) (λ it. omega only (it, size))
             (is_false (grind_qf only no))
+
+  pub jumps_unless_zero : (r distance : ℕ)
+      → At around.text (ahead_unless_zero r distance) from
+      → (¬ (s.register r ≡ 0) → From goal (past (ahead_unless_zero r distance) from + distance) s)
+      → (s.register r ≡ 0 → From goal (past (ahead_unless_zero r distance) from) s)
+      → From goal from s
+  unfolding ahead_unless_zero
+  jumps_unless_zero r distance at is_true is_false =
+      let i = cbnz r (distance / 4 + 1) in
+      let (passes, own, size, low) = guarded _ i at in
+      let (whole, near) : (distance % 4 ≡ 0) × (distance / 4 + 1 < 0x40000) =
+        grind_qf only passes in
+      let there = forward 0x80000 distance from (omega only near) whole (omega only (near, low)) in
+      by_test (eqb (s.register r) 0)
+        (λ yes.
+          step_to i own refl (rw yes (omega only size)) (λ it. omega only (it, size))
+            (is_false (grind_qf only yes)))
+        λ no.
+          step_to i own refl (rw no (there ∙ omega only size)) (λ it. omega only (it, whole, size))
+            (is_true (grind_qf only no))
 
   pub jumps_back : (distance : ℕ) {to : ℕ}
       → At around.text (behind distance) from

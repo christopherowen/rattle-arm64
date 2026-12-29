@@ -92,19 +92,19 @@ mod _ {around : Around} (goal : Goal around) where
   two_runs op n s same at rest =
       run (two op 0 0) at refl refl (rest _ (gives _ n s _ (λ _. refl) (λ _. refl) same))
 
-  three_runs : (op : Three) (n r : ℕ) {from : ℕ} (s : Core)
-      → wrap (result_of op s.flags.carry (s.register 0) (s.register r)) ≡ n
-      → At around.text (emit (three op 0 0 r)) from
-      → Runs goal (emit (three op 0 0 r)) from s (Gives n s)
-  three_runs op n r s same at rest =
-      run (three op 0 0 r) at refl refl (rest _ (gives _ n s _ (λ _. refl) (λ _. refl) same))
+  three_runs : (op : Three) (n m r : ℕ) {from : ℕ} (s : Core)
+      → wrap (result_of op s.flags.carry (s.register m) (s.register r)) ≡ n
+      → At around.text (emit (three op 0 m r)) from
+      → Runs goal (emit (three op 0 m r)) from s (Gives n s)
+  three_runs op n m r s same at rest =
+      run (three op 0 m r) at refl refl (rest _ (gives _ n s _ (λ _. refl) (λ _. refl) same))
 
-  compare_runs : (c : Condition) (test : Bool) (r : ℕ) {from : ℕ} (s : Core)
-      → holds c (flags_of (s.register 0) (invert (s.register r)) 1) ≡ test
-      → At around.text (emit (cmp 0 r) ++ emit (cset c 0)) from
-      → Runs goal (emit (cmp 0 r) ++ emit (cset c 0)) from s (Gives (bit test) s)
-  compare_runs c test r {from} s same at rest =
-      run (cmp 0 r) (first_of at) refl refl (
+  compare_runs : (c : Condition) (test : Bool) (m r : ℕ) {from : ℕ} (s : Core)
+      → holds c (flags_of (s.register m) (invert (s.register r)) 1) ≡ test
+      → At around.text (emit (cmp m r) ++ emit (cset c 0)) from
+      → Runs goal (emit (cmp m r) ++ emit (cset c 0)) from s (Gives (bit test) s)
+  compare_runs c test m r {from} s same at rest =
+      run (cmp m r) (first_of at) refl refl (
         run (cset c 0) (rest_of at) refl refl (
           same_place (past-join _ _ from) (
             rest _ (gives _ (bit test) s _ (λ _. refl) (λ _. refl) (ap (λ b. wrap (bit b)) same ∙ bit_small test)))))
@@ -148,55 +148,56 @@ mod _ {around : Around} (goal : Goal around) where
   unary_runs count_ones s at rest =
       counts goal s at λ t it. rest t (record { has = it.0; registers = it.1; bytes = it.2 })
 
-  pub binary_runs : (op : Binary) (r : ℕ) {from : ℕ} (s : Core)
-      → is_working r ≡ true
+  pub binary_runs : (op : Binary) (m r : ℕ) {from : ℕ} (s : Core)
+      → eqb m 17 ≡ false
       → eqb r 17 ≡ false
       → CanApply op (s.register r)
-      → At around.text (binary_code op r) from
-      → Runs goal (binary_code op r) from s (Gives (apply op (s.register 0) (s.register r)) s)
+      → At around.text (binary_code op m r) from
+      → Runs goal (binary_code op m r) from s (Gives (apply op (s.register m) (s.register r)) s)
   unfolding binary_code
-  binary_runs op r s works apart_17 can at rest = assume_words λ words.
-      each op can at rest (words 0) (words r)
+  binary_runs op m r s apart_left apart_right can at rest = assume_words λ words.
+      each op can at rest (words m) (words r)
     where
       a : ℕ
-      a = s.register 0
+      a = s.register m
 
       b' : ℕ
       b' = s.register r
 
       each : (op : Binary) {from : ℕ}
           → CanApply op b'
-          → At around.text (binary_code op r) from
-          → ((t : Core) → Gives (apply op a b') s t → From goal (past (binary_code op r) from) t)
+          → At around.text (binary_code op m r) from
+          → ((t : Core) → Gives (apply op a b') s t → From goal (past (binary_code op m r) from) t)
           → a < 2 ^ 64
           → b' < 2 ^ 64
           → From goal from s
-      each add _ at rest _ _ = three_runs A64.add _ r s refl at rest
-      each subtract _ at rest _ y = three_runs A64.sub _ r s (omega only y) at rest
-      each multiply _ at rest _ _ = three_runs mul _ r s refl at rest
-      each multiply_high _ at rest x y = three_runs umulh _ r s (omega only (high_small a b' x y)) at rest
-      each divide can at rest x _ = three_runs udiv _ r s (divides a b' x can) at rest
+      each add _ at rest _ _ = three_runs A64.add _ m r s refl at rest
+      each subtract _ at rest _ y = three_runs A64.sub _ m r s (omega only y) at rest
+      each multiply _ at rest _ _ = three_runs mul _ m r s refl at rest
+      each multiply_high _ at rest x y =
+          three_runs umulh _ m r s (omega only (high_small a b' x y)) at rest
+      each divide can at rest x _ = three_runs udiv _ m r s (divides a b' x can) at rest
       each remainder {from} can at rest x _ =
-          run (three udiv 17 0 r) (first_of at) refl refl (
-            run (msub 0 17 r 0) (rest_of at) refl refl (
+          run (three udiv 17 m r) (first_of at) refl refl (
+            run (msub 0 17 r m) (rest_of at) refl refl (
               same_place (past-join _ _ from) (
                 rest _ (record {
                   has =
-                    rw (apart_17, divides a b' x can)
+                    rw (apart_left, apart_right, divides a b' x can)
                       (omega only (less_itself a b' x, mod-lt a can, remainder_small a b' x));
                   registers = λ other kept.
                     rw (apart other 0 refl kept, apart other 17 refl kept) refl;
                   bytes = λ _. refl;
                 }))))
-      each and _ at rest x _ = three_runs A64.and _ r s (omega only (and_small a b' x)) at rest
-      each or _ at rest x y = three_runs orr _ r s (omega only (or_small a b' x y)) at rest
-      each xor _ at rest x y = three_runs eor _ r s (omega only (xor_small a b' x y)) at rest
-      each shift_left _ at rest _ _ = three_runs lsl _ r s refl at rest
+      each and _ at rest x _ = three_runs A64.and _ m r s (omega only (and_small a b' x)) at rest
+      each or _ at rest x y = three_runs orr _ m r s (omega only (or_small a b' x y)) at rest
+      each xor _ at rest x y = three_runs eor _ m r s (omega only (xor_small a b' x y)) at rest
+      each shift_left _ at rest _ _ = three_runs lsl _ m r s refl at rest
       each shift_right _ at rest x _ =
-          three_runs lsr _ r s (omega only (x, div-le_self a (2 ^ (b' % 64)))) at rest
+          three_runs lsr _ m r s (omega only (x, div-le_self a (2 ^ (b' % 64)))) at rest
       each shift_right_signed _ at rest x _ =
-          three_runs asr _ r s (omega only (shifted_small a (b' % 64) x)) at rest
-      each is_equal _ at rest x y = compare_runs eq (eqb a b') r s (tests_equal a b' x y) at rest
-      each is_below _ at rest x y = compare_runs lo (ltb a b') r s (tests_below a b' x y) at rest
+          three_runs asr _ m r s (omega only (shifted_small a (b' % 64) x)) at rest
+      each is_equal _ at rest x y = compare_runs eq (eqb a b') m r s (tests_equal a b' x y) at rest
+      each is_below _ at rest x y = compare_runs lo (ltb a b') m r s (tests_below a b' x y) at rest
       each is_less _ at rest x y =
-          compare_runs lt (ltb (flip_sign a) (flip_sign b')) r s (tests_less a b' x y) at rest
+          compare_runs lt (ltb (flip_sign a) (flip_sign b')) m r s (tests_less a b' x y) at rest

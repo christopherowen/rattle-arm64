@@ -8,7 +8,7 @@
 --
 -- Nothing runs between the two, so what a value is computed from is still there.
 
-from Prim.Native.Nat use ℕ, ◌*◌
+from Prim.Native.Nat use ℕ, ◌*◌, ◌^◌
 from Rattle.assembler.specs.Words use byte_count
 from RattleDenotation.Context use Context
 from RattleLanguage.Options use bind, ◌>>=◌
@@ -28,8 +28,8 @@ from RattleMini.Simple use sized_place_by
 from RattleMini.Statements.Scalars use computed
 use RattleMini.Words
 from RattleMini.Words use Command, Word
-from native.Bool use eqb, leb
-from std.Bool use Bool, false, true, ◌||◌
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, false, true, ◌&&◌, ◌||◌
 from std.List use List, [], ◌∷◌
 from std.Option use Option, none, some
 
@@ -68,6 +68,10 @@ is_within _ (Words.binary Words.is_less _ _) = true
 is_within bits (Words.load w _) = leb (8 * byte_count w) bits
 is_within bits (Words.unary (Words.zero_extend w) _) = leb (8 * byte_count w) bits
 is_within bits (Words.binary Words.and a b) = is_within bits a || is_within bits b
+is_within bits (Words.binary Words.or a b) = is_within bits a && is_within bits b
+is_within bits (Words.binary Words.xor a b) = is_within bits a && is_within bits b
+is_within bits (Words.choose _ a b) = is_within bits a && is_within bits b
+is_within bits (Words.number n) = ltb n (2 ^ bits)
 is_within _ _ = false
 
 -- What reading a result from a home would give.

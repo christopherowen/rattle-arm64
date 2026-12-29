@@ -18,21 +18,21 @@ here=$(cd "$(dirname "$0")" && pwd) tree=$(realpath "$1") work=$(realpath "$2");
 native=(reports inputs any_call last_pages crowd)
 if [ "$(uname -m)" = aarch64 ]; then run=(); else run=(qemu-aarch64); fi
 if [ $# = 0 ]; then
-  set -- all_parts overflows panics copies shifts atomics descriptors floats folded frames homes slots blocks known threads waits
+  set -- all_parts overflows panics copies shifts atomics compared descriptors floats folded frames homes slots blocks known threads waits
   if [ ${#run[@]} = 0 ]; then set -- "$@" "${native[@]}"; else echo "not run, as they need an ARM64 machine: ${native[*]}"; fi
 fi
 
 build() {
   local folder=$work/$1 module=Small
   case $1 in
-    descriptors) module=Descriptors ;; any_call) module=Calls ;; floats) module=Floats ;; folded) module=Folded ;; frames) module=Frames ;; homes) module=Homes ;; blocks) module=Moves ;; known) module=Known ;; slots) module=Slots ;;
+    compared) module=Compared ;; descriptors) module=Descriptors ;; any_call) module=Calls ;; floats) module=Floats ;; folded) module=Folded ;; frames) module=Frames ;; homes) module=Homes ;; blocks) module=Moves ;; known) module=Known ;; slots) module=Slots ;;
     threads | waits) module=Threads ;; crowd) module=Crowd ;;
   esac
   mkdir -p "$folder/src"; rm -f "$folder/program"
   sed "s|\"\.\./\.\./|\"$tree/|; s|\"name\": \"RattleMiniProof\",|\"name\": \"Build\",|; s|\"mounts\": {|\"mounts\": { \"RattleMiniProof\": \"$tree/bootstrap/proof\",|" \
     "$tree/bootstrap/proof/antt-project.json" > "$folder/antt-project.json"
   cp "$here"/programs/* "$folder/src"
-  printf 'pub mod %s\n' Small Descriptors Calls Floats Folded Frames Homes Known Moves Slots Threads Crowd Whole > "$folder/src/Lib.antt"
+  printf 'pub mod %s\n' Small Compared Descriptors Calls Floats Folded Frames Homes Known Moves Slots Threads Crowd Whole > "$folder/src/Lib.antt"
   printf 'from Build.%s use %s\nfrom RattleMini.Source use Source\nabbrev pub value : Source\nvalue = %s\n' "$module" "$1" "$1" > "$folder/src/Whole.antt"
   (cd "$folder" && "$ANTT" check src/Whole.antt) > "$folder/check" 2>&1 ||
     { echo "$1: isn't well formed"; grep -v 'warning:\|note:' "$folder/check" | cut -c1-500 | head -20; return 1; }
@@ -92,6 +92,7 @@ for name; do
     panics) check panics 132 '' < /dev/null ;;
     shifts) check shifts 0 '' < /dev/null ;;
     atomics) check atomics 3 '' < /dev/null ;;
+    compared) check compared 0 '' < /dev/null ;;
     descriptors) check descriptors 0 '' < /dev/null ;;
     floats) check floats 0 '' < /dev/null ;;
     folded) check_folded ;;

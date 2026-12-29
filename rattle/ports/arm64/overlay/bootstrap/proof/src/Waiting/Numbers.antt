@@ -25,7 +25,10 @@ from RattleMiniProof.Machine.Scene use Denotes, Scene, value_in
 from RattleMiniProof.Objects.Claims use IsOf
 from RattleMiniProof.Objects.Scalars use IsUsable, number_of
 from RattleMiniProof.Simple.Wholes use is_bool, is_int, is_non_null, is_raw
-from native.Bits use bit_and-le_left, bit_and-le_right, two-pow-le-two-pow
+from native.Bits use
+    bit_and-le_left, bit_and-le_right, bit_or-lt-two-pow, bit_xor-lt-two-pow, two-pow-le-two-pow
+from native.Bool use eqb
+from native.Nat use mod-le
 from std.Bool use Bool, cond, false, true
 from std.Logic use inl, inr, ◌⊎◌
 from std.Option use some, some-injective
@@ -46,6 +49,10 @@ low_part Bits64 _ = omega
 test_fits : (bits : ℕ) (passes : Bool) → 8 ≤ bits → cond passes 1 0 < 2 ^ bits
 test_fits bits true fits = omega only (two-pow-le-two-pow 8 bits fits)
 test_fits bits false fits = omega only (two-pow-le-two-pow 8 bits fits)
+
+either_fits : (test : Bool) (a b limit : ℕ) → a < limit → b < limit → cond test a b < limit
+either_fits true _ _ _ first _ = first
+either_fits false _ _ _ _ second = second
 
 mod _ (scene : Scene) where
   pub word_is_within : (bits : ℕ) (it : Word)
@@ -71,6 +78,20 @@ mod _ (scene : Scene) where
             omega only (word_is_within bits b fits second,
               bit_and-le_right (value_in scene a) (value_in scene b))
       ]
+  word_is_within bits (Words.binary Words.or a b) fits is =
+      let each : (is_within bits a ≡ true) × (is_within bits b ≡ true) = grind_qf only is in
+      bit_or-lt-two-pow bits _ _ (word_is_within bits a fits each.0)
+        (word_is_within bits b fits each.1)
+  word_is_within bits (Words.binary Words.xor a b) fits is =
+      let each : (is_within bits a ≡ true) × (is_within bits b ≡ true) = grind_qf only is in
+      bit_xor-lt-two-pow bits _ _ (word_is_within bits a fits each.0)
+        (word_is_within bits b fits each.1)
+  word_is_within bits (Words.choose test a b) fits is =
+      let each : (is_within bits a ≡ true) × (is_within bits b ≡ true) = grind_qf only is in
+      either_fits (eqb (value_in scene test) 0) _ _ _ (word_is_within bits b fits each.1)
+        (word_is_within bits a fits each.0)
+  word_is_within bits (Words.number n) _ is =
+      let small : n < 2 ^ bits = grind_qf only is in omega only (small, mod-le n (2 ^ 64))
   word_is_within _ _ _ never = absurd (cc only never)
 
   unsigned_word : (ty : IntTy) (n : ℤ) (low high : ℕ)
