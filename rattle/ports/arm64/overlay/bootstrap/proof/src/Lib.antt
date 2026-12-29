@@ -19,6 +19,7 @@ pub mod Control
 pub mod Link
 pub mod Operands
 pub mod Simple
+pub mod Waiting
 pub mod Theorem
 pub mod Functions
 pub mod Index

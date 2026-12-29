@@ -1,0 +1,276 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- New for ARM64.
+
+-- Values that wait: what is known of them.
+--
+-- It holds in each state where the locals have the same values, whatever else has changed. So it
+-- says nothing of when a value was computed.
+
+pub mod Numbers
+pub mod Scalars
+pub mod Statements
+from Prim.Native.Nat use ℕ
+from Rattle.assembler.specs.Loaded use Linked
+from Rattle.assembler.specs.Machine use Core
+from RattleDenotation.Context use Context, has_type
+from RattleDenotation.Denotation use write
+from RattleDenotation.Expressions use Locals, update
+use RattleDenotation.Expressions as Mir
+from RattleFunction.Proofs.Blocks use by_equality, by_test
+from RattleFunction.Proofs.Frame use Grows, grows_reflexive, grows_transitive
+from RattleIntegers.Integer use ℤ
+from RattleLanguage.Proofs.Options use bind_found, only_if_found
+from RattleLanguage.Syntax use IntTy, Local, Operand, constant, copy, local_types
+from RattleLanguage.Types use Concrete
+from RattleLanguage.Value use Value
+from RattleMemory.Memory use Memory
+from RattleMini.Frames use Plan
+from RattleMini.Item use Places
+from RattleMini.Numbers use Number
+from RattleMini.Objects use Object
+use RattleMini.Operands
+from RattleMini.Operands use Reader, reader
+from RattleMini.Waiting use
+    Waiting, as_read, read_in, reader_in, type_in, waiting_for, waits_as, waits_for, write_in
+from RattleMiniProof.Activation.Assigning use Poised, View, scene_at, scene_in, view_of
+from RattleMiniProof.Invariant use Activation, Described, Heap, PublicIn, Scope
+from RattleMiniProof.Machine.Scene use Denotes
+from RattleMiniProof.Objects.Claims use IsOf
+from RattleMiniProof.Arithmetic use GivesValue
+from RattleMiniProof.Objects.Scalars use HasPublicProvenance, IsUsable, is_usable, number_of
+from RattleMiniProof.Operands.Places use by_option
+from RattleMiniProof.Operands.Reading use Reads, is_for_arm64, reads
+from RattleMiniProof.Objects.Typing use is_of_type
+from RattleMiniProof.Waiting.Numbers use reads_result
+from native.Bool use eqb
+from std.Bool use cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl
+from std.Option use Option, none, some, some-injective
+from std.Path use ap, fun_ext, refl, subst, sym, ◌∙◌, ◌≡◌
+
+mod _ {linked : Linked} (this : Activation linked) where
+  -- Reading it gives this value.
+  pub record IsRight (view : View this) (it : Waiting) (value : Value) : Type 0 where
+    pub n : ℤ
+    pub is_of : IsOf this.context.declarations value it.type
+    pub is_number : number_of value ≡ some n
+    pub denotes : Denotes (scene_in view) it.number n
+    pub is_usable : IsUsable (PublicIn this view.h.memory) value
+
+  -- A result gives this value wherever the locals have these values.
+  pub record IsScalar (locals : Locals) (memory : Memory) (result : Number) (value : Value)
+      : Type 0 where
+    pub n : ℤ
+    pub is_number : number_of value ≡ some n
+    pub each : (view : View this)
+        → view.locals ≡ locals
+        → Grows this.host.setting memory view.h.memory
+        → HasPublicProvenance (PublicIn this view.h.memory) value
+          × GivesValue (scene_in view) result value
+
+  abbrev pub Waits : List Waiting → Locals → Memory → Type 0
+  Waits waiting locals memory =
+      (view : View this)
+      → view.locals ≡ locals
+      → Grows this.host.setting memory view.h.memory
+      → (index : Local) (it : Waiting) (value : Value)
+      → waiting_for waiting index ≡ some it
+      → view.locals index ≡ some value
+      → IsRight view it value
+
+  pub nothing_waits : {locals : Locals} {memory : Memory} → Waits [] locals memory
+  unfolding waiting_for
+  nothing_waits _ _ _ _ _ _ never _ = absurd (cc only never)
+
+  pub still_waits : {waiting : List Waiting} {locals : Locals} {memory later : Memory}
+      → Waits waiting locals memory
+      → Grows this.host.setting memory later
+      → Waits waiting locals later
+  still_waits waits grows view same more = waits view same (grows_transitive grows more)
+
+mod _ (context : Context) (plan : Plan) (places : Places) where
+  -- With nothing waiting, the operands are found in their homes.
+  pub nothing_is_found :
+      reader_in context plan places []
+      ≡ reader context plan places
+  unfolding type_in read_in waits_for waiting_for
+  nothing_is_found = λ i. record { type = fun_ext {f = type} {g = own.type} same i;
+    number = fun_ext {f = number} {g = own.number} also i }
+    where
+      own : Reader
+      own = reader context plan places
+
+      type : Operand → Option Concrete
+      type = type_in context plan places []
+
+      number : Operand → Option Number
+      number = read_in context plan places []
+
+      same : (a : Operand) → type a ≡ own.type a
+      same (copy _) = refl
+      same (constant _ _) = refl
+
+      also : (a : Operand) → number a ≡ own.number a
+      also (copy _) = refl
+      also (constant _ _) = refl
+
+  pub nothing_is_written : (a : Operand) (to : Object)
+      → write_in context plan places [] a to
+        ≡ Operands.write context plan places a to
+  unfolding write_in waits_for waiting_for
+  nothing_is_written (copy _) _ = refl
+  nothing_is_written (constant _ _) _ = refl
+
+mod _ {linked : Linked} {this : Activation linked} where
+  mod _ {waiting : List Waiting} {locals : Locals} {memory : Memory}
+      (waits : Waits this waiting locals memory) (view : View this) (same : view.locals ≡ locals)
+      (grows : Grows this.host.setting memory view.h.memory) where
+    pub right_where : (a : Operand) (it : Waiting) (value : Value)
+        → waits_for waiting a ≡ some it
+        → Mir.read this.context view.locals a ≡ some value
+        → IsRight this view it value
+    unfolding waits_for
+    right_where (copy index) it value found is_read =
+        waits view same grows index it value found is_read
+    right_where (constant _ _) _ _ never _ = absurd (cc only never)
+
+    abbrev finds : Reader
+    finds = reader_in this.context this.plan this.host.places waiting
+
+    -- The operands that wait are found, and the others too.
+    pub finds_all :
+        Reads this.context view.locals
+          (PublicIn this view.h.memory)
+          (scene_in view)
+          (reader_in this.context this.plan this.host.places waiting)
+    unfolding type_in read_in waits_for
+    finds_all = record {
+      type = λ a ty value found is_read. elim a
+          as (λ a.
+            finds.type a ≡ some ty
+            → Mir.read this.context view.locals a ≡ some value
+            → IsOf this.context.declarations value ty) [
+          | copy index ↦ λ found is_read. by_option (waiting_for waiting index)
+              (λ missing. (reads view).type (copy index) ty value (rw missing at found) is_read)
+              λ it is_it.
+                subst (IsOf this.context.declarations value)
+                  (some-injective _ _ (rw is_it at found))
+                  (waits view same grows index it value is_it is_read).is_of
+          | constant own bits ↦ λ found is_read.
+              (reads view).type (constant own bits) ty value found is_read
+        ] found is_read;
+      has_number = λ a number value found is_read. elim a
+          as (λ a.
+            finds.number a ≡ some number
+            → Mir.read this.context view.locals a ≡ some value
+            → _) [
+          | copy index ↦ λ found is_read. by_option (waiting_for waiting index)
+              (λ missing.
+                (reads view).has_number (copy index) number value (rw missing at found) is_read)
+              λ it is_it.
+                let right = waits view same grows index it value is_it is_read in
+                inl (right.n, right.is_number)
+          | constant own bits ↦ λ found is_read.
+              (reads view).has_number (constant own bits) number value found is_read
+        ] found is_read;
+      number = λ a number value n found is_read is_n. elim a
+          as (λ a.
+            finds.number a ≡ some number
+            → Mir.read this.context view.locals a ≡ some value
+            → Denotes (scene_in view) number n × IsUsable (PublicIn this view.h.memory) value) [
+          | copy index ↦ λ found is_read. by_option (waiting_for waiting index)
+              (λ missing.
+                (reads view).number (copy index) number value n (rw missing at found) is_read is_n)
+              λ it is_it.
+                let right = waits view same grows index it value is_it is_read in
+                (rw (some-injective _ _ (rw is_it at found),
+                    some-injective _ _ (sym right.is_number ∙ is_n)) at right.denotes,
+                  right.is_usable)
+          | constant own bits ↦ λ found is_read.
+              (reads view).number (constant own bits) number value n found is_read is_n
+        ] found is_read;
+    }
+
+  -- Where nothing has changed yet.
+  pub finds_here :
+      {waiting : List Waiting} {locals : Locals} {h : Heap} {scope : Scope this} {s : Core}
+      → Waits this waiting locals h.memory
+      → (now : Poised this scope locals h s)
+      → Reads this.context locals (PublicIn this h.memory) (scene_at now)
+          (reader_in this.context this.plan this.host.places waiting)
+  finds_here waits now = finds_all waits (view_of now) refl grows_reflexive
+
+  -- A local without a home gets a value, and the others keep theirs.
+  pub now_waits :
+      {waiting : List Waiting} {locals changed : Locals} {memory : Memory} (index : Local)
+      (ty : Concrete) (own : IntTy) (result : Number) (value : Value)
+      → Waits this waiting locals memory
+      → this.plan.waits index ≡ some ty
+      → waits_as ty ≡ some own
+      → write this.context (local_types this.f) locals index value ≡ some changed
+      → IsScalar this locals memory result value
+      → Waits this
+          (record { index = index; type = ty; number = as_read own result } ∷ waiting)
+          changed memory
+  unfolding waiting_for
+  now_waits {waiting} {locals} {changed} index ty own result value waits no_place is_word written
+        scalar view same grows other it found is_it is_found =
+      let (declared, listed, kept) = bind_found _ _ written in
+      let (is_typed, is_changed) = only_if_found (has_type this.context value declared) _ kept in
+      let (no_home, own_ty, also, is_concrete) = this.is_planned.has_no_home index ty no_place in
+      let is_of =
+        is_of_type this.context value declared ty
+          (rw (some-injective _ _ (sym listed ∙ also)) is_concrete) is_typed in
+      let updated : view.locals ≡ update locals index value = same ∙ sym is_changed in
+      let before : View this = record view {
+        locals = locals;
+        has_values = λ local v home is_set is_home.
+            by_equality local index
+              (λ equal.
+                absurd (cc only (sym no_home ∙ ap this.plan.home (sym equal) ∙ is_home)))
+              λ differs.
+                let test : eqb local index ≡ false = grind_qf only differs in
+                view.has_values local v home
+                  (ap (λ (all : Locals). all local) updated
+                    ∙ ap (λ b. cond b (some value) (locals local)) test ∙ is_set)
+                  is_home;
+      } in
+      by_test (eqb index other)
+        (λ equal.
+          let is_new : record { index = index; type = ty; number = as_read own result } ≡ it =
+            some-injective _ _ (rw equal at is_it) in
+          let same_index : eqb other index ≡ true = grind_qf only equal in
+          let is_value : value ≡ found =
+            some-injective _ _ (
+              sym (ap (λ b. cond b (some value) (locals other)) same_index)
+              ∙ sym (ap (λ (all : Locals). all other) updated) ∙ is_found) in
+          let (is_public, gives) = scalar.each before refl grows in
+          let usable =
+            is_usable this.context.declarations (is_for_arm64 {this = this}) (Described this)
+              view.h.memory value ty scalar.n is_of scalar.is_number is_public in
+          subst (λ new. IsRight this view new found) is_new (
+            subst (IsRight this view _) is_value (record {
+              n = scalar.n;
+              is_of = is_of;
+              is_number = scalar.is_number;
+              denotes =
+                  reads_result (scene_in view) this.context.declarations value ty own result
+                    scalar.n is_word is_of scalar.is_number usable gives;
+              is_usable = usable;
+            })))
+        λ differs.
+          let test : eqb other index ≡ false = grind_qf only differs in
+          let right =
+            waits before refl grows other it found (rw differs at is_it) (
+              sym (ap (λ b. cond b (some value) (locals other)) test)
+              ∙ sym (ap (λ (all : Locals). all other) updated) ∙ is_found) in
+          record {
+            n = right.n;
+            is_of = right.is_of;
+            is_number = right.is_number;
+            denotes = right.denotes;
+            is_usable = right.is_usable;
+          }

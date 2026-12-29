@@ -18,21 +18,21 @@ here=$(cd "$(dirname "$0")" && pwd) tree=$(realpath "$1") work=$(realpath "$2");
 native=(reports inputs any_call last_pages crowd)
 if [ "$(uname -m)" = aarch64 ]; then run=(); else run=(qemu-aarch64); fi
 if [ $# = 0 ]; then
-  set -- all_parts overflows panics copies shifts atomics descriptors floats frames homes slots blocks known threads waits
+  set -- all_parts overflows panics copies shifts atomics descriptors floats folded frames homes slots blocks known threads waits
   if [ ${#run[@]} = 0 ]; then set -- "$@" "${native[@]}"; else echo "not run, as they need an ARM64 machine: ${native[*]}"; fi
 fi
 
 build() {
   local folder=$work/$1 module=Small
   case $1 in
-    descriptors) module=Descriptors ;; any_call) module=Calls ;; floats) module=Floats ;; frames) module=Frames ;; homes) module=Homes ;; blocks) module=Moves ;; known) module=Known ;; slots) module=Slots ;;
+    descriptors) module=Descriptors ;; any_call) module=Calls ;; floats) module=Floats ;; folded) module=Folded ;; frames) module=Frames ;; homes) module=Homes ;; blocks) module=Moves ;; known) module=Known ;; slots) module=Slots ;;
     threads | waits) module=Threads ;; crowd) module=Crowd ;;
   esac
   mkdir -p "$folder/src"; rm -f "$folder/program"
   sed "s|\"\.\./\.\./|\"$tree/|; s|\"name\": \"RattleMiniProof\",|\"name\": \"Build\",|; s|\"mounts\": {|\"mounts\": { \"RattleMiniProof\": \"$tree/bootstrap/proof\",|" \
     "$tree/bootstrap/proof/antt-project.json" > "$folder/antt-project.json"
   cp "$here"/programs/* "$folder/src"
-  printf 'pub mod %s\n' Small Descriptors Calls Floats Frames Homes Known Moves Slots Threads Crowd Whole > "$folder/src/Lib.antt"
+  printf 'pub mod %s\n' Small Descriptors Calls Floats Folded Frames Homes Known Moves Slots Threads Crowd Whole > "$folder/src/Lib.antt"
   printf 'from Build.%s use %s\nfrom RattleMini.Source use Source\nabbrev pub value : Source\nvalue = %s\n' "$module" "$1" "$1" > "$folder/src/Whole.antt"
   (cd "$folder" && "$ANTT" check src/Whole.antt) > "$folder/check" 2>&1 ||
     { echo "$1: isn't well formed"; grep -v 'warning:\|note:' "$folder/check" | cut -c1-500 | head -20; return 1; }
@@ -40,6 +40,9 @@ build() {
     { echo "$1: FAILED to compile"; tail -5 "$folder/log"; return 1; }
   # The backend leaves out what it can't put into instructions, and says so and no more.
   [ -e "$folder/stubs" ] && [ ! -s "$folder/stubs" ] || { echo "$1: FAILED, as these are left out:"; cat "$folder/stubs"; return 1; }
+  # So it does with functions where it chose a value to wait that doesn't, and that it compiled again with a home for each.
+  [ -e "$folder/wrong_choices" ] && [ ! -s "$folder/wrong_choices" ] ||
+    { echo "$1: FAILED, as these locals are read where their values don't wait:"; cat "$folder/wrong_choices"; return 1; }
 }
 
 # check NAME STATUS OUTPUT, with the input from stdin
@@ -66,6 +69,16 @@ check_slots() {
   else echo "slots: FAILED with status $status"; od -An -v -tx8 -w8 "$work/slots/words"; return 1; fi
 }
 
+# Of each function in `folded`, the locals without a home have to be those that are listed there.
+check_folded() {
+  local it
+  (cd "$work/folded" && printf 'from %s\n' 'Build.Folded use expected, found' 'Prim.Native.Nat use ℕ' 'std.List use List' > names
+    export imports=$PWD/names; source "$tree/bootstrap/modules.sh"; rm -f Found Expected
+    for it in found expected; do echo $it | evaluate ${it^} 'List (List ℕ)'; done
+    cmp Found Expected) || { echo "folded: FAILED, as other locals have no home than those listed"; return 1; }
+  check folded 0 '' < /dev/null
+}
+
 # errors_of COMMAND...: what goes to the standard error, which is a pipe here
 errors_of() { "$@" 2>&1 > /dev/null; }
 
@@ -81,6 +94,7 @@ for name; do
     atomics) check atomics 3 '' < /dev/null ;;
     descriptors) check descriptors 0 '' < /dev/null ;;
     floats) check floats 0 '' < /dev/null ;;
+    folded) check_folded ;;
     frames) check frames 0 hello < /dev/null ;;
     homes) check homes 0 AABABCDABCDEFGHABCDEFGHIABCDEFGHIJABCDEFGHIJKLABCDEFGHIJKLMNOPAABABCDABCDEFGHABCDEFGHABCDEFGHABCDEFGH < /dev/null ;;
     slots) check_slots ;;

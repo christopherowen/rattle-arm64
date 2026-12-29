@@ -48,13 +48,14 @@ from RattleMini.Numbers use Number, literal
 from RattleMini.Objects use Object, get_variant, move, object, set, size
 from RattleMini.Operands use item_address, local, place, read, read_word
 from RattleMini.Simple use
-    evaluate, run_intrinsic, simple, sized_place, tag_width
+    evaluate, run_intrinsic, simple, sized_place, sized_place_by, tag_width
 from RattleMini.Statements.Scalars use computed
+from RattleMini.Waiting use Waiting, reader_in
 from RattleMini.Words use Command, aligned, known_at, thread_pointer, width_of
 from RattleMiniProof.Activation.Accesses use
     afresh, after_loading, go_finding, is_hidden, touched_is_readable
 from RattleMiniProof.Activation.Assigning use
-    Poised, Yields, assigns, object_of, poised, scene_at, view_of
+    Poised, WritesHome, Yields, assigns, object_of, poised, scene_at, view_of
 from RattleMiniProof.Activation.Changes use IsHome, home_facts
 from RattleMiniProof.Activation.Trees use
     along, giving, if_found, if_passes, no_action, performing, regrouped, unless_fault
@@ -74,6 +75,7 @@ from RattleMiniProof.Simple.Memory.Steps use
     after_exposing, after_static, as_action, gives_word, known_points, layout_found, loads_into,
     sets_home, sized_found, touching, width_is
 from RattleMiniProof.Simple.Memory.Stores use stores
+from RattleMiniProof.Waiting use Waits, finds_here, nothing_is_found, nothing_waits
 from RattleTrees.Proofs.Tree use bind_assoc, node-bind, pure-bind, trigger-bind
 from RattleTrees.Tree use pure, ◌>>=◌
 from native.Bool use eqb
@@ -93,19 +95,35 @@ thread_is : (scene : Scene) → Is scene thread_pointer scene.frame.thread
 unfolding CanCompute value_of
 thread_is _ = record { can_compute = tt; has_value = refl }
 
-pub evaluates_load : (from : Place) → Evaluates this scope (Mir.load from)
-unfolding evaluate
-evaluates_load from target home command is_home found goal locals h pc s next now rest =
-    let (it, is_sized, moves) =
-      bind_found (sized_place this.context this.plan this.host.places from) _ found in
-    let (own, layout, is_place, has_layout, _, same) = sized_found this from it is_sized in
+-- Of an address that waiting values may be part of.
+pub loads_where :
+    (waiting : List Waiting) (from : Place) (target : Local) (home : Home) (command : Command)
+    → this.plan.home target ≡ some home
+    → bind
+        (sized_place_by this.context this.plan this.host.places
+          (reader_in this.context this.plan this.host.places waiting) from)
+        (move this.context.declarations (object_of home))
+      ≡ some command
+    → (goal : Goal (runner_of this.host)) (locals : Locals) (h : Heap) (pc : ℕ) (s : Core)
+      (next : Value → Computation)
+    → Waits this waiting locals h.memory
+    → Poised this scope locals h s
+    → ((value : Value) (later : Heap) (t : Core) (now : Poised this scope locals later t)
+        → WritesHome now command home value
+        → At this goal scope.frames (next value) later pc t)
+    → At this goal scope.frames
+        (run_action (Meaning.evaluate this.context locals (Mir.load from)) >>= next)
+        h pc s
+loads_where waiting from target home command is_home found goal locals h pc s next waits now rest =
+    let (it, is_sized, moves) = bind_found _ _ found in
+    let (own, layout, is_place, has_layout, _, same) = sized_found this _ from it is_sized in
     let known = known_at layout.size (needed_align from layout.align) own.address in
     let then = λ (pointer : Pointer) (layout : Layout).
       performs (on_memory (load pointer layout.size (needed_align from layout.align)))
         layout.decode in
     let action =
       λ (pointer : Pointer) (ty : Concrete). with_layout this.context ty (then pointer) in
-    elim (located (view_of now) from own is_place) [
+    elim (located (view_of now) (finds_here waits now) from own is_place) [
       | inl faults ↦ as_action now next (faults action) (no_action next)
       | inr (pointer, finds, _, is_public) ↦
           as_action now next
@@ -115,10 +133,24 @@ evaluates_load from target home command is_home found goal locals h pc s next no
               (λ touched whole.
                 let later = touching now touched in
                 known_points (scene_at later) from layout.size layout.align own.address
-                  pointer.address (still_points (view_of later) from own pointer is_place finds)
+                  pointer.address
+                  (still_points (view_of later) (finds_here waits later) from own pointer is_place
+                    finds)
                   whole)
               rest)
     ]
+
+pub evaluates_load : (from : Place) → Evaluates this scope (Mir.load from)
+unfolding evaluate
+evaluates_load from target home command is_home found goal locals h pc s next now rest =
+    loads_where [] from target home command is_home
+      (subst⁻¹
+        (λ reader.
+          bind (sized_place_by this.context this.plan this.host.places reader from)
+            (move this.context.declarations (object_of home))
+          ≡ some command)
+        (nothing_is_found this.context this.plan this.host.places) found)
+      goal locals h pc s next (nothing_waits this) now rest
 
 pub evaluates_address_of : (it : Place) → Evaluates this scope (Mir.address_of it)
 unfolding evaluate
@@ -126,7 +158,7 @@ evaluates_address_of name target home command is_home found goal locals h pc s n
     let (it, is_place, sets) =
       bind_found (place this.context this.plan this.host.places name) _ found in
     let action = λ (pointer : Pointer) (_ : Concrete). gives (ptr pointer) in
-    elim (located (view_of now) name it is_place) [
+    elim (located (view_of now) (reads (view_of now)) name it is_place) [
       | inl faults ↦ as_action now next (faults action) (no_action next)
       | inr (pointer, finds, points, is_public) ↦ as_action now next (finds action) (
           giving next (ptr pointer) (
@@ -235,7 +267,7 @@ evaluates_variant_at name target home command is_home found goal locals h pc s n
       bind (shape_of this.context.declarations ty) (with_shape pointer) in
     let action =
       λ (pointer : Pointer) (ty : Concrete). with_layout this.context ty (then pointer ty) in
-    elim (located (view_of now) name it is_place) [
+    elim (located (view_of now) (reads (view_of now)) name it is_place) [
       | inl faults ↦ as_action now next (faults action) (no_action next)
       | inr (pointer, finds, _, is_public) ↦
           as_action now next
@@ -258,7 +290,8 @@ evaluates_variant_at name target home command is_home found goal locals h pc s n
                         (scene_at later) (known it) word pointer.address variant shape loaded
                         is_variant has_shape reads_it
                         (aligned_points (scene_at later) _ it.address pointer.address
-                          (still_points (view_of later) name it pointer is_place finds)
+                          (still_points (view_of later) (reads (view_of later)) name it pointer
+                            is_place finds)
                           (tag_is_whole name it.type shape pointer.address has_shape
                             has.is_aligned))
                         (λ positive. omega only (has.is_low positive))

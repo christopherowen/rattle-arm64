@@ -14,14 +14,15 @@ from Rattle.assembler.specs.Machine use Core, load as read_bytes, set_register
 from Rattle.assembler.specs.Running use From, Goal, state_of, the_processor
 from Rattle.x64_refinement.specs.Convention use
     HasReturned, Holds, IsInCaller, Passing, Signature, by_address, bytes_from, in_word, padded,
-    result_bytes, result_place, type_size, word_passing
+    result_bytes, result_place, type_size, word_bytes, word_passing
 from Rattle.x64_refinement.specs.Lemmas.Values use holds_moves, size_of_layout
 from RattleDenotation.Context use has_type
 from RattleFunction.Agreement use Encodes, IsWellFormed, has_byte, is_private
 from RattleFunction.Function use IsExit, routine_of
 from RattleFunction.Processor use Setting, function
 from RattleFunction.Proofs.Blocks use by_test, any_at
-from RattleFunction.Proofs.Frame use InFrame, Slots, Start, callers_stay_private, frame_at_exit
+from RattleFunction.Proofs.Frame use
+    InFrame, Slots, Start, callers_stay_private, frame_at_exit, grows_reflexive
 from RattleFunction.Simulation use State, arrives
 from RattleLanguage.Bytes use in_range, range
 from RattleLanguage.Options use bind
@@ -31,12 +32,14 @@ from RattleLanguage.Types use Concrete, scalar
 from RattleLanguage.Value use BlockId, Provenance, Value
 from RattleMachine.Thread use at_node
 from RattleMemory.Memory use Memory
+from RattleMini.Arm64.Words use into
 from RattleMini.Code use ◌++◌
 from RattleMini.Commands use command_code
 from RattleMini.Frames use result_depth
 from RattleMini.Objects use object
 from RattleMini.Operands use write
 from RattleMini.Statements.Calls use as_word, is_word, leave, put, return_code
+from RattleMini.Waiting use Waiting, waits_for
 from RattleMini.Words use below, load
 from RattleMiniProof.Activation.Assigning use Poised, scene_at, temporary_is_scratch, view_of
 from RattleMiniProof.Activation.Changes use
@@ -47,9 +50,9 @@ from RattleMiniProof.Arm64.Leaves use read_small
 from RattleMiniProof.Arm64.Running use run, step_to
 from RattleMiniProof.Arm64.Worlds use run_code, then_mir
 from RattleMiniProof.Control.Claims use IsAt
-from RattleMiniProof.Control.Passing use puts_word
+from RattleMiniProof.Control.Passing use puts_word, word_is_small
 from RattleMiniProof.Control.Position use Returns
-from RattleMiniProof.Control.Running use run_command
+from RattleMiniProof.Control.Running use run_command, run_word
 from RattleMiniProof.Host use runner_of, signature_for
 from RattleMiniProof.Invariant use
     Activation, At, Described, HasRegisters, Heap, Scope, encoding_in, entry_core, frame_pointer,
@@ -58,8 +61,12 @@ from RattleMiniProof.Machine.Meaning use CanCompute, value as value_of
 from RattleMiniProof.Machine.Placed use first_of, rest_of
 from RattleMiniProof.Machine.Scene use Is
 from RattleMiniProof.Objects.Layouts use has_size
+from RattleMiniProof.Objects.Scalars use gives_of_denotes, is_in_word, scalar_has_size
 from RattleMiniProof.Objects.Typing use encoding_of, is_of_type
-from RattleMiniProof.Operands.Reading use write_writes
+from RattleMiniProof.Operands.Places use by_option, on_x86
+from RattleMiniProof.Operands.Reading use has_public, write_writes
+from RattleMiniProof.Scalars use scalar_size
+from RattleMiniProof.Waiting use right_where
 from RattleTrees.Node use ret
 from RattleTrees.Proofs.Tree use root-node
 from RattleTrees.Tree use pure
@@ -272,12 +279,12 @@ mod _ {linked : Linked} (this : Activation linked) (goal : Goal (runner_of this.
         → is_private this.host.setting h.memory address ≡ true
     is_hidden = is_unreachable it.ready.frame.is_laid_out well_formed
 
-    by_word :
+    by_home :
         is_word this.site.result_type ≡ true
         → bind (as_word this.context this.plan it.source) (λ own. some (put this.plan.size 0 own ++ leave))
           ≡ some it.code
         → Reaching pc s
-    by_word is found =
+    by_home is found =
         let (own, is_own, same) = bind_found (as_word this.context this.plan it.source) _ found in
         let code = subst⁻¹ (λ c. IsAt this c pc) (some-injective _ _ same) it.is_at in
         let frame = it.ready.frame.is_laid_out in
@@ -307,6 +314,62 @@ mod _ {linked : Linked} (this : Activation linked) (goal : Goal (runner_of this.
       frame = it.ready.frame;
       well_formed = well_formed;
     }
+
+    -- The value waits, and `x0` gets its low word.
+    by_waiting : (one : Waiting)
+        → is_word this.site.result_type ≡ true
+        → waits_for it.waiting it.source ≡ some one
+        → some (into this.plan.size this.host.places one.number.low 0 ++ leave) ≡ some it.code
+        → Reaching pc s
+    by_waiting one is waits found =
+        let ty = this.site.result_type in
+        let declarations = this.context.declarations in
+        let code = subst⁻¹ (λ c. IsAt this c pc) (some-injective _ _ found) it.is_at in
+        let right =
+          right_where it.waits (view_of now) refl grows_reflexive it.source one value waits
+            it.reads in
+        let is_of = is_of_type this.context value this.f.result ty this.has_result is_typed in
+        let small : scalar_size value ≤ 8 =
+          word_is_small declarations (on_x86 this) ty _ is
+            (scalar_has_size declarations (on_x86 this) (Described this) h.memory value ty right.n
+              right.is_number is_of) in
+        let holds =
+          is_in_word declarations (on_x86 this) (Described this) h.memory (scene_at now) one.number
+            value ty right.n is_of right.is_number (has_public (view_of now) value right.is_usable)
+            small
+            (gives_of_denotes (scene_at now) one.number value right.n right.is_number
+              right.denotes) in
+        run_word it.ready one.number.low (first_of code) right.denotes.low
+          λ t has still _.
+            leaves _ t (rest_of code)
+              (record {
+                registers = still.registers;
+                in_frame = still.frame.is_laid_out.in_frame;
+                has_return_address = still.frame.is_laid_out.has_return_address;
+                saves_rbp = still.frame.is_laid_out.saves_rbp;
+                is_hidden = λ a own_it. is_hidden a (inl own_it);
+              })
+              (subst⁻¹ (λ passing. HasResult passing t) (has_passing ∙ passes_word _ is)
+                (subst⁻¹
+                  (λ word.
+                    Holds this.host.setting.program.declarations (encoding_in this h.memory) value
+                      (word_bytes word))
+                  has (as_declared holds)))
+
+    by_word :
+        is_word this.site.result_type ≡ true
+        → (elim (waits_for it.waiting it.source) [
+            | some one ↦ some (into this.plan.size this.host.places one.number.low 0 ++ leave)
+            | none ↦
+                bind (as_word this.context this.plan it.source)
+                  λ own. some (put this.plan.size 0 own ++ leave)
+          ])
+          ≡ some it.code
+        → Reaching pc s
+    by_word is found =
+        by_option (waits_for it.waiting it.source)
+          (λ missing. by_home is (rw missing at found))
+          λ one waits. by_waiting one is waits (rw waits at found)
 
     finds_place :
         Is (scene_at now) (load Bits64 (below result_depth)) ((entry_core this).register 8)

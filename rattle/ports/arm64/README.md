@@ -10,8 +10,8 @@ ends ("What is proved", below).
 It compiles programs written in Rattle: `retarget.sh` has the prover state a program's verdict for ARM64, and
 `bootstrap/recheck` compiles the program and has AnTT's core check the whole claim again. Before that, passes inline
 functions, keep variables in locals and leave out what nothing needs, and what they do is a part of what is checked ("The
-passes over MIR"). The code that comes after them still keeps each local in memory, because Rattle's optimizing backend is another program, and that
-one writes x86-64 only. For what is missing, see "What it can't compile".
+passes over MIR"). The code that comes after them keeps in memory each local that is read more than once, or not right after it's
+written, because Rattle's optimizing backend is another program, and that one writes x86-64 only. For what is missing, see "What it can't compile".
 
 Nothing outside this folder has changed, so Rattle builds and works on x86-64 as before. `merge.sh`
 writes a second copy of the theories, with the target changed, `overlay/` and `memory/` laid over it, and `apart.patch`,
@@ -73,10 +73,10 @@ process doesn't go there. The proof picks one with each item that the linker put
 | ARM64's memory with several threads, and that an execution does nothing there that the machine of the proofs doesn't | `memory`, `overlay/build/mounts/linux/src/specs/{Effects,Parallel}.antt`, `…/specs/Lemmas` |
 | The theorem about whole programs, with ARM64's pages | Rattle's own `compiler/backend/refinement/threads` |
 
-The seven libraries that `merge.sh` changes have 387 files with 6,558 declarations, the passes have 23 with
+The seven libraries that `merge.sh` changes have 393 files with 6,676 declarations, the passes have 23 with
 469, and Rattle's library about whole programs has 131 with 2,575. Many of them are Rattle's own, which `merge.sh` and
 `shared.py` change only in their numbers, target or imports, in a few lines about where a function's frame has its locals
-and what it saves, for `pieces_never_clash`, and so that an address keeps the alignment that MIR gives it; 279 files are
+and what it saves, for `pieces_never_clash`, and so that an address keeps the alignment that MIR gives it; 285 files are
 in `overlay/`. All of them were checked from nothing, without AnTT's cache.
 
 The system calls are those of Rattle's standard library that mean the same on both processors:
@@ -116,7 +116,7 @@ that Rattle's own compiler makes of the source. `cat` is Rattle's own, `greets`,
 - 9,568 instructions, each on random or extreme operands, against the model: no difference
   (`tests/compare_with_arm.py`).
 
-Under QEMU 8.2, with the code as it is now: the 15 programs that `run_programs.sh` runs there, 6,458 instructions against
+Under QEMU 8.2, with the code as it is now: the 16 programs that `run_programs.sh` runs there, 6,458 instructions against
 the model and `tests/threads.c`. All passed. The processors and kernels below had the code as it was before homes were
 reached through `sp`, and haven't run it since. One program of the newer code has run on an Apple M2 Max, in a virtual
 machine with ARM64 Linux and pages of 4 KiB: parasxos built `tests/programs/Slots.antt` of ec9fd4e37 there, and it printed the
@@ -184,10 +184,12 @@ threads or `println!` anywhere.
 
 ## What the code is like
 
-This is what the backend makes of the MIR that the passes leave. As in Rattle's small backend for x86-64, each local has a
+This is what the backend makes of the MIR that the passes leave. As in Rattle's small backend for x86-64, a local has a
 home in the frame, and each statement of MIR loads what it needs
 and stores its result. ARM64 has instructions that make this shorter, and these are used:
 
+- A local has no home if it gets a number by plain arithmetic, a comparison, a cast, an address or a field of another local,
+  and only what comes right after reads it, once ("Values that wait", below).
 - A home is read or written by one `ldr` or `str` through `sp`, if it is at a multiple of the access's size and at most
   2,047 of these above `sp`. From a function's first instructions to its return, `sp` stays as far below `x29` as the
   frame is large. For any other home, `x29` minus its depth goes in a register first.
@@ -237,6 +239,28 @@ a multiple of its size. An `str` doesn't, so only the proof finds a store that l
 and words at the last offset in reach from `sp` and from `x29`, and at the first beyond each. `tests/trace_slots.py` runs it in
 QEMU one instruction at a time, compares the whole frame after each, and shows which instruction wrote which word.
 
+### Values that wait
+
+MIR has a statement for each step of `x * 8 + y < z`, and so a local for each result, which one later statement reads.
+Such a value isn't stored. The assignment gives no code, the value waits (`overlay/bootstrap/backend/src/Waiting.antt`),
+and the statement that reads it computes it, into the register where it's needed. Several can wait at once, also for each
+other, until a statement has code. That one takes them all, and nothing waits past it. A load never waits, and neither
+does anything that could change what others see. So no instruction runs between the place where MIR computes a value and the
+one where the code does. The frame still has room for each of these locals, which stays unused.
+
+`Choice.antt` beside it chooses these locals, with a look at the whole function. **Nothing is proved about the choice**, as
+nothing depends on it: for any list of locals without a home, either the function's code does what MIR says, or there is no
+code (`compiled_simulates` in `bootstrap/proof/src/Functions.antt`), and then `compiled_in` compiles the
+function again with a home for each local. What a frame holds is claimed only of locals that have a home (`has_values`),
+and of a value that waits, that its word comes to what the local has (`Waits` in `overlay/bootstrap/proof/src/Waiting.antt`).
+
+If a function had to be compiled again, the choice was wrong. The program is right, but slower than it could be.
+`assemble.sh` prints how many these were, and lists them in the file `wrong_choices`, beside `stubs`, with the locals that
+were read where their values didn't wait. `tests/run_programs.sh` fails if there is one. `tests/programs/Folded.antt` has
+functions in which values have to wait, and ones where they can't: read twice, after a store to what they are computed
+from, in another branch, in a loop's next turn, and after a call. The test compares which locals have no home, and runs
+the program.
+
 ## The passes over MIR
 
 `recheck.sh` doesn't compile the MIR that was proved, but MIR that `overlay/bootstrap/passes` makes of it:
@@ -285,12 +309,12 @@ For the server under "What was run", with 8,060 functions and the code as it is 
 | | Without the passes | With them |
 |---|---|---|
 | Functions in the executable | 8,060 | 1,082 |
-| Instructions for one step of its work, with 1, 8 and 16 streams | 1.84, 3.61 and 6.33 million | 0.83, 1.52 and 2.67 million |
-| Instructions to read a prompt of 112 KB | 292 million | 103 million |
-| Bytes of the executable | 4.6 million | 4.5 million |
+| Instructions for one step of its work, with 1, 8 and 16 streams | 1.74, 3.37 and 5.94 million | 0.76, 1.37 and 2.34 million |
+| Instructions to read a prompt of 112 KB | 270 million | 85 million |
+| Bytes of the executable | 4.6 million | 4.3 million |
 | The largest frame | 169,104 bytes | 162,096 bytes |
 | The deepest chain of calls, with one round of each recursion | 465,920 bytes | 472,224 bytes |
-| Processor time of `recheck.sh` | 17 minutes | 17 minutes |
+| Processor time of `recheck.sh`, before values waited | 17 minutes | 17 minutes |
 | Memory of its largest process | 4.5 GB | 4.7 GB |
 
 `assemble.sh` alone, as `tests/run_programs.sh` uses it, compiles the MIR that it gets, without passes.

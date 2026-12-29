@@ -25,6 +25,7 @@ from RattleMini.Frames use Home, Plan, result_depth, spare_depth
 from RattleMini.Item use Item, Places, routine_item
 from RattleMini.Objects use object, size
 use RattleMini.Operands
+from RattleMini.Waiting use Waiting, waits_for
 use RattleMini.Words as Words
 from RattleMini.Words use
     Command, Word, above, address_of, below, binary, load, number, skip, subtract, ◌⨾◌
@@ -246,9 +247,12 @@ mod _ (context : Context) (plan : Plan) (places : Places) where
       call_code places plan (address_of (routine_item routine)) passed result ++ keep_result plan.size result
 
   -- `result` is the function's result type.
-  unfoldable pub return_code : (result : Concrete) → Operand → Option Code
-  return_code result a = elim (is_word result) [
-    | true ↦ bind (as_word context plan a) λ it. some (put plan.size 0 it ++ leave)
+  unfoldable pub return_code : (result : Concrete) → List Waiting → Operand → Option Code
+  return_code result waiting a = elim (is_word result) [
+    | true ↦ elim (waits_for waiting a) [
+      | some it ↦ some (into plan.size places it.number.low 0 ++ leave)
+      | none ↦ bind (as_word context plan a) λ it. some (put plan.size 0 it ++ leave)
+    ]
     | false ↦
         bind
           (Operands.write context plan places a (object (load Bits64 (below result_depth)) result))

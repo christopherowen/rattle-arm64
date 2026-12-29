@@ -1,0 +1,193 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- New for ARM64.
+
+-- A result that waits is what reading it from a home would give.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌/◌, ◌<◌, ◌≤◌, ◌^◌
+from Rattle.assembler.specs.Instructions use Bits16, Bits32, Bits64, Bits8, Width
+from Rattle.assembler.specs.Lemmas.Bytes use load-lt
+from Rattle.assembler.specs.Words use byte_count
+from RattleFunction.Proofs.Blocks use by_test
+from RattleIntegers.Integer use modulo, negsuc, pos, ℤ
+from RattleLanguage.Syntax use IntTy, Ty, i128, non_null, raw_pointer, u128, u16, u32, u64, u8
+from RattleLanguage.Types use Concrete, Declarations, scalar
+from RattleLanguage.Value use
+    Pointer, Provenance, Value, bool, fits, int, is_signed, ptr, to_bits, width
+from RattleMini.Numbers use Number
+from RattleMini.Waiting use as_read, is_within, waits_as
+from RattleMini.Words use Word
+use RattleMini.Words
+from RattleMiniProof.Arithmetic use GivesValue, extended_denotes
+from RattleMiniProof.Machine.Meaning use CanCompute, joined, value
+from RattleMiniProof.Machine.Scene use Denotes, Scene, value_in
+from RattleMiniProof.Objects.Claims use IsOf
+from RattleMiniProof.Objects.Scalars use IsUsable, number_of
+from RattleMiniProof.Simple.Wholes use is_bool, is_int, is_non_null, is_raw
+from native.Bits use bit_and-le_left, bit_and-le_right, two-pow-le-two-pow
+from std.Bool use Bool, cond, false, true
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+fits_in : (w : Width) (bits n : ℕ) → n < 256 ^ byte_count w → 8 * byte_count w ≤ bits → n < 2 ^ bits
+fits_in Bits8 bits n small fits = omega only (small, two-pow-le-two-pow 8 bits (omega only fits))
+fits_in Bits16 bits n small fits = omega only (small, two-pow-le-two-pow 16 bits (omega only fits))
+fits_in Bits32 bits n small fits = omega only (small, two-pow-le-two-pow 32 bits (omega only fits))
+fits_in Bits64 bits n small fits = omega only (small, two-pow-le-two-pow 64 bits (omega only fits))
+
+low_part : (w : Width) (n : ℕ) → n % 2 ^ (8 * byte_count w) < 256 ^ byte_count w
+low_part Bits8 _ = omega
+low_part Bits16 _ = omega
+low_part Bits32 _ = omega
+low_part Bits64 _ = omega
+
+test_fits : (bits : ℕ) (passes : Bool) → 8 ≤ bits → cond passes 1 0 < 2 ^ bits
+test_fits bits true fits = omega only (two-pow-le-two-pow 8 bits fits)
+test_fits bits false fits = omega only (two-pow-le-two-pow 8 bits fits)
+
+mod _ (scene : Scene) where
+  pub word_is_within : (bits : ℕ) (it : Word)
+      → 8 ≤ bits
+      → is_within bits it ≡ true
+      → value_in scene it < 2 ^ bits
+  unfolding is_within value
+  word_is_within bits (Words.binary Words.is_equal _ _) fits _ = test_fits bits _ fits
+  word_is_within bits (Words.binary Words.is_below _ _) fits _ = test_fits bits _ fits
+  word_is_within bits (Words.binary Words.is_less _ _) fits _ = test_fits bits _ fits
+  word_is_within bits (Words.load w address) _ is =
+      fits_in w bits _ (load-lt (byte_count w) (value_in scene address) scene.bytes)
+        (grind_qf only is)
+  word_is_within bits (Words.unary (Words.zero_extend w) a) _ is =
+      fits_in w bits _ (low_part w (value_in scene a)) (grind_qf only is)
+  word_is_within bits (Words.binary Words.and a b) fits is =
+      let either : (is_within bits a ≡ true) ⊎ (is_within bits b ≡ true) = grind_qf only is in
+      elim either [
+        | inl first ↦
+            omega only (word_is_within bits a fits first,
+              bit_and-le_left (value_in scene a) (value_in scene b))
+        | inr second ↦
+            omega only (word_is_within bits b fits second,
+              bit_and-le_right (value_in scene a) (value_in scene b))
+      ]
+  word_is_within _ _ _ never = absurd (cc only never)
+
+  unsigned_word : (ty : IntTy) (n : ℤ) (low high : ℕ)
+      → is_signed ty ≡ false
+      → width ty ≤ 64
+      → fits ty n ≡ true
+      → low < 2 ^ width ty
+      → joined low high % 256 ^ (width ty / 8) ≡ to_bits ty n % 256 ^ (width ty / 8)
+      → low ≡ modulo n (2 ^ 128)
+  unsigned_word u128 _ _ _ _ never _ _ _ = absurd (omega only never)
+  unsigned_word u8 (pos _) _ _ _ _ small is_low same = grind_qf only (small, is_low, same)
+  unsigned_word u16 (pos _) _ _ _ _ small is_low same = grind_qf only (small, is_low, same)
+  unsigned_word u32 (pos _) _ _ _ _ small is_low same = grind_qf only (small, is_low, same)
+  unsigned_word u64 (pos _) _ _ _ _ small is_low same = grind_qf only (small, is_low, same)
+  unsigned_word _ (pos _) _ _ never _ _ _ _ = absurd (cc only never)
+  unsigned_word _ (negsuc _) _ _ unsigned _ small _ _ = absurd (grind_qf only (unsigned, small))
+
+  read_int : (ty : IntTy) (it : Number) (n : ℤ)
+      → (8 ≤ width ty) × (width ty ≤ 64)
+      → fits ty n ≡ true
+      → GivesValue scene it (int ty n)
+      → Denotes scene (as_read ty it) n
+  unfolding as_read CanCompute value
+  read_int ty it n room small gives =
+      by_test (is_signed ty) (λ signed. rw signed (extended_denotes ty small gives))
+        λ unsigned. rw unsigned (
+          by_test (is_within (width ty) it.low)
+            (λ within. rw within (record {
+              low = gives.low;
+              high = tt;
+              has_value =
+                  omega only (
+                    unsigned_word ty n (value_in scene it.low) (value_in scene it.high) unsigned
+                      room.1 small (word_is_within (width ty) it.low room.0 within) gives.has_bits);
+            }))
+            λ is_not. rw is_not (extended_denotes ty small gives))
+
+  waits_int : (ty own : IntTy)
+      → waits_as (scalar (Ty.int ty)) ≡ some own
+      → (ty ≡ own) × (8 ≤ width ty) × (width ty ≤ 64)
+  unfolding waits_as
+  waits_int u128 _ never = absurd (cc only never)
+  waits_int i128 _ never = absurd (cc only never)
+  waits_int _ _ found = (some-injective _ _ found, omega, omega)
+
+  bool_as_int : (b : Bool) (it : Number)
+      → GivesValue scene it (bool b)
+      → GivesValue scene it (int u8 (pos (cond b 1 0)))
+  bool_as_int true _ gives =
+      record { low = gives.low; high = gives.high; has_bits = omega only gives.has_bits }
+  bool_as_int false _ gives =
+      record { low = gives.low; high = gives.high; has_bits = omega only gives.has_bits }
+
+  bool_fits : (b : Bool) → fits u8 (pos (cond b 1 0)) ≡ true
+  bool_fits true = refl
+  bool_fits false = refl
+
+  of_pointer : (p : Pointer) (it : Number)
+      → p.address < 2 ^ 64
+      → GivesValue scene it (ptr p)
+      → Denotes scene (as_read u64 it) (pos p.address)
+  of_pointer p it small gives =
+      read_int u64 it (pos p.address) omega (grind_qf only small) (record {
+        low = gives.low;
+        high = gives.high;
+        has_bits = omega only gives.has_bits;
+      })
+
+  pub reads_result :
+      (declarations : Declarations) {Public : Provenance → Type 0} (v : Value) (ty : Concrete)
+      (own : IntTy) (it : Number) (n : ℤ)
+      → waits_as ty ≡ some own
+      → IsOf declarations v ty
+      → number_of v ≡ some n
+      → IsUsable Public v
+      → GivesValue scene it v
+      → Denotes scene (as_read own it) n
+  unfolding waits_as
+  reads_result declarations v (scalar (Ty.int ty)) own it n waits is_of is_number usable gives =
+      let (same, low, high) = waits_int ty own waits in
+      let (m, is_value) = is_int declarations ty v is_of in
+      let is_n : m ≡ n = cc only (ap number_of (sym is_value) ∙ is_number) in
+      subst (λ t. Denotes scene (as_read t it) n) same (
+        read_int ty it n (low, high) (rw (is_value, is_n) at usable) (rw (is_value, is_n) at gives))
+  reads_result declarations v (scalar Ty.bool) own it n waits is_of is_number _ gives =
+      let (b, is_value) = is_bool declarations v is_of in
+      let is_n : pos (cond b 1 0) ≡ n = cc only (ap number_of (sym is_value) ∙ is_number) in
+      subst (λ t. Denotes scene (as_read t it) n) (some-injective u8 own waits) (
+        subst (Denotes scene (as_read u8 it)) is_n (
+          read_int u8 it _ omega (bool_fits b) (bool_as_int b it (rw is_value at gives))))
+  reads_result declarations v (scalar raw_pointer) own it n waits is_of is_number usable gives =
+      let (p, is_value) = is_raw declarations v is_of in
+      let is_n : pos p.address ≡ n = cc only (ap number_of (sym is_value) ∙ is_number) in
+      subst (λ t. Denotes scene (as_read t it) n) (some-injective u64 own waits) (
+        subst (Denotes scene (as_read u64 it)) is_n (
+          of_pointer p it (rw is_value at usable).1 (rw is_value at gives)))
+  reads_result declarations v (scalar non_null) own it n waits is_of is_number usable gives =
+      let (p, is_value) = is_non_null declarations v is_of in
+      let is_n : pos p.address ≡ n = cc only (ap number_of (sym is_value) ∙ is_number) in
+      subst (λ t. Denotes scene (as_read t it) n) (some-injective u64 own waits) (
+        subst (Denotes scene (as_read u64 it)) is_n (
+          of_pointer p it (rw is_value at usable).1 (rw is_value at gives)))
+  reads_result _ _ (scalar _) _ _ _ never _ _ _ _ = absurd (cc only never)
+  reads_result _ _ _ _ _ _ never _ _ _ _ = absurd (cc only never)
+
+pub has_a_number : (declarations : Declarations) (v : Value) (ty : Concrete) (own : IntTy)
+    → waits_as ty ≡ some own
+    → IsOf declarations v ty
+    → (n : ℤ) × (number_of v ≡ some n)
+unfolding waits_as
+has_a_number declarations v (scalar (Ty.int ty)) _ _ is_of =
+    let (n, same) = is_int declarations ty v is_of in (n, ap number_of same)
+has_a_number declarations v (scalar Ty.bool) _ _ is_of =
+    let (b, same) = is_bool declarations v is_of in (_, ap number_of same)
+has_a_number declarations v (scalar raw_pointer) _ _ is_of =
+    let (p, same) = is_raw declarations v is_of in (_, ap number_of same)
+has_a_number declarations v (scalar non_null) _ _ is_of =
+    let (p, same) = is_non_null declarations v is_of in (_, ap number_of same)
+has_a_number _ _ (scalar _) _ never _ = absurd (cc only never)
+has_a_number _ _ _ _ never _ = absurd (cc only never)

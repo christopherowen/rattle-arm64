@@ -1,0 +1,354 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- New for ARM64.
+
+-- Chooses the locals whose values wait, as `Waiting.antt` has it.
+--
+-- Nothing is proved of this, and nobody has to trust it. A chosen local has no home, so code that
+-- reads it where it doesn't wait is invalid. Then the function is compiled again, with none chosen.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+from RattleDenotation.Context use Context
+from RattleLanguage.Options use is_some
+from RattleLanguage.Syntax use
+    Arms, BinaryOp, Body, FunctionRef, GenericArg, Local, Mask, Operand, Place, Rvalue, Statement,
+    Ty, VectorOp, add, address_of, addr, align_from, all_ones_if, arm, assign, binary, bit_and,
+    bit_cast, bit_or, bit_xor, block, bulk, call, cast, choose_bits, construct,
+    copy, deref, distance, div, each_lane, element_of, eq, extract, field_of,
+    first_lanes, fold, from_array, from_table, function, function_pointer, further, gather, ge,
+    get_lane, gt, indirect, indirect_c, int, intrinsic, is_same, le, load, loop, lt,
+    masked_load, masked_store, method, mul, mul_add, ne, neg, not, offset, operand,
+    otherwise, read_constant, reinterpret, rem, return, rounding_cast, saturating,
+    saturating_cast, scatter, set_bits, set_lane, sha256_rounds, sha256_schedule, shl, shr, shuffle,
+    shuffle_by, size_from, skip, static_pointer, store, strict, sub, swizzle, switch, table_part,
+    to_array, to_bitmask, to_bools, top_bits, true_lanes, truncating_cast, unaligned, unary,
+    variant_at, variant_of, vector, with_storage, with_witness, wrapping,
+    ◌⨾◌
+from RattleLanguage.Value use is_signed
+from RattleMini.Frames use Plan
+from RattleMini.Item use Places
+from RattleMini.Waiting use scalar_of, waits_as
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, false, not as opposite, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use none, some
+
+-- ---- A number for each local, which is 0 if nothing was added to it
+
+pub data Tally : Type 0 where
+  empty : Tally
+  node : (own : ℕ) (odd even : Tally) → Tally  -- of 0, and of the numbers after it by turns
+
+abbrev pub levels : ℕ
+levels = 24
+
+unfoldable pub own_of : Tally → ℕ
+own_of empty = 0
+own_of (node own _ _) = own
+
+unfoldable pub odd_of : Tally → Tally
+odd_of empty = empty
+odd_of (node _ odd _) = odd
+
+unfoldable pub even_of : Tally → Tally
+even_of empty = empty
+even_of (node _ _ even) = even
+
+unfoldable pub add_within : (depth amount index : ℕ) → Tally → Tally
+add_within zero _ _ tally = tally
+add_within (suc more) amount zero tally =
+    node (own_of tally + amount) (odd_of tally) (even_of tally)
+add_within (suc more) amount (suc n) tally = elim (eqb (n % 2) 0) [
+  | true ↦
+      node (own_of tally) (add_within more amount (n / 2) (odd_of tally)) (even_of tally)
+  | false ↦
+      node (own_of tally) (odd_of tally) (add_within more amount (n / 2) (even_of tally))
+]
+
+unfoldable pub entry_within : (depth index : ℕ) → Tally → ℕ
+entry_within _ _ empty = 0
+entry_within zero _ (node _ _ _) = 0
+entry_within (suc more) zero (node own _ _) = own
+entry_within (suc more) (suc n) (node _ odd even) = elim (eqb (n % 2) 0) [
+  | true ↦ entry_within more (n / 2) odd
+  | false ↦ entry_within more (n / 2) even
+]
+
+unfoldable pub added : (amount index : ℕ) → Tally → Tally
+added amount index tally = add_within levels amount index tally
+
+unfoldable pub entry : Tally → (index : ℕ) → ℕ
+entry tally index = entry_within levels index tally
+
+-- ---- How often each local is read and written
+
+abbrev pub for_write : ℕ
+for_write = 2 ^ 32
+
+abbrev pub once_each : ℕ
+once_each = for_write + 1
+
+unfoldable pub read_of : List Operand → Tally → Tally
+read_of [] tally = tally
+read_of (copy index ∷ rest) tally = read_of rest (added 1 index tally)
+read_of (_ ∷ rest) tally = read_of rest tally
+
+unfoldable pub of_place : Place → List Operand
+of_place (deref pointer _) = [ pointer ]
+of_place (field_of whole _ _) = of_place whole
+of_place (element_of whole index) = index ∷ of_place whole
+of_place (further first count) = count ∷ of_place first
+of_place (unaligned inner) = of_place inner
+
+unfoldable pub of_arguments : List GenericArg → List Operand
+of_arguments [] = []
+of_arguments (from_table a ∷ rest) = a ∷ of_arguments rest
+of_arguments (table_part a _ ∷ rest) = a ∷ of_arguments rest
+of_arguments (_ ∷ rest) = of_arguments rest
+
+unfoldable pub of_callee : FunctionRef → List Operand
+of_callee (function _ arguments) = of_arguments arguments
+of_callee (method witness _ _ arguments) = of_arguments (witness ∷ arguments)
+of_callee (indirect a) = [ a ]
+of_callee (indirect_c a) = [ a ]
+
+unfoldable pub of_rvalue : Rvalue → List Operand
+of_rvalue (operand a) = [ a ]
+of_rvalue (unary _ _ a) = [ a ]
+of_rvalue (binary _ _ a b) = [ a, b ]
+of_rvalue (mul_add _ _ a b c) = [ a, b, c ]
+of_rvalue (cast _ _ a) = [ a ]
+of_rvalue (truncating_cast _ _ a) = [ a ]
+of_rvalue (saturating_cast _ _ a) = [ a ]
+of_rvalue (bit_cast _ _ a) = [ a ]
+of_rvalue (rounding_cast _ _ _ a) = [ a ]
+of_rvalue (choose_bits _ a) = [ a ]
+of_rvalue (construct _ _ fields) = fields
+of_rvalue (extract a _ _) = [ a ]
+of_rvalue (variant_of a) = [ a ]
+of_rvalue (load it) = of_place it
+of_rvalue (address_of it) = of_place it
+of_rvalue (variant_at it) = of_place it
+of_rvalue (size_from it) = of_arguments [ it ]
+of_rvalue (align_from it) = of_arguments [ it ]
+of_rvalue (is_same a b) = of_arguments [ a, b ]
+of_rvalue (function_pointer name) = of_callee name
+of_rvalue (intrinsic _ operands) = operands
+of_rvalue _ = []
+
+unfoldable pub of_mask : Mask → List Operand
+of_mask (true_lanes a) = [ a ]
+of_mask (top_bits a) = [ a ]
+of_mask (set_bits a) = [ a ]
+of_mask (first_lanes a) = [ a ]
+
+unfoldable pub of_vector : VectorOp → List Operand
+of_vector (each_lane rvalue) = of_rvalue rvalue
+of_vector (all_ones_if rvalue) = of_rvalue rvalue
+of_vector (VectorOp.select mask a b) = a ∷ b ∷ of_mask mask
+of_vector (fold _ a b) = [ a, b ]
+of_vector (get_lane a b) = [ a, b ]
+of_vector (set_lane a b c) = [ a, b, c ]
+of_vector (shuffle a b _) = [ a, b ]
+of_vector (shuffle_by a b c) = [ a, b, c ]
+of_vector (swizzle _ a b) = [ a, b ]
+of_vector (to_bools mask) = of_mask mask
+of_vector (to_bitmask a) = [ a ]
+of_vector (from_array a) = [ a ]
+of_vector (to_array a) = [ a ]
+of_vector (reinterpret a) = [ a ]
+of_vector (masked_load mask a b) = a ∷ b ∷ of_mask mask
+of_vector (gather mask a b) = a ∷ b ∷ of_mask mask
+of_vector (masked_store mask a b) = a ∷ b ∷ of_mask mask
+of_vector (scatter mask a b) = a ∷ b ∷ of_mask mask
+of_vector (sha256_rounds a b) = [ a, b ]
+of_vector (sha256_schedule a) = [ a ]
+of_vector _ = []
+
+unfoldable pub written : (index : Local) → List Operand → Tally → Tally
+written index operands tally = read_of operands (added for_write index tally)
+
+unfoldable mutual
+  pub uses : Body → Tally → Tally
+  uses skip tally = tally
+  uses (first ⨾ rest) tally = uses rest (uses_of first tally)
+
+  pub uses_of : Statement → Tally → Tally
+  uses_of (assign to rvalue) tally = written to (of_rvalue rvalue) tally
+  uses_of (store to a) tally = read_of (a ∷ of_place to) tally
+  uses_of (vector to op) tally = written to (of_vector op) tally
+  uses_of (bulk to _ operands) tally = written to operands tally
+  uses_of (call to name arguments) tally = written to (of_callee name ++ arguments) tally
+  uses_of (read_constant to it _ _) tally = written to (of_arguments [ it ]) tally
+  uses_of (with_storage to _ body) tally = uses body (written to [] tally)
+  uses_of (with_witness a _ _ _ body) tally = uses body (read_of [ a ] tally)
+  uses_of (Statement.cond a on_true on_false) tally =
+      uses on_false (uses on_true (read_of [ a ] tally))
+  uses_of (switch a arms) tally = uses_of_arms arms (read_of [ a ] tally)
+  uses_of (block body) tally = uses body tally
+  uses_of (loop body) tally = uses body tally
+  uses_of (return a) tally = read_of [ a ] tally
+  uses_of _ tally = tally
+
+  pub uses_of_arms : Arms → Tally → Tally
+  uses_of_arms (arm _ body rest) tally = uses_of_arms rest (uses body tally)
+  uses_of_arms (otherwise body) tally = uses body tally
+
+-- ---- What can wait, and who reads what waits
+
+-- Whether the code of an operator computes each operand just once.
+unfoldable pub takes_once : BinaryOp → (is_unsigned : Bool) → Bool
+takes_once (add saturating) _ = false
+takes_once (sub saturating) _ = false
+takes_once (mul saturating) _ = false
+takes_once (add _) _ = true
+takes_once (sub _) _ = true
+takes_once (mul _) _ = true
+takes_once (div strict) is_unsigned = is_unsigned
+takes_once (rem strict) is_unsigned = is_unsigned
+takes_once (shl strict) _ = true
+takes_once (shl wrapping) _ = true
+takes_once (shr strict) _ = true
+takes_once (shr wrapping) _ = true
+takes_once bit_and _ = true
+takes_once bit_or _ = true
+takes_once bit_xor _ = true
+takes_once eq _ = true
+takes_once ne _ = true
+takes_once lt _ = true
+takes_once le _ = true
+takes_once gt _ = true
+takes_once ge _ = true
+takes_once _ _ = false
+
+unfoldable pub is_unsigned : Ty → Bool
+is_unsigned (int ty) = opposite (is_signed ty)
+is_unsigned Ty.usize = true
+is_unsigned _ = false
+
+-- The operands that an rvalue may read where they wait.
+unfoldable pub read_waiting : Rvalue → List Operand
+read_waiting (operand a) = [ a ]
+read_waiting (unary not _ a) = [ a ]
+read_waiting (unary (neg) _ a) = [ a ]
+read_waiting (binary op ty a b) = elim (takes_once op (is_unsigned ty)) [
+  | true ↦ [ a, b ]
+  | false ↦ []
+]
+read_waiting (cast _ _ a) = [ a ]
+read_waiting (truncating_cast _ _ a) = [ a ]
+read_waiting (bit_cast _ _ a) = [ a ]
+read_waiting (load it) = of_place it
+read_waiting (address_of it) = of_place it
+read_waiting (intrinsic offset operands) = operands
+read_waiting (intrinsic distance operands) = operands
+read_waiting (intrinsic addr operands) = operands
+read_waiting _ = []
+
+-- What isn't worth a home, if just one statement reads it.
+unfoldable pub may_wait : Rvalue → Bool
+may_wait (operand (copy _)) = true
+may_wait (unary not _ _) = true
+may_wait (unary (neg) _ _) = true
+may_wait (binary op ty _ _) = takes_once op (is_unsigned ty)
+may_wait (cast _ _ _) = true
+may_wait (truncating_cast _ _ _) = true
+may_wait (bit_cast _ _ _) = true
+may_wait (address_of _) = true
+may_wait (extract _ _ _) = true
+may_wait (variant_of _) = true
+may_wait (static_pointer _) = true
+may_wait (intrinsic offset _) = true
+may_wait (intrinsic distance _) = true
+may_wait (intrinsic addr _) = true
+may_wait _ = false
+
+-- With more keys, the code computes it for each.
+unfoldable pub has_one_key : Arms → Bool
+has_one_key (arm [ _ ] _ (otherwise _)) = true
+has_one_key (otherwise _) = true
+has_one_key _ = false
+
+-- ---- The choice
+
+-- How many values one statement may compute. The code keeps what it is at in the 256 bytes below
+-- the frame.
+abbrev pub most_waiting : ℕ
+most_waiting = 8
+
+pub record State : Type 0 where
+  pub chosen : Tally
+  pub wanted : List Operand  -- what may wait for the statements after this point
+  pub room : ℕ  -- how many more
+
+unfoldable pub is_wanted : Local → List Operand → Bool
+is_wanted _ [] = false
+is_wanted it (copy index ∷ rest) = elim (eqb index it) [ true ↦ true | false ↦ is_wanted it rest ]
+is_wanted it (_ ∷ rest) = is_wanted it rest
+
+mod _ (context : Context) (plan : Plan) (places : Places) (parameters : ℕ) (tally : Tally) where
+  unfoldable pub can_wait : Local → Rvalue → Bool
+  can_wait to rvalue = elim (may_wait rvalue) [
+    | false ↦ false
+    | true ↦ elim (leb parameters to && eqb (entry tally to) once_each) [
+      | false ↦ false
+      | true ↦ elim (plan.home to) [
+        | none ↦ false
+        | some home ↦
+            is_some (waits_as home.type) && is_some (scalar_of context plan places [] rvalue)
+      ]
+    ]
+  ]
+
+  abbrev pub from_here : List Operand → Tally → State
+  from_here wanted chosen = record { chosen = chosen; wanted = wanted; room = most_waiting }
+
+  unfoldable mutual
+    pub choose : Body → Tally → State
+    choose skip chosen = from_here [] chosen
+    choose (first ⨾ rest) chosen = choose_at first (choose rest chosen)
+
+    pub choose_at : Statement → (later : State) → State
+    choose_at (assign to rvalue) later = elim (ltb 0 later.room && is_wanted to later.wanted) [
+      | false ↦ from_here (read_waiting rvalue) later.chosen
+      | true ↦ elim (can_wait to rvalue) [
+        | false ↦ from_here (read_waiting rvalue) later.chosen
+        | true ↦ record {
+            chosen = added 1 to later.chosen;
+            wanted = read_waiting rvalue ++ later.wanted;
+            room = later.room - 1;
+          }
+      ]
+    ]
+    choose_at (with_storage _ _ body) later = from_here [] (choose body later.chosen).chosen
+    choose_at (Statement.cond a on_true on_false) later =
+        from_here [ a ] (choose on_true (choose on_false later.chosen).chosen).chosen
+    choose_at (switch a arms) later =
+        from_here (elim (has_one_key arms) [ true ↦ [ a ] | false ↦ [] ])
+          (choose_arms arms later.chosen)
+    choose_at (loop body) later = from_here [] (choose body later.chosen).chosen
+    -- A block makes no code of its own.
+    choose_at (block body) later = choose body later.chosen
+    choose_at (store to a) later = from_here (a ∷ of_place to) later.chosen
+    choose_at (return a) later = from_here [ a ] later.chosen
+    choose_at _ later = from_here [] later.chosen
+
+    pub choose_arms : Arms → Tally → Tally
+    choose_arms (arm _ body rest) chosen = (choose body (choose_arms rest chosen)).chosen
+    choose_arms (otherwise body) chosen = (choose body chosen).chosen
+
+-- The plan has a home for each local.
+unfoldable pub chosen_in : Context → Plan → Places → (parameters : ℕ) → Body → Tally
+chosen_in context plan places parameters body =
+    (choose context plan places parameters (uses body empty) body empty).chosen
+
+-- The plan without the homes of those.
+unfoldable pub without_homes : Plan → Tally → Plan
+without_homes plan chosen = record plan {
+  home = λ index. elim (entry chosen index) [ zero ↦ plan.home index | suc _ ↦ none ];
+  waits = λ index. elim (entry chosen index) [
+    | zero ↦ none
+    | suc _ ↦ elim (plan.home index) [ some home ↦ some home.type | none ↦ none ]
+  ];
+}

@@ -41,9 +41,11 @@ from RattleMiniProof.Host use runner_of
 from RattleMiniProof.Invariant use Activation, At, Heap, Ready
 from RattleMiniProof.Machine.Placed use
     first_of, past, rest_of, size_of-join
+from RattleMiniProof.Waiting use still_waits
 from RattleTrees.Node use choose, fin, ◌⊕◌
 from RattleTrees.Proofs.Tree use again, pure-bind, step-bind
 from RattleTrees.Tree use Tree, pure, ◌>>=◌
+from std.List use []
 from std.Logic use inl, inr
 from std.Option use none
 from std.Path use ap, refl, subst⁻¹, ◌≡◌
@@ -68,7 +70,8 @@ mod _ {linked : Linked} (this : Activation linked) where
     pub inner :
         Spans this
           (with_exit this (position + jump_size) here)
-          (body_code this (with_exit this (position + jump_size) here) body (position + jump_size))
+          (body_code this (with_exit this (position + jump_size) here) [] body
+            (position + jump_size))
           from
           (position + jump_size)
     pub distance : ℕ
@@ -78,12 +81,13 @@ mod _ {linked : Linked} (this : Activation linked) where
     pub is_last : back + (position + jump_size) ≡ here.end
 
   pub is_loop : (here : Position this) (body : Body) (from position : ℕ)
-      → Spans this here (statement_code this here (loop body) position) from position
+      → Spans this here (statement_code this here [] (loop body) position) from position
       → IsLoop here body from position
   unfolding run_statement
   is_loop here body from position code =
       let inner =
-        body_code this (with_exit this (position + jump_size) here) body (position + jump_size) in
+        body_code this (with_exit this (position + jump_size) here) [] body
+          (position + jump_size) in
       let distance = size_of inner + jump_size in
       let sized = behind_size distance (rest_of code.is_at) in
       let ends : from + size_of inner + (position + jump_size) ≡ here.end =
@@ -144,17 +148,19 @@ mod _ {linked : Linked} (this : Activation linked) (goal : Goal (runner_of this.
       → Continues this goal (record here { scope = it.inner }) position (ending this it rest)
   continues_in_storage ty it (normally locals) h pc s (is_end, ready) =
       storage_is_freed this goal here.scope rest locals h pc s ty it (normally locals) ready
-        λ later outside. continues (normally locals) later pc s (is_end, outside)
+        λ later _ outside. continues (normally locals) later pc s (is_end, outside)
   continues_in_storage ty it (exiting count locals) h pc s (target, is_exit, is_end, ready) =
       storage_is_freed this goal here.scope rest locals h pc s ty it (exiting count locals) ready
-        λ later outside.
+        λ later _ outside.
           continues (exiting count locals) later pc s (target, is_exit, is_end, outside)
   continues_in_storage ty it (returning value) h pc s leaves =
       storage_is_freed this goal here.scope rest leaves.locals h pc s ty it (returning value)
         leaves.ready
-        λ later outside. continues (returning value) later pc s (record {
+        λ later grows outside. continues (returning value) later pc s (record {
           source = leaves.source;
           locals = leaves.locals;
+          waiting = leaves.waiting;
+          waits = still_waits this leaves.waits grows;
           code = leaves.code;
           is_code = leaves.is_code;
           is_at = leaves.is_at;
@@ -166,7 +172,7 @@ mod _ {linked : Linked} (this : Activation linked)
     (origin : State (the_processor (runner_of this.host))) (here : Position this) (position : ℕ)
     (rest : Flow → Computation)
     (continues : Continues this (goal_from this origin) here position rest) (body : Body) (from : ℕ)
-    (code : Spans this here (statement_code this here (loop body) position) from position)
+    (code : Spans this here (statement_code this here [] (loop body) position) from position)
     (after : Continuation this here position rest) where
   -- MIR takes its silent step, and the code jumps back.
   goes_round : (locals : Locals) (h : Heap) (pc : ℕ) (s : Core)

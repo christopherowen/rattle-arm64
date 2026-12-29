@@ -1,8 +1,92 @@
 -- Copyright 2026 Anthropic PBC
 -- SPDX-License-Identifier: Apache-2.0
 --
--- A local may have no home in its function's frame. The frame then says nothing of its value.
+-- A value that only the next statement with code reads has no home in its function's frame. That
+-- statement computes it (`overlay/bootstrap/backend/src/Waiting.antt`).
 
+--- a/bootstrap/assemble.sh
++++ b/bootstrap/assemble.sh
+@@ -19,3 +19,3 @@
+   echo "$2" | evaluate "$1" 'List String' "${@:3}"
+-  tr ';' '\n' < "$1" | grep -oE '(needs|code|stub|missing|constant|data|zeros|local) [^"]*[^" ]' > "$1.lines" || [ $? = 1 ]
++  tr ';' '\n' < "$1" | grep -oE '(needs|again|code|stub|missing|constant|data|zeros|local) [^"]*[^" ]' > "$1.lines" || [ $? = 1 ]
+ }
+@@ -42,3 +42,3 @@
+ # Each line has an item's kind, hash, size, alignment and count of pointers, and then the item.
+-cat Survey*.lines | grep -v '^needs' | sort -u | sort -s -k2,2n > items
++cat Survey*.lines | grep -vE '^(needs|again)' | sort -u | sort -s -k2,2n > items
+ if grep '^missing' items | cut -d' ' -f6- | sed 's/^/error: the program needs, and has no MIR or layout for, /' | grep . >&2; then exit 1; fi
+@@ -47,2 +47,4 @@
+ echo "$(wc -l < stubs) functions aren't compiled, and overflow if they are called; $PWD/stubs lists them" >&2
++cat Survey*.lines | sed -n 's/^again //p' | sort -u > wrong_choices
++echo "$(wc -l < wrong_choices) functions are compiled again with a home for each local; $PWD/wrong_choices lists them, with the locals that are read where their values don't wait" >&2
+ 
+--- a/bootstrap/backend/src/Frames.antt
++++ b/bootstrap/backend/src/Frames.antt
+@@ -42,2 +42,3 @@
+   pub home : Local → Option Home
++  pub waits : Local → Option Concrete  -- the type of a local that has no home
+   pub homes_end : ℕ
+--- a/bootstrap/backend/src/Operands.antt
++++ b/bootstrap/backend/src/Operands.antt
+@@ -48,2 +48,5 @@
+ 
++abbrev pub word_by : Reader → Operand → Option Word
++word_by reads a = bind (reads.number a) λ found. some found.low
++
+ abbrev pub word_at : (table : Word) (offset : ℕ) → Word
+@@ -84,13 +87,17 @@
+ 
+-  unfoldable pub place : Place → Option Object
+-  place (deref pointer ty) =
+-      bind (read_word pointer)
++  -- Its operands are what this finds.
++  unfoldable pub place_by : Reader → Place → Option Object
++  place_by reads (deref pointer ty) =
++      bind (word_by reads pointer)
+         λ address. bind (concrete context ty) λ own. some (object address own)
+-  place (field_of whole variant index) =
+-      bind (place whole) λ it. field context.declarations it variant index
+-  place (element_of whole index) =
+-      bind (place whole) λ it. read_word index >>= element context.declarations it
+-  place (further first count) =
+-      bind (place first) λ it. read_word count >>= advance context.declarations it
+-  place (unaligned inner) = place inner
++  place_by reads (field_of whole variant index) =
++      bind (place_by reads whole) λ it. field context.declarations it variant index
++  place_by reads (element_of whole index) =
++      bind (place_by reads whole) λ it. word_by reads index >>= element context.declarations it
++  place_by reads (further first count) =
++      bind (place_by reads first) λ it. word_by reads count >>= advance context.declarations it
++  place_by reads (unaligned inner) = place_by reads inner
++
++  abbrev pub place : Place → Option Object
++  place = place_by reader
+ 
+--- a/bootstrap/backend/src/Simple.antt
++++ b/bootstrap/backend/src/Simple.antt
+@@ -29,4 +29,4 @@
+ from RattleMini.Operands use
+-    callee_pointer, item_address, local, place, read, read_word, reader, source, table, type_of,
+-    unless_among, word_at, write
++    Reader, callee_pointer, item_address, local, place, place_by, read, read_word, reader, source,
++    table, type_of, unless_among, word_at, write
+ from RattleMini.Statements.Scalars use as_int, computed
+@@ -45,5 +45,5 @@
+ -- An access to a type with no layout aborts.
+-abbrev pub sized_place : Place → Option Object
+-sized_place name = do
+-  it ← place context plan places name
++abbrev pub sized_place_by : Reader → Place → Option Object
++sized_place_by reads name = do
++  it ← place_by context plan places reads name
+   bytes ← size context.declarations it.type
+@@ -52,2 +52,5 @@
+ 
++abbrev pub sized_place : Place → Option Object
++sized_place = sized_place_by (reader context plan places)
++
+ -- What is known of an address whose tag is read. MIR says it of the tag's own address.
 --- a/bootstrap/proof/src/Activation/Assigning.antt
 +++ b/bootstrap/proof/src/Activation/Assigning.antt
 @@ -61,4 +61,5 @@
@@ -19,6 +103,42 @@
 +    has_values = λ local value home is_set is_home.
 +        let has = view.has_values local value home is_set is_home in
          still_has_value this new has grows_reflexive λ address low high.
+@@ -229,2 +230,27 @@
+ 
++  -- The same for one state.
++  pub assigns_here :
++      {goal : Goal (runner_of this.host)} {locals : Locals} {h : Heap} {pc : ℕ} {s : Core}
++      (tree : Tree (Op ⊕ Call) Value) (command : Command) (target : Local) (it : Home)
++      → this.plan.home target ≡ some it
++      → ((next : Value → Computation)
++          → Poised this scope locals h s
++          → ((value : Value) (later : Heap) (t : Core) (now : Poised this scope locals later t)
++              → WritesHome now command it value
++              → At this goal scope.frames (next value) later pc t)
++          → At this goal scope.frames (tree >>= next) h pc s)
++      → (rest : Flow → Computation)
++      → Ready this scope locals h.memory s
++      → ((changed : Locals) (later : Heap) (t : Core)
++          → IsOwed this scope command changed later t
++          → At this goal scope.frames (rest (normally changed)) later pc t)
++      → At this goal scope.frames
++          (tree >>= finish_with this.context (local_types this.f) locals target >>= rest)
++          h pc s
++  assigns_here _ command target it is_home yields rest ready next =
++      poised ready.registers ready.frame λ now. regrouped _ _ rest (
++        yields _ now λ value later t still writes.
++          finishes still target it command value rest is_home writes
++            λ changed owed. next changed later t owed)
++
+   pub assigns :
+@@ -243,5 +269,3 @@
+   assigns tree command target it is_home yields goal locals h pc s rest ready next =
+-      poised ready.registers ready.frame λ now. regrouped _ _ rest (
+-        yields goal locals h pc s _ now λ value later t still writes.
+-          finishes still target it command value rest is_home writes
+-            λ changed owed. next changed later t owed)
++      assigns_here (tree locals) command target it is_home (yields goal locals h pc s) rest ready
++        next
 --- a/bootstrap/proof/src/Control/Arguments/Laying.antt
 +++ b/bootstrap/proof/src/Control/Arguments/Laying.antt
 @@ -250,3 +250,3 @@
@@ -28,7 +148,19 @@
                  let is_same : has.home ≡ home = some-injective _ _ (sym has.is_home ∙ is_home) in
 --- a/bootstrap/proof/src/Control/Plans.antt
 +++ b/bootstrap/proof/src/Control/Plans.antt
-@@ -168,2 +168,7 @@
+@@ -12,4 +12,5 @@
+ from RattleLanguage.Proofs.Options use bind_found, only_if_found
+-from RattleLanguage.Syntax use Function, Ty, local_types
++from RattleLanguage.Syntax use Function, Local, Ty, local_types
+ from RattleLanguage.Types use Concrete
++from RattleMini.Choice use Tally, entry, without_homes
+ from RattleMini.Control use homes_from, in_group, in_groups, plan_for, plan_with
+@@ -23,3 +24,3 @@
+ from std.Logic use inl, inr, ◌⊎◌
+-from std.Option use none, some, some-injective
++from std.Option use Option, none, some, some-injective
+ from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+@@ -168,2 +169,7 @@
  
 +  laid_out : (ty : Ty) (own : Concrete)
 +      → concrete context ty ≡ some own
@@ -36,7 +168,7 @@
 +  laid_out _ _ is_own = ap (λ found. is_some (bind found (layout_of context.declarations))) is_own
 +
    plans : (types : List Ty) (homes : List Home) (end limit bytes : ℕ) (plan : Plan)
-@@ -178,5 +183,12 @@
+@@ -178,5 +184,12 @@
        subst (IsPlanFor context types) same (record {
 -        has_home = λ local ty listed.
 +        has_layouts = λ local ty listed.
@@ -51,7 +183,68 @@
 +                (subst⁻¹ (λ t. concrete context t ≡ some it.type) same is_home.is_own)
 +              ∙ ap is_some has_layout;
          is_home = λ local it is_it.
-@@ -222,12 +234,5 @@
+@@ -191,2 +204,3 @@
+               (sym (finds_element homes a) ∙ is_first) (sym (finds_element homes b) ∙ is_second);
++        has_no_home = λ _ _ never. absurd (cc only never);
+         is_ordered =
+@@ -214,2 +228,56 @@
+ 
++-- Any choice will do. What waits has no home, and has the type that its home had.
++pub still_planned : (context : Context) (types : List Ty) (plan : Plan) (chosen : Tally)
++    → IsPlanFor context types plan
++    → IsPlanFor context types (without_homes plan chosen)
++unfolding without_homes
++still_planned context types plan chosen planned = record {
++  has_layouts = planned.has_layouts;
++  is_home = λ local it is_it. planned.is_home local it (had_home local it is_it);
++  has_no_home = λ local. no_home local (entry chosen local);
++  are_apart = λ a b first second before is_first is_second.
++      planned.are_apart a b first second before (had_home a first is_first)
++        (had_home b second is_second);
++  is_ordered = planned.is_ordered;
++}
++  where
++    home_after : (count : ℕ) → Local → Option Home
++    home_after count local = elim count [ zero ↦ plan.home local | suc _ ↦ none ]
++
++    waits_after : (count : ℕ) → Local → Option Concrete
++    waits_after count local = elim count [
++      | zero ↦ none
++      | suc _ ↦ elim (plan.home local) [ some home ↦ some home.type | none ↦ none ]
++    ]
++
++    was_home : (count : ℕ) (local : Local) (it : Home)
++        → home_after count local ≡ some it
++        → plan.home local ≡ some it
++    was_home zero _ _ is_it = is_it
++    was_home (suc _) _ _ never = absurd (cc only never)
++
++    had_home : (local : Local) (it : Home)
++        → (without_homes plan chosen).home local ≡ some it
++        → plan.home local ≡ some it
++    had_home local = was_home (entry chosen local) local
++
++    typed : (local : Local) (it : Concrete) (found : Option Home)
++        → plan.home local ≡ found
++        → elim found as (λ _. Option Concrete) [ some home ↦ some home.type | none ↦ none ]
++          ≡ some it
++        → (ty : Ty) × (get_elem? types local ≡ some ty) × (concrete context ty ≡ some it)
++    typed local it (some home) is_home same =
++        let (ty, _, listed, is_concrete, _, _, _, _) = planned.is_home local home is_home in
++        (ty, listed, is_concrete ∙ same)
++    typed _ _ none _ never = absurd (cc only never)
++
++    no_home : (local : Local) (count : ℕ) (it : Concrete)
++        → waits_after count local ≡ some it
++        → (home_after count local ≡ none)
++          × (ty : Ty) × (get_elem? types local ≡ some ty) × (concrete context ty ≡ some it)
++    no_home _ zero _ never = absurd (cc only never)
++    no_home local (suc _) it is_it =
++        let (ty, listed, is_concrete) = typed local it (plan.home local) refl is_it in
++        (refl, ty, listed, is_concrete)
++
+ pub planned_can_start :
+@@ -222,12 +290,5 @@
  planned_can_start context f plan result bytes has_values has_result has_size planned =
 -    let laid_out = λ (ty : Ty) (own : Concrete) (is_own : concrete context ty ≡ some own).
 -      ap (λ found. is_some (bind found (layout_of context.declarations))) is_own in
@@ -76,34 +269,537 @@
 +      still_has_value this bytes (frame.has_values local found home is_set is_home) grows
 +        λ _ _ _. refl;
  }
+@@ -475,2 +476,3 @@
+       → ((later : Heap)
++          → Grows this.host.setting h.memory later.memory
+           → Ready this scope locals later.memory s
+@@ -521,2 +523,3 @@
+                     })
++                    grows
+                     (record {
+--- a/bootstrap/proof/src/Control/Tests.antt
++++ b/bootstrap/proof/src/Control/Tests.antt
+@@ -20,2 +20,3 @@
+ from RattleMini.Numbers use Number
++from RattleMini.Operands use Reader
+ from RattleMini.Words use Word, choose, number
+@@ -24,3 +25,3 @@
+ from RattleMiniProof.Arithmetic.Terms use IsLong, long_also, long_of_denotes
+-from RattleMiniProof.Invariant use Activation
++from RattleMiniProof.Invariant use Activation, PublicIn
+ from RattleMiniProof.Machine.Meaning use CanCompute, value
+@@ -28,3 +29,3 @@
+ from RattleMiniProof.Objects.Claims use IsOf
+-from RattleMiniProof.Operands.Reading use reads
++from RattleMiniProof.Operands.Reading use Reads
+ from native.Bool use eqb, ltb
+@@ -144,5 +145,6 @@
+ pub bits_found :
+-    {linked : Linked} {this : Activation linked} (view : View this) (a : Operand)
+-    (found : Bool × Number) (it : Value) (n : ℕ)
+-    → bits_of this.host.places this.context this.plan this.site.result_type a ≡ some found
++    {linked : Linked} {this : Activation linked} (view : View this) {reader : Reader}
++    → Reads this.context view.locals (PublicIn this view.h.memory) (scene_in view) reader
++    → (a : Operand) (found : Bool × Number) (it : Value) (n : ℕ)
++    → bits_of this.host.places this.context this.plan this.site.result_type reader a ≡ some found
+     → Mir.read this.context view.locals a ≡ some it
+@@ -151,3 +153,3 @@
+ unfolding bits_of
+-bits_found {this} view a _ (int own x) n is_found is_read is_bits =
++bits_found {this} view finds a _ (int own x) n is_found is_read is_bits =
+     let (ty, has_type, rest) = bind_found _ _ is_found in
+@@ -157,6 +159,6 @@
+       same_type this.context.declarations own ty x whole is_integer
+-        ((reads view).type a whole (int own x) is_whole is_read) in
+-    let (denotes, small) = (reads view).number a own_number (int own x) x is_number is_read refl in
++        (finds.type a whole (int own x) is_whole is_read) in
++    let (denotes, small) = finds.number a own_number (int own x) x is_number is_read refl in
+     rw (← some-injective _ _ same, ← some-injective _ _ is_bits, ← is_own)
+       (own_bits own x small denotes)
+-bits_found _ _ _ _ _ _ _ is_bits = absurd (cc only is_bits)
++bits_found _ _ _ _ _ _ _ _ is_bits = absurd (cc only is_bits)
+--- a/bootstrap/proof/src/Functions.antt
++++ b/bootstrap/proof/src/Functions.antt
+@@ -20,3 +20,3 @@
+ from RattleLanguage.Proofs.Options use bind_found, only_if_found
+-from RattleLanguage.Syntax use loop
++from RattleLanguage.Syntax use local_types, loop
+ from RattleLanguage.Types use Concrete, instantiate
+@@ -24,3 +24,5 @@
+ from RattleMini.Code use Code, is_valid, ◌++◌
+-from RattleMini.Control use compiled, compiled_in, function_code, or_stub, plan_for, run_body
++from RattleMini.Control use
++    compiled, compiled_in, first_valid, function_code, or_stub, plan_for, planned_code, run_body
++from RattleMini.Frames use Plan
+ from RattleMini.Item use function_item
+@@ -36,3 +38,3 @@
+     Entered, Planned, activation_of, outermost, prologue_runs, stub_runs
+-from RattleMiniProof.Control.Plans use plan_is_right, planned_can_start
++from RattleMiniProof.Control.Plans use plan_is_right, planned_can_start, still_planned
+ from RattleMiniProof.Control.Position use
+@@ -42,4 +44,5 @@
+ from RattleMiniProof.Host use Host, runner_of
+-from RattleMiniProof.Invariant use Activation, world_at
++from RattleMiniProof.Invariant use Activation, IsPlanFor, world_at
+ from RattleMiniProof.Machine.Placed use At, ends_low, first_of, not_invalid, past, rest_of
++from RattleMiniProof.Waiting use nothing_waits
+ from RattleTrees.Tree use ◌>>=◌
+@@ -63,4 +66,4 @@
+         λ locals h _ s is_end ready. at_address (omega only (is_end, code.ends)) (
+-          body_correct this origin body here from position code rest after (continues origin after)
+-            locals h s ready)
++          body_correct this origin body [] here from position code rest after
++            (continues origin after) locals h s (nothing_waits this) ready)
+   continues origin (skips here distance from position rest code after) =
+@@ -88,4 +91,4 @@
+           registers s.bytes steps instructions in
+-      (statement_correct this now (loop body) here from position code rest after
+-          (continues now after) locals h s ready).from.reaches
++      (statement_correct this now (loop body) [] here from position code rest after
++          (continues now after) locals h s (nothing_waits this) ready).from.reaches
+         registers steps instructions shows (omega only)
+@@ -160,3 +163,3 @@
+     body_code result =
+-        run_body host.places planned.context planned.plan result planned.f.body
++        run_body host.places planned.context planned.plan result [] planned.f.body
+           planned.plan.homes_end [] 0
+@@ -196,3 +199,3 @@
+                           forgets entered start _ (
+-                            (body_correct this start planned.f.body here from 0
++                            (body_correct this start planned.f.body [] here from 0
+                                 (record { is_at = body; ends = omega only }) _
+@@ -200,3 +203,3 @@
+                                 (function_ending this start here 0 (λ _. refl) refl) _ h s
+-                                ready).from.reaches
++                                (nothing_waits this) ready).from.reaches
+                               registers steps instructions shows counts);
+@@ -208,2 +211,17 @@
+ 
++  one_of : (first second : Code)
++      → At linked.text
++          (first_valid host.setting.program.declarations host.places first second)
++          (linked.start + offset)
++      → At linked.text first (linked.start + offset) ⊎ At linked.text second (linked.start + offset)
++  unfolding first_valid
++  one_of first second = by_validity (is_valid first)
++    where
++      by_validity : (test : Bool)
++          → At linked.text (elim test [ true ↦ first | false ↦ second ]) (linked.start + offset)
++          → At linked.text first (linked.start + offset)
++            ⊎ At linked.text second (linked.start + offset)
++      by_validity true at = inl at
++      by_validity false at = inr at
++
+   compiled_simulates :
+@@ -216,3 +234,3 @@
+       → Simulates
+-  unfolding compiled compiled_in
++  unfolding compiled compiled_in planned_code
+   compiled_simulates by_words = by_code _ refl
+@@ -242,3 +260,9 @@
+           let (plan, has_plan, is_code) = bind_found (plan_for context f) _ with_plan in
+-          let is_planned = plan_is_right context f plan has_plan in
++          let was_planned = plan_is_right context f plan has_plan in
++          let simulates_with : (own : Plan)
++              → IsPlanFor context (local_types f) own
++              → At linked.text (planned_code declarations host.places context f result offset own)
++                  (linked.start + offset)
++              → Simulates =
++            λ own is_planned at_own.
+           body_simulates
+@@ -247,3 +271,3 @@
+               context = context;
+-              plan = plan;
++              plan = own;
+               by_words = by_words;
+@@ -253,3 +277,3 @@
+               has_started =
+-                  planned_can_start context f plan result bytes
++                  planned_can_start context f own result bytes
+                     (only_if_found (all is_some context.environment) tt has_values).0 has_result
+@@ -258,5 +282,10 @@
+             })
+-            result has_result
+-            (subst (λ it. At linked.text it (linked.start + offset))
+-              (sym (some-injective _ _ is_code)) at)
++            result has_result at_own in
++          elim (one_of _ _ (
++              subst (λ it. At linked.text it (linked.start + offset))
++                (sym (some-injective _ _ is_code)) at)) [
++            | inl at_first ↦
++                simulates_with _ (still_planned context (local_types f) plan _ was_planned) at_first
++            | inr at_second ↦ simulates_with plan was_planned at_second
++          ]
+ 
+--- a/bootstrap/proof/src/Objects/Scalars.antt
++++ b/bootstrap/proof/src/Objects/Scalars.antt
+@@ -5,3 +5,3 @@
+ 
+-from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌
++from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+ from Rattle.assembler.specs.Instructions use Width
+@@ -267,2 +267,10 @@
+ 
++low_word_has : (ty : IntTy) (low high bits : ℕ)
++    → byte_size ty ≤ 8
++    → joined low high % 256 ^ byte_size ty ≡ bits % 256 ^ byte_size ty
++    → low % 256 ^ byte_size ty ≡ bits % 256 ^ byte_size ty
++low_word_has u128 _ _ _ never _ = absurd (omega only never)
++low_word_has i128 _ _ _ never _ = absurd (omega only never)
++low_word_has _ _ _ _ _ same = omega only same
++
+ -- ## Scalars
+@@ -523,2 +531,40 @@
+ 
++  pub is_usable :
++      (value : Value) (ty : Concrete) (n : ℤ)
++      → IsOf declarations value ty
++      → number_of value ≡ some n
++      → HasPublicProvenance (IsPublic Describes memory) value
++      → IsUsable (IsPublic Describes memory) value
++  is_usable value ty n is_of is_number is_public =
++      let typed = is_typed value ty is_of in
++      held_is_usable value _
++        (holds_own value n typed.own typed.bytes is_number is_public typed.has_own typed.encodes)
++
++  -- A register holds a value if it has the low word of a result.
++  pub is_in_word :
++      (scene : Scene) (it : Number) (value : Value) (ty : Concrete) (n : ℤ)
++      → IsOf declarations value ty
++      → number_of value ≡ some n
++      → HasPublicProvenance (IsPublic Describes memory) value
++      → scalar_size value ≤ 8
++      → Gives scene (scalar_size value) it (bits_of value)
++      → Holds declarations (Encodes Describes memory) value (word_bytes (value_in scene it.low))
++  is_in_word scene it value ty n is_of is_number is_public fits gives =
++      let typed = is_typed value ty is_of in
++      let count = kind_size value n is_number in
++      holds_moves _
++        (holds_own value n typed.own typed.bytes is_number is_public typed.has_own typed.encodes)
++        λ i inside.
++          let is_early : i < byte_size (kind_of value) =
++            omega only (inside, count, own_size value n is_number) in
++          let low =
++            low_word_has (kind_of value) (value_in scene it.low) (value_in scene it.high)
++              (bits_of value) (subst (λ size. size ≤ 8) count fits)
++              (subst
++                (λ size.
++                  joined (value_in scene it.low) (value_in scene it.high) % 256 ^ size
++                  ≡ bits_of value % 256 ^ size)
++                count gives.has_bits) in
++          bytes_of_low_part (byte_size (kind_of value)) _ (bits_of value) low i is_early
++
+ low_bits : (ty : IntTy) (n : ℤ)
+--- a/bootstrap/proof/src/Operands/Places.antt
++++ b/bootstrap/proof/src/Operands/Places.antt
+@@ -25,3 +25,3 @@
+ from RattleMini.Objects use Object, object
+-from RattleMini.Operands use place, read_word
++from RattleMini.Operands use Reader, place, place_by, read_word, word_by
+ from RattleMini.Words use Word
+@@ -34,3 +34,3 @@
+ from RattleMiniProof.Objects.Claims use Points
+-from RattleMiniProof.Operands.Reading use read_word_is
++from RattleMiniProof.Operands.Reading use Reads, reads, word_is
+ from RattleTrees.Node use ret
+@@ -89,7 +89,10 @@
+ 
+-mod _ {linked : Linked} {this : Activation linked} (view : View this) where
++-- For any way to find operands.
++mod _ {linked : Linked} {this : Activation linked} (view : View this) {reader : Reader}
++    (has : Reads this.context view.locals (PublicIn this view.h.memory) (scene_in view) reader)
++    where
+   mod _ (operand : Operand) (word : Word) (value : Value)
+-      (is_word : read_word this.context this.plan this.host.places operand ≡ some word)
++      (is_word : word_by reader operand ≡ some word)
+       (is_value : Mir.read this.context view.locals operand ≡ some value) where
+-    pub pointer_is : (pointer : Pointer)
++    pub pointer_by : (pointer : Pointer)
+         → value ≡ ptr pointer
+@@ -98,5 +101,5 @@
+           × pointer.address < 2 ^ 64
+-    pointer_is pointer same =
++    pointer_by pointer same =
+         let (is, usable) =
+-          read_word_is view operand word (ptr pointer) (pos pointer.address) is_word
++          word_is has operand word (ptr pointer) (pos pointer.address) is_word
+             (is_value ∙ ap some same) refl in
+@@ -105,5 +108,5 @@
+ 
+-    pub usize_is :
++    pub usize_by :
+         (n : ℕ) → as_usize this.context value ≡ some n → Is (scene_in view) word n × n < 2 ^ 64
+-    usize_is n found =
++    usize_by n found =
+         let same =
+@@ -113,3 +116,3 @@
+         let (is, usable) =
+-          read_word_is view operand word (int u64 (pos n)) (pos n) is_word (is_value ∙ ap some same)
++          word_is has operand word (int u64 (pos n)) (pos n) is_word (is_value ∙ ap some same)
+             refl in
+@@ -198,8 +201,8 @@
+   pub located : (name : Place) (it : Object)
+-      → place this.context this.plan this.host.places name ≡ some it
++      → place_by this.context this.plan this.host.places reader name ≡ some it
+       → Located it (with_place this.context view.locals name)
+-  unfolding place
++  unfolding place_by
+   located (deref source ty) it found =
+       let (word, is_word, more) =
+-        bind_found (read_word this.context this.plan this.host.places source) _ found in
++        bind_found (word_by reader source) _ found in
+       let (own, is_own, same) = bind_found (concrete this.context ty) _ more in
+@@ -211,3 +214,3 @@
+             let (is, is_public, is_low) =
+-              pointer_is source word value is_word is_value pointer
++              pointer_by source word value is_word is_value pointer
+                 (pointer_value value pointer is_pointer) in
+@@ -217,3 +220,3 @@
+       let (whole, is_whole, is_part) =
+-        bind_found (place this.context this.plan this.host.places name) _ found in
++        bind_found (place_by this.context this.plan this.host.places reader name) _ found in
+       let (layout, has_layout) =
+@@ -232,5 +235,5 @@
+       let (whole, is_whole, more) =
+-        bind_found (place this.context this.plan this.host.places name) _ found in
++        bind_found (place_by this.context this.plan this.host.places reader name) _ found in
+       let (word, is_word, is_part) =
+-        bind_found (read_word this.context this.plan this.host.places source) _ more in
++        bind_found (word_by reader source) _ more in
+       let (layout, count, has_layout, is_array, each) =
+@@ -252,3 +255,3 @@
+                   each (scene_in view) pointer.address index other is_other points
+-                    (usize_is source word value is_word is_value index is_index).0 in
++                    (usize_by source word value is_word is_value index is_index).0 in
+               elim is_array [
+@@ -259,5 +262,5 @@
+       let (whole, is_whole, more) =
+-        bind_found (place this.context this.plan this.host.places name) _ found in
++        bind_found (place_by this.context this.plan this.host.places reader name) _ found in
+       let (word, is_word, is_part) =
+-        bind_found (read_word this.context this.plan this.host.places source) _ more in
++        bind_found (word_by reader source) _ more in
+       let (layout, has_layout, is_type, moves) =
+@@ -277,3 +280,3 @@
+                 moves (scene_in view) pointer.address count points
+-                  (read_word_is view source word (int ty count) count is_word
++                  (word_is has source word (int ty count) count is_word
+                     (is_value ∙ ap some same) refl).0 in
+@@ -291,7 +294,8 @@
+   -- The place is still there, after MIR has moved.
+-  pub still_points : (name : Place) (it : Object) (pointer : Pointer)
+-      → place this.context this.plan this.host.places name ≡ some it
++  pub still_located : (name : Place) (it : Object) (pointer : Pointer)
++      → place_by this.context this.plan this.host.places reader name ≡ some it
+       → ((next : Next) → with_place this.context view.locals name next ≡ next pointer it.type)
+       → Points (scene_in view) it.address pointer.address
+-  still_points name it pointer found finds =
++        × PublicIn this view.h.memory pointer.provenance
++  still_located name it pointer found finds =
+       let probe : Next = λ p _. gives (ptr p) in
+@@ -299,8 +303,35 @@
+         | inl faults ↦ absurd (none-ne-some _ (sym (faults probe) ∙ finds probe))
+-        | inr (other, same, points, _) ↦
+-            let address : Option Action → ℕ = elim [ some (ret (ptr p)) ↦ p.address | _ ↦ 0 ] in
+-            subst (Points (scene_in view) it.address) (ap address (sym (same probe) ∙ finds probe))
+-              points
++        | inr (other, same, points, is_public) ↦
++            let pointer_in : Option Action → Pointer =
++              elim [ some (ret (ptr p)) ↦ p | _ ↦ pointer ] in
++            subst
++              (λ (p : Pointer).
++                Points (scene_in view) it.address p.address
++                × PublicIn this view.h.memory p.provenance)
++              (ap pointer_in (sym (same probe) ∙ finds probe)) (points, is_public)
+       ]
+ 
++  pub still_points : (name : Place) (it : Object) (pointer : Pointer)
++      → place_by this.context this.plan this.host.places reader name ≡ some it
++      → ((next : Next) → with_place this.context view.locals name next ≡ next pointer it.type)
++      → Points (scene_in view) it.address pointer.address
++  still_points name it pointer found finds = (still_located name it pointer found finds).0
++
++mod _ {linked : Linked} {this : Activation linked} (view : View this) where
++  mod _ (operand : Operand) (word : Word) (value : Value)
++      (is_word : read_word this.context this.plan this.host.places operand ≡ some word)
++      (is_value : Mir.read this.context view.locals operand ≡ some value) where
++    pub pointer_is : (pointer : Pointer)
++        → value ≡ ptr pointer
++        → Is (scene_in view) word pointer.address
++          × PublicIn this view.h.memory pointer.provenance
++          × pointer.address < 2 ^ 64
++    unfolding read_word
++    pointer_is = pointer_by view (reads view) operand word value is_word is_value
++
++    pub usize_is :
++        (n : ℕ) → as_usize this.context value ≡ some n → Is (scene_in view) word n × n < 2 ^ 64
++    unfolding read_word
++    usize_is = usize_by view (reads view) operand word value is_word is_value
++
+ pub place_found :
+@@ -314,3 +345,3 @@
+           × PublicIn this view.h.memory pointer.provenance)
+-place_found view name it next found = elim (located view name it found) [
++place_found view name it next found = elim (located view (reads view) name it found) [
+   | inl faults ↦ inl (faults next)
 --- a/bootstrap/proof/src/Operands/Reading.antt
 +++ b/bootstrap/proof/src/Operands/Reading.antt
-@@ -146,4 +146,4 @@
+@@ -28,3 +28,3 @@
+     Reader, is_local, item_address, local, read, read_word, reader, source, type_of, unless_among,
+-    write
++    word_by, write
+ from RattleMini.Words use Command, Word, address_of, skip
+@@ -90,2 +90,18 @@
+ 
++pub word_is :
++    {context : Context} {locals : Locals} {Public : Provenance → Type 0} {scene : Scene}
++    {it : Reader}
++    → Reads context locals Public scene it
++    → (operand : Operand) (word : Word) (value : Value) (n : ℤ)
++    → word_by it operand ≡ some word
++    → Mir.read context locals operand ≡ some value
++    → number_of value ≡ some n
++    → Is scene word (modulo n (2 ^ 64)) × IsUsable Public value
++word_is {scene} {it} finds operand word value n found is_set is_number =
++    let (number, is_it, same) = bind_found (it.number operand) _ found in
++    let (denotes, usable) = finds.number operand number value n is_it is_set is_number in
++    (subst (λ w. Is scene w (modulo n (2 ^ 64))) (some-injective _ _ same)
++        (low_is scene number n denotes),
++      usable)
++
+ mod _ {linked : Linked} {this : Activation linked} where
+@@ -146,4 +162,4 @@
      source_found (copy index) it value found is_set =
 -        let has = view.has_values index value is_set in
          let (home, is_home, same) = local_found index it found in
 +        let has = view.has_values index value home is_set is_home in
          (index, refl, has, same ∙ ap object_of (some-injective _ _ (sym is_home ∙ has.is_home)))
-@@ -156,4 +156,4 @@
+@@ -156,4 +172,4 @@
      has_local index it value found is_set =
 -        let again = view.has_values index value is_set in
          let (home, is_home, is_object) = local_found index it found in
 +        let again = view.has_values index value home is_set is_home in
          (again, is_object ∙ ap object_of (some-injective _ _ (sym is_home ∙ again.is_home)))
-@@ -372,3 +372,3 @@
+@@ -240,15 +256,9 @@
+     unfolding read_word
+-    read_word_is operand word value n found is_set is_number =
+-        let (it, is_it, same) =
+-          bind_found (read this.context this.plan this.host.places operand) _ found in
+-        let (denotes, usable) = is_read operand it value n is_it is_set is_number in
+-        (subst (λ w. Is (scene_in view) w (modulo n (2 ^ 64))) (some-injective _ _ same)
+-            (low_is (scene_in view) it n denotes),
+-          usable)
++    read_word_is = word_is reads
+ 
+-    is_public : (value : Value)
++    pub has_public : (value : Value)
+         → IsUsable (PublicIn this view.h.memory) value
+         → HasPublicProvenance (PublicIn this view.h.memory) value
+-    is_public (ptr _) usable = usable.0
+-    is_public _ _ = tt
++    has_public (ptr _) usable = usable.0
++    has_public _ _ = tt
+ 
+@@ -309,3 +319,3 @@
+           (set_writes declarations is_for_arm64 (Described this) view.h.memory (scene_in view) to it
+-            command address value n sets is_of is_n (is_public value usable) is_at
++            command address value n sets is_of is_n (has_public value usable) is_at
+             (subst (AllIn (rights_in this view.h).may_write address) sized may_write)
+@@ -372,3 +382,3 @@
            locals = without target locals;
 -          has_values = λ index value is_set.
 +          has_values = λ index value own is_set is_own.
                by_test (eqb index target)
-@@ -378,4 +378,4 @@
+@@ -378,4 +388,4 @@
                    let has =
 -                    now.frame.has_values index value
 -                      (sym (ap (λ b. cond b none (locals index)) is_not) ∙ is_set) in
 +                    now.frame.has_values index value own
 +                      (sym (ap (λ b. cond b none (locals index)) is_not) ∙ is_set) is_own in
                    let apart =
+--- a/bootstrap/proof/src/Simple/Aggregates.antt
++++ b/bootstrap/proof/src/Simple/Aggregates.antt
+@@ -29,3 +29,3 @@
+ from RattleMini.Simple use evaluate, run_intrinsic
+-from RattleMini.Words use Command
++from RattleMini.Words use Command, Word
+ from RattleMiniProof.Activation.Assigning use
+@@ -138,2 +138,26 @@
+ 
++  pub variant_is :
++      (view : View this) (a : Operand) (whole : Object) (word : Word) (own : Concrete) (variant : ℕ)
++      (fields : Values)
++      → source this.context this.plan this.host.places a ≡ some whole
++      → get_variant this.context.declarations whole ≡ some word
++      → Meaning.read this.context view.locals a ≡ some (aggregate own variant fields)
++      → Is (scene_in view) word variant
++  variant_is view a whole word own variant fields is_source is_word is_read =
++      let declarations = this.context.declarations in
++      let (local, _, has, same) =
++        source_found view a whole (aggregate own variant fields) is_source is_read in
++      let place = home_facts this local has.home has.is_home in
++      let own_type =
++        aggregate_type declarations own has.home.type variant fields (value_is_of this has) in
++      variant_of_held declarations on_x86 (Described this) view.h.memory (scene_in view)
++        (object_of has.home) word _ has.home.size variant fields (rw (← same) is_word)
++        place.has_size (home_is this view.h view.bytes view.are_bytes has.home place)
++        (omega only (home_is_low local has.home has.is_home)) (view.can_read has.home place)
++        (subst
++          (λ ty.
++            Holds declarations (encoding_in this view.h.memory) (aggregate ty variant fields)
++              (bytes_from (home_address this has.home) view.bytes))
++          own_type has.holds)
++
+ mod _ {linked : Linked} {this : Activation linked} {scope : Scope this} {locals : Locals} {h : Heap}
+@@ -243,19 +267,5 @@
+       let declarations = this.context.declarations in
+-      let (local, _, has, same) =
+-        source_found (view_of now) a whole (aggregate own variant fields) is_source is_read in
+-      let place = home_facts this local has.home has.is_home in
+       let facts = home_facts this target home is_home in
+-      let own_type =
+-        aggregate_type declarations own has.home.type variant fields (value_is_of this has) in
+       let is_variant =
+-        variant_of_held declarations (on_x86 this) (Described this) h.memory (scene_at now)
+-          (object_of has.home) word _ has.home.size variant fields (rw (← same) is_word)
+-          place.has_size (home_is this h s.bytes now.well_formed.has_bytes has.home place)
+-          (omega only (home_is_low this local has.home has.is_home))
+-          ((view_of now).can_read has.home place)
+-          (subst
+-            (λ ty.
+-              Holds declarations (encoding_in this h.memory) (aggregate ty variant fields)
+-                (bytes_from (home_address this has.home) s.bytes))
+-            own_type has.holds) in
++        variant_is this (view_of now) a whole word own variant fields is_source is_word is_read in
+       let sized : home.size ≡ 4 = some-injective _ _ (
 --- a/bootstrap/proof/src/Simple/Memory/Steps.antt
 +++ b/bootstrap/proof/src/Simple/Memory/Steps.antt
+@@ -38,4 +38,4 @@
+ from RattleMini.Objects use Object, alignment, move, object, set as set_object, size
+-from RattleMini.Operands use place
+-from RattleMini.Simple use sized_place
++from RattleMini.Operands use Reader, place_by
++from RattleMini.Simple use sized_place_by
+ from RattleMini.Words use Command, Word, known_at, width_of
+@@ -115,6 +115,6 @@
+ pub sized_found :
+-    {linked : Linked} (this : Activation linked) (name : Place) (it : Object)
+-    → sized_place this.context this.plan this.host.places name ≡ some it
++    {linked : Linked} (this : Activation linked) (reader : Reader) (name : Place) (it : Object)
++    → sized_place_by this.context this.plan this.host.places reader name ≡ some it
+     → (own : Object) × (layout : Layout)
+-      × (place this.context this.plan this.host.places name ≡ some own)
++      × (place_by this.context this.plan this.host.places reader name ≡ some own)
+       × (layout_of this.context.declarations own.type ≡ some layout)
+@@ -122,6 +122,6 @@
+       × (object (known_at layout.size (needed_align name layout.align) own.address) own.type ≡ it)
+-sized_found this name it found =
++sized_found this reader name it found =
+     let declarations = this.context.declarations in
+     let (own, is_place, more) =
+-      bind_found (place this.context this.plan this.host.places name) _ found in
++      bind_found (place_by this.context this.plan this.host.places reader name) _ found in
+     let (room, has_room, last) = bind_found (size declarations own.type) _ more in
 @@ -246,4 +246,5 @@
      locals = locals;
 -    has_values = λ local value is_set.
@@ -114,16 +810,207 @@
      can_read = λ it facts a low high.
 --- a/bootstrap/proof/src/Simple/Memory/Stores.antt
 +++ b/bootstrap/proof/src/Simple/Memory/Stores.antt
-@@ -237,4 +237,2 @@
+@@ -12,3 +12,3 @@
+ from RattleDenotation.Context use Action, concrete, has_type, performs, type_layout, with_layout
+-from RattleDenotation.Denotation use Flow, normally, or_fault, run_action
++from RattleDenotation.Denotation use Flow, normally, or_fault, run_action, run_statement
+ use RattleDenotation.Expressions as Meaning
+@@ -19,2 +19,3 @@
+ from RattleFunction.Proofs.Frame use stays_encoded
++from RattleIntegers.Integer use ℤ
+ from RattleIeee.Bits use nan_bits
+@@ -28,5 +29,6 @@
+ use RattleLanguage.Syntax as Mir
+-from RattleLanguage.Syntax use Operand, Place, Ty, constant, copy
++from RattleLanguage.Syntax use Operand, Place, Local, Ty, constant, copy, local_types
+ from RattleLanguage.Types use Concrete, maybe_uninit_of, scalar
+-from RattleLanguage.Value use Pointer, Value, any_bytes, has_nan, uninit, unit
++from RattleLanguage.Value use
++    Pointer, Value, any_bytes, bool, float, has_nan, int, maybe_nan, ptr, uninit, unit
+ use RattleMachine.History
+@@ -34,5 +36,6 @@
+ from RattleMemory.Memory use Memory
+-from RattleMini.Objects use Object, object, size
+-from RattleMini.Operands use local, place, read, write
+-from RattleMini.Simple use simple, sized_place
++from RattleMini.Objects use Object, object, set, size
++from RattleMini.Operands use local, place_by, read, write
++from RattleMini.Simple use simple, sized_place, sized_place_by
++from RattleMini.Waiting use Waiting, reader_in, waiting_for, waits_for, write_in
+ from RattleMini.Words use Command, known_at
+@@ -45,3 +48,5 @@
+ from RattleMiniProof.Invariant use
+-    Activation, AgreeOutside, At, Described, Heap, IsFrame, IsOwed, PublicIn, Scope, encoding_in
++    Activation, AgreeOutside, At, Described, Heap, IsFrame, IsOwed, PublicIn, Ready, Scope,
++    encoding_in, rights_in
++from RattleMiniProof.Machine.Meaning use AllIn
+ from RattleMiniProof.Machine.Scene use after_in
+@@ -49,5 +54,8 @@
+ from RattleMiniProof.Objects.Claims use Changes, Points, SameOutside
++from RattleMiniProof.Objects.Scalars use
++    gives_of_denotes, number_of, scalar_has_size, set_writes
+ from RattleMiniProof.Objects.Typing use is_of_encoded, size_of_value, stands_for
+ from RattleMiniProof.Operands.Places use by_option, located, on_x86, still_points
+-from RattleMiniProof.Operands.Reading use local_found, write_writes
++from RattleMiniProof.Operands.Reading use has_public, local_found, write_writes
++from RattleMiniProof.Scalars use scalar_size
+ from RattleMiniProof.Simple.Claims use IsSimple
+@@ -55,2 +63,4 @@
+     as_action, known_points, layout_found, sized_found, view_later
++from RattleMiniProof.Waiting use
++    Waits, finds_all, finds_here, nothing_is_found, nothing_is_written, nothing_waits
+ from RattleTrees.Node use choose, ω, ◌⊕◌
+@@ -60,6 +70,6 @@
+ from std.Bool use Bool, cond, false, true
+-from std.List use List
++from std.List use List, []
+ from std.Logic use inl, inr, ◌⊎◌
+ from std.Option use Option, none, some, some-injective
+-from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
++from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+ 
+@@ -169,4 +179,8 @@
+ mod _ {linked : Linked} {this : Activation linked} {scope : Scope this} {locals : Locals} {h : Heap}
+-    {s : Core} (now : Poised this scope locals h s) (name : Place) (to : Object)
+-    (is_place : place this.context this.plan this.host.places name ≡ some to) (command : Command)
++    {s : Core} (now : Poised this scope locals h s) (waiting : List Waiting)
++    (waits : Waits this waiting locals h.memory) (name : Place) (to : Object)
++    (is_place : place_by this.context this.plan this.host.places
++        (reader_in this.context this.plan this.host.places waiting) name
++      ≡ some to)
++    (command : Command)
+     (pointer : Pointer)
+@@ -229,3 +243,5 @@
+       known_points (scene_in view) name layout.size layout.align to.address pointer.address
+-        (still_points view name to pointer is_place finds) stored.is_aligned
++        (still_points view (finds_all waits view refl stored.grows.0) name to pointer is_place
++          finds)
++        stored.is_aligned
+ 
+@@ -237,4 +253,2 @@
    stores_operand (copy index) writes is_value =
 -      let has = now.frame.has_values index value is_value in
 -      let facts = home_facts this index has.home has.is_home in
        let (from, is_local, moves) =
-@@ -242,2 +240,4 @@
+@@ -242,2 +256,4 @@
        let (home, is_home, is_object) = local_found {this = this} index from is_local in
 +      let has = now.frame.has_values index value home is_value is_home in
 +      let facts = home_facts this index has.home has.is_home in
        let same_home : home ≡ has.home = some-injective _ _ (sym is_home ∙ has.is_home) in
+@@ -291,10 +307,75 @@
+ 
+-pub stores :
+-    {linked : Linked} (this : Activation linked) (scope : Scope this) (to : Place) (a : Operand)
+-    → IsSimple this scope (Mir.store to a)
+-unfolding simple
+-stores this scope name a command found goal locals h pc s rest ready next =
+-    let (it, is_sized, writes) =
+-      bind_found (sized_place this.context this.plan this.host.places name) _ found in
+-    let (to, layout, is_place, has_layout, has_size, same) = sized_found this name it is_sized in
++  number_has_no_nan : (it : Value) (n : ℤ) → number_of it ≡ some n → has_nan it ≡ false
++  number_has_no_nan (int _ _) _ _ = refl
++  number_has_no_nan (bool _) _ _ = refl
++  number_has_no_nan (ptr _) _ _ = refl
++  number_has_no_nan (float _ _) _ _ = refl
++  number_has_no_nan (maybe_nan _ (some _)) _ _ = refl
++  number_has_no_nan _ _ never = absurd (cc only never)
++
++  stores_waiting : (index : Local) (it : Waiting)
++      → waiting_for waiting index ≡ some it
++      → set aimed it.number ≡ some command
++      → locals index ≡ some value
++      → (nans : ℕ) × Stores (cond (has_nan value) nans 0)
++  stores_waiting index it is_it sets is_value = (0,
++      λ encoded memory touched encodes stored.
++        let later : Heap = record { memory = memory; touched = touched } in
++        let view = view_later now later stored.grows.0 stored.hidden in
++        let right = waits view refl stored.grows.0 index it value is_it is_value in
++        let plain = number_has_no_nan value right.n right.is_number in
++        let at_zero : layout.encode 0 value ≡ some encoded = rw plain at encodes in
++        let is_of =
++          is_of_encoded this.context.declarations value to.type layout encoded has_layout at_zero in
++        let sized : layout.size ≡ scalar_size value = some-injective _ _ (
++          sym has_size
++          ∙ scalar_has_size this.context.declarations (on_x86 this) (Described this) memory value
++              to.type right.n right.is_number is_of) in
++        let done =
++          set_writes this.context.declarations (on_x86 this) (Described this) memory (scene_in view)
++            aimed it.number command start value right.n sets is_of right.is_number
++            (has_public view value right.is_usable) (aims encoded memory touched stored)
++            (subst (AllIn (rights_in this later).may_write start) sized stored.can_write)
++            (gives_of_denotes (scene_in view) it.number value right.n right.is_number
++              right.denotes) in
++        let (_, stands) =
++          stands_for this.context.declarations (on_x86 this) (Described this) memory to.type layout
++            0 value encoded _ done.holds has_layout at_zero
++            λ is_nan. absurd (cc only (sym plain ∙ is_nan)) in
++        is_owed encoded memory touched stored
++          (subst⁻¹ (Changes (scene_in view) command start) sized done.changes)
++          λ i inside. stays_encoded (Described this) stored.grows.1 _ _ (stands i inside))
++
++  stores_any : (a : Operand)
++      → write_in this.context this.plan this.host.places waiting a aimed ≡ some command
++      → Meaning.read this.context locals a ≡ some value
++      → (nans : ℕ) × Stores (cond (has_nan value) nans 0)
++  unfolding write_in waits_for
++  stores_any (copy index) writes is_value = by_option (waiting_for waiting index)
++      (λ missing. stores_operand (copy index) (rw missing at writes) is_value)
++      λ it is_it. stores_waiting index it is_it (rw is_it at writes) is_value
++  stores_any (constant ty bits) writes is_value = stores_operand (constant ty bits) writes is_value
++
++-- The address and the value may wait.
++pub stores_where :
++    {linked : Linked} (this : Activation linked) (scope : Scope this) (waiting : List Waiting)
++    (to : Place) (a : Operand) (command : Command)
++    → bind
++        (sized_place_by this.context this.plan this.host.places
++          (reader_in this.context this.plan this.host.places waiting) to)
++        (write_in this.context this.plan this.host.places waiting a)
++      ≡ some command
++    → (goal : Goal (runner_of this.host)) (locals : Locals) (h : Heap) (pc : ℕ) (s : Core)
++      (rest : Flow → Computation)
++    → Waits this waiting locals h.memory
++    → Ready this scope locals h.memory s
++    → ((changed : Locals) (later : Heap) (t : Core)
++        → IsOwed this scope command changed later t
++        → At this goal scope.frames (rest (normally changed)) later pc t)
++    → At this goal scope.frames
++        (run_statement this.context (local_types this.f) (Mir.store to a) locals >>= rest)
++        h pc s
++stores_where this scope waiting name a command found goal locals h pc s rest waits ready next =
++    let (it, is_sized, writes) = bind_found _ _ found in
++    let (to, layout, is_place, has_layout, has_size, same) = sized_found this _ name it is_sized in
+     let source = Meaning.read this.context locals a in
+@@ -311,3 +392,4 @@
+     poised ready.registers ready.frame λ now.
+-      regrouped _ then rest (elim (located (view_of now) name to is_place) [
++      let is_located = located (view_of now) (finds_here waits now) name to is_place in
++      regrouped _ then rest (elim is_located [
+         | inl faults ↦
+@@ -334,4 +416,4 @@
+                 let (nans, does) =
+-                  stores_operand now name to is_place command pointer finds is_public layout
+-                    has_layout has_size value a (rw same writes) is_value in
++                  stores_any now waiting waits name to is_place command pointer finds is_public
++                    layout has_layout has_size value a (rw same writes) is_value in
+                 let chosen = cond (holds_of source has_nan) nans 0 in
+@@ -350 +432,16 @@
+       ])
++
++pub stores :
++    {linked : Linked} (this : Activation linked) (scope : Scope this) (to : Place) (a : Operand)
++    → IsSimple this scope (Mir.store to a)
++unfolding simple
++stores this scope to a command found goal locals h pc s rest ready next =
++    let (it, is_sized, writes) =
++      bind_found (sized_place this.context this.plan this.host.places to) _ found in
++    let sized =
++      subst⁻¹
++        (λ reader. sized_place_by this.context this.plan this.host.places reader to ≡ some it)
++        (nothing_is_found this.context this.plan this.host.places) is_sized in
++    stores_where this scope [] to a command 
++      (rw sized (nothing_is_written this.context this.plan this.host.places a it ∙ writes)) goal
++      locals h pc s rest (nothing_waits this) ready next
 --- a/bootstrap/proof/src/Simple/Vectors/Lanes.antt
 +++ b/bootstrap/proof/src/Simple/Vectors/Lanes.antt
 @@ -209,4 +209,4 @@

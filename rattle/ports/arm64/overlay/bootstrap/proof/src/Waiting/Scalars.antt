@@ -1,0 +1,269 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- New for ARM64.
+
+-- What `scalar_of` makes of an rvalue gives the value that MIR computes, wherever the locals have
+-- these values.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌<◌, ◌^◌
+from Rattle.assembler.specs.Lemmas.Running use Goal
+from Rattle.assembler.specs.Loaded use Linked
+from Rattle.assembler.specs.Machine use Core
+from RattleDenotation.Context use Action, gives
+from RattleDenotation.Denotation use or_fault, run_action, run_rvalue
+use RattleDenotation.Expressions as Meaning
+from RattleDenotation.Expressions use Locals
+from RattleFunction.Proofs.Frame use stays_public
+from RattleIntegers.Integer use pos
+from RattleLanguage.Proofs.Options use bind_found
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Syntax use Operand, Place, Rvalue, StaticId, u32
+from RattleLanguage.Types use Concrete
+from RattleLanguage.Value use Value, aggregate, from_values, int, ptr
+from RattleMachine.Thread use Computation
+from RattleMini.Frames use Home
+from RattleMini.Item use static_item
+from RattleMini.Numbers use Number
+from RattleMini.Objects use field
+from RattleMini.Statements.Scalars use computed
+from RattleMini.Waiting use Waiting, reader_in, scalar_of
+from RattleMiniProof.Activation.Assigning use Poised, View, scene_at, scene_in, view_of
+from RattleMiniProof.Activation.Changes use home_address
+from RattleMiniProof.Activation.Trees use along, giving, if_found, if_passes, no_action
+from RattleMiniProof.Host use runner_of
+from RattleMiniProof.Invariant use Activation, At, Described, Heap, PublicIn, Scope
+from RattleMiniProof.Objects.Scalars use
+    get_denotes, gives_of_denotes, held_is_usable, scalar_has_size
+from RattleMiniProof.Operands.Places use located, on_x86, still_located
+from RattleMiniProof.Operands.Reading use has_public, item_found, source_found
+from RattleMiniProof.Scalars use scalar_size
+from RattleMiniProof.Simple.Aggregates use IsPart, home_is_low, is_part, variant_is
+from RattleMiniProof.Simple.Computed use computed_gives
+from RattleMiniProof.Simple.Memory.Steps use after_static, as_action, gives_word
+from RattleMiniProof.Waiting use IsScalar, Waits, finds_all, finds_here
+from RattleMiniProof.Waiting.Numbers use has_a_number
+from RattleTrees.Node use ret
+from RattleTrees.Proofs.Tree use node-bind, pure-bind
+from RattleTrees.Tree use ◌>>=◌
+from native.Bool use eqb
+from native.List use get_elem?
+from std.List use List
+from std.Logic use inl, inr
+from std.Option use Option, none, some, some-injective
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+same_value : {a b : Value} {action : Action} → action ≡ ret a → action ≡ ret b → a ≡ b
+same_value {a} first second =
+    let value_in : Action → Value = elim [ ret v ↦ v | _ ↦ a ] in
+    ap value_in (sym first ∙ second)
+
+mod _ {linked : Linked} (this : Activation linked) (scope : Scope this) where
+  -- MIR takes no more than one step, and changes nothing.
+  abbrev pub GivesScalar : List Waiting → Rvalue → Number → Type 1
+  GivesScalar waiting rvalue result =
+      (goal : Goal (runner_of this.host)) (locals : Locals) (h : Heap) (pc : ℕ) (s : Core)
+      (next : Value → Computation)
+      → Waits this waiting locals h.memory
+      → Poised this scope locals h s
+      → ((value : Value)
+          → IsScalar this locals h.memory result value
+          → At this goal scope.frames (next value) h pc s)
+      → At this goal scope.frames
+          (run_action (Meaning.evaluate this.context locals rvalue) >>= next)
+          h pc s
+
+  computes : (waiting : List Waiting) (rvalue : Rvalue) (result : Number)
+      → computed this.context (reader_in this.context this.plan this.host.places waiting) rvalue
+        ≡ some result
+      → GivesScalar waiting rvalue result
+  computes waiting rvalue result found goal locals h pc s next waits now rest =
+      by_action (Meaning.evaluate this.context locals rvalue) refl
+    where
+      by_action : (action : Option Action)
+          → Meaning.evaluate this.context locals rvalue ≡ action
+          → At this goal scope.frames (run_action action >>= next) h pc s
+      by_action none _ = no_action next
+      by_action (some action) is_action =
+          let it =
+            computed_gives this.context locals (PublicIn this h.memory) (scene_at now) _ rvalue
+              result action (on_x86 this) (finds_here waits now) found is_action in
+          along (ap (λ a. run_action (some a) >>= next) it.is_value) (
+            giving next it.value (
+              rest it.value (record {
+                n = it.n;
+                is_number = it.is_number;
+                each = λ view same grows.
+                    let again =
+                      computed_gives this.context view.locals (PublicIn this view.h.memory)
+                        (scene_in view) _ rvalue result action (on_x86 this)
+                        (finds_all waits view same grows) found (rw same is_action) in
+                    rw (← same_value again.is_value it.is_value) (again.is_public, again.gives);
+              })))
+
+  extracts : (waiting : List Waiting) (a : Operand) (variant index : ℕ) (result : Number)
+      → scalar_of this.context this.plan this.host.places waiting (Mir.extract a variant index)
+        ≡ some result
+      → GivesScalar waiting (Mir.extract a variant index) result
+  unfolding scalar_of
+  extracts waiting a variant index result found goal locals h pc s next _ now rest =
+      let declarations = this.context.declarations in
+      let (whole, is_source, more) = bind_found _ _ found in
+      let (part, is_field, typed) =
+        bind_found (field this.context.declarations whole variant index) _ more in
+      let (own, is_word, is_result) = bind_found _ _ typed in
+      if_found next (Meaning.read this.context locals a) _ (elim [
+        | aggregate ty found_variant fields ↦ λ is_read.
+            if_passes next (eqb found_variant variant) _ λ is_same.
+              let same_variant : found_variant ≡ variant = grind_qf only is_same in
+              if_found next (get_elem? (from_values fields) index) _ λ value is_value.
+                let part_in : (view : View this)
+                    → view.locals ≡ locals
+                    → (home : Home) × (home_address this home + home.size < 2 ^ 48)
+                      × IsPart this view home part value =
+                  λ view same.
+                  let (local, _, has, same_object) =
+                    source_found view a whole (aggregate ty variant fields) is_source
+                      (rw same (
+                        is_read ∙ ap (λ it. some (aggregate ty it fields)) same_variant)) in
+                  (has.home, home_is_low this local has.home has.is_home,
+                    is_part this view local ty variant index fields has part value
+                      (rw (← same_object) is_field) is_value) in
+                let (_, _, here) = part_in (view_of now) refl in
+                let (n, is_number) =
+                  has_a_number declarations value part.type own is_word here.is_of in
+                giving next value (
+                  rest value (record {
+                    n = n;
+                    is_number = is_number;
+                    each = λ view same grows.
+                        let (home, is_low, it) = part_in view same in
+                        let sized : it.room ≡ scalar_size value = some-injective _ _ (
+                          sym it.has_size
+                          ∙ scalar_has_size declarations (on_x86 this) (Described this)
+                              view.h.memory value part.type n is_number it.is_of) in
+                        let denotes =
+                          get_denotes declarations (on_x86 this) (Described this) view.h.memory
+                            (scene_in view) part result it.address value n is_result it.is_of
+                            is_number it.is_at (rw sized at it.can_read)
+                            (omega only (it.is_inside, is_low)) it.holds in
+                        (has_public view value
+                            (held_is_usable declarations (on_x86 this) (Described this)
+                              view.h.memory value _ it.holds),
+                          gives_of_denotes (scene_in view) result value n is_number denotes);
+                  }))
+        | _ ↦ λ _. no_action next
+      ])
+
+  gives_variant : (waiting : List Waiting) (a : Operand) (result : Number)
+      → scalar_of this.context this.plan this.host.places waiting (Mir.variant_of a) ≡ some result
+      → GivesScalar waiting (Mir.variant_of a) result
+  unfolding scalar_of
+  gives_variant waiting a result found goal locals h pc s next _ now rest =
+      let (word, is_found, same_word) = bind_found _ _ found in
+      let (whole, is_source, is_word) = bind_found _ _ is_found in
+      if_found next (Meaning.read this.context locals a) _ (elim [
+        | aggregate ty variant fields ↦ λ is_read.
+            giving next _ (
+              rest (int u32 (pos variant)) (record {
+                n = pos variant;
+                is_number = refl;
+                each = λ view same _.
+                    let is =
+                      variant_is this view a whole word ty variant fields is_source is_word
+                        (rw same is_read) in
+                    (tt,
+                      rw (← some-injective _ _ same_word)
+                        (gives_word (scene_in view) 4 word _ is.can_compute
+                          (omega only is.has_value)));
+              }))
+        | _ ↦ λ _. no_action next
+      ])
+
+  gives_address : (waiting : List Waiting) (name : Place) (result : Number)
+      → scalar_of this.context this.plan this.host.places waiting (Mir.address_of name)
+        ≡ some result
+      → GivesScalar waiting (Mir.address_of name) result
+  unfolding scalar_of
+  gives_address waiting name result found goal locals h pc s next waits now rest =
+      let (it, is_place, same_word) = bind_found _ _ found in
+      let action = λ (pointer : _) (_ : Concrete). gives (ptr pointer) in
+      elim (located (view_of now) (finds_here waits now) name it is_place) [
+        | inl faults ↦ as_action now next (faults action) (no_action next)
+        | inr (pointer, finds, _, _) ↦ as_action now next (finds action) (
+            giving next (ptr pointer) (
+              rest (ptr pointer) (record {
+                n = pos pointer.address;
+                is_number = refl;
+                each = λ view same grows.
+                    let (points, is_public) =
+                      still_located view (finds_all waits view same grows) name it pointer is_place
+                        (rw same finds) in
+                    (is_public,
+                      rw (← some-injective _ _ same_word)
+                        (gives_word (scene_in view) 8 it.address pointer.address points.can_compute
+                          (omega only points.has_value)));
+              })))
+      ]
+
+  gives_static : (waiting : List Waiting) (id : StaticId) (result : Number)
+      → scalar_of this.context this.plan this.host.places waiting (Mir.static_pointer id)
+        ≡ some result
+      → GivesScalar waiting (Mir.static_pointer id) result
+  unfolding scalar_of
+  gives_static waiting id result found goal locals h pc s next _ now rest =
+      let (word, is_item, same_word) = bind_found _ _ found in
+      let (address, is_at, _, is) = item_found {this = this} (static_item id) word is_item in
+      along (node-bind _ next) (
+        after_static now id (λ pointer. or_fault (some (ptr pointer)) >>= next)
+          λ pointer is_placed is_public. along (pure-bind (ptr pointer) next) (
+            rest (ptr pointer) (record {
+              n = pos pointer.address;
+              is_number = refl;
+              each = λ view _ grows.
+                  let there = is (scene_in view) refl in
+                  (stays_public (Described this) grows pointer.provenance is_public,
+                    rw (← some-injective _ _ same_word)
+                      (gives_word (scene_in view) 8 word pointer.address there.can_compute (
+                        ap (λ n. n % 256 ^ 8)
+                          (there.has_value
+                            ∙ sym (is_placed ∙ this.host.static_address id address is_at)))));
+            })))
+
+  gives_scalar : (waiting : List Waiting) (rvalue : Rvalue) (result : Number)
+      → scalar_of this.context this.plan this.host.places waiting rvalue ≡ some result
+      → GivesScalar waiting rvalue result
+  unfolding scalar_of
+  gives_scalar waiting (Mir.extract a variant index) = extracts waiting a variant index
+  gives_scalar waiting (Mir.variant_of a) = gives_variant waiting a
+  gives_scalar waiting (Mir.address_of name) = gives_address waiting name
+  gives_scalar waiting (Mir.static_pointer id) = gives_static waiting id
+  gives_scalar waiting rvalue = computes waiting rvalue
+
+  -- Only a `fetch` is more than one action, and it gives no scalar.
+  is_action : (waiting : List Waiting) (rvalue : Rvalue) (result : Number)
+      → scalar_of this.context this.plan this.host.places waiting rvalue ≡ some result
+      → (action : Option Action)
+      → run_rvalue this.context.declarations.target rvalue action ≡ run_action action
+  unfolding scalar_of computed
+  is_action _ (Mir.intrinsic (Mir.fetch _ _ _) _) _ never _ = absurd (cc only never)
+  is_action _ (Mir.intrinsic _ _) _ _ _ = refl
+  is_action _ _ _ _ _ = refl
+
+  pub scalar_given : (waiting : List Waiting) (rvalue : Rvalue) (result : Number)
+      → scalar_of this.context this.plan this.host.places waiting rvalue ≡ some result
+      → (goal : Goal (runner_of this.host)) (locals : Locals) (h : Heap) (pc : ℕ) (s : Core)
+        (next : Value → Computation)
+      → Waits this waiting locals h.memory
+      → Poised this scope locals h s
+      → ((value : Value)
+          → IsScalar this locals h.memory result value
+          → At this goal scope.frames (next value) h pc s)
+      → At this goal scope.frames
+          (run_rvalue this.context.declarations.target rvalue
+            (Meaning.evaluate this.context locals rvalue)
+            >>= next)
+          h pc s
+  scalar_given waiting rvalue result found goal locals h pc s next waits now rest =
+      along (ap (λ tree. tree >>= next) (is_action waiting rvalue result found _))
+        (gives_scalar waiting rvalue result found goal locals h pc s next waits now rest)

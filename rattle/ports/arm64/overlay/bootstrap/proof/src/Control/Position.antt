@@ -29,17 +29,19 @@ from RattleMini.Code use Code, size_of
 from RattleMini.Control use run_arms, run_body, run_statement
 from RattleMini.Numbers use Number
 from RattleMini.Statements.Calls use return_code
+from RattleMini.Waiting use Waiting
 from RattleMiniProof.Control.Claims use IsAt, body_tree, statement_tree
 from RattleMiniProof.Control.Inside use Inside, ending
 from RattleMiniProof.Control.Returned use HasReturned
 from RattleMiniProof.Host use runner_of
 from RattleMiniProof.Invariant use Activation, At, Heap, Ready, Scope, world_at
+from RattleMiniProof.Waiting use Waits
 from RattleTrees.Node use ◌⊕◌
 from RattleTrees.Proofs.Tree use again
 from RattleTrees.Tree use Tree, pure, ◌>>=◌
 from native.List use get_elem?
 from std.Bool use Bool
-from std.List use List, ◌∷◌
+from std.List use List, [], ◌∷◌
 from std.Logic use ◌⊎◌
 from std.Option use none, some
 from std.Path use ◌≡◌
@@ -56,15 +58,15 @@ mod _ {linked : Linked} (this : Activation linked) where
   with_exit position here = record here { exits = position ∷ here.exits }
 
   mod _ (here : Position) where
-    abbrev pub statement_code : Statement → (position : ℕ) → Code
-    statement_code statement =
-        run_statement this.host.places this.context this.plan this.site.result_type statement
-          here.scope.top here.exits
+    abbrev pub statement_code : List Waiting → Statement → (position : ℕ) → Code
+    statement_code waiting statement =
+        run_statement this.host.places this.context this.plan this.site.result_type waiting
+          statement here.scope.top here.exits
 
-    abbrev pub body_code : Body → (position : ℕ) → Code
-    body_code body =
-        run_body this.host.places this.context this.plan this.site.result_type body here.scope.top
-          here.exits
+    abbrev pub body_code : List Waiting → Body → (position : ℕ) → Code
+    body_code waiting body =
+        run_body this.host.places this.context this.plan this.site.result_type waiting body
+          here.scope.top here.exits
 
     abbrev pub arms_code : Arms → Bool → Number → (position : ℕ) → Code
     arms_code arms is_long bits =
@@ -81,9 +83,12 @@ mod _ {linked : Linked} (this : Activation linked) where
       : Type 0 where
     pub source : Operand
     pub locals : Locals
+    pub waiting : List Waiting
+    pub waits : Waits this waiting locals memory
     pub code : Code
     pub is_code :
-        return_code this.context this.plan this.host.places this.site.result_type source ≡ some code
+        return_code this.context this.plan this.host.places this.site.result_type waiting source
+        ≡ some code
     pub is_at : IsAt this code pc
     pub reads : read this.context locals source ≡ some value
     pub ready : Ready this scope locals memory s
@@ -117,10 +122,10 @@ mod _ {linked : Linked} (this : Activation linked) where
         → here.scope.frames ≡ this.start.frames
         → Continuation here position after_body
     body_follows : (here : Position) (body : Body) (from position : ℕ) (rest : Flow → Computation)
-        → Spans here (body_code here body position) from position
+        → Spans here (body_code here [] body position) from position
         → Continuation here position rest
         → Continuation here
-            (position + size_of (body_code here body position))
+            (position + size_of (body_code here [] body position))
             λ flow. and_then (body_tree this body) flow >>= rest
     skips : (here : Position) (distance from position : ℕ) (rest : Flow → Computation)
         → Spans here (jump_over distance) from (position + distance)
@@ -130,7 +135,7 @@ mod _ {linked : Linked} (this : Activation linked) where
         → Continuation here position rest
         → Continuation (with_exit position here) position λ flow. pure (after_block flow) >>= rest
     turn_ends : (here : Position) (body : Body) (from position : ℕ) (rest : Flow → Computation)
-        → Spans here (statement_code here (loop body) position) from position
+        → Spans here (statement_code here [] (loop body) position) from position
         → Continuation here position rest
         → Continuation
             (with_exit (position + jump_size) here)
@@ -144,7 +149,7 @@ mod _ {linked : Linked} (this : Activation linked) where
 
   pub data Invariant : State (the_processor (runner_of this.host)) → Type 0 where
     at_loop : (here : Position) (body : Body) (from position : ℕ) (rest : Flow → Computation)
-        → Spans here (statement_code here (loop body) position) from position
+        → Spans here (statement_code here [] (loop body) position) from position
         → Continuation here position rest
         → (locals : Locals) (h : Heap) (s : Core) (registers : this.host.chip.Registers)
           (steps instructions : ℕ)

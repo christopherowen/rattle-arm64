@@ -28,6 +28,7 @@ from RattleLemmas.Text use codes
 from RattleMini.Arithmetic use extended
 from RattleMini.Arm64.Code use ahead as jump, behind as jump_back, jump_over, jump_size
 from RattleMini.Arm64.Words use jump_if_zero
+from RattleMini.Choice use chosen_in, without_homes
 from RattleMini.Code use Code, given, invalid, is_valid, nothing, size_of, ◌++◌
 from RattleMini.Commands use command_code
 from RattleMini.Frames use Home, Plan, first_home
@@ -35,6 +36,7 @@ from RattleMini.Item use Item, Places, routine_item
 from RattleMini.Numbers use Number, literal
 from RattleMini.Objects use alignment, size
 use RattleMini.Operands
+from RattleMini.Operands use Reader
 use RattleMini.Simple
 from RattleMini.Statements.Atomics use
     exchange_code, fence_code, fetch_code, load_code, update_code
@@ -42,7 +44,9 @@ from RattleMini.Statements.Calls use
     Passed, a_number, as_word, deep, function_call, go_to, keep_result, or_invalid, prologue, return_code,
     routine_call, stub
 from RattleMini.Statements.Floats use float_code
-from RattleMini.Words use Word, below, binary, choose, is_equal, number, remainder, store, subtract
+from RattleMini.Waiting use Waiting, leaves, reader_in, reading
+from RattleMini.Words use
+    Command, Word, below, binary, choose, is_equal, number, remainder, store, subtract
 from native.Bool use eqb, leb, ltb
 from native.List use drop, get_elem?, length, take
 from std.Bool use Bool, false, true, ◌&&◌
@@ -122,7 +126,13 @@ mod _ (context : Context) where
   plan_with homes end limit bytes =
       let groups = in_groups (length homes / 32 + 1) homes in
       only_if (leb end limit && (leb limit bytes && (ltb bytes (2 ^ 30) && eqb (bytes % 16) 0)))
-        (record { home = in_group groups; homes_end = end; limit = limit; size = bytes })
+        (record {
+          home = in_group groups;
+          waits = λ _. none;
+          homes_end = end;
+          limit = limit;
+          size = bytes;
+        })
 
   unfoldable pub plan_for : Function → Option Plan
   plan_for f = bind (homes_from first_home (local_types f)) λ homes.
@@ -165,9 +175,9 @@ without_sign ty it = elim (is_signed ty) [ true ↦ extended (unsigned_of ty) it
 
 mod _ (places : Places) (context : Context) (plan : Plan) (result : Concrete) where
   -- An integer's bits, and whether they may need two words.
-  unfoldable pub bits_of : Operand → Option (Bool × Number)
-  bits_of a = bind (Operands.type_of context plan places a >>= integer_type) λ ty.
-      bind (Operands.read context plan places a) λ it. some (ltb 64 (width ty), without_sign ty it)
+  unfoldable pub bits_of : Reader → Operand → Option (Bool × Number)
+  bits_of reads a = bind (reads.type a >>= integer_type) λ ty.
+      bind (reads.number a) λ it. some (ltb 64 (width ty), without_sign ty it)
 
   unfoldable pub branch : (test : Word) (if_nonzero if_zero : Code) → Code
   branch test first second =
@@ -209,10 +219,19 @@ mod _ (places : Places) (context : Context) (plan : Plan) (result : Concrete) wh
   special (intrinsic name operands) home top = intrinsic_code name operands home top
   special rvalue home _ = float_code context plan rvalue home
 
-  unfoldable pub simply : Statement → (otherwise_try : Unit {0} → Option Code) → Code
-  simply statement other = elim (Simple.simple context plan places statement) [
+  -- With nothing waiting, `Simple.antt` says how.
+  unfoldable pub reads_waiting : List Waiting → Statement → Option Command
+  reads_waiting [] _ = none
+  reads_waiting (first ∷ rest) statement = reading context plan places (first ∷ rest) statement
+
+  unfoldable pub simply :
+      List Waiting → Statement → (otherwise_try : Unit {0} → Option Code) → Code
+  simply waiting statement other = elim (reads_waiting waiting statement) [
     | some command ↦ command_code plan.size places command
-    | none ↦ or_invalid (other tt)
+    | none ↦ elim (Simple.simple context plan places statement) [
+      | some command ↦ command_code plan.size places command
+      | none ↦ or_invalid (other tt)
+    ]
   ]
 
   unfoldable pub call_statement : (to : ℕ) → FunctionRef → List Operand → (top : ℕ) → Option Code
@@ -233,63 +252,82 @@ mod _ (places : Places) (context : Context) (plan : Plan) (result : Concrete) wh
         (command_code plan.size places (store Bits64 (below home.depth) at.1), at.0)
 
   -- Code is made from the end backward, and every `exit` jumps forward. So a position is the size
-  -- of the code after it. `top` is the depth where the frame's free space starts.
+  -- of the code after it. `top` is the depth where the frame's free space starts. What waits is for
+  -- the first statement that makes code, and not for the bodies inside that one.
   unfoldable mutual
-    pub run_statement : Statement → (top : ℕ) (exits : List ℕ) (position : ℕ) → Code
-    run_statement (assign to rvalue) top _ _ =
-        simply (assign to rvalue) λ _. bind (plan.home to) λ home. special rvalue home top
-    run_statement (call to name arguments) top _ _ =
+    pub run_statement :
+        List Waiting → Statement → (top : ℕ) (exits : List ℕ) (position : ℕ) → Code
+    run_statement waiting (assign to rvalue) top _ _ =
+        simply waiting (assign to rvalue) λ _. bind (plan.home to) λ home. special rvalue home top
+    run_statement _ (call to name arguments) top _ _ =
         or_invalid (call_statement to name arguments top)
-    run_statement (with_storage pointer ty body) top exits position =
+    run_statement _ (with_storage pointer ty body) top exits position =
         elim (begin_storage pointer ty top) [
-          | some it ↦ it.0 ++ run_body body it.1 exits position
+          | some it ↦ it.0 ++ run_body [] body it.1 exits position
           | none ↦ invalid
         ]
-    run_statement (with_witness _ _ _ _ _) _ _ _ = go_to places (routine_item Runtime.Overflow)
-    run_statement (Statement.cond condition on_true on_false) top exits position =
-        elim (Operands.read context plan places condition) [
+    run_statement _ (with_witness _ _ _ _ _) _ _ _ = go_to places (routine_item Runtime.Overflow)
+    run_statement waiting (Statement.cond condition on_true on_false) top exits position =
+        elim ((reader_in context plan places waiting).number condition) [
           | some test ↦
-              let later = run_body on_false top exits position in
-              branch test.low (run_body on_true top exits (before later position)) later
+              let later = run_body [] on_false top exits position in
+              branch test.low (run_body [] on_true top exits (before later position)) later
           | none ↦ invalid
         ]
-    run_statement (switch a arms) top exits position = elim (bits_of a) [
-      | some bits ↦ run_arms arms bits.0 bits.1 top exits position
-      | none ↦ invalid
-    ]
-    run_statement (block body) top exits position = run_body body top (position ∷ exits) position
-    run_statement (loop body) top exits position =
-        let inner = run_body body top ((position + jump_size) ∷ exits) (position + jump_size) in
+    run_statement waiting (switch a arms) top exits position =
+        elim (bits_of (reader_in context plan places waiting) a) [
+          | some bits ↦ run_arms arms bits.0 bits.1 top exits position
+          | none ↦ invalid
+        ]
+    run_statement waiting (block body) top exits position =
+        run_body waiting body top (position ∷ exits) position
+    run_statement _ (loop body) top exits position =
+        let inner = run_body [] body top ((position + jump_size) ∷ exits) (position + jump_size) in
         inner ++ jump_back (size_of inner + jump_size)
-    run_statement (exit depth) _ exits position = elim (get_elem? exits depth) [
+    run_statement _ (exit depth) _ exits position = elim (get_elem? exits depth) [
       | some target ↦ given (leb target position) (jump (position - target))
       | none ↦ invalid
     ]
-    run_statement (return a) _ _ _ = or_invalid (return_code context plan places result a)
-    run_statement (label _) _ _ _ = nothing
-    run_statement (abort kind) _ _ _ = go_to places (trap_for kind)
-    run_statement unreachable _ _ _ = nothing
-    run_statement statement _ _ _ = simply statement λ _. none
+    run_statement waiting (return a) _ _ _ =
+        or_invalid (return_code context plan places result waiting a)
+    run_statement _ (label _) _ _ _ = nothing
+    run_statement _ (abort kind) _ _ _ = go_to places (trap_for kind)
+    run_statement _ unreachable _ _ _ = nothing
+    run_statement waiting statement _ _ _ = simply waiting statement λ _. none
 
-    pub run_body : Body → (top : ℕ) (exits : List ℕ) (position : ℕ) → Code
-    run_body skip _ _ _ = nothing
-    run_body (first ⨾ rest) top exits position = elim (late_method first) [
+    pub run_body : List Waiting → Body → (top : ℕ) (exits : List ℕ) (position : ℕ) → Code
+    run_body _ skip _ _ _ = nothing
+    run_body waiting (first ⨾ rest) top exits position = elim (late_method first) [
       | some _ ↦ go_to places (routine_item Runtime.Overflow)
-      | none ↦
-          let later = run_body rest top exits position in
-          run_statement first top exits (position + size_of later) ++ later
+      | none ↦ elim (leaves context plan places waiting first) [
+        | some it ↦ run_body (it ∷ waiting) rest top exits position
+        | none ↦
+            let later = run_body [] rest top exits position in
+            run_statement waiting first top exits (position + size_of later) ++ later
+      ]
     ]
 
     pub run_arms :
         Arms → (is_long : Bool) → Number → (top : ℕ) (exits : List ℕ) (position : ℕ) → Code
-    run_arms (otherwise body) _ _ top exits position = run_body body top exits position
+    run_arms (otherwise body) _ _ top exits position = run_body [] body top exits position
     run_arms (arm keys body rest) is_long bits top exits position =
         let later = run_arms rest is_long bits top exits position in
-        branch (is_one_of is_long bits keys) (run_body body top exits (before later position)) later
+        branch (is_one_of is_long bits keys) (run_body [] body top exits (before later position))
+          later
 
 -- ---- Functions
 
 mod _ (declarations : Declarations) (places : Places) where
+  unfoldable pub planned_code :
+      Context → Function → (result : Concrete) (start : ℕ) → Plan → Code
+  planned_code context f result start plan =
+      prologue places plan (length f.parameters) start
+      ++ run_body places context plan result [] f.body plan.homes_end [] 0
+
+  unfoldable pub first_valid : (first second : Code) → Code
+  first_valid first second = elim (is_valid first) [ true ↦ first | false ↦ second ]
+
+  -- A choice that is wrong gives code that is invalid, and then each local has a home.
   unfoldable pub compiled_in : Context → Function → (start : ℕ) → Option Code
   compiled_in context f start = do
     _ ← only_if (all is_some context.environment) tt
@@ -297,8 +335,10 @@ mod _ (declarations : Declarations) (places : Places) where
     _ ← size declarations result
     plan ← plan_for context f
     some (
-        prologue places plan (length f.parameters) start
-        ++ run_body places context plan result f.body plan.homes_end [] 0)
+        first_valid
+          (planned_code context f result start (
+              without_homes plan (chosen_in context plan places (length f.parameters) f.body)))
+          (planned_code context f result start plan))
 
   -- The function's own code, which is invalid if something in it can't be compiled.
   unfoldable pub compiled : Option Function → Callee → (start : ℕ) → Code

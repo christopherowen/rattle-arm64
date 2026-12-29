@@ -1,0 +1,137 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- New for ARM64.
+
+-- Values that wait. A local that is written once, and read once by what comes right after, needs no
+-- home. No code is made for its assignment, and the statement that reads it computes it.
+--
+-- Nothing runs between the two, so what a value is computed from is still there.
+
+from Prim.Native.Nat use ℕ, ◌*◌
+from Rattle.assembler.specs.Words use byte_count
+from RattleDenotation.Context use Context
+from RattleLanguage.Options use bind, ◌>>=◌
+from RattleLanguage.Syntax use
+    IntTy, Local, Operand, Rvalue, Statement, address_of, assign, bool, constant, copy,
+    extract, i128, int, load, non_null, raw_pointer, static_pointer, store, u128, u64, u8,
+    variant_of
+from RattleLanguage.Types use Concrete, scalar
+from RattleLanguage.Value use is_signed, width
+from RattleMini.Arithmetic use extended
+from RattleMini.Frames use Plan
+from RattleMini.Item use Places, static_item
+from RattleMini.Numbers use Number, of_word
+from RattleMini.Objects use Object, field, get, get_variant, move, set
+from RattleMini.Operands use Reader, item_address, local, place_by, read, source, type_of, write
+from RattleMini.Simple use sized_place_by
+from RattleMini.Statements.Scalars use computed
+use RattleMini.Words
+from RattleMini.Words use Command, Word
+from native.Bool use eqb, leb
+from std.Bool use Bool, false, true, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+
+pub record Waiting : Type 0 where
+  pub index : Local
+  pub type : Concrete
+  pub number : Number  -- what a home would give
+
+-- The newest value of this local.
+unfoldable pub waiting_for : List Waiting → Local → Option Waiting
+waiting_for [] _ = none
+waiting_for (first ∷ rest) index = elim (eqb first.index index) [
+  | true ↦ some first
+  | false ↦ waiting_for rest index
+]
+
+unfoldable pub waits_for : List Waiting → Operand → Option Waiting
+waits_for waiting (copy index) = waiting_for waiting index
+waits_for _ (constant _ _) = none
+
+-- The types whose values may wait, as integers. Each takes one word.
+unfoldable pub waits_as : Concrete → Option IntTy
+waits_as (scalar (int u128)) = none
+waits_as (scalar (int i128)) = none
+waits_as (scalar (int ty)) = some ty
+waits_as (scalar bool) = some u8
+waits_as (scalar raw_pointer) = some u64
+waits_as (scalar non_null) = some u64
+waits_as _ = none
+
+-- Whether a word is below 2 to this power, as far as its shape shows it.
+unfoldable pub is_within : (bits : ℕ) → Word → Bool
+is_within _ (Words.binary Words.is_equal _ _) = true
+is_within _ (Words.binary Words.is_below _ _) = true
+is_within _ (Words.binary Words.is_less _ _) = true
+is_within bits (Words.load w _) = leb (8 * byte_count w) bits
+is_within bits (Words.unary (Words.zero_extend w) _) = leb (8 * byte_count w) bits
+is_within bits (Words.binary Words.and a b) = is_within bits a || is_within bits b
+is_within _ _ = false
+
+-- What reading a result from a home would give.
+unfoldable pub as_read : IntTy → Number → Number
+as_read ty it = elim (is_signed ty) [
+  | true ↦ extended ty it
+  | false ↦ elim (is_within (width ty) it.low) [ true ↦ of_word it.low | false ↦ extended ty it ]
+]
+
+mod _ (context : Context) (plan : Plan) (places : Places) (waiting : List Waiting) where
+  -- Finds a value where it waits, or else in its home.
+  unfoldable pub type_in : Operand → Option Concrete
+  type_in a = elim (waits_for waiting a) [
+    | some it ↦ some it.type
+    | none ↦ type_of context plan places a
+  ]
+
+  unfoldable pub read_in : Operand → Option Number
+  read_in a = elim (waits_for waiting a) [
+    | some it ↦ some it.number
+    | none ↦ read context plan places a
+  ]
+
+  abbrev pub reader_in : Reader
+  reader_in = record { type = type_in; number = read_in }
+
+  unfoldable pub write_in : Operand → Object → Option Command
+  write_in a to = elim (waits_for waiting a) [
+    | some it ↦ set to it.number
+    | none ↦ write context plan places a to
+  ]
+
+  -- A scalar that an rvalue gives, without a place for it.
+  unfoldable pub scalar_of : Rvalue → Option Number
+  scalar_of (extract a variant part) = do
+    whole ← source context plan places a
+    it ← field context.declarations whole variant part
+    _ ← waits_as it.type
+    get it
+  scalar_of (variant_of a) =
+      bind (source context plan places a >>= get_variant context.declarations)
+        λ it. some (of_word it)
+  scalar_of (address_of it) =
+      bind (place_by context plan places reader_in it) λ found. some (of_word found.address)
+  scalar_of (static_pointer id) =
+      bind (item_address context plan places (static_item id)) λ it. some (of_word it)
+  scalar_of rvalue = computed context reader_in rvalue
+
+  -- What an assignment to a local with no home leaves for the statements after it.
+  unfoldable pub leaves : Statement → Option Waiting
+  leaves (assign index rvalue) = do
+    ty ← plan.waits index
+    own ← waits_as ty
+    it ← scalar_of rvalue
+    some (record { index = index; type = ty; number = as_read own it })
+  leaves _ = none
+
+  -- A statement that computes what it reads.
+  unfoldable pub reading : Statement → Option Command
+  reading (assign index (load from)) = do
+    to ← local context plan places index
+    sized_place_by context plan places reader_in from >>= move context.declarations to
+  reading (assign index rvalue) = do
+    to ← local context plan places index
+    scalar_of rvalue >>= set to
+  reading (store to a) = sized_place_by context plan places reader_in to >>= write_in a
+  reading _ = none

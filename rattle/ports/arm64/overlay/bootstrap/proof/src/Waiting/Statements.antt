@@ -1,0 +1,161 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- New for ARM64.
+
+-- The statements that compute what they read, and those that leave a value for them.
+
+from Prim.Native.Nat use ℕ
+from Rattle.assembler.specs.Lemmas.Running use Goal
+from Rattle.assembler.specs.Loaded use Linked
+from Rattle.assembler.specs.Machine use Core
+from RattleDenotation.Context use has_type
+from RattleDenotation.Denotation use Flow, normally, run_statement, write
+from RattleDenotation.Expressions use Locals
+from RattleFunction.Proofs.Blocks use by_equality
+from RattleFunction.Proofs.Frame use grows_reflexive
+from RattleLanguage.Options use bind
+from RattleLanguage.Proofs.Options use bind_found, only_if_found
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Syntax use Local, Rvalue, Statement, assign, local_types
+from RattleLanguage.Value use Value
+from RattleMachine.Thread use Computation
+from RattleMemory.Memory use Memory
+from RattleMini.Objects use set
+from RattleMini.Operands use local
+from RattleMini.Waiting use Waiting, leaves, reading, scalar_of, waits_as
+from RattleMini.Words use Command
+from RattleMiniProof.Activation.Assigning use
+    assigns_here, poised, view_of
+from RattleMiniProof.Activation.Changes use home_facts
+from RattleMiniProof.Activation.Trees use along, regrouped, unless_fault
+from RattleMiniProof.Host use runner_of
+from RattleMiniProof.Invariant use Activation, At, Heap, IsFrame, IsOwed, Ready, Scope
+from RattleMiniProof.Operands.Reading use local_found
+from RattleMiniProof.Simple.Memory use loads_where
+from RattleMiniProof.Simple.Memory.Steps use sets_home
+from RattleMiniProof.Simple.Memory.Stores use stores_where
+from RattleMiniProof.Waiting use Waits, now_waits
+from RattleMiniProof.Waiting.Scalars use scalar_given
+from RattleTrees.Tree use ◌>>=◌
+from native.Bool use eqb
+from native.List use get_elem?
+from std.Bool use cond, false
+from std.List use List, ◌∷◌
+from std.Option use none, some, some-injective
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+mod _ {linked : Linked} (this : Activation linked) (scope : Scope this) where
+  -- `IsDoneBy`, where some values wait.
+  abbrev pub IsDoneWhere : List Waiting → Statement → Command → Type 1
+  IsDoneWhere waiting statement command =
+      (goal : Goal (runner_of this.host)) (locals : Locals) (h : Heap) (pc : ℕ) (s : Core)
+      (rest : Flow → Computation)
+      → Waits this waiting locals h.memory
+      → Ready this scope locals h.memory s
+      → ((changed : Locals) (later : Heap) (t : Core)
+          → IsOwed this scope command changed later t
+          → At this goal scope.frames (rest (normally changed)) later pc t)
+      → At this goal scope.frames
+          (run_statement this.context (local_types this.f) statement locals >>= rest)
+          h pc s
+
+  assigns_scalar :
+      (waiting : List Waiting) (target : Local) (rvalue : Rvalue) (command : Command)
+      → (bind (local this.context this.plan this.host.places target) λ to.
+          bind (scalar_of this.context this.plan this.host.places waiting rvalue) (set to))
+        ≡ some command
+      → IsDoneWhere waiting (assign target rvalue) command
+  assigns_scalar waiting target rvalue command found goal locals h pc s rest waits ready next =
+      let (to, is_local, sets) = bind_found _ _ found in
+      let (home, is_home, same) = local_found {this = this} target to is_local in
+      let (result, is_scalar, is_set) = bind_found _ _ sets in
+      assigns_here this scope _ command target home is_home
+        (λ next now goes_on.
+          scalar_given this scope waiting rvalue result is_scalar goal locals h pc s next waits now
+            λ value scalar.
+              let (is_public, gives) = scalar.each (view_of now) refl grows_reflexive in
+              goes_on value h s now (
+                sets_home now home result command value scalar.n
+                  (home_facts this target home is_home) (rw same at is_set) scalar.is_number
+                  is_public gives))
+        rest ready next
+
+  pub reads_waiting : (waiting : List Waiting) (statement : Statement) (command : Command)
+      → reading this.context this.plan this.host.places waiting statement ≡ some command
+      → IsDoneWhere waiting statement command
+  unfolding reading
+  reads_waiting waiting (assign target (Mir.load from)) command found =
+      λ goal locals h pc s rest waits ready next.
+      let (to, is_local, moves) = bind_found _ _ found in
+      let (home, is_home, same) = local_found {this = this} target to is_local in
+      assigns_here this scope _ command target home is_home
+        (λ next now goes_on.
+          loads_where this scope waiting from target home command is_home (rw same at moves) goal
+            locals h pc s next waits now goes_on)
+        rest ready next
+  reads_waiting waiting (assign target rvalue) command found =
+      assigns_scalar waiting target rvalue command found
+  reads_waiting waiting (Mir.store to a) command found =
+      stores_where this scope waiting to a command found
+  reads_waiting _ _ _ never = absurd (cc only never)
+
+  -- A local without a home may get a value, and the frame holds what it did.
+  without_home :
+      {locals changed : Locals} {memory : Memory} {bytes : ℕ → ℕ} (index : Local) (value : Value)
+      → this.plan.home index ≡ none
+      → write this.context (local_types this.f) locals index value ≡ some changed
+      → IsFrame this scope locals memory bytes
+      → IsFrame this scope changed memory bytes
+  without_home {locals} {changed} index value no_home written frame =
+      let (declared, _, kept) = bind_found (get_elem? (local_types this.f) index) _ written in
+      let (_, is_changed) = only_if_found (has_type this.context value declared) _ kept in
+      record {
+        is_laid_out = frame.is_laid_out;
+        has_values = λ local v home is_set is_home.
+            by_equality local index
+              (λ equal.
+                absurd (cc only (sym no_home ∙ ap this.plan.home (sym equal) ∙ is_home)))
+              λ differs.
+                let test : eqb local index ≡ false = grind_qf only differs in
+                frame.has_values local v home
+                  (sym (ap (λ b. cond b (some value) (locals local)) test)
+                    ∙ ap (λ (all : Locals). all local) is_changed ∙ is_set)
+                  is_home;
+      }
+
+  pub leaves_waiting : (waiting : List Waiting) (statement : Statement) (it : Waiting)
+      → leaves this.context this.plan this.host.places waiting statement ≡ some it
+      → (goal : Goal (runner_of this.host)) (locals : Locals) (h : Heap) (pc : ℕ) (s : Core)
+        (rest : Flow → Computation)
+      → Waits this waiting locals h.memory
+      → Ready this scope locals h.memory s
+      → ((changed : Locals)
+          → Waits this (it ∷ waiting) changed h.memory
+          → Ready this scope changed h.memory s
+          → At this goal scope.frames (rest (normally changed)) h pc s)
+      → At this goal scope.frames
+          (run_statement this.context (local_types this.f) statement locals >>= rest)
+          h pc s
+  unfolding leaves
+  leaves_waiting waiting (assign index rvalue) it found =
+      λ goal locals h pc s rest waits ready next.
+      let (ty, no_place, typed) = bind_found (this.plan.waits index) _ found in
+      let (own, is_word, given) = bind_found (waits_as ty) _ typed in
+      let (result, is_scalar, same) = bind_found _ _ given in
+      poised ready.registers ready.frame λ now. regrouped _ _ rest (
+        scalar_given this scope waiting rvalue result is_scalar goal locals h pc s _ waits now
+          λ value scalar. unless_fault _ λ flow gives.
+            let (changed, written, is_flow) =
+              bind_found (write this.context (local_types this.f) locals index value) _ gives in
+            along (ap rest (sym (some-injective _ _ is_flow))) (
+              next changed
+                (rw (← some-injective _ _ same)
+                  (now_waits index ty own result value waits no_place is_word written scalar))
+                (record {
+                  registers = ready.registers;
+                  frame =
+                      without_home index value (this.is_planned.has_no_home index ty no_place).0
+                        written ready.frame;
+                })))
+  leaves_waiting _ _ _ never = absurd (cc only never)

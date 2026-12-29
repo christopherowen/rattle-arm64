@@ -34,14 +34,15 @@ from RattleMini.Arm64.Words use jump_if_zero
 from RattleMini.Code use Code, given, invalid, size_of, ◌++◌
 from RattleMini.Commands use command_code
 from RattleMini.Control use
-    before, begin_storage, bits_of, branch, intrinsic_code, is_one_of, run_arms, run_body,
-    run_statement, simply, special, trap_for
+    before, begin_storage, bits_of, branch, intrinsic_code, is_one_of, reads_waiting, run_arms,
+    run_body, run_statement, simply, special, trap_for
 from RattleMini.Frames use Home
 from RattleMini.Item use routine_item
 from RattleMini.Numbers use Number
-from RattleMini.Operands use read, read_word
+from RattleMini.Operands use Reader
 from RattleMini.Simple use simple
 from RattleMini.Statements.Calls use go_to, or_invalid
+from RattleMini.Waiting use Waiting, leaves, reader_in
 from RattleMini.Words use Command, Word
 from RattleMiniProof.Activation.Assigning use Poised, view_of
 from RattleMiniProof.Activation.Changes use scene_of
@@ -51,7 +52,7 @@ from RattleMiniProof.Arm64.Jumps use jumps
 from RattleMiniProof.Arm64.Worlds use run_code, then_mir
 from RattleMiniProof.Control.Atomics use IsAtomic, atomic_runs
 from RattleMiniProof.Control.Calls use before_call
-from RattleMiniProof.Control.Claims use IsAt, IsRunBy, body_tree, statement_tree
+from RattleMiniProof.Control.Claims use GoesOn, IsAt, IsRunBy, body_tree, statement_tree
 from RattleMiniProof.Control.Continuing use
     continues_before, continues_in_block, continues_in_loop, continues_in_storage, continues_past,
     is_loop, leave
@@ -70,15 +71,18 @@ from RattleMiniProof.Machine.Meaning use CanCompute, value
 from RattleMiniProof.Machine.Placed use
     first_of, given_code, not_invalid, past, rest_of, size_of-join, size_of-nothing, was_given
 from RattleMiniProof.Machine.Words use same_value
-from RattleMiniProof.Operands.Reading use read_word_is
+from RattleMiniProof.Operands.Reading use word_is
 from RattleMiniProof.Simple use simple_is_done
+from RattleMiniProof.Waiting use Waits, finds_here, nothing_waits
+from RattleMiniProof.Waiting.Statements use
+    IsDoneWhere, leaves_waiting, reads_waiting as statement_reads
 from RattleTrees.Node use op, ◌⊕◌
 from RattleTrees.Proofs.Tree use again, bind_assoc, fault-bind, iterate_unfold, node-bind, pure-bind
 from RattleTrees.Tree use Tree, iterate, ◌>>=◌
 from native.Bool use eqb, leb
 from native.List use get_elem?
 from std.Bool use Bool, cond, false, true
-from std.List use List
+from std.List use List, [], ◌∷◌
 from std.Logic use inl, inr, ◌⊎◌
 from std.Option use Option, none, some, some-injective
 from std.Path use ap, fun_ext, refl, subst, subst⁻¹, ◌∙◌, ◌≡◌
@@ -126,29 +130,78 @@ mod _ {linked : Linked} (this : Activation linked) where
   special_runs scope target home rvalue code is_home found =
       float_runs this scope target home rvalue code is_home found
 
-  simply_runs : (scope : Scope this) (statement : Statement) (other : Unit {0} → Option Code)
+  -- `IsRunBy`, where some values wait.
+  abbrev IsRunWhere : List Waiting → Scope this → Statement → Code → Type 1
+  IsRunWhere waiting scope statement code =
+      (goal : Goal (runner_of this.host)) (locals : Locals) (h : Heap) (from : ℕ) (s : Core)
+      (rest : Flow → Computation)
+      → Waits this waiting locals h.memory
+      → IsAt this code from
+      → Ready this scope locals h.memory s
+      → GoesOn this goal scope (past code from) rest
+      → At this goal scope.frames (statement_tree this statement locals >>= rest) h from s
+
+  runs_command : (waiting : List Waiting) (scope : Scope this) (statement : Statement)
+      (command : Command)
+      → IsDoneWhere this scope waiting statement command
+      → IsRunWhere waiting scope statement (command_code this.plan.size this.host.places command)
+  runs_command _ _ _ command is_done goal locals h from s rest waits code ready goes_on =
+      is_done goal locals h from s rest waits ready
+        λ changed later _ owed. record {
+          from = run_owed command code owed λ t still. (goes_on changed later t still).from;
+        }
+
+  simply_runs :
+      (waiting : List Waiting) (scope : Scope this) (statement : Statement)
+      (other : Unit {0} → Option Code)
       → ((code : Code) → other tt ≡ some code → IsRunBy this scope statement code)
-      → IsRunBy this scope statement
-          (simply this.host.places this.context this.plan this.site.result_type statement other)
-  unfolding simply
-  simply_runs scope statement other runs =
-      by_command (simple this.context this.plan this.host.places statement) refl
+      → IsRunWhere waiting scope statement
+          (simply this.host.places this.context this.plan this.site.result_type waiting statement
+            other)
+  unfolding simply reads_waiting
+  simply_runs waiting scope statement other runs =
+      by_reading waiting
+        (reads_waiting this.host.places this.context this.plan this.site.result_type waiting
+          statement)
+        refl
     where
+      without : Code
+      without = elim (simple this.context this.plan this.host.places statement) [
+        | some command ↦ command_code this.plan.size this.host.places command
+        | none ↦ or_invalid (other tt)
+      ]
+
       by_command : (found : Option Command)
           → simple this.context this.plan this.host.places statement ≡ found
           → IsRunBy this scope statement (elim found [
             | some command ↦ command_code this.plan.size this.host.places command
             | none ↦ or_invalid (other tt)
           ])
-      by_command (some command) is_simple = λ goal locals h from s rest code ready goes_on.
-          simple_is_done this scope statement command is_simple goal locals h from s rest ready
-            λ changed later _ owed. record {
-              from = run_owed command code owed λ t still. (goes_on changed later t still).from;
-            }
+      by_command (some command) is_simple = λ goal locals h from s rest.
+          runs_command [] scope statement command
+            (λ goal locals h pc s rest _.
+              simple_is_done this scope statement command is_simple goal locals h pc s rest)
+            goal locals h from s rest (nothing_waits this)
       by_command none _ = λ goal locals h from s rest code.
           let (own, same) = valid_code (other tt) code in
           subst⁻¹ (λ found. IsRunBy this scope statement (or_invalid found)) same (runs own same)
             goal locals h from s rest code
+
+      by_reading : (waiting : List Waiting) (found : Option Command)
+          → reads_waiting this.host.places this.context this.plan this.site.result_type waiting
+              statement
+            ≡ found
+          → IsRunWhere waiting scope statement (elim found [
+            | some command ↦ command_code this.plan.size this.host.places command
+            | none ↦ without
+          ])
+      by_reading [] (some _) never = absurd (cc only never)
+      by_reading (first ∷ others) (some command) is_read =
+          runs_command (first ∷ others) scope statement command
+            (statement_reads this scope (first ∷ others) statement command is_read)
+      by_reading _ none _ = λ goal locals h from s rest _.
+          by_command (simple this.context this.plan this.host.places statement) refl goal locals h
+            from s rest
 
   -- ## Leaving
 
@@ -199,25 +252,28 @@ mod _ {linked : Linked} (this : Activation linked)
   abbrev the_goal : Goal (runner_of this.host)
   the_goal = goal_from this origin
 
-  abbrev pub Runs : Position this → (from position : ℕ) → (Locals → Tree (Op ⊕ Call) Flow) → Type 0
-  Runs here from position tree =
+  abbrev pub Runs :
+      List Waiting → Position this → (from position : ℕ) → (Locals → Tree (Op ⊕ Call) Flow) → Type 0
+  Runs waiting here from position tree =
       (rest : Flow → Computation)
       → Continuation this here position rest
       → Continues this the_goal here position rest
-      → (locals : Locals) (h : Heap) (s : Core) → Ready this here.scope locals h.memory s
+      → (locals : Locals) (h : Heap) (s : Core)
+      → Waits this waiting locals h.memory
+      → Ready this here.scope locals h.memory s
       → At this the_goal here.scope.frames (tree locals >>= rest) h from s
 
   abbrev pub CorrectStatement : Statement → Type 0
   CorrectStatement statement =
-      (here : Position this) (from position : ℕ)
-      → Spans this here (statement_code this here statement position) from position
-      → Runs here from position (statement_tree this statement)
+      (waiting : List Waiting) (here : Position this) (from position : ℕ)
+      → Spans this here (statement_code this here waiting statement position) from position
+      → Runs waiting here from position (statement_tree this statement)
 
   abbrev pub CorrectBody : Body → Type 0
   CorrectBody body =
-      (here : Position this) (from position : ℕ)
-      → Spans this here (body_code this here body position) from position
-      → Runs here from position (body_tree this body)
+      (waiting : List Waiting) (here : Position this) (from position : ℕ)
+      → Spans this here (body_code this here waiting body position) from position
+      → Runs waiting here from position (body_tree this body)
 
   abbrev CorrectArms : Arms → Type 0
   CorrectArms arms =
@@ -231,12 +287,14 @@ mod _ {linked : Linked} (this : Activation linked)
       → At this the_goal here.scope.frames
           (Trees.run_arms this.context (local_types this.f) arms n locals >>= rest) h from s
 
-  straight : (here : Position this) (from position : ℕ) (statement : Statement) (code : Code)
-      → IsRunBy this here.scope statement code
+  straight :
+      (waiting : List Waiting) (here : Position this) (from position : ℕ) (statement : Statement)
+      (code : Code)
+      → IsRunWhere this waiting here.scope statement code
       → Spans this here code from position
-      → Runs here from position (statement_tree this statement)
-  straight here from _ _ _ runs code rest _ continues locals h s ready =
-      runs the_goal locals h from s rest code.is_at ready
+      → Runs waiting here from position (statement_tree this statement)
+  straight _ here from _ _ _ runs code rest _ continues locals h s waits ready =
+      runs the_goal locals h from s rest waits code.is_at ready
         λ changed later t still. continues (normally changed) later _ t (code.ends, still)
 
   -- The first branch is a body, and the caller deals with the second.
@@ -247,7 +305,7 @@ mod _ {linked : Linked} (this : Activation linked)
       → CorrectBody body
       → Spans this here
           (branch this.host.places this.context this.plan this.site.result_type test
-            (body_code this here body (
+            (body_code this here [] body (
               before this.host.places this.context this.plan this.site.result_type second position))
             second)
           from position
@@ -268,7 +326,8 @@ mod _ {linked : Linked} (this : Activation linked)
   branches here from position test body second rest locals h s passes other correct code after
         continues ready can has_value runs_second =
       let distance = size_of second in
-      let first = body_code this here body (position + distance + size_of (jump_over distance)) in
+      let first =
+        body_code this here [] body (position + distance + size_of (jump_over distance)) in
       let both = first ++ jump_over distance in
       let jumps = jump_if_zero this.plan.size this.host.places test 0 (size_of both) in
       let sizes : (from + size_of jumps + size_of both + distance + position ≡ here.end)
@@ -292,16 +351,16 @@ mod _ {linked : Linked} (this : Activation linked)
               λ is_not t still.
                 let holds : passes ≡ true = grind_qf only (is_not, has_value) in
                 (along (ap (λ b. cond b (body_tree this body locals) other >>= rest) holds) (
-                  correct here _ _ (record { is_at = first_of in_both; ends = omega only sizes })
+                  correct [] here _ _ (record { is_at = first_of in_both; ends = omega only sizes })
                     rest (skips here distance _ position rest over after)
                     (continues_past this the_goal here position rest continues distance _ over)
-                    locals h t still)).from;
+                    locals h t (nothing_waits this) still)).from;
       }
 
   call_correct : (target : Local) (name : FunctionRef) (arguments : List Operand)
       → CorrectStatement (call target name arguments)
   unfolding run_statement
-  call_correct target name arguments here from position spans rest after _ locals h s ready =
+  call_correct target name arguments _ here from position spans rest after _ locals h s _ ready =
       let (code, found) = valid_code this _ spans.is_at in
       let same = ap or_invalid found in
       before_call this the_goal here.scope rest target name arguments code locals h from s found
@@ -314,7 +373,7 @@ mod _ {linked : Linked} (this : Activation linked)
 
   exit_correct : (depth : ℕ) → CorrectStatement (exit depth)
   unfolding run_statement
-  exit_correct depth here from position spans rest _ continues locals h s ready =
+  exit_correct depth _ here from position spans rest _ continues locals h s _ ready =
       by_target (get_elem? here.exits depth) refl spans
     where
       by_target : (found : Option ℕ)
@@ -347,7 +406,7 @@ mod _ {linked : Linked} (this : Activation linked)
 
   return_correct : (source : Operand) → CorrectStatement (return source)
   unfolding run_statement
-  return_correct source here from _ spans rest _ continues locals h s ready =
+  return_correct source waiting here from _ spans rest _ continues locals h s waits ready =
       let (code, found) = valid_code this _ spans.is_at in
       unless_fault _ λ flow gives.
         let (it, is_read, is_flow) = bind_found (Mir.read this.context locals source) _ gives in
@@ -356,6 +415,8 @@ mod _ {linked : Linked} (this : Activation linked)
           continues (returning it) h from s (record {
             source = source;
             locals = locals;
+            waiting = waiting;
+            waits = waits;
             code = code;
             is_code = found;
             is_at = subst (λ other. IsAt this (or_invalid other) from) found spans.is_at;
@@ -371,25 +432,25 @@ mod _ {linked : Linked} (this : Activation linked)
       → CorrectBody on_true
       → CorrectBody on_false
       → CorrectStatement (Statement.cond condition on_true on_false)
-  unfolding run_statement read_word
-  cond_correct condition on_true on_false first second here from position spans rest after continues
-        locals h s ready =
-      by_test (read this.context this.plan this.host.places condition) refl spans
+  unfolding run_statement
+  cond_correct condition on_true on_false first second waiting here from position spans rest after
+        continues locals h s waits ready =
+      by_test (finds.number condition) refl spans
     where
-      later : Code
-      later = body_code this here on_false position
+      finds : Reader
+      finds = reader_in this.context this.plan this.host.places waiting
 
       by_test : (found : Option Number)
-          → read this.context this.plan this.host.places condition ≡ found
+          → finds.number condition ≡ found
           → Spans this here
               (elim found [
                 | some test ↦
                     branch this.host.places this.context this.plan this.site.result_type test.low
-                      (body_code this here on_true (
+                      (body_code this here [] on_true (
                         before this.host.places this.context this.plan this.site.result_type
-                          (body_code this here on_false position)
+                          (body_code this here [] on_false position)
                           position))
-                      (body_code this here on_false position)
+                      (body_code this here [] on_false position)
                 | none ↦ invalid
               ])
               from position
@@ -407,23 +468,28 @@ mod _ {linked : Linked} (this : Activation linked)
               well_formed = well_formed;
             } in
             let (is_word, _) =
-              read_word_is (view_of now) condition test.low (bool b) _ (rw is_test)
-                (is_read ∙ ap some (is_bool it b as_b)) refl in
+              word_is (finds_here waits now) condition test.low (bool b) _
+                (rw is_test) (is_read ∙ ap some (is_bool it b as_b)) refl in
             branches here from position test.low on_true _ rest locals h s b _ first code after
               continues ready is_word.can_compute (grind_qf only is_word.has_value)
               λ at t spans_second still _.
-                second here at position spans_second rest after continues locals h t still)
+                second [] here at position spans_second rest after continues locals h t
+                  (nothing_waits this) still)
 
   switch_correct :
       (source : Operand) (arms : Arms) → CorrectArms arms → CorrectStatement (switch source arms)
   unfolding run_statement
-  switch_correct source arms correct here from position spans rest after continues locals h s
-        ready =
-      by_bits (bits_of this.host.places this.context this.plan this.site.result_type source) refl
-        spans
+  switch_correct source arms correct waiting here from position spans rest after continues locals h
+        s waits ready =
+      by_bits (finds source) refl spans
     where
+      finds : Operand → Option (Bool × Number)
+      finds =
+          bits_of this.host.places this.context this.plan this.site.result_type
+            (reader_in this.context this.plan this.host.places waiting)
+
       by_bits : (found : Option (Bool × Number))
-          → bits_of this.host.places this.context this.plan this.site.result_type source ≡ found
+          → finds source ≡ found
           → Spans this here
               (elim found [
                 | some bits ↦ arms_code this here arms bits.0 bits.1 position
@@ -445,7 +511,8 @@ mod _ {linked : Linked} (this : Activation linked)
             } in
             correct here bits.0 bits.1 n from position code rest after continues locals h s
               well_formed.has_bytes ready
-              (bits_found (view_of now) source bits it n is_found is_read as_n))
+              (bits_found (view_of now) (finds_here waits now) source bits it n is_found is_read
+                as_n))
 
   arm_correct : (keys : List ℕ) (body : Body) (others : Arms)
       → CorrectBody body
@@ -466,18 +533,20 @@ mod _ {linked : Linked} (this : Activation linked)
   unfolding run_arms
   otherwise_correct _ correct here _ _ _ from position code rest after continues locals h s _ ready
         _ =
-      correct here from position code rest after continues locals h s ready
+      correct [] here from position code rest after continues locals h s (nothing_waits this) ready
 
   block_correct : (body : Body) → CorrectBody body → CorrectStatement (block body)
   unfolding run_statement
-  block_correct _ correct here from position code rest after continues locals h s ready =
+  block_correct _ correct waiting here from position code rest after continues locals h s waits
+        ready =
       regrouped _ _ rest (
-        correct (with_exit this position here) from position
+        correct waiting (with_exit this position here) from position
           (record { is_at = code.is_at; ends = code.ends }) _ (block_ends here position rest after)
-          (continues_in_block this the_goal here position rest continues) locals h s ready)
+          (continues_in_block this the_goal here position rest continues) locals h s waits ready)
 
   loop_correct : (body : Body) → CorrectBody body → CorrectStatement (loop body)
-  loop_correct body correct here from position code rest after continues locals h s ready =
+  unfolding run_statement
+  loop_correct body correct _ here from position code rest after continues locals h s _ ready =
       let turn = turn_of this body in
       let unrolls : (iterate turn locals >>= rest)
           ≡ (body_tree this body locals >>= λ flow. again turn (after_iteration flow) >>= rest) =
@@ -487,18 +556,18 @@ mod _ {linked : Linked} (this : Activation linked)
             (fun_ext
               λ flow. ap (λ tree. tree >>= rest) (pure-bind (after_iteration flow) (again turn))) in
       along unrolls (
-        correct (with_exit this (position + jump_size) here) from (position + jump_size)
+        correct [] (with_exit this (position + jump_size) here) from (position + jump_size)
           (is_loop this here body from position code).inner _
           (turn_ends here body from position rest code after)
           (continues_in_loop this origin here position rest continues body from code after) locals h
-          s ready)
+          s (nothing_waits this) ready)
 
   storage_correct : (pointer : Local) (ty : Ty) (body : Body)
       → CorrectBody body
       → CorrectStatement (with_storage pointer ty body)
   unfolding run_statement
-  storage_correct pointer ty body correct here from position spans rest after continues locals h s
-        ready =
+  storage_correct pointer ty body correct _ here from position spans rest after continues locals h s
+        _ ready =
       by_start
         (begin_storage this.host.places this.context this.plan this.site.result_type pointer ty
           here.scope.top)
@@ -506,8 +575,8 @@ mod _ {linked : Linked} (this : Activation linked)
     where
       inner_code : (top : ℕ) → Code
       inner_code top =
-          run_body this.host.places this.context this.plan this.site.result_type body top here.exits
-            position
+          run_body this.host.places this.context this.plan this.site.result_type [] body top
+            here.exits position
 
       by_start : (found : Option (Code × ℕ))
           → begin_storage this.host.places this.context this.plan this.site.result_type pointer ty
@@ -524,59 +593,92 @@ mod _ {linked : Linked} (this : Activation linked)
           storage_begins this the_goal here.scope rest locals h from s pointer ty body first depth
             found (first_of code.is_at) ready
             λ it changed later t has_top inside.
-              correct (record here { scope = it.inner }) (past first from) position
+              correct [] (record here { scope = it.inner }) (past first from) position
                 (record {
                   is_at = rw has_top (rest_of code.is_at);
                   ends = rw has_top (omega only (code.ends, size_of-join first (inner_code depth)));
                 })
                 _ (storage_ends here ty it position rest after)
                 (continues_in_storage this the_goal here position rest continues ty it) changed
-                later t inside
+                later t (nothing_waits this) inside
 
   sequence_correct : (first : Statement) (others : Body)
       → CorrectStatement first
       → CorrectBody others
       → CorrectBody (first ⨾ others)
   unfolding run_body
-  sequence_correct first others correct correct_others here from position spans rest after continues
-        locals h s ready =
+  sequence_correct first others correct correct_others waiting here from position spans rest after
+        continues locals h s waits ready =
       regrouped _ _ rest (by_method (late_method first) spans)
     where
+      follow : Code
+      follow = body_code this here [] others position
+
+      both : Code
+      both = statement_code this here waiting first (position + size_of follow) ++ follow
+
+      leaving : Option Waiting
+      leaving = leaves this.context this.plan this.host.places waiting first
+
+      -- What comes after the statement, for each way that it may end.
+      then_others : Flow → Computation
+      then_others flow = Trees.and_then (body_tree this others) flow >>= rest
+
+      by_leaving : (found : Option Waiting)
+          → leaving ≡ found
+          → Spans this here
+              (elim found [
+                | some it ↦ body_code this here (it ∷ waiting) others position
+                | none ↦ both
+              ])
+              from position
+          → At this the_goal here.scope.frames
+              (statement_tree this first locals >>= then_others)
+              h from s
+      by_leaving (some it) is_left code =
+          leaves_waiting this here.scope waiting first it is_left the_goal locals h from s
+            then_others waits ready
+            λ changed now still.
+              correct_others (it ∷ waiting) here from position code rest after continues changed h s
+                now still
+      by_leaving none _ code =
+          let own = statement_code this here waiting first (position + size_of follow) in
+          let sizes : from + size_of own + size_of follow + position ≡ here.end =
+            omega only (code.ends, size_of-join own follow) in
+          let follows : Spans this here follow (past own from) position = record {
+            is_at = rest_of code.is_at;
+            ends = omega only sizes;
+          } in
+          correct waiting here from _
+            (record { is_at = first_of code.is_at; ends = omega only sizes }) _
+            (body_follows here others _ position rest follows after)
+            (continues_before this the_goal here position rest continues _ (body_tree this others)
+              λ now later_heap pc t is_end still. at_address (omega only (is_end, sizes)) (
+                correct_others [] here _ position follows rest after continues now later_heap t
+                  (nothing_waits this) still))
+            locals h s waits ready
+
       by_method : (late : Option FunctionRef)
           → Spans this here
               (elim late [
                 | some _ ↦ go_to this.host.places (routine_item Runtime.Overflow)
-                | none ↦
-                    statement_code this here first
-                      (position + size_of (body_code this here others position))
-                    ++ body_code this here others position
+                | none ↦ elim leaving [
+                  | some it ↦ body_code this here (it ∷ waiting) others position
+                  | none ↦ both
+                ]
               ])
               from position
           → At this the_goal here.scope.frames
-              (reserving (is_some late) for_tables (statement_tree this first locals) >>= λ flow.
-                Trees.and_then (body_tree this others) flow >>= rest)
+              (reserving (is_some late) for_tables (statement_tree this first locals)
+                >>= then_others)
               h from s
       by_method (some _) code = along (node-bind _ _) (runs_out this ready _ code.is_at)
-      by_method none code =
-          let later = body_code this here others position in
-          let own = statement_code this here first (position + size_of later) in
-          let sizes : from + size_of own + size_of later + position ≡ here.end =
-            omega only (code.ends, size_of-join own later) in
-          let follows : Spans this here later (past own from) position = record {
-            is_at = rest_of code.is_at;
-            ends = omega only sizes;
-          } in
-          correct here from _ (record { is_at = first_of code.is_at; ends = omega only sizes }) _
-            (body_follows here others _ position rest follows after)
-            (continues_before this the_goal here position rest continues _ (body_tree this others)
-              λ now later_heap pc t is_end still. at_address (omega only (is_end, sizes)) (
-                correct_others here _ position follows rest after continues now later_heap t still))
-            locals h s ready
+      by_method none code = by_leaving leaving refl code
 
-  does_nothing : (here : Position this) (from position : ℕ)
+  does_nothing : (waiting : List Waiting) (here : Position this) (from position : ℕ)
       → Spans this here RattleMini.Code.nothing from position
-      → Runs here from position λ locals. RattleTrees.Tree.pure (normally locals)
-  does_nothing here from position code rest _ continues locals h s ready =
+      → Runs waiting here from position λ locals. RattleTrees.Tree.pure (normally locals)
+  does_nothing _ here from position code rest _ continues locals h s _ ready =
       leave this the_goal here position rest continues (normally locals) h from s
         (omega only (code.ends, size_of-nothing), ready)
 
@@ -584,15 +686,15 @@ mod _ {linked : Linked} (this : Activation linked)
     unfolding run_statement run_body
 
     pub statement_correct : (statement : Statement) → CorrectStatement statement
-    statement_correct (assign target rvalue) = λ here from position.
-        straight here from position (assign target rvalue) _ (
-          simply_runs this here.scope (assign target rvalue) _ λ code found.
+    statement_correct (assign target rvalue) = λ waiting here from position.
+        straight waiting here from position (assign target rvalue) _ (
+          simply_runs this waiting here.scope (assign target rvalue) _ λ code found.
             let (home, is_home, is_code) = bind_found (this.plan.home target) _ found in
             special_runs this here.scope target home rvalue code is_home is_code)
     statement_correct (call target name arguments) = call_correct target name arguments
     statement_correct (with_storage pointer ty body) =
         storage_correct pointer ty body (body_correct body)
-    statement_correct (with_witness _ _ _ _ _) = λ _ _ _ code rest _ _ _ _ _ ready.
+    statement_correct (with_witness _ _ _ _ _) = λ _ _ _ _ code rest _ _ _ _ _ _ ready.
         regrouped _ _ rest
           (unless_fault _ λ _ _. along (node-bind _ rest) (runs_out this ready _ code.is_at))
     statement_correct (Statement.cond condition on_true on_false) =
@@ -604,11 +706,11 @@ mod _ {linked : Linked} (this : Activation linked)
     statement_correct (return source) = return_correct source
     statement_correct (label _) = does_nothing
     statement_correct (abort kind) =
-        λ _ _ _ code rest _ _ _ _ _ ready. traps this ready kind rest code.is_at
-    statement_correct unreachable = λ _ _ _ _ rest _ _ _ _ _ _. along (fault-bind rest) at_fault
-    statement_correct statement = λ here from position.
-        straight here from position statement _
-          (simply_runs this here.scope statement _ λ _ never. absurd (cc only never))
+        λ _ _ _ _ code rest _ _ _ _ _ _ ready. traps this ready kind rest code.is_at
+    statement_correct unreachable = λ _ _ _ _ _ rest _ _ _ _ _ _ _. along (fault-bind rest) at_fault
+    statement_correct statement = λ waiting here from position.
+        straight waiting here from position statement _
+          (simply_runs this waiting here.scope statement _ λ _ never. absurd (cc only never))
 
     pub body_correct : (body : Body) → CorrectBody body
     body_correct skip = does_nothing

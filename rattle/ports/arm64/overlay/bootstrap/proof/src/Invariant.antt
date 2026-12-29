@@ -27,6 +27,7 @@ from RattleLanguage.Bytes use end_of, in_range, range
 from RattleLanguage.Layout use Layout, layout_of
 from RattleLanguage.Options use is_some
 from RattleLanguage.Syntax use Function, Local, Statement, Ty, local_types
+from RattleLanguage.Types use Concrete
 from RattleLanguage.Value use BlockId, Provenance, Value
 use RattleMachine.History
 from RattleMachine.Thread use Computation
@@ -40,7 +41,7 @@ from native.Bool use leb, ltb
 from native.List use get_elem?
 from std.Bool use Bool, false, not, true, ◌&&◌
 from std.List use List
-from std.Option use some
+from std.Option use none, some
 from std.Path use ◌≡◌
 
 -- The plan suits a function whose locals have these types.
@@ -57,6 +58,10 @@ pub record IsPlanFor (context : Context) (types : List Ty) (plan : Plan) : Type 
         × (layout.size ≡ it.size)
         × (first_home + padded it.size ≤ it.depth)
         × (it.depth ≤ plan.homes_end)
+  pub has_no_home : (local : Local) (it : Concrete)
+      → plan.waits local ≡ some it
+      → (plan.home local ≡ none)
+        × (ty : Ty) × (get_elem? types local ≡ some ty) × (concrete context ty ≡ some it)
   pub are_apart : (a b : Local) (first second : Home)
       → a < b
       → plan.home a ≡ some first

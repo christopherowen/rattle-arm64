@@ -12,18 +12,21 @@ from Rattle.object.specs.Contents use align_of, size_of as contents_size
 from Rattle.object.specs.Object use Definition, symbol_of
 from Rattle.object.types use contents-Contents as Kinds, symbol-Runtime as Runtime
 from RattleIeee.Float use Format, binary32, binary64
-from RattleLanguage.Options use any
+from RattleDenotation.Context use concrete
+from RattleDenotation.Denotation use context_of
+from RattleLanguage.Options use any, only_if, ◌>>=◌
 from RattleLanguage.Syntax use
-    IntTy, Ty, bool, float, i128, i16, i32, i64, i8, int, maybe_nan, non_null, raw_pointer, u128,
-    u16, u32, u64, u8
+    Function, IntTy, Ty, bool, float, i128, i16, i32, i64, i8, int, local_types, maybe_nan, non_null,
+    raw_pointer, u128, u16, u32, u64, u8
 from RattleLanguage.Types use
-    Concrete, GenericArgs, a_const, array_of, instance_of, maybe_uninit_of, next_arg, no_args,
-    scalar, simd_of, to_args, witness_of
+    Concrete, Declarations, GenericArgs, a_const, array_of, instance_of, maybe_uninit_of, next_arg,
+    no_args, scalar, simd_of, to_args, witness_of
 from RattleLanguage.Value use Callee
 from RattleLemmas.Text use codes
 from RattleMini.Chunks use Datum, contents_of, needs_in, total
 from RattleMini.Code use Code, is_valid, mentions_before, size_of
-from RattleMini.Control use compiled
+from RattleMini.Choice use Tally, added, chosen_in, empty, entry, without_homes
+from RattleMini.Control use compiled, plan_for, planned_code
 from RattleMini.Data use descriptor_datum, local_contents, static_datum, table_datum
 from RattleMini.Item use
     Item, descriptor_item, function_item, local_item, routine_item, static_item, table_item
@@ -35,7 +38,7 @@ from RattleMini.Source use Source
 from RattleMini.Statements.Calls use stub
 from native.Bool use eqb, ltb
 from native.List use length
-from std.Bool use Bool, false, not, true
+from std.Bool use Bool, false, not, true, ◌&&◌, ◌||◌
 from std.List use List, [], map, ◌∷◌
 from std.Option use Option, bind, none, some
 
@@ -175,10 +178,40 @@ of_code item code = elim (is_valid code) [
   | false ↦ line "stub" (size_of (stub anywhere 0)) 1 0 item
 ]
 
+-- ---- Functions that are compiled again
+
+-- The locals below this number whose choice alone makes the function's code invalid.
+wrong_ones : (code_with : Tally → Code) → (chosen : Tally) (count : ℕ) → String
+wrong_ones _ _ zero = ""
+wrong_ones code_with chosen (suc index) =
+    wrong_ones code_with chosen index
+    ++ elim (eqb (entry chosen index) 0 || is_valid (code_with (added 1 index empty))) [
+      | true ↦ ""
+      | false ↦ " " ++ decimal index
+    ]
+
+-- `Choice.antt` chose locals whose values don't wait where they are read.
+again : Item → Declarations → Function → Callee → String
+again item declarations f it = elim (
+    do
+      context ← context_of declarations f it.generic_args
+      result ← concrete context f.result
+      plan ← plan_for context f
+      let chosen = chosen_in context plan anywhere (length f.parameters) f.body
+      let code_with = λ (them : Tally).
+        planned_code declarations anywhere context f result 0 (without_homes plan them)
+      only_if (not (is_valid (code_with chosen)) && is_valid (code_with empty))
+        (wrong_ones code_with chosen (length (local_types f)))) [
+  | none ↦ ""
+  | some locals ↦ "again " ++ (item_text item ++ (" for" ++ (locals ++ ";")))
+]
+
 mod _ (source : Source) where
   survey_one : Item → String
   survey_one (function_item it) = elim (source.functions it.id) [
-    | some f ↦ of_code (function_item it) (compiled source.declarations anywhere (some f) it 0)
+    | some f ↦
+        of_code (function_item it) (compiled source.declarations anywhere (some f) it 0)
+        ++ again (function_item it) source.declarations f it
     | none ↦ line "missing" 0 1 0 (function_item it)
   ]
   survey_one (descriptor_item it) = of_datum (descriptor_item it) (some (descriptor_datum it))

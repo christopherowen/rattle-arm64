@@ -1,0 +1,284 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Values that wait for the statement that reads them, and so have no home, and values that need one.
+-- `tests/run_programs.sh` runs it, and compares the locals that have none with those listed here.
+
+from Build.Small use plain, with_main, word
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌^◌
+from RattleDenotation.Denotation use context_of
+from RattleLanguage.Syntax use
+    Body, Function, Local, Operand, Rvalue, Ty, add, address_of, arm, array, assign, binary,
+    bit_cast, block, bool, call, cast, cond, constant, construct, copy, deref, exit, extract,
+    function, further, i64, i8, int, load, local_types, loop, lt, mul, ne, operand, otherwise,
+    raw_pointer, return, skip, store, switch, truncating_cast, u128, u8, usize, with_storage,
+    wrapping, ◌⨾◌
+from RattleMini.Choice use Tally, chosen_in, entry
+from RattleMini.Control use plan_for
+from RattleMini.Source use Source
+from native.Bool use eqb
+from native.List use get_elem?, length
+from std.Bool use false, true
+from std.List use List, [], map, ◌∷◌
+from std.Option use none, some
+
+-- A function of one word, and what it gives for an argument.
+pub record Case : Type 0 where
+  waiting : List Local  -- those of its locals that have no home
+  variables : List Ty  -- from local 1 on
+  body : Body
+  argument : ℕ
+  result : ℕ
+
+abbrev number : ℕ → Operand
+number = constant word
+
+abbrev plus : (a b : Operand) → Rvalue
+plus = binary (add wrapping) word
+
+abbrev times : (a b : Operand) → Rvalue
+times = binary (mul wrapping) word
+
+abbrev pair : Ty
+pair = array word 2
+
+abbrev gives : Local → Body
+gives local = return (copy local) ⨾ skip
+
+-- Local 1 is the argument and 5 more.
+abbrev five_more : Body → Body
+five_more rest = assign 1 (plus (copy 0) (number 5)) ⨾ rest
+
+abbrev cases : List Case
+cases = [
+  record {
+    waiting = [ 1, 2 ];
+    variables = [ word, word ];
+    body = five_more (assign 2 (times (copy 1) (number 3)) ⨾ gives 2);
+    argument = 4;
+    result = 27;
+  },
+  -- It is read twice.
+  record {
+    waiting = [ 2 ];
+    variables = [ word, word ];
+    body = five_more (assign 2 (times (copy 1) (copy 1)) ⨾ gives 2);
+    argument = 4;
+    result = 81;
+  },
+  -- What it is computed from changes before it is read: a local, a part of one, and memory.
+  record {
+    waiting = [ 2 ];
+    variables = [ word, word ];
+    body =
+        five_more
+          (assign 0 (operand (number 100)) ⨾ assign 2 (plus (copy 1) (copy 0)) ⨾ gives 2);
+    argument = 4;
+    result = 109;
+  },
+  record {
+    waiting = [];
+    variables = [ pair, word ];
+    body =
+        assign 1 (construct pair 0 [ copy 0, number 5 ])
+        ⨾ assign 2 (extract (copy 1) 0 0)
+        ⨾ assign 1 (construct pair 0 [ number 100, number 100 ])
+        ⨾ gives 2;
+    argument = 4;
+    result = 4;
+  },
+  record {
+    waiting = [ 4 ];
+    variables = [ raw_pointer, word, word, word ];
+    body =
+        with_storage 1 word
+          (store (deref (copy 1) word) (copy 0)
+            ⨾ assign 2 (load (deref (copy 1) word))
+            ⨾ store (deref (copy 1) word) (number 100)
+            ⨾ assign 3 (load (deref (copy 1) word))
+            ⨾ assign 4 (plus (copy 2) (copy 3))
+            ⨾ gives 4)
+        ⨾ skip;
+    argument = 4;
+    result = 104;
+  },
+  -- It is read in a branch, in the loop's next turn, and after a call.
+  record {
+    waiting = [ 2 ];
+    variables = [ word, bool ];
+    body =
+        five_more
+          (assign 2 (binary lt word (copy 0) (number 10)) ⨾ cond (copy 2) (gives 1) (gives 0) ⨾ skip);
+    argument = 4;
+    result = 9;
+  },
+  record {
+    waiting = [ 4, 5 ];
+    variables = [ word, word, word, bool, bool ];
+    body =
+        assign 1 (operand (number 0))
+        ⨾ assign 2 (operand (number 0))
+        ⨾ block
+            (loop
+                (assign 4 (binary ne word (copy 1) (number 0))
+                  ⨾ cond (copy 4) (assign 2 (plus (copy 2) (copy 3)) ⨾ skip) skip
+                  ⨾ assign 3 (plus (copy 0) (copy 1))
+                  ⨾ assign 1 (plus (copy 1) (number 1))
+                  ⨾ assign 5 (binary lt word (copy 1) (number 4))
+                  ⨾ cond (copy 5) skip (exit 1 ⨾ skip)
+                  ⨾ skip)
+              ⨾ skip)
+        ⨾ gives 2;
+    argument = 4;
+    result = 15;
+  },
+  record {
+    waiting = [ 3 ];
+    variables = [ word, word, word ];
+    body =
+        five_more
+          (call 2 (function 1 []) [ copy 0 ] ⨾ assign 3 (plus (copy 1) (copy 2)) ⨾ gives 3);
+    argument = 4;
+    result = 36;
+  },
+  -- A block makes no code of its own.
+  record {
+    waiting = [ 1, 2 ];
+    variables = [ word, word ];
+    body = five_more (block (assign 2 (plus (copy 1) (number 1)) ⨾ gives 2) ⨾ skip);
+    argument = 4;
+    result = 10;
+  },
+  -- A `switch` computes what it tests for each key.
+  record {
+    waiting = [ 1 ];
+    variables = [ word ];
+    body =
+        five_more
+          (switch (copy 1)
+              (arm [ 9 ] (return (number 11) ⨾ skip) (otherwise (return (number 12) ⨾ skip)))
+            ⨾ skip);
+    argument = 4;
+    result = 11;
+  },
+  record {
+    waiting = [];
+    variables = [ word ];
+    body =
+        five_more
+          (switch (copy 1)
+              (arm [ 7, 9 ] (return (number 11) ⨾ skip) (otherwise (return (number 12) ⨾ skip)))
+            ⨾ skip);
+    argument = 4;
+    result = 11;
+  },
+  -- Fewer than 64 bits, with and without a sign.
+  record {
+    waiting = [ 1, 2, 3, 4 ];
+    variables = [ int i8, int i8, int i64, word ];
+    body =
+        assign 1 (truncating_cast word (int i8) (copy 0))
+        ⨾ assign 2 (binary (add wrapping) (int i8) (copy 1) (constant (int i8) 100))
+        ⨾ assign 3 (cast (int i8) (int i64) (copy 2))
+        ⨾ assign 4 (bit_cast (int i64) word (copy 3))
+        ⨾ gives 4;
+    argument = 0x164;
+    result = 2 ^ 64 - 56;
+  },
+  record {
+    waiting = [ 1, 2, 3 ];
+    variables = [ int u8, int u8, word ];
+    body =
+        assign 1 (truncating_cast word (int u8) (copy 0))
+        ⨾ assign 2 (binary (add wrapping) (int u8) (copy 1) (constant (int u8) 100))
+        ⨾ assign 3 (cast (int u8) word (copy 2))
+        ⨾ gives 3;
+    argument = 0x1c8;
+    result = 44;
+  },
+  -- More than 64 bits need a home.
+  record {
+    waiting = [ 2 ];
+    variables = [ int u128, word ];
+    body =
+        assign 1 (cast word (int u128) (copy 0))
+        ⨾ assign 2 (truncating_cast (int u128) word (copy 1))
+        ⨾ gives 2;
+    argument = 4;
+    result = 4;
+  },
+  -- An address, what it is computed from, and what a store writes. Then a value that a frame returns
+  -- as its storage ends.
+  record {
+    waiting = [ 2, 3, 4, 6 ];
+    variables = [ raw_pointer, usize, raw_pointer, word, word, word ];
+    body =
+        with_storage 1 pair
+          (assign 2 (cast word usize (copy 0))
+            ⨾ assign 3 (address_of (further (deref (copy 1) word) (copy 2)))
+            ⨾ assign 4 (times (copy 0) (number 77))
+            ⨾ store (deref (copy 3) word) (copy 4)
+            ⨾ assign 5 (load (further (deref (copy 1) word) (constant usize 1)))
+            ⨾ assign 6 (plus (copy 5) (number 1))
+            ⨾ gives 6)
+        ⨾ skip;
+    argument = 1;
+    result = 78;
+  },
+  -- Eight wait for one statement, and no more.
+  record {
+    waiting = [ 1, 3, 4, 5, 6, 7, 8, 9, 10 ];
+    variables = [ word, word, word, word, word, word, word, word, word, word ];
+    body = five_more (steps 1 9 (gives 10));
+    argument = 4;
+    result = 18;
+  }
+]
+  where
+    steps : (from count : ℕ) → Body → Body
+    steps _ zero rest = rest
+    steps from (suc count) rest =
+        assign (from + 1) (plus (copy from) (number 1)) ⨾ steps (from + 1) count rest
+
+abbrev function_of : Case → Function
+function_of it = plain [ word ] it.variables word it.body
+
+-- `main` gives the number of the first function whose result is wrong, or 0.
+abbrev calls : (id : ℕ) → List Case → Body
+calls _ [] = return (constant (int u8) 0) ⨾ skip
+calls id (first ∷ rest) =
+    call 0 (function id []) [ number first.argument ]
+    ⨾ assign 1 (binary ne word (copy 0) (number first.result))
+    ⨾ cond (copy 1) (return (constant (int u8) id) ⨾ skip) skip
+    ⨾ calls (suc id) rest
+
+abbrev pub folded : Source
+folded = record (with_main skip) {
+  functions = λ id.
+      get_elem? (plain [] [ word, bool ] (int u8) (calls 1 cases) ∷ map function_of cases) id;
+}
+
+-- ---- Which have no home
+
+which : Tally → (index count : ℕ) → List Local
+which _ _ zero = []
+which chosen index (suc count) = elim (eqb (entry chosen index) 0) [
+  | true ↦ which chosen (suc index) count
+  | false ↦ index ∷ which chosen (suc index) count
+]
+
+without_home : Function → List Local
+without_home f = elim (context_of folded.declarations f []) [
+  | none ↦ []
+  | some context ↦ elim (plan_for context f) [
+    | none ↦ []
+    | some plan ↦
+        which (chosen_in context plan (λ _. some 0) 1 f.body) 0 (length (local_types f))
+  ]
+]
+
+pub found : List (List Local)
+found = map (λ it. without_home (function_of it)) cases
+
+pub expected : List (List Local)
+expected = map (λ (it : Case). it.waiting) cases
