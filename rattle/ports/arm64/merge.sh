@@ -79,6 +79,8 @@ sed -i 's|\.\./\.\./\.\./\.\./antt|../../../antt|' "$out.new/ports/arm64/memory/
 patch --silent --fuzz=0 --strip=1 --directory="$out.new" < "$here/apart.patch"
 # An address may say which multiple it is at, as MIR asks of most that it loads from and stores to.
 patch --silent --fuzz=0 --strip=1 --directory="$out.new" < "$here/aligned.patch"
+# A local may have no home in its function's frame.
+patch --silent --fuzz=0 --strip=1 --directory="$out.new" < "$here/waiting.patch"
 # No library names one that isn't here.
 python3 -I - "$out.new" <<'PY'
 import json, pathlib, sys

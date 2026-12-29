@@ -13,7 +13,7 @@ from Rattle.assembler.specs.Loaded use Linked
 from Rattle.assembler.specs.Machine use Core, load
 from Rattle.assembler.specs.Running use From, Goal, World, the_processor
 from Rattle.x64_refinement.specs.Convention use Holds, bytes_from, padded
-from RattleDenotation.Context use Context, concrete, has_type
+from RattleDenotation.Context use Context, concrete, has_type, type_layout
 from RattleDenotation.Denotation use Flow, can_start, context_of, normally, run_statement
 from RattleDenotation.Expressions use Locals
 from RattleFunction.Agreement use Encodes, IsPublic, IsWellFormed
@@ -25,6 +25,7 @@ from RattleFunction.Proofs.Frame use InFrame, Slots, Start
 from RattleFunction.Simulation use State
 from RattleLanguage.Bytes use end_of, in_range, range
 from RattleLanguage.Layout use Layout, layout_of
+from RattleLanguage.Options use is_some
 from RattleLanguage.Syntax use Function, Local, Statement, Ty, local_types
 from RattleLanguage.Value use BlockId, Provenance, Value
 use RattleMachine.History
@@ -44,9 +45,10 @@ from std.Path use ◌≡◌
 
 -- The plan suits a function whose locals have these types.
 pub record IsPlanFor (context : Context) (types : List Ty) (plan : Plan) : Type 0 where
-  pub has_home : (local : Local) (ty : Ty)
+  -- With or without a home, each local's type has a layout.
+  pub has_layouts : (local : Local) (ty : Ty)
       → get_elem? types local ≡ some ty
-      → (it : Home) × (plan.home local ≡ some it)
+      → is_some (type_layout context ty) ≡ true
   pub is_home : (local : Local) (it : Home)
       → plan.home local ≡ some it
       → (ty : Ty) × (layout : Layout) × (get_elem? types local ≡ some ty)
@@ -197,8 +199,9 @@ mod _ {linked : Linked} (this : Activation linked) where
   pub record IsFrame (scope : Scope) (locals : Locals) (memory : Memory) (bytes : ℕ → ℕ)
       : Type 0 where
     pub is_laid_out : IsLaidOut scope memory bytes
-    pub has_values : (local : Local) (value : Value)
+    pub has_values : (local : Local) (value : Value) (home : Home)
         → locals local ≡ some value
+        → this.plan.home local ≡ some home
         → HasValue memory bytes local value
 
   pub record Ready (scope : Scope) (locals : Locals) (memory : Memory) (s : Core) : Type 0 where

@@ -310,8 +310,8 @@ mod _ {linked : Linked} {this : Activation linked} {scope : Scope this} {locals 
   with_others_changes later new grows in_frame same = record {
     is_laid_out = still_laid_out frame.is_laid_out later new in_frame λ address low high.
         same address (inr (low, omega only (high, (is_ordered this).has_return)));
-    has_values = λ local value is_set.
-        let has = frame.has_values local value is_set in
+    has_values = λ local value home is_set is_home.
+        let has = frame.has_values local value home is_set is_home in
         let facts = home_facts this local has.home has.is_home in
         still_has_value this new has grows
           λ address low high. same address (inl (omega only (facts.is_inside, low, high)));
@@ -360,7 +360,7 @@ mod _ {linked : Linked} {this : Activation linked} {scope : Scope this} {locals 
                       absurd
                         (omega only (other, low, facts.is_inside, scope.has_top, order.has_plan))
                 ];
-          has_values = λ local found is_set.
+          has_values = λ local found home is_set is_home.
               by_equality local target
                 (λ same.
                   let test : eqb local target ≡ true = grind_qf only same in
@@ -371,8 +371,8 @@ mod _ {linked : Linked} {this : Activation linked} {scope : Scope this} {locals 
                 λ differs.
                   let test : eqb local target ≡ false = grind_qf only differs in
                   let old =
-                    frame.has_values local found
-                      (sym (ap (λ b. cond b (some value) (locals local)) test) ∙ is_set) in
+                    frame.has_values local found home
+                      (sym (ap (λ b. cond b (some value) (locals local)) test) ∙ is_set) is_home in
                   let place = home_facts this local old.home old.is_home in
                   let apart =
                     homes_are_apart this local target old.home has.home differs old.is_home

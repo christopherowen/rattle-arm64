@@ -464,7 +464,7 @@ mod _ {linked : Linked} (this : Activation linked)
       (can_run,
         record {
           is_laid_out = it.frame;
-          has_values = λ local value is_set.
+          has_values = λ local value _ is_set _.
               it.values local value
                 (omega only (index_in_bounds this.site.arguments local value is_set,
                   same_count this.context this.site.arguments this.f.parameters typed))

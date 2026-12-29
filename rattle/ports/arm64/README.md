@@ -14,8 +14,8 @@ passes over MIR"). The code that comes after them still keeps each local in memo
 one writes x86-64 only. For what is missing, see "What it can't compile".
 
 Nothing outside this folder has changed, so Rattle builds and works on x86-64 as before. `merge.sh`
-writes a second copy of the theories, with the target changed, `overlay/` and `memory/` laid over it, and `apart.patch`
-and `aligned.patch` applied.
+writes a second copy of the theories, with the target changed, `overlay/` and `memory/` laid over it, and `apart.patch`,
+`aligned.patch` and `waiting.patch` applied.
 
 ## What is proved
 

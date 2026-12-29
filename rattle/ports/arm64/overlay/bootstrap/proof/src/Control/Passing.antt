@@ -261,8 +261,10 @@ mod _ {linked : Linked} (this : Activation linked) where
       → IsInside it × IsInWord memory value (word_for bytes it) × FitsWord value
   unfolding as_word word_in
   word_found (copy local) it value found is_read frame are_bytes =
-      let has = frame.has_values local value is_read in
-      let (is, same) = only_if_found _ _ (rw has.is_home at found) in
+      let (home, is_home, more) = bind_found (this.plan.home local) _ found in
+      let has = frame.has_values local value home is_read is_home in
+      let same_home : home ≡ has.home = some-injective _ _ (sym is_home ∙ has.is_home) in
+      let (is, same) = only_if_found _ _ (rw same_home at more) in
       let (inside, holds) = home_in_word has has.home.size are_bytes is refl in
       rw (← same)
         (inside, holds, same_kind this.context.declarations value _ (value_is_of this has) ∙ is)

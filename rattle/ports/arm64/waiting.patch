@@ -1,0 +1,134 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- A local may have no home in its function's frame. The frame then says nothing of its value.
+
+--- a/bootstrap/proof/src/Activation/Assigning.antt
++++ b/bootstrap/proof/src/Activation/Assigning.antt
+@@ -61,4 +61,5 @@
+     pub locals : Locals
+-    pub has_values : (local : Local) (value : Value)
++    pub has_values : (local : Local) (value : Value) (home : Home)
+         → locals local ≡ some value
++        → this.plan.home local ≡ some home
+         → HasValue this h.memory bytes local value
+@@ -94,4 +95,4 @@
+     locals = view.locals;
+-    has_values = λ local value is_set.
+-        let has = view.has_values local value is_set in
++    has_values = λ local value home is_set is_home.
++        let has = view.has_values local value home is_set is_home in
+         still_has_value this new has grows_reflexive λ address low high.
+--- a/bootstrap/proof/src/Control/Arguments/Laying.antt
++++ b/bootstrap/proof/src/Control/Arguments/Laying.antt
+@@ -250,3 +250,3 @@
+               λ now still _.
+-                let has = still.has_values local value is_read in
++                let has = still.has_values local value home is_read is_home in
+                 let is_same : has.home ≡ home = some-injective _ _ (sym has.is_home ∙ is_home) in
+--- a/bootstrap/proof/src/Control/Plans.antt
++++ b/bootstrap/proof/src/Control/Plans.antt
+@@ -168,2 +168,7 @@
+ 
++  laid_out : (ty : Ty) (own : Concrete)
++      → concrete context ty ≡ some own
++      → is_some (type_layout context ty) ≡ is_some (layout_of context.declarations own)
++  laid_out _ _ is_own = ap (λ found. is_some (bind found (layout_of context.declarations))) is_own
++
+   plans : (types : List Ty) (homes : List Home) (end limit bytes : ℕ) (plan : Plan)
+@@ -178,5 +183,12 @@
+       subst (IsPlanFor context types) same (record {
+-        has_home = λ local ty listed.
++        has_layouts = λ local ty listed.
+             let (it, is_it) = each_has_home first_home types homes end local ty are listed in
+-            (it, finds_element homes local ∙ is_it);
++            let (other, is_other, is_home, _, _) =
++              each_is_home first_home types homes end local it are is_it in
++            let (_, has_layout, _) =
++              size_found context.declarations it.type it.size is_home.has_size in
++            let same = some-injective ty other (sym listed ∙ is_other) in
++            laid_out ty it.type
++                (subst⁻¹ (λ t. concrete context t ≡ some it.type) same is_home.is_own)
++              ∙ ap is_some has_layout;
+         is_home = λ local it is_it.
+@@ -222,12 +234,5 @@
+ planned_can_start context f plan result bytes has_values has_result has_size planned =
+-    let laid_out = λ (ty : Ty) (own : Concrete) (is_own : concrete context ty ≡ some own).
+-      ap (λ found. is_some (bind found (layout_of context.declarations))) is_own in
+     let (_, has_layout, _) = size_found context.declarations result bytes has_size in
+-    let first = laid_out f.result result has_result ∙ ap is_some has_layout in
+-    let rest = have_layouts context (local_types f) λ local ty listed.
+-      let (it, is_it) = planned.has_home local ty listed in
+-      let (other, _, is_other, is_own, found, _, _, _) = planned.is_home local it is_it in
+-      let same = some-injective ty other (sym listed ∙ is_other) in
+-      laid_out ty it.type (subst⁻¹ (λ t. concrete context t ≡ some it.type) same is_own)
+-      ∙ ap is_some found in
++    let first = laid_out context f.result result has_result ∙ ap is_some has_layout in
++    let rest = have_layouts context (local_types f) planned.has_layouts in
+     grind_qf only (has_values, first, rest)
+--- a/bootstrap/proof/src/Control/Storage.antt
++++ b/bootstrap/proof/src/Control/Storage.antt
+@@ -211,4 +211,5 @@
+   };
+-  has_values = λ local found is_set.
+-      still_has_value this bytes (frame.has_values local found is_set) grows λ _ _ _. refl;
++  has_values = λ local found home is_set is_home.
++      still_has_value this bytes (frame.has_values local found home is_set is_home) grows
++        λ _ _ _. refl;
+ }
+--- a/bootstrap/proof/src/Operands/Reading.antt
++++ b/bootstrap/proof/src/Operands/Reading.antt
+@@ -146,4 +146,4 @@
+     source_found (copy index) it value found is_set =
+-        let has = view.has_values index value is_set in
+         let (home, is_home, same) = local_found index it found in
++        let has = view.has_values index value home is_set is_home in
+         (index, refl, has, same ∙ ap object_of (some-injective _ _ (sym is_home ∙ has.is_home)))
+@@ -156,4 +156,4 @@
+     has_local index it value found is_set =
+-        let again = view.has_values index value is_set in
+         let (home, is_home, is_object) = local_found index it found in
++        let again = view.has_values index value home is_set is_home in
+         (again, is_object ∙ ap object_of (some-injective _ _ (sym is_home ∙ again.is_home)))
+@@ -372,3 +372,3 @@
+           locals = without target locals;
+-          has_values = λ index value is_set.
++          has_values = λ index value own is_set is_own.
+               by_test (eqb index target)
+@@ -378,4 +378,4 @@
+                   let has =
+-                    now.frame.has_values index value
+-                      (sym (ap (λ b. cond b none (locals index)) is_not) ∙ is_set) in
++                    now.frame.has_values index value own
++                      (sym (ap (λ b. cond b none (locals index)) is_not) ∙ is_set) is_own in
+                   let apart =
+--- a/bootstrap/proof/src/Simple/Memory/Steps.antt
++++ b/bootstrap/proof/src/Simple/Memory/Steps.antt
+@@ -246,4 +246,5 @@
+     locals = locals;
+-    has_values = λ local value is_set.
+-        still_has_value this s.bytes (now.frame.has_values local value is_set) grows λ _ _ _. refl;
++    has_values = λ local value home is_set is_home.
++        still_has_value this s.bytes (now.frame.has_values local value home is_set is_home) grows
++          λ _ _ _. refl;
+     can_read = λ it facts a low high.
+--- a/bootstrap/proof/src/Simple/Memory/Stores.antt
++++ b/bootstrap/proof/src/Simple/Memory/Stores.antt
+@@ -237,4 +237,2 @@
+   stores_operand (copy index) writes is_value =
+-      let has = now.frame.has_values index value is_value in
+-      let facts = home_facts this index has.home has.is_home in
+       let (from, is_local, moves) =
+@@ -242,2 +240,4 @@
+       let (home, is_home, is_object) = local_found {this = this} index from is_local in
++      let has = now.frame.has_values index value home is_value is_home in
++      let facts = home_facts this index has.home has.is_home in
+       let same_home : home ≡ has.home = some-injective _ _ (sym is_home ∙ has.is_home) in
+--- a/bootstrap/proof/src/Simple/Vectors/Lanes.antt
++++ b/bootstrap/proof/src/Simple/Vectors/Lanes.antt
+@@ -209,4 +209,4 @@
+       let differs : eqb index target ≡ false = grind_qf only (only_if_found _ tt passes).0 in
+-      let has = view.has_values index whole (sees index differs ∙ is_set) in
+       let (home, is_home, is_object) = local_found {this = this} index it is_it in
++      let has = view.has_values index whole home (sees index differs ∙ is_set) is_home in
+       let same : it ≡ object_of has.home =

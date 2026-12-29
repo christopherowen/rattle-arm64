@@ -118,7 +118,7 @@ mod _ {linked : Linked} {this : Activation linked} {scope : Scope this} where
         is_laid_out = still_laid_out frame.is_laid_out later new in_frame λ a low high.
             same a (inr (low, omega only (high, order.has_return)))
               (inr (omega only (low, facts.is_inside)));
-        has_values = λ local found is_set.
+        has_values = λ local found home is_set is_home.
             by_test (eqb local target)
               (λ test.
                 let is_target : local ≡ target = grind_qf only test in
@@ -128,8 +128,8 @@ mod _ {linked : Linked} {this : Activation linked} {scope : Scope this} where
                 rw (is_target, ← is_value) has)
               λ test.
                 let old =
-                  frame.has_values local found
-                    (sym (ap (λ b. cond b (some value) (locals local)) test) ∙ is_set) in
+                  frame.has_values local found home
+                    (sym (ap (λ b. cond b (some value) (locals local)) test) ∙ is_set) is_home in
                 let place = home_facts this local old.home old.is_home in
                 let apart =
                   homes_are_apart this local target old.home has.home (grind_qf only test)
