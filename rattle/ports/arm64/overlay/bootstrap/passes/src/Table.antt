@@ -1,0 +1,59 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- New for ARM64.
+
+-- A table from numbers to values, as a balanced tree, for what changes on the way through a body.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌^◌
+from native.Bool use eqb, eqb-eq-true_iff, ltb
+from std.Bool use cond, false
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+
+pub data Table (A : Type 0) : Type 0 where
+  empty : Table A
+  node : (lower : Table A) (key : ℕ) (own : A) (higher : Table A) → Table A
+
+mod _ {A : Type 0} (other : A) where
+  -- What it has for a number, or else `other`.
+  abbrev pub entry : Table A → ℕ → A
+  entry empty _ = other
+  entry (node lower key own higher) x =
+      cond (eqb key x) own (cond (ltb x key) (entry lower x) (entry higher x))
+
+  -- So many levels, with the same value everywhere.
+  abbrev pub filled : (levels first : ℕ) → Table A
+  filled zero _ = empty
+  filled (suc levels) first =
+      node (filled levels first) (first + (2 ^ levels - 1)) other
+        (filled levels (first + 2 ^ levels))
+
+  pub entry-filled : (levels first x : ℕ) → entry (filled levels first) x ≡ other
+  entry-filled zero _ _ = refl
+  entry-filled (suc levels) first x =
+      grind_qf only (entry-filled levels first x, entry-filled levels (first + 2 ^ levels) x)
+
+mod _ {A : Type 0} where
+  abbrev pub put : (x : ℕ) (it : A) → Table A → Table A
+  put x it empty = node empty x it empty
+  put x it (node lower key own higher) = cond (eqb key x) (node lower key it higher) (
+      cond (ltb x key) (node (put x it lower) key own higher)
+        (node lower key own (put x it higher)))
+
+  entry-put : (other : A) (x : ℕ) (it : A) (table : Table A) (y : ℕ)
+      → entry other (put x it table) y ≡ cond (eqb x y) it (entry other table y)
+  entry-put other x it empty y = grind_qf
+  entry-put other x it (node lower key own higher) y =
+      grind_qf only (entry-put other x it lower y, entry-put other x it higher y)
+
+  pub entry-there :
+      (other : A) (x : ℕ) (it : A) (table : Table A) → entry other (put x it table) x ≡ it
+  entry-there other x it table =
+      entry-put other x it table x
+      ∙ ap (λ test. cond test it (entry other table x)) ((eqb-eq-true_iff x x).1 refl)
+
+  pub entry-elsewhere : (other : A) (x : ℕ) (it : A) (table : Table A) (y : ℕ)
+      → eqb x y ≡ false
+      → entry other (put x it table) y ≡ entry other table y
+  entry-elsewhere other x it table y differs =
+      entry-put other x it table y ∙ ap (λ test. cond test it (entry other table y)) differs

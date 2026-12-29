@@ -1,0 +1,72 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- New for ARM64.
+
+-- Sizes, alignments and const arguments are constants.
+
+from Prim.Native.Nat use ℕ
+from RattleDenotation.Context use Context, concrete, gives, type_layout, usize_value
+from RattleDenotation.Expressions use Locals, evaluate, scalar_value
+from RattleIntegers.Integer use magnitude, pos
+from RattleLanguage.Layout use layout_of
+from RattleLanguage.Layout.Scalars use Layout
+from RattleLanguage.Options use bind
+from RattleLanguage.Proofs.Options use bind_found
+from RattleLanguage.Proofs.Value use from_bits-to_bits, to_bits-lt
+from RattleLanguage.Syntax use
+    Rvalue, TermIndex, Ty, align_of, const_value, constant, size_of, usize
+from RattleLanguage.Types use a_const, lookup
+from RattleLanguage.Value use Value, fits, to_bits
+from RattleMirOptimizer.Proofs.Locals.Numbers use int_constant, word_constant, word_of
+from RattleMirOptimizer.Propagate use FoldsTo
+from std.Bool use true
+from std.Option use none, some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+mod _ (context : Context) where
+  word_is_constant : (n : ℕ)
+      → fits (word_of context) (pos n) ≡ true
+      → scalar_value context usize n ≡ some (usize_value context n)
+  word_is_constant n is_small =
+      let word = word_of context in
+      let bits = to_bits word (pos n) in
+      let is_read : scalar_value context usize bits ≡ some (usize_value context n) =
+        int_constant context usize word refl bits (to_bits-lt word (pos n))
+        ∙ ap (λ it. some (Value.int word it)) (from_bits-to_bits word (pos n) is_small) in
+      let same : pos n ≡ pos bits = word_constant context (λ _. none) bits (pos n) is_read in
+      ap (λ it. scalar_value context usize (magnitude it)) same ∙ is_read
+
+  given_folds : (e : Rvalue) (n : ℕ)
+      → fits (word_of context) (pos n) ≡ true
+      → ((locals : Locals) → evaluate context locals e ≡ gives (usize_value context n))
+      → FoldsTo context e (constant usize n)
+  given_folds e n is_small is_given = record {
+    always = λ locals action found.
+        ap (λ value. bind value gives) (word_is_constant n is_small)
+        ∙ sym (is_given locals)
+        ∙ found;
+  }
+
+  mod _ (ty : Ty) (layout : Layout) (found : type_layout context ty ≡ some layout) where
+    pub size_folds :
+        fits (word_of context) (pos layout.size) ≡ true
+        → FoldsTo context (size_of ty) (constant usize layout.size)
+    size_folds is_small = given_folds (size_of ty) layout.size is_small λ locals.
+        let (_, is_type, laid) =
+          bind_found (concrete context ty) (layout_of context.declarations) found in
+        rw (is_type, laid)
+
+    pub align_folds :
+        fits (word_of context) (pos layout.align) ≡ true
+        → FoldsTo context (align_of ty) (constant usize layout.align)
+    align_folds is_small = given_folds (align_of ty) layout.align is_small λ locals.
+        let (_, is_type, laid) =
+          bind_found (concrete context ty) (layout_of context.declarations) found in
+        rw (is_type, laid)
+
+  pub const_folds : (index : TermIndex) (n : ℕ)
+      → lookup context.environment index ≡ some (a_const n)
+      → fits (word_of context) (pos n) ≡ true
+      → FoldsTo context (const_value index) (constant usize n)
+  const_folds index n found is_small = given_folds (const_value index) n is_small λ _. rw found

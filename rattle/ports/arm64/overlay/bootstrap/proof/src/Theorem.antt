@@ -18,7 +18,7 @@ from Rattle.link.specs.Loading use IsLoaded, ProcessImage
 from Rattle.linux.specs.Claim use MeetsClaim, source_of
 from Rattle.linux.specs.Executable use IsCompiledFrom, IsFirst, IsHostOf, config_at
 from Rattle.linux.specs.Inputs use HasInputs
-from Rattle.linux.specs.Lemmas.Claim use executable_meets_claim
+from Rattle.linux.specs.Lemmas.Claim use behaves, executable_meets_claim, starts_safe
 from Rattle.linux.specs.Lemmas.OnArm use process_runs_well
 from Rattle.linux.specs.Parallel use RunsWellOnArm
 from RattleBehavior.Locals use LocalsNeed
@@ -36,13 +36,15 @@ from RattleLinuxInputs.Inputs use Inputs, linux_loader
 from RattleMini.Linker use jobs, piece_count
 from RattleMini.Linker.Directory use Hints, places
 from RattleMini.Program use
-    define, first_local, is_complete, linked_piece, piece, program_of, runtime_or_nothing, usual_config
+    define, first_local, is_complete, linked_piece, piece, program_of, runtime_or_nothing,
+    usual_config
 from RattleMini.Source use Source
 from RattleMiniProof.Link use pieces_are_linked
 from RattleMiniProof.Link.Claim use ArePieces, file_from
 from RattleMiniProof.Link.Quick use piece_has_bytes
 from RattleMiniProof.Theorem.Checks use code_is_defined, main_fits
-from RattleMiniProof.Theorem.Executable use NeverClashes, given, linked_is_executable, linked_never_clashes
+from RattleMiniProof.Theorem.Executable use
+    NeverClashes, given, linked_is_executable, linked_never_clashes
 from RattleThreads.Machine use Host, Process
 from native.List use get_or, length
 from std.Bool use Bool, false, true
@@ -57,21 +59,18 @@ abbrev pub RunWellOnArm {κ μ} :
     (claim : Inputs → Claim {κ, μ}) (pieces : List (List ℕ))
     → Type (κ ⊔ μ ⊔ 1)
 RunWellOnArm limits crates main claim pieces =
-    (locals_size : ℕ)
-    × LocalsNeed (link aarch64 limits linux_calls crates).declarations locals_size
+    (locals_size : ℕ) × LocalsNeed (link aarch64 limits linux_calls crates).declarations locals_size
     × ((process : ProcessImage) (stack_limit : ℕ) (inputs : Inputs)
         → IsLoaded (file_from pieces) process
         → HasInputs process inputs
-        → (abi : Abi arm_chip) × (host : Host (processor_of arm_chip abi))
-          × IsHostOf process stack_limit host
+        → (abi : Abi arm_chip) × (host : Host (processor_of arm_chip abi)) × IsHostOf process
+            stack_limit host
           × ((first : Process (processor_of arm_chip abi))
               → IsFirst process first
               → RunsWellOnArm host
                   (source_of (config_at inputs locals_size usual_config)
-                    (link aarch64 limits linux_calls crates)
-                    main)
-                  (claim inputs)
-                  first))
+                    (link aarch64 limits linux_calls crates) main)
+                  (claim inputs) first))
 
 mod _ (source : Source) (ids : List StaticId) (hints : Hints) where
   -- What `antt nf` prints of each piece.
@@ -83,7 +82,8 @@ mod _ (source : Source) (ids : List StaticId) (hints : Hints) where
 
   abbrev Linked : List (List ℕ) → Type 0
   Linked =
-      ArePieces hints (runtime_or_nothing source ids (places hints) hints.sizes.locals (first_local hints))
+      ArePieces hints
+        (runtime_or_nothing source ids (places hints) hints.sizes.locals (first_local hints))
         (define source ids (places hints))
 
   has_first : 0 < piece_count hints
@@ -153,12 +153,15 @@ mod _ (source : Source) (ids : List StaticId) (hints : Hints) where
       → program_of source ids ≡ link aarch64 limits linux_calls crates
       → IsVerified aarch64 limits linux_calls linux_loader crates source.main claim
       → AreComputed pieces
-      → MeetsClaim usual_config (link aarch64 limits linux_calls crates) source.main claim
+      → MeetsClaim usual_config
+          (link aarch64 limits linux_calls crates)
+          source.main claim
           (file_from pieces)
   pieces_meet_claim limits crates claim pieces same verified computed =
       executable_meets_claim verified (file_from pieces) (
         subst (λ it. IsCompiledFrom usual_config it source.main (file_from pieces)) same
-          (pieces_are_compiled pieces (ap (λ (it : Program). it.declarations.target) same) computed))
+          (pieces_are_compiled pieces (ap (λ (it : Program). it.declarations.target) same)
+            computed))
 
   -- And of each execution that ARM64's memory allows of its threads.
   pub pieces_run_well_on_arm {κ μ} :
@@ -169,6 +172,7 @@ mod _ (source : Source) (ids : List StaticId) (hints : Hints) where
       → AreComputed pieces
       → RunWellOnArm limits crates source.main claim pieces
   pieces_run_well_on_arm limits crates claim pieces same verified computed =
+      let program = link aarch64 limits linux_calls crates in
       let is_for_arm64 = ap (λ (it : Program). it.declarations.target) same in
       let (size, need, runs) =
         subst
@@ -179,10 +183,15 @@ mod _ (source : Source) (ids : List StaticId) (hints : Hints) where
           same (pieces_never_clash pieces is_for_arm64 computed) in
       (size, need,
         λ process stack_limit inputs loaded has_inputs.
-            let (abi, host, is_host, writable_is_loaded, shows) =
-              runs process stack_limit inputs loaded has_inputs in
-            (abi, host, is_host,
-              λ first is_first.
-                process_runs_well usual_config (link aarch64 limits linux_calls crates) source.main
-                  refl verified.correct has_inputs loaded.are_bytes is_host writable_is_loaded
-                  is_first (shows first is_first)))
+          let (abi, host, is_host, writable_is_loaded, shows) =
+            runs process stack_limit inputs loaded has_inputs in
+          let safe =
+            starts_safe usual_config program source.main refl verified.correct size has_inputs in
+          (abi, host, is_host,
+            λ first is_first.
+              let (follows, apart) = shows first is_first safe in
+              process_runs_well usual_config program source.main refl verified.correct has_inputs
+                loaded.are_bytes is_host writable_is_loaded is_first
+                (behaves (source_of (config_at inputs size usual_config) program source.main) safe
+                  follows)
+                apart))

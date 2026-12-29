@@ -4,11 +4,12 @@
 
 # Changed for ARM64 from Rattle's `bootstrap/recheck/recheck.sh`.
 
-# RATTLE=FOLDER recheck.sh PROGRAM OUTPUT CACHE...: makes an ARM64 executable that meets PROGRAM.antt, with only antt.
+# RATTLE=FOLDER recheck.sh PROGRAM OUTPUT CACHE...: makes an ARM64 executable that meets PROGRAM.antt, with only antt, and with
+# Python for the passes over MIR.
 #
 # Each CACHE is a folder of checked files, which the compiler that ../../retarget.sh builds left as it
 # proved the program. List them after those that they use, and the verdict's last. Neither they nor that
-# compiler are trusted. RATTLE is the copy of Rattle that the compiler is in, which has the crates' specs.
+# compiler are trusted, and nor are the passes. RATTLE is the copy of Rattle that the compiler is in, which has the crates' specs.
 #
 # With OUTPUT set to -, it only checks.
 
@@ -79,9 +80,9 @@ theorem=$(cut -d'"' -f2 <<< "$statement")
 crates=$(grep -oE "Quoted$name" <<< "$statement" | paste -sd' ')
 number() { grep -oE "$1"' \(lit nat \[[0-9a-f ]*' <<< "$statement" | sed 's/.*\[//' | tr ' ' '\n' | tac | paste -sd '' | sed 's/^/0x0/'; }
 cp "$verdict"/Quoted*.oantt quoted
-mounts "$root/bootstrap/proof" "$root/logic/generated" | project Build src > antt-project.json
-printf 'pub mod %s\n' Terms Loaded Crates Indices Whole Statics Result All > src/Lib.antt
-cp "$here"/{Terms,Result}.antt src
+mounts "$root/bootstrap/proof" "$root/logic/generated" "$root/bootstrap/passes" | project Build src > antt-project.json
+printf 'pub mod %s\n' Terms Loaded Crates Indices Whole Proved Statics Wanted Result All > src/Lib.antt
+cp "$here"/{Terms,Wanted,Result}.antt src
 printf 'use Build.Terms\nuse RattleGenerated.Terms as Quoting\nuse RattleGuarantees.Crates\n' > src/Loaded.antt
 check terms.cache src/Loaded.antt
 code='"RattleGuarantees.Crates.CrateCode"'
@@ -94,7 +95,7 @@ depth=${MAX_TYPE_DEPTH:-$(sed -En 's/^pub const DEFAULT_TYPE_DEPTH: u32 = ([0-9]
 [ "$(number max_type_depth | sed -E 's/^0x0*//')" = "$(printf %x "$depth")" ] ||
   { echo "error: the proof isn't for a type depth of $depth; MAX_TYPE_DEPTH chooses another" >&2; exit 1; }
 cat > src/Whole.antt << END
-from Build.Indices use value as indices
+from Build.NewIndices use value as indices
 from Prim.Native.Nat use ℕ
 from RattleLanguage.Limits use CompilationConfig
 from RattleMini.Index use source_of
@@ -106,6 +107,16 @@ limits = record { max_type_depth = $(number max_type_depth) }
 abbrev pub main : ℕ
 main = $(number '\)\)')
 
+-- What the backend compiles.
+abbrev pub value : Source
+value = source_of limits indices main
+END
+cat > src/Proved.antt << END
+from Build.Indices use value as indices
+from Build.Whole use limits, main
+from RattleMini.Index use source_of
+from RattleMini.Source use Source
+
 abbrev pub value : Source
 value = source_of limits indices main
 END
@@ -113,6 +124,25 @@ END
 source "$root/bootstrap/modules.sh"
 list $(< statics) | imports=$root/bootstrap/imports define Statics 'List ℕ'
 echo 'use Build.Result' > src/All.antt
+
+echo "the passes over MIR" >&2
+# They choose new functions and write the evidence for them. Nobody has to trust them: `Wanted.antt` states the claim of the crates
+# that were proved, for the new indices. So they may write these files and no others.
+rm -rf optimized
+mkdir optimized
+before=$(cat src/* | sha256sum)
+"$root/bootstrap/passes/optimize.sh" src optimized
+[ "$before" = "$(cat src/* | sha256sum)" ] || { echo "error: the passes changed the program that was proved" >&2; exit 1; }
+[ -z "$(find optimized -mindepth 1 ! -type f -print -quit)" ] || { echo "error: the passes wrote something else than files" >&2; exit 1; }
+for file in optimized/*; do
+  file=${file#*/}
+  case $file in
+    Finished.antt | Instances.antt | Source.antt | NewIndices.antt) ;;
+    *) [[ $file =~ ^(New|Evidence)[0-9]+\.antt$ ]] || { echo "error: the passes wrote $file" >&2; exit 1; } ;;
+  esac
+  echo "pub mod ${file%.antt}" >> src/Lib.antt
+done
+cp optimized/*.antt src
 
 echo "the backend's proof, and the MIR" >&2
 check build.cache src/All.antt
@@ -127,11 +157,11 @@ same=${same//TARGET/"$target"}
 mkdir claim.only.cache
 cp claim.cache/Claim.Wanted.oantt claim.only.cache
 {
-  echo '"Final.theorem" : "Build.Result.Wanted" "Claim.Wanted.claim"'
+  echo '"Final.theorem" : "Build.Wanted.Wanted" "Claim.Wanted.claim"'
   echo "\"Final.theorem\" = \"Build.Result.result\" $proved \"Claim.Wanted.claim\"" \
     "($same) (\"$theorem\" {0})"
   echo '"Final.is_proved" : "Prim.Unit" {0}'
-  echo '"Final.is_proved" = let it : "Build.Result.Wanted" "Claim.Wanted.claim" = "Final.theorem" in record {}'
+  echo '"Final.is_proved" = let it : "Build.Wanted.Wanted" "Claim.Wanted.claim" = "Final.theorem" in record {}'
 } > final.core.antt
 # Only this step ties the program and its `main` to what was proved. All before it passes for another `main` too.
 core --show Listing.claim --show Final.is_proved build.cache "${caches[@]}" claim.only.cache {claim,final}.core.antt > final.listing
@@ -148,7 +178,7 @@ diff <(items claim.listing) <(items final.listing) >&2 || { echo "error: the cac
 [ "$2" != - ] || exit 0
 
 echo "the executable" >&2
-program_sum() { cat src/{Whole,Statics,Indices,Mir}*.antt build.cache/Build.{Whole,Statics,Indices,Mir}*.oantt | sha256sum; }
+program_sum() { cat src/{Whole,Statics,Mir,New}*.antt build.cache/Build.{Whole,Statics,Mir,New}*.oantt | sha256sum; }
 sum=$(program_sum)
 ANTT_CACHE_DIR=$PWD/build.cache "$root/bootstrap/assemble.sh" made
 [ "$sum" = "$(program_sum)" ] || { echo "error: the program has changed" >&2; exit 1; }

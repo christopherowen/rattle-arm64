@@ -1,0 +1,219 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- New for ARM64.
+
+-- What is still known after a body that may or may not have run: whatever none of its assignments
+-- ends.
+
+from RattleLanguage.Syntax use
+    Arms, Body, Local, Statement, arm, assign, block, bulk, call, loop, otherwise, read_constant,
+    skip, switch, vector, with_storage, ◌⨾◌
+from RattleMiniPasses.Facts use dropping
+from RattleMiniPasses.Known use
+    Fixed, Held, State, after, dropping_fixes, fewer, held_after, same, still_fixed, still_known,
+    through
+from RattleMirOptimizer.Propagate use Facts, Implies
+from std.List use []
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use refl, subst, ◌≡◌
+
+-- The body may assign this local.
+abbrev mutual
+  pub Assigns : Body → Local → Type 0
+  Assigns skip _ = ⊥
+  Assigns (first ⨾ rest) x = StatementAssigns first x ⊎ Assigns rest x
+
+  pub StatementAssigns : Statement → Local → Type 0
+  StatementAssigns (assign y _) x = y ≡ x
+  StatementAssigns (call y _ _) x = y ≡ x
+  StatementAssigns (vector y _) x = y ≡ x
+  StatementAssigns (bulk y _ _) x = y ≡ x
+  StatementAssigns (read_constant y _ _ _) x = y ≡ x
+  StatementAssigns (with_storage y _ body) x = (y ≡ x) ⊎ Assigns body x
+  StatementAssigns (block body) x = Assigns body x
+  StatementAssigns (loop body) x = Assigns body x
+  StatementAssigns (Statement.cond _ on_true on_false) x = Assigns on_true x ⊎ Assigns on_false x
+  StatementAssigns (switch _ arms) x = ArmsAssign arms x
+  StatementAssigns _ _ = ⊥
+
+  pub ArmsAssign : Arms → Local → Type 0
+  ArmsAssign (arm _ body rest) x = Assigns body x ⊎ ArmsAssign rest x
+  ArmsAssign (otherwise body) x = Assigns body x
+
+abbrev mutual
+  pub mark : Body → State → State
+  mark skip state = state
+  mark (first ⨾ rest) state = mark rest (mark_statement first state)
+
+  mark_statement : Statement → State → State
+  mark_statement (assign x _) state = after x [] state
+  mark_statement (call x _ _) state = after x [] state
+  mark_statement (vector x _) state = after x [] state
+  mark_statement (bulk x _ _) state = after x [] state
+  mark_statement (read_constant x _ _ _) state = after x [] state
+  mark_statement (with_storage x _ body) state = mark body (after x [] state)
+  mark_statement (block body) state = mark body state
+  mark_statement (loop body) state = mark body state
+  mark_statement (Statement.cond _ on_true on_false) state = mark on_false (mark on_true state)
+  mark_statement (switch _ arms) state = mark_arms arms state
+  mark_statement _ state = state
+
+  pub mark_arms : Arms → State → State
+  mark_arms (arm _ body rest) state = mark_arms rest (mark body state)
+  mark_arms (otherwise body) state = mark body state
+
+abbrev mutual
+  pub forget : Body → Facts → Facts
+  forget skip facts = facts
+  forget (first ⨾ rest) facts = forget rest (forget_statement first facts)
+
+  forget_statement : Statement → Facts → Facts
+  forget_statement (assign x _) facts = dropping x facts
+  forget_statement (call x _ _) facts = dropping x facts
+  forget_statement (vector x _) facts = dropping x facts
+  forget_statement (bulk x _ _) facts = dropping x facts
+  forget_statement (read_constant x _ _ _) facts = dropping x facts
+  forget_statement (with_storage x _ body) facts = forget body (dropping x facts)
+  forget_statement (block body) facts = forget body facts
+  forget_statement (loop body) facts = forget body facts
+  forget_statement (Statement.cond _ on_true on_false) facts =
+      forget on_false (forget on_true facts)
+  forget_statement (switch _ arms) facts = forget_arms arms facts
+  forget_statement _ facts = facts
+
+  pub forget_arms : Arms → Facts → Facts
+  forget_arms (arm _ body rest) facts = forget_arms rest (forget body facts)
+  forget_arms (otherwise body) facts = forget body facts
+
+mutual
+  pub held_marked : (body : Body) {state : State} {facts : Facts}
+      → Held state facts
+      → Held (mark body state) (forget body facts)
+  held_marked skip held = held
+  held_marked (first ⨾ rest) held = held_marked rest (held_statement first held)
+
+  held_statement : (s : Statement) {state : State} {facts : Facts}
+      → Held state facts
+      → Held (mark_statement s state) (forget_statement s facts)
+  held_statement (assign _ _) held = held_after [] held
+  held_statement (call _ _ _) held = held_after [] held
+  held_statement (vector _ _) held = held_after [] held
+  held_statement (bulk _ _ _) held = held_after [] held
+  held_statement (read_constant _ _ _ _) held = held_after [] held
+  held_statement (with_storage _ _ body) held = held_marked body (held_after [] held)
+  held_statement (block body) held = held_marked body held
+  held_statement (loop body) held = held_marked body held
+  held_statement (Statement.cond _ on_true on_false) held =
+      held_marked on_false (held_marked on_true held)
+  held_statement (switch _ arms) held = held_arms arms held
+  held_statement _ held = held
+
+  pub held_arms : (arms : Arms) {state : State} {facts : Facts}
+      → Held state facts
+      → Held (mark_arms arms state) (forget_arms arms facts)
+  held_arms (arm _ body rest) held = held_arms rest (held_marked body held)
+  held_arms (otherwise body) held = held_marked body held
+
+mutual
+  pub forgets : (body : Body) {facts : Facts} → Implies facts (forget body facts)
+  forgets skip = same
+  forgets (first ⨾ rest) = through (forgets_statement first) (forgets rest)
+
+  pub forgets_statement : (s : Statement) {facts : Facts} → Implies facts (forget_statement s facts)
+  forgets_statement (assign _ _) = fewer
+  forgets_statement (call _ _ _) = fewer
+  forgets_statement (vector _ _) = fewer
+  forgets_statement (bulk _ _ _) = fewer
+  forgets_statement (read_constant _ _ _ _) = fewer
+  forgets_statement (with_storage _ _ body) = through fewer (forgets body)
+  forgets_statement (block body) = forgets body
+  forgets_statement (loop body) = forgets body
+  forgets_statement (Statement.cond _ on_true on_false) =
+      through (forgets on_true) (forgets on_false)
+  forgets_statement (switch _ arms) = forgets_arms arms
+  forgets_statement _ = same
+
+  pub forgets_arms : (arms : Arms) {facts : Facts} → Implies facts (forget_arms arms facts)
+  forgets_arms (arm _ body rest) = through (forgets body) (forgets_arms rest)
+  forgets_arms (otherwise body) = forgets body
+
+dropped : {x y : Local} {facts : Facts} → y ≡ x → Fixed x (dropping y facts)
+dropped {y} {facts} is_x = subst (λ x. Fixed x (dropping y facts)) is_x dropping_fixes
+
+mutual
+  pub fixes :
+      (body : Body) {x : Local} {facts : Facts} → Assigns body x → Fixed x (forget body facts)
+  fixes skip never = absurd never
+  fixes (first ⨾ rest) (inl here) = still_fixed (forgets rest) (fixes_statement first here)
+  fixes (_ ⨾ rest) (inr below) = fixes rest below
+
+  pub fixes_statement : (s : Statement) {x : Local} {facts : Facts}
+      → StatementAssigns s x
+      → Fixed x (forget_statement s facts)
+  fixes_statement (assign _ _) is_x = dropped is_x
+  fixes_statement (call _ _ _) is_x = dropped is_x
+  fixes_statement (vector _ _) is_x = dropped is_x
+  fixes_statement (bulk _ _ _) is_x = dropped is_x
+  fixes_statement (read_constant _ _ _ _) is_x = dropped is_x
+  fixes_statement (with_storage _ _ body) (inl is_x) = still_fixed (forgets body) (dropped is_x)
+  fixes_statement (with_storage _ _ body) (inr inside) = fixes body inside
+  fixes_statement (block body) inside = fixes body inside
+  fixes_statement (loop body) inside = fixes body inside
+  fixes_statement (Statement.cond _ on_true on_false) (inl first) =
+      still_fixed (forgets on_false) (fixes on_true first)
+  fixes_statement (Statement.cond _ _ on_false) (inr second) = fixes on_false second
+  fixes_statement (switch _ arms) inside = fixes_arms arms inside
+  fixes_statement _ never = absurd never
+
+  pub fixes_arms : (arms : Arms) {x : Local} {facts : Facts}
+      → ArmsAssign arms x
+      → Fixed x (forget_arms arms facts)
+  fixes_arms (arm _ body rest) (inl here) = still_fixed (forgets_arms rest) (fixes body here)
+  fixes_arms (arm _ _ rest) (inr below) = fixes_arms rest below
+  fixes_arms (otherwise body) inside = fixes body inside
+
+mod _ {W : Facts} where
+  pub without :
+      {x : Local} {facts : Facts} → Implies facts W → Fixed x W → Implies (dropping x facts) W
+  without implied fixed = record {
+    has = λ y fact known. still_known (fixed.each y fact known) (implied.has y fact known);
+  }
+
+  -- What none of the body's assignments ends holds after it, if it held before.
+  mutual
+    pub lasts_after : (body : Body) {facts : Facts}
+        → Implies facts W
+        → ((x : Local) → Assigns body x → Fixed x W)
+        → Implies (forget body facts) W
+    lasts_after skip implied _ = implied
+    lasts_after (first ⨾ rest) implied fixed =
+        lasts_after rest (lasts_statement first implied λ x h. fixed x (inl h))
+          λ x h. fixed x (inr h)
+
+    pub lasts_statement : (s : Statement) {facts : Facts}
+        → Implies facts W
+        → ((x : Local) → StatementAssigns s x → Fixed x W)
+        → Implies (forget_statement s facts) W
+    lasts_statement (assign x _) implied fixed = without implied (fixed x refl)
+    lasts_statement (call x _ _) implied fixed = without implied (fixed x refl)
+    lasts_statement (vector x _) implied fixed = without implied (fixed x refl)
+    lasts_statement (bulk x _ _) implied fixed = without implied (fixed x refl)
+    lasts_statement (read_constant x _ _ _) implied fixed = without implied (fixed x refl)
+    lasts_statement (with_storage x _ body) implied fixed =
+        lasts_after body (without implied (fixed x (inl refl))) λ y h. fixed y (inr h)
+    lasts_statement (block body) implied fixed = lasts_after body implied fixed
+    lasts_statement (loop body) implied fixed = lasts_after body implied fixed
+    lasts_statement (Statement.cond _ on_true on_false) implied fixed =
+        lasts_after on_false (lasts_after on_true implied λ x h. fixed x (inl h))
+          λ x h. fixed x (inr h)
+    lasts_statement (switch _ arms) implied fixed = lasts_arms arms implied fixed
+    lasts_statement _ implied _ = implied
+
+    pub lasts_arms : (arms : Arms) {facts : Facts}
+        → Implies facts W
+        → ((x : Local) → ArmsAssign arms x → Fixed x W)
+        → Implies (forget_arms arms facts) W
+    lasts_arms (arm _ body rest) implied fixed =
+        lasts_arms rest (lasts_after body implied λ x h. fixed x (inl h)) λ x h. fixed x (inr h)
+    lasts_arms (otherwise body) implied fixed = lasts_after body implied fixed

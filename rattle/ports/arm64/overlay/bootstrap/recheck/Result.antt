@@ -1,36 +1,80 @@
 -- Copyright 2026 Anthropic PBC
 -- SPDX-License-Identifier: Apache-2.0
 --
--- Changed for ARM64 from Rattle's `bootstrap/recheck/Result.antt`: its target, and what holds with ARM64's own memory.
+-- Changed for ARM64 from Rattle's `bootstrap/recheck/Result.antt`: its target, what holds with ARM64's own memory, and new functions
+-- that the passes over MIR made.
 
--- The executable that the backend makes of these crates meets any claim that is proved of them, and so
--- does each execution that ARM64's memory allows of its threads.
+-- The executable that the backend makes of the new functions meets any claim that is proved of these crates, and so does each
+-- execution that ARM64's memory allows of its threads.
 
 from Build.Crates use value as crates
-from Build.Indices use value as indices
+from Build.Finished use finished
+from Build.Indices use value as old_indices
+from Build.Instances use index as callees
+from Build.NewIndices use value as indices
+from Build.Source use source
 from Build.Statics use value as statics
+from Build.Wanted use Wanted
 from Build.Whole use limits, main
+from RattleDenotation.Program use Program
+from RattleGuarantees.Crates use all_code, link, with_id
 from RattleGuarantees.Guarantee use Claim
 from RattleGuarantees.Verified use IsVerified
+from RattleLanguage.Syntax use Function, FunctionId
 from RattleLanguage.Target use aarch64
 from RattleLinux.SystemCalls use linux_calls
 from RattleLinuxInputs.Inputs use Inputs, linux_loader
 from RattleMini.Index use find
 from RattleMini.Linker.Directory use Hints
-from RattleMiniProof.Index use AreIndices, Meets, meets_claim
-from RattleMiniProof.Threads use RunsWell, runs_well
+from RattleMiniPasses.Linked use AreNewIndices, meets_claim, runs_well_on_arm
+from RattleMiniPasses.Together use all_derived, changed_by, every, is_new
+from RattleMiniProof.Index use finds, index_of
+from RattleMirOptimizer.Foreign use no_code_is_tame
+from RattleMirOptimizer.Optimized use AreDerived
+from std.Bool use true
+from std.List use List, ◌++◌
 from std.Path use fun_ext, refl, subst, ◌≡◌
 
-are_indices : AreIndices limits crates indices main statics
-unfolding find
-are_indices =
-    record { types = refl; impls = refl; functions = refl; thread_locals = refl; statics = refl }
+abbrev old : Program
+old = link aarch64 limits linux_calls crates
 
-abbrev pub Wanted : (Inputs → Claim {0, 0}) → Type 1
-Wanted claim =
-    IsVerified aarch64 limits linux_calls linux_loader crates main claim
-    × ((hints : Hints) → Meets limits crates indices main statics hints claim)
-    × ((hints : Hints) → RunsWell limits crates indices main statics hints claim)
+abbrev functions : List (FunctionId × Function)
+functions = changed_by source callees finished ++ (all_code crates).functions
+
+are_new_indices : AreNewIndices limits crates indices main statics functions
+unfolding find
+are_new_indices =
+    record { types = refl; impls = refl; new_functions = refl; thread_locals = refl; statics = refl }
+
+all_are_new : every (is_new source callees indices.functions) callees ≡ true
+unfolding find
+all_are_new = refl
+
+old_functions : old_indices.functions ≡ index_of (all_code crates).functions
+old_functions = refl
+
+same_types : old_indices.types ≡ index_of (all_code crates).types
+same_types = refl
+
+same_impls : old_indices.impls ≡ index_of (all_code crates).impls
+same_impls = refl
+
+same_thread_locals : old_indices.thread_locals ≡ index_of (all_code crates).thread_locals
+same_thread_locals = refl
+
+-- The program that the evidence is about is the one that was proved.
+is_source : source ≡ old
+is_source i = record old {
+  declarations.types = finds (all_code crates).types same_types i;
+  declarations.impls = finds (all_code crates).impls same_impls i;
+  declarations.thread_locals = finds (all_code crates).thread_locals same_thread_locals i;
+  functions = finds (all_code crates).functions old_functions i;
+}
+
+pub are_all_derived : AreDerived old (with_id functions)
+are_all_derived = subst (λ own. AreDerived own (with_id functions)) is_source
+    (all_derived source callees (all_code crates).functions (finds (all_code crates).functions old_functions) finished
+      indices.functions are_new_indices.new_functions all_are_new no_code_is_tame λ _. refl)
 
 pub result : (proved claim : Inputs → Claim {0, 0})
     → proved ≡ claim
@@ -39,8 +83,8 @@ pub result : (proved claim : Inputs → Claim {0, 0})
 result _ claim same verified =
     let moved = subst (IsVerified aarch64 limits linux_calls linux_loader crates main) same verified in
     (moved,
-      λ hints. meets_claim limits crates indices main statics are_indices hints claim moved,
-      λ hints. runs_well limits crates indices main statics are_indices hints claim moved)
+      λ hints. meets_claim limits crates indices main statics functions are_new_indices are_all_derived hints claim moved,
+      λ hints. runs_well_on_arm limits crates indices main statics functions are_new_indices are_all_derived hints claim moved)
 
 pub for_each_input : (a b : Inputs → Claim {0, 0}) → ((inputs : Inputs) → a inputs ≡ b inputs) → a ≡ b
 for_each_input _ _ = fun_ext

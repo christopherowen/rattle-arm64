@@ -1,0 +1,199 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- New for ARM64.
+
+-- Makes a function of the source closed: its generic parameters get the values of one callee, and
+-- each call that a list names calls another closed function.
+
+from Prim.Native.Nat use ℕ
+from RattleDenotation.Context use concrete, type_layout
+from RattleDenotation.Denotation use can_start
+from RattleDenotation.Program use Program
+from RattleLanguage.Options use all, bind, is_some, ◌>>=◌
+from RattleLanguage.Syntax use
+    Body, Function, FunctionId, FunctionRef, Generics, Local, Operand, TermIndex, Ty, call,
+    function, local_types
+from RattleLanguage.Types use Environment, compare_numbers, instantiate, lookup
+from RattleLanguage.Value use Callee
+from RattleMiniPasses.Clone use Written, are_early, body_of, copying, keeps_call
+from RattleMiniPasses.Copier use Finding, holds, inspect, operands_of, type_of
+from RattleMiniPasses.Grow use plain_guest, plain_host, same_types, types_of
+from RattleMiniPasses.Names use same_layouts
+from RattleMiniPasses.Terms use matcher
+from RattleMirOptimizer.Copying use
+    Guest, Host, Instances, IsPlaced, Starts, call_directly, call_instance, guest_of, host_of,
+    names, to_caller
+from RattleMirOptimizer.Matching use Pairs, next_pair, no_pairs
+from RattleMirOptimizer.Optimized use Derived, from_source
+from RattleMirOptimizer.Renaming use SameTerm, SameType, known_callee, new_context, old_context
+from native.List use get_elem?
+from std.Bool use and-eq-true_iff, false, true
+from std.HLevel use Discrete
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some, some-injective
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- What a call calls afterwards.
+pub data Naming : Type 0 where
+  as_is : Naming
+  directly : (name : FunctionRef) → Naming  -- the function that a method of a known impl is
+  as_instance : (id : FunctionId) → Naming
+
+abbrev compare_callees : Discrete Callee
+compare_callees = hlevel compare_numbers
+
+abbrev if_same_callee : (a b : Callee) → Option (a ≡ b)
+if_same_callee a b = elim (compare_callees a b) [ yes same ↦ some same | no _ ↦ none ]
+
+joined_pairs : {A : Type 0} {R : A → A → Type 0} {a a' b b' : List A}
+    → Pairs R a a'
+    → Pairs R b b'
+    → Pairs R (a ++ b) (a' ++ b')
+joined_pairs no_pairs q = q
+joined_pairs (next_pair same rest) q = next_pair same (joined_pairs rest q)
+
+mod _ (host : Host) (g : Guest)
+    (terms : (i : TermIndex) → Finding (SameTerm (names host g) i)) where
+  abbrev pub named : (depth : ℕ) (x : Local) (name : FunctionRef) (olds : List Operand)
+      → List Naming
+      → Option (Written host g terms depth (call x name olds) × List Naming)
+  named depth x name olds (directly new ∷ rest) = do
+    y ← inspect (g.local x)
+    news ← operands_of host g terms olds
+    callee ← inspect (known_callee (old_context (names host g)) name)
+    other ← inspect (known_callee (new_context (names host g)) new)
+    same ← if_same_callee other.0 callee.0
+    early ← are_early host g terms (call x name olds) (call y.0 new news.0)
+    some
+        (copying host g terms (call y.0 new news.0) early
+            (call_directly callee.0 callee.1 (other.1 ∙ ap some same) y.1 news.1),
+          rest)
+  named depth x name olds (as_instance id ∷ rest) = do
+    y ← inspect (g.local x)
+    news ← operands_of host g terms olds
+    callee ← inspect (known_callee (old_context (names host g)) name)
+    other ← inspect (host.instances id)
+    same ← if_same_callee other.0 callee.0
+    early ← are_early host g terms (call x name olds) (call y.0 (function id []) news.0)
+    some
+        (copying host g terms (call y.0 (function id []) news.0) early
+            (call_instance callee.0 callee.1 (other.1 ∙ ap some same) y.1 news.1),
+          rest)
+  named depth x name olds (as_is ∷ rest) =
+      keeps_call host g terms (List Naming) depth x name olds rest
+  named depth x name olds [] = keeps_call host g terms (List Naming) depth x name olds []
+
+-- A version of this callee that can start, with these terms.
+abbrev pub IsVersion :
+    (source : Program) (instances : Instances) (callee : Callee) (terms : Environment)
+    → Function
+    → Type 0
+IsVersion source instances callee terms f =
+    Derived source instances callee f × Starts source.declarations f [] terms
+
+mod _ (source : Program) (instances : Instances) (callee : Callee) (terms : Environment)
+    (generics : Generics) (has_terms : instantiate source.declarations generics [] ≡ some terms)
+    (have_values : all is_some terms ≡ true) where
+  mod _ (old : Function) (is_old : source.functions callee.id ≡ some old) (own : Environment)
+      (starts : Starts source.declarations old callee.generic_args own)
+      (parameters variables : List Ty) (result : Ty) where
+    abbrev with : Body → Function
+    with body = record {
+      generics = generics;
+      parameters = parameters;
+      result = result;
+      variables = variables;
+      body = body;
+    }
+
+    abbrev host : Host
+    host = host_of source instances (with old.body) terms
+
+    abbrev guest : Guest
+    guest = guest_of old own (λ x. some x) (λ _. false) 0 to_caller
+
+    abbrev SameTypes : List Ty → List Ty → Type 0
+    SameTypes = Pairs (SameType (names host guest))
+
+    pub is_placed :
+        SameTypes old.parameters parameters
+        → SameTypes old.variables variables
+        → IsPlaced host guest
+    is_placed p q = record {
+      in_range = λ _ _ _. omega;
+      apart = λ x x' y p q. some-injective x x' (p ∙ sym q);
+      typed = λ x y early is_y.
+          same_types (old_context (names host guest)) (new_context (names host guest))
+            (joined_pairs p q) x early
+          ∙ ap
+              (λ z.
+                bind (get_elem? (local_types (with old.body)) z)
+                  (concrete (new_context (names host guest))))
+              (some-injective x y is_y);
+    }
+
+    pub new_starts :
+        SameTypes old.parameters parameters
+        → SameTypes old.variables variables
+        → SameType (names host guest) old.result result
+        → (body : Body) → Starts source.declarations (with body) [] terms
+    new_starts p q r _ = record {
+      has_terms = has_terms;
+      has_layouts =
+          let laid_out = λ (types : List Ty).
+            all (λ ty. is_some (type_layout (old_context (names host guest)) ty)) types in
+          let (_, locals) =
+            (and-eq-true_iff (all is_some own) (laid_out (old.result ∷ local_types old))).0
+              starts.has_layouts in
+          (and-eq-true_iff _ _).1 (have_values,
+            same_layouts (names host guest)
+              (next_pair {a = old.result} {b = result} r (joined_pairs p q)) locals);
+    }
+
+    abbrev pub closed_by : (its_terms : (i : TermIndex) → Finding (SameTerm (names host guest) i))
+        → SameTypes old.parameters parameters
+        → SameTypes old.variables variables
+        → SameType (names host guest) old.result result
+        → List Naming
+        → Finding (IsVersion source instances callee terms)
+    closed_by its_terms p q r namings = do
+      it ←
+          body_of host guest its_terms (List Naming) (named host guest its_terms) 0 old.body namings
+      let begins = new_starts p q r it.0.0
+      some (with it.0.0,
+          (from_source callee old (with it.0.0) is_old (record {
+            old_terms = own;
+            new_terms = terms;
+            local = λ x. some x;
+            is_dead = λ _. false;
+            old_starts = starts;
+            new_starts = begins;
+            keeps_parameters = λ _ _. refl;
+            parts = (p, r, is_placed p q, it.0.1);
+          }),
+          begins))
+
+  abbrev a_type : (own : Environment)
+      → ((i : TermIndex) → Finding λ j. lookup own i ≡ lookup terms j)
+      → (ty : Ty)
+      → Finding λ t.
+        concrete (record { declarations = source.declarations; environment = own }) ty
+        ≡ concrete (record { declarations = source.declarations; environment = terms }) t
+  a_type own its_terms ty =
+      type_of (plain_host source terms) (plain_guest source terms own) its_terms ty
+
+  abbrev pub closed :
+      (hints : List ℕ) (namings : List Naming) → Finding (IsVersion source instances callee terms)
+  closed hints namings = do
+    old ← inspect (source.functions callee.id)
+    own ← inspect (instantiate source.declarations old.0.generics callee.generic_args)
+    laid_out ←
+        holds (can_start (record { declarations = source.declarations; environment = own.0 }) old.0)
+    let its_terms =
+        matcher (record { declarations = source.declarations; environment = terms }) own.0 hints
+    parameters ← types_of source terms own.0 its_terms old.0.parameters
+    variables ← types_of source terms own.0 its_terms old.0.variables
+    result ← a_type own.0 its_terms old.0.result
+    closed_by old.0 old.1 own.0 (record { has_terms = own.1; has_layouts = laid_out }) parameters.0
+        variables.0 result.0 its_terms parameters.1 variables.1 result.1 namings

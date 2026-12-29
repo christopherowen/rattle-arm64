@@ -1,0 +1,201 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- New for ARM64.
+
+-- New names for the locals that stay: each gets the number of those that stay before it.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌-◌, ◌<◌, ◌≤◌
+from RattleDenotation.Context use Context, type_layout
+from RattleLanguage.Layout use layout_of
+from RattleLanguage.Options use all, bind, is_some, ◌>>=◌
+from RattleLanguage.Syntax use Local, Ty
+from RattleMiniPasses.Copier use inspect
+from RattleMiniPasses.Lookup use Tree, at, found
+from RattleMiniPasses.Propagate use grown, is_grown, levels_for, sized
+from RattleMiniPasses.Propagator use if_equal
+from RattleMirOptimizer.Matching use Pairs, next_pair, no_pairs
+from RattleMirOptimizer.Renaming use Renaming, SameType, new_context, old_context
+from native.List use get_elem?, length
+from std.Bool use Bool, and-eq-true_iff, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- What stays of a list.
+abbrev pub kept : {A : Type 0} → List Bool → List A → List A
+kept (true ∷ rest) (it ∷ items) = it ∷ kept rest items
+kept (false ∷ rest) (_ ∷ items) = kept rest items
+kept _ _ = []
+
+-- The parameters stay.
+abbrev pub after_all : {A : Type 0} → List A → List Bool → List Bool
+after_all [] rest = rest
+after_all (_ ∷ items) rest = true ∷ after_all items rest
+
+pub kept_after : {A : Type 0} (front : List A) (bits : List Bool) (items : List A)
+    → kept (after_all front bits) (front ++ items) ≡ front ++ kept bits items
+kept_after [] _ _ = refl
+kept_after (it ∷ front) bits items = ap (λ later. it ∷ later) (kept_after front bits items)
+
+-- The new number of each, from this one on.
+abbrev numbered : ℕ → List Bool → List (Option Local)
+numbered _ [] = []
+numbered next (true ∷ rest) = some next ∷ numbered (suc next) rest
+numbered next (false ∷ rest) = none ∷ numbered next rest
+
+abbrev Named : ℕ → List Bool → (x y : ℕ) → Type 0
+Named next bits x y = get_elem? (numbered next bits) x ≡ some (some y)
+
+is_past : (bits : List Bool) (next x y : ℕ) → Named next bits x y → next ≤ y
+is_past [] _ _ y never = absurd (none-ne-some (some y) never)
+is_past (true ∷ _) next zero y p =
+    omega (some-injective next y (some-injective (some next) (some y) p))
+is_past (true ∷ rest) next (suc x) y p = omega (is_past rest (suc next) x y p)
+is_past (false ∷ _) _ zero y never = absurd (none-ne-some y (some-injective none (some y) never))
+is_past (false ∷ rest) next (suc x) y p = is_past rest next x y p
+
+pub are_apart :
+    (bits : List Bool) (next x x' y : ℕ) → Named next bits x y → Named next bits x' y → x ≡ x'
+are_apart [] _ _ _ y never _ = absurd (none-ne-some (some y) never)
+are_apart (true ∷ _) _ zero zero _ _ _ = refl
+are_apart (true ∷ rest) next zero (suc x') y p q = absurd (
+    omega (some-injective next y (some-injective (some next) (some y) p),
+      is_past rest (suc next) x' y q))
+are_apart (true ∷ rest) next (suc x) zero y p q = absurd (
+    omega (some-injective next y (some-injective (some next) (some y) q),
+      is_past rest (suc next) x y p))
+are_apart (true ∷ rest) next (suc x) (suc x') y p q = ap suc (are_apart rest (suc next) x x' y p q)
+are_apart (false ∷ _) _ zero _ y never _ =
+    absurd (none-ne-some y (some-injective none (some y) never))
+are_apart (false ∷ _) _ (suc _) zero y _ never =
+    absurd (none-ne-some y (some-injective none (some y) never))
+are_apart (false ∷ rest) next (suc x) (suc x') y p q = ap suc (are_apart rest next x x' y p q)
+
+-- What stays has the same type under its new number.
+pub keeps_types : {A : Type 0} (bits : List Bool) (items : List A) (next x y : ℕ)
+    → x < length items
+    → Named next bits x y
+    → get_elem? items x ≡ get_elem? (kept bits items) (y - next)
+keeps_types [] _ _ _ y _ never = absurd (none-ne-some (some y) never)
+keeps_types (true ∷ _) [] _ _ _ never _ = absurd omega
+keeps_types (false ∷ _) [] _ _ _ never _ = absurd omega
+keeps_types (true ∷ rest) (it ∷ items) next zero y _ p =
+    let none_left : 0 ≡ y - next =
+      omega (some-injective next y (some-injective (some next) (some y) p)) in
+    ap (get_elem? (it ∷ kept rest items)) none_left
+keeps_types (true ∷ rest) (it ∷ items) next (suc x) y early p =
+    let past = is_past rest (suc next) x y p in
+    let one_more : suc (y - suc next) ≡ y - next = omega in
+    keeps_types rest items (suc next) x y omega p ∙ ap (get_elem? (it ∷ kept rest items)) one_more
+keeps_types (false ∷ _) (_ ∷ _) _ zero y _ never =
+    absurd (none-ne-some y (some-injective none (some y) never))
+keeps_types (false ∷ rest) (_ ∷ items) next (suc x) y early p =
+    keeps_types rest items next x y omega p
+
+-- The same table as a tree.
+abbrev pub namer : List Bool → Local → Option Local
+namer bits =
+    let items = numbered 0 bits in
+    let tree = (grown (levels_for (length items)) items).0 in λ x. bind (at tree x) λ own. own
+
+abbrev pub is_gone : (Local → Option Local) → Local → Bool
+is_gone local x = elim (local x) [ some _ ↦ false | none ↦ true ]
+
+pub is_named : (bits : List Bool) (x y : ℕ) → namer bits x ≡ some y → Named 0 bits x y
+is_named bits x y p = by_place (at tree x) refl p
+  where
+    items : List (Option Local)
+    items = numbered 0 bits
+
+    levels : ℕ
+    levels = levels_for (length items)
+
+    tree : Tree (Option Local)
+    tree = (grown levels items).0
+
+    by_place : (own : Option (Option Local))
+        → at tree x ≡ own
+        → bind own (λ it. it) ≡ some y
+        → Named 0 bits x y
+    by_place none _ never = absurd (none-ne-some y never)
+    by_place (some own) found_there same =
+        subst (λ all. get_elem? all x ≡ some (some y)) (is_grown levels items)
+          (found _ _ (sized levels items) x (found_there ∙ ap some same))
+
+last_or_sooner : (x count : ℕ) → x < suc count → (x ≡ count) ⊎ (x < count)
+last_or_sooner _ _ early = omega
+
+pub one_more : (local : Local → Option Local) (count : ℕ)
+    → ((x : Local) → x < count → local x ≡ some x)
+    → local count ≡ some count
+    → (x : Local) → x < suc count
+    → local x ≡ some x
+one_more local count before last x early = elim (last_or_sooner x count early) [
+  | inl same ↦ subst (λ it. local it ≡ some it) (sym same) last
+  | inr sooner ↦ before x sooner
+]
+
+-- The first locals keep their numbers. It tests each of them.
+abbrev pub keep_numbers :
+    (local : Local → Option Local) (count : ℕ) → Option ((x : Local) → x < count → local x ≡ some x)
+keep_numbers _ zero = some λ _ never. absurd omega
+keep_numbers local (suc count) = do
+  before ← keep_numbers local count
+  y ← inspect (local count)
+  same ← if_equal y.0 count
+  some (one_more local count before (y.1 ∙ ap some same))
+
+-- ## Layouts
+
+mod _ {A : Type 0} (test : A → Bool) where
+  pub all_kept : (bits : List Bool) (items : List A)
+      → all test items ≡ true
+      → all test (kept bits items) ≡ true
+  all_kept [] _ _ = refl
+  all_kept (true ∷ _) [] _ = refl
+  all_kept (false ∷ _) [] _ = refl
+  all_kept (true ∷ rest) (it ∷ items) p =
+      let (here, later) = (and-eq-true_iff (test it) (all test items)).0 p in
+      (and-eq-true_iff _ _).1 (here, all_kept rest items later)
+  all_kept (false ∷ rest) (it ∷ items) p =
+      all_kept rest items ((and-eq-true_iff (test it) (all test items)).0 p).1
+
+  pub all_joined : (front back : List A)
+      → all test front ≡ true
+      → all test back ≡ true
+      → all test (front ++ back) ≡ true
+  all_joined [] _ _ q = q
+  all_joined (it ∷ front) back p q =
+      let (here, later) = (and-eq-true_iff (test it) (all test front)).0 p in
+      (and-eq-true_iff _ _).1 (here, all_joined front back later q)
+
+  pub all_front : (front back : List A) → all test (front ++ back) ≡ true → all test front ≡ true
+  all_front [] _ _ = refl
+  all_front (it ∷ front) back p =
+      let (here, later) = (and-eq-true_iff (test it) (all test (front ++ back))).0 p in
+      (and-eq-true_iff _ _).1 (here, all_front front back later)
+
+  pub all_back : (front back : List A) → all test (front ++ back) ≡ true → all test back ≡ true
+  all_back [] _ p = p
+  all_back (it ∷ front) back p =
+      all_back front back ((and-eq-true_iff (test it) (all test (front ++ back))).0 p).1
+
+abbrev pub HaveLayouts : Context → List Ty → Type 0
+HaveLayouts context types = all (λ ty. is_some (type_layout context ty)) types ≡ true
+
+-- Types that stand for the same have layouts in both functions.
+pub same_layouts : (r : Renaming) {olds news : List Ty}
+    → Pairs (SameType r) olds news
+    → HaveLayouts (old_context r) olds
+    → HaveLayouts (new_context r) news
+same_layouts _ no_pairs _ = refl
+same_layouts r (next_pair {a} {olds} same rest) p =
+    let (here, later) =
+      (and-eq-true_iff (is_some (type_layout (old_context r) a))
+          (all (λ ty. is_some (type_layout (old_context r) ty)) olds)).0
+        p in
+    (and-eq-true_iff _ _).1
+      (ap (λ it. is_some (bind it (layout_of r.declarations))) (sym same) ∙ here,
+        same_layouts r rest later)

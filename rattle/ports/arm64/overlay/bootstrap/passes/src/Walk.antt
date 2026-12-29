@@ -1,0 +1,763 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- New for ARM64.
+
+-- Propagation through whole bodies.
+--
+-- A fact lasts until the end of its body. After a block or a branch, what holds is what held before
+-- it, less whatever mentions a local that it may have assigned. So there are no joins and no fixed
+-- points. If only one arm of a branch goes on, what it knows holds after the branch.
+--
+-- Each statement's function gets those of its inner bodies, and runs them where it wants to.
+
+from Prim.Native.Nat use suc, zero, ℕ
+from RattleDenotation.Context use Context
+from RattleDenotation.Coroutine use append
+from RattleLanguage.Options use find, is_some, ◌>>=◌
+from RattleLanguage.Syntax use
+    Arms, Body, BulkOp, FunctionRef, GenericArg, Local, Operand, Place, Rvalue, Statement, Ty,
+    VectorOp, abort, arm, assign, block, bulk, call, constant, copy, exit, label, loop, operand,
+    otherwise, read_constant, return, skip, store, switch, unreachable, vector, with_storage, ◌⨾◌
+from RattleMiniPasses.Copier use Finding, holds
+from RattleMiniPasses.Facts use dropping
+from RattleMiniPasses.Known use
+    AllOf, Fixed, Held, State, after, all_told, another, assigned, fact_by, held_after, held_noted,
+    ignoring, later, noting, same, still_known, through, told
+from RattleMiniPasses.Marks use
+    ArmsAssign, Assigns, StatementAssigns, fixes, fixes_arms, fixes_statement, forget, forget_arms,
+    forgets, forgets_arms, forgets_statement, held_arms, held_marked, lasts_after, lasts_arms,
+    lasts_statement, mark, mark_arms, without
+from RattleMiniPasses.Propagator use
+    argument_of, callee_of, compose, if_equal, learn, operand_of, operands_of, place_of, rvalue_of,
+    simplify, vector_of
+from RattleMirOptimizer.Operands use
+    IsSwitch, arm_for, empty_cond, empty_switch, in_bulk, in_call, in_read_constant, in_vector,
+    written_cond, written_switch
+from RattleMirOptimizer.Propagate use
+    Covers, Ending, Fact, Facts, Implies, InArm, Propagated, Replaced, Simplifies, Yields,
+    can_branch_on, cut_short, equals, forgetting, ignores, in_turn, nothing_left, of_abort,
+    of_assign, of_block, of_cond, of_definition, of_exit, of_known_cond, of_known_switch, of_label,
+    of_loop, of_no_change, of_return, of_storage, of_store, of_switch, of_unreachable, with_key,
+    without_key
+from native.Bool use eqb, eqb-eq-true_iff
+from native.List use get_elem?, length
+from std.Bool use Bool, cond, false, false≢true, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## What is expected around a body
+
+abbrev AllEnds : (Facts → Type 0) → List Ending → Type 0
+AllEnds _ [] = Unit
+AllEnds _ (none ∷ _) = ⊥
+AllEnds P (some W ∷ rest) = P W × AllEnds P rest
+
+pub record Keeps (Moves : Local → Type 0) (before later : Facts) : Type 0 where
+  pub each : (W : Facts) → Implies before W → ((x : Local) → Moves x → Fixed x W) → Implies later W
+
+pub all_kept : {Moves : Local → Type 0} {before later : Facts} (exits : List Ending)
+    → Keeps Moves before later
+    → AllEnds (Implies before) exits
+    → ((x : Local) → Moves x → AllEnds (Fixed x) exits)
+    → AllEnds (Implies later) exits
+all_kept [] _ _ _ = tt
+all_kept (none ∷ _) _ never _ = absurd never
+all_kept (some W ∷ rest) keeps covered fixed = (keeps.each W covered.0 λ x h. (fixed x h).0,
+    all_kept rest keeps covered.1 λ x h. (fixed x h).1)
+
+pub leaves_to : {F : Facts} (exits : List Ending)
+    → AllEnds (Implies F) exits
+    → (depth : ℕ) (wanted : Ending) → get_elem? exits depth ≡ some wanted
+    → Covers (some F) wanted
+leaves_to [] _ _ wanted never = absurd (none-ne-some wanted never)
+leaves_to (none ∷ _) never _ _ _ = absurd never
+leaves_to {F} (some W ∷ _) covered zero wanted found =
+    subst (Covers (some F)) (some-injective (some W) wanted found) covered.0
+leaves_to (some _ ∷ rest) covered (suc depth) wanted found =
+    leaves_to rest covered.1 depth wanted found
+
+mod _ (C : Context) (O N : List Ty) (same_types : O ≡ N) (count : ℕ) (is_count : count ≡ length O)
+    (type_at : (x : Local) → Finding λ ty. get_elem? O x ≡ some ty) where
+  abbrev Turns : List Ending → Facts → Body → Body → Ending → Type 0
+  Turns = Propagated C O N
+
+  pub data Step (Moves : Local → Type 0) (exits : List Ending) (F : Facts) (old : Body)
+      : Type 0 where
+    ends : (new : Body) → Turns exits F old new none → Step Moves exits F old
+    goes : (new : Body) (S : State) (later : Facts)
+        → Held S later
+        → Keeps Moves F later
+        → Turns exits F old new (some later)
+        → Step Moves exits F old
+
+  -- What runs a body from any state in which all that is expected around it is known, and stays so.
+  abbrev Runs : (Local → Type 0) → Body → Type 0
+  Runs Moves old =
+      (exits : List Ending) (F : Facts) (S : State)
+      → Held S F
+      → AllEnds (Implies F) exits
+      → ((x : Local) → Moves x → AllEnds (Fixed x) exits)
+      → Option (Step Moves exits F old)
+
+  abbrev One : Statement → Type 0
+  One s = Runs (StatementAssigns s) (s ⨾ skip)
+
+  pub weaker : {exits : List Ending} {F later W : Facts} {old new : Body}
+      → Implies later W
+      → Turns exits F old new (some later)
+      → Turns exits F old new (some W)
+  weaker implied turns = forgetting same turns implied
+
+  pub never_there : {exits : List Ending} {F W : Facts} {old new : Body}
+      → Turns exits F old new none
+      → Turns exits F old new (some W)
+  never_there turns = forgetting same turns tt
+
+  pub stays_so : {Moves : Local → Type 0} {F : Facts} → Keeps Moves F F
+  stays_so = record { each = λ _ implied _. implied }
+
+  -- ## One after another
+
+  abbrev run_nothing : Runs (Assigns skip) skip
+  run_nothing _ F S held _ _ = some (goes skip S F held stays_so nothing_left)
+
+  abbrev run_next : (s : Statement) (rest : Body)
+      → One s
+      → Runs (Assigns rest) rest
+      → Runs (Assigns (s ⨾ rest)) (s ⨾ rest)
+  run_next s rest first others exits F S held covered fixed = do
+    it ← first exits F S held covered λ x h. fixed x (inl h)
+    go_on it
+    where
+      with_rest : (new : Body) (middle : Facts)
+          → Keeps (StatementAssigns s) F middle
+          → Turns exits F (s ⨾ skip) new (some middle)
+          → Step (Assigns rest) exits middle rest
+          → Step (Assigns (s ⨾ rest)) exits F (s ⨾ rest)
+      with_rest new _ _ turns (ends more p) =
+          ends (append new more) (in_turn {a = s ⨾ skip} {b = rest} turns p)
+      with_rest new _ keeps turns (goes more T later held keeps' p) =
+          goes (append new more) T later held
+            (record {
+              each = λ W implied steady.
+                  keeps'.each W (keeps.each W implied λ x h. steady x (inl h))
+                    λ x h. steady x (inr h);
+            })
+            (in_turn {a = s ⨾ skip} {b = rest} turns p)
+
+      go_on :
+          Step (StatementAssigns s) exits F (s ⨾ skip)
+          → Option (Step (Assigns (s ⨾ rest)) exits F (s ⨾ rest))
+      go_on (ends new p) = some (ends new (cut_short {a = s ⨾ skip} rest p))
+      go_on (goes new T middle held' keeps p) = do
+        it ←
+            others exits middle T held' (all_kept exits keeps covered λ x h. fixed x (inl h))
+              λ x h. fixed x (inr h)
+        some (with_rest new middle keeps p it)
+
+  -- ## Statements that assign one local, or none
+
+  pub after_one : {x : Local} {Moves : Local → Type 0} {F : Facts} (news : List Fact)
+      → Moves x
+      → Keeps Moves F (told x news (dropping x F))
+  after_one news moves = record {
+    each = λ W implied steady. record {
+      has = λ y fact known.
+          (all_told news).has y fact
+            (still_known ((steady _ moves).each y fact known) (implied.has y fact known));
+    };
+  }
+
+  abbrev Fresh : Local → (Fact → Type 0) → Type 0
+  Fresh x New = (news : List Fact) × AllOf (λ fact. (ignores x fact ≡ true) × New fact) news
+
+  -- Without what mentions the local itself.
+  abbrev fresh : (x : Local) (New : Fact → Type 0) → List ((fact : Fact) × New fact) → Fresh x New
+  fresh _ _ [] = ([], tt)
+  fresh x New (it ∷ rest) = with_first (holds (fact_by (another x) it.0)) (fresh x New rest)
+    where
+      with_first : Option (fact_by (another x) it.0 ≡ true) → Fresh x New → Fresh x New
+      with_first (some p) others = (it.0 ∷ others.0, ((ignoring x it.0 p, it.1), others.1))
+      with_first none others = others
+
+  abbrev is_itself : (x : Local) (e : Rvalue) → Option (e ≡ operand (copy x))
+  is_itself x (operand (copy y)) = do p ← if_equal y x; some (ap (λ z. operand (copy z)) p)
+  is_itself _ _ = none
+
+  abbrev run_assign : (x : Local) (e : Rvalue) → One (assign x e)
+  run_assign x e exits F S held _ _ = do
+    f ← rvalue_of C O count is_count type_at S F held e
+    let g = simplify C O count is_count type_at S F held f.0
+    some (
+        written f g (is_itself x g.0)
+          (fresh x (Yields C F g.0) (learn C O count is_count type_at S F held g.0)))
+    where
+      By : Rvalue → Type 0
+      By f = RattleMirOptimizer.Operands.RvalueBy (Replaced O F) e f
+
+      written : (f : (f : Rvalue) × By f) (g : (g : Rvalue) × Simplifies C F f.0 g)
+          → Option (g.0 ≡ operand (copy x))
+          → Fresh x (Yields C F g.0)
+          → Step (StatementAssigns (assign x e)) exits F (assign x e ⨾ skip)
+      written f g (some same_value) _ =
+          goes skip S F held stays_so
+            (of_no_change x f.1 (subst (Simplifies C F f.0) same_value g.1))
+      written f g none news =
+          goes (assign x g.0 ⨾ skip) (after x news.0 S) (told x news.0 (dropping x F))
+            (held_after news.0 held) (after_one news.0 refl)
+            (of_assign x f.1 g.1 (assigned news.0 news.1))
+
+  abbrev run_store : (p : Place) (a : Operand) → One (store p a)
+  run_store p a exits F S held _ _ = do
+    q ← place_of C O count is_count type_at S F held p
+    b ← operand_of C O count is_count type_at S F held a
+    let r = compose C O count is_count type_at S F held q.0
+    some (goes (store r.0 b.0 ⨾ skip) S F held stays_so (of_store q.1 r.1 b.1))
+
+  abbrev run_call : (x : Local) (name : FunctionRef) (olds : List Operand) → One (call x name olds)
+  run_call x name olds exits F S held _ _ = do
+    other ← callee_of C O count is_count type_at S F held name
+    news ← operands_of C O count is_count type_at S F held olds
+    some (
+        goes (call x other.0 news.0 ⨾ skip) (after x [] S) (dropping x F) (held_after [] held)
+          (after_one [] refl) (of_definition x (in_call other.1 news.1) (assigned [] tt)))
+
+  abbrev run_bulk : (x : Local) (op : BulkOp) (olds : List Operand) → One (bulk x op olds)
+  run_bulk x op olds exits F S held _ _ = do
+    news ← operands_of C O count is_count type_at S F held olds
+    some (
+        goes (bulk x op news.0 ⨾ skip) (after x [] S) (dropping x F) (held_after [] held)
+          (after_one [] refl) (of_definition x (in_bulk op news.1) (assigned [] tt)))
+
+  abbrev run_vector : (x : Local) (op : VectorOp) → One (vector x op)
+  run_vector x op exits F S held _ _ = do
+    new ← vector_of C O count is_count type_at S F held op
+    some (
+        goes (vector x new.0 ⨾ skip) (after x [] S) (dropping x F) (held_after [] held)
+          (after_one [] refl) (of_definition x (in_vector new.1) (assigned [] tt)))
+
+  abbrev run_constant :
+      (x : Local) (v : GenericArg) (trait index : ℕ) → One (read_constant x v trait index)
+  run_constant x v trait index exits F S held _ _ = do
+    w ← argument_of C O count is_count type_at S F held v
+    some (
+        goes (read_constant x w.0 trait index ⨾ skip) (after x [] S) (dropping x F)
+          (held_after [] held) (after_one [] refl)
+          (of_definition x (in_read_constant trait index w.1) (assigned [] tt)))
+
+  abbrev run_label : (number : ℕ) → One (label number)
+  run_label number _ F S held _ _ = some (goes skip S F held stays_so (of_label number))
+
+  -- ## The ends of bodies
+
+  abbrev run_return : (a : Operand) → One (return a)
+  run_return a exits F S held _ _ = do
+    b ← operand_of C O count is_count type_at S F held a
+    some (ends (return b.0 ⨾ skip) (of_return b.1))
+
+  abbrev run_exit : (depth : ℕ) → One (exit depth)
+  run_exit depth exits _ _ _ covered _ =
+      some (ends (exit depth ⨾ skip) (of_exit depth (leaves_to exits covered depth)))
+
+  -- ## Blocks, loops and storage
+
+  abbrev run_block : (old : Body) → Runs (Assigns old) old → One (block old)
+  run_block old inside exits F S held covered fixed = do
+    it ← inside (some W ∷ exits) F S held (forgets old, covered) λ x h. (fixes old h, fixed x h)
+    some (done it)
+    where
+      W : Facts
+      W = forget old F
+
+      done :
+          Step (Assigns old) (some W ∷ exits) F old → Step (Assigns old) exits F (block old ⨾ skip)
+      done it =
+          let (new, p) : (new : Body) × Turns (some W ∷ exits) F old new (some W) = elim it [
+            | ends new p ↦ (new, never_there p)
+            | goes new _ _ _ keeps p ↦
+                (new, weaker (keeps.each W (forgets old) λ _ h. fixes old h) p)
+          ] in
+          goes (block new ⨾ skip) (mark old S) W (held_marked old held)
+            (record { each = λ _ implied steady. lasts_after old implied steady }) (of_block p)
+
+  abbrev run_loop : (old : Body) → Runs (Assigns old) old → One (loop old)
+  run_loop old inside exits F S held covered fixed = do
+    it ←
+        inside (some W ∷ exits) W (mark old S) (held_marked old held) (same,
+            all_kept exits (record { each = λ _ implied steady. lasts_after old implied steady })
+              covered fixed)
+          λ x h. (fixes old h, fixed x h)
+    some (done it)
+    where
+      W : Facts
+      W = forget old F
+
+      done :
+          Step (Assigns old) (some W ∷ exits) W old → Step (Assigns old) exits F (loop old ⨾ skip)
+      done it =
+          let (new, p) : (new : Body) × Turns (some W ∷ exits) W old new (some W) = elim it [
+            | ends new p ↦ (new, never_there p)
+            | goes new _ _ _ keeps p ↦ (new, weaker (keeps.each W same λ _ h. fixes old h) p)
+          ] in
+          ends (loop new ⨾ skip) (forgetting (forgets old) (of_loop p) tt)
+
+  abbrev run_storage :
+      (x : Local) (ty : Ty) (old : Body) → Runs (Assigns old) old → One (with_storage x ty old)
+  run_storage x ty old inside exits F S held covered fixed = do
+    it ←
+        inside exits (dropping x F) (after x [] S) (held_after [] held)
+          (all_kept exits (after_one [] refl) covered λ y is_x. fixed y (inl is_x))
+          λ y h. fixed y (inr h)
+    some (done it)
+    where
+      done :
+          Step (Assigns old) exits (dropping x F) old
+          → Step (StatementAssigns (with_storage x ty old)) exits F (with_storage x ty old ⨾ skip)
+      done (ends new p) = ends (with_storage x ty new ⨾ skip) (of_storage x ty (assigned [] tt) p)
+      done (goes new T later held' keeps p) =
+          goes (with_storage x ty new ⨾ skip) T later held'
+            (record {
+              each = λ W implied steady.
+                  keeps.each W (without implied (steady x (inl refl))) λ y h. steady y (inr h);
+            })
+            (of_storage x ty (assigned [] tt) p)
+
+  -- ## Branches
+
+  -- What is known in an arm: which bits led there, if it is a local that was tested.
+  pub record Arm (F : Facts) (b : Operand) (Leads : ℕ → Type 0) : Type 0 where
+    pub state : State
+    pub facts : Facts
+    pub held : Held state facts
+    pub more : Implies facts F
+    pub is_in : (bits : ℕ) → Leads bits → InArm N bits F b facts
+
+  abbrev plain_arm :
+      {S : State} {F : Facts} {b : Operand} {Leads : ℕ → Type 0} → Held S F → Arm F b Leads
+  plain_arm {S} {F} {b} held = record {
+    state = S;
+    facts = F;
+    held = held;
+    more = same;
+    is_in = λ _ _. without_key b;
+  }
+
+  abbrev arm_with :
+      (S : State) (F : Facts) → Held S F → (b : Operand) (key : ℕ) → Arm F b λ bits. bits ≡ key
+  arm_with S F held (constant _ _) _ = plain_arm held
+  arm_with S F held (copy x) key = by_type (type_at x)
+    where
+      by_type : Finding (λ ty. get_elem? O x ≡ some ty) → Arm F (copy x) λ bits. bits ≡ key
+      by_type none = plain_arm held
+      by_type (some (ty, found)) = elim (holds (can_branch_on ty)) [
+        | none ↦ plain_arm held
+        | some can ↦ record {
+          state = noting x (equals (constant ty key)) S;
+          facts = (x, equals (constant ty key)) ∷ F;
+          held = held_noted held;
+          more = record { has = λ _ _ known. later known };
+          is_in = λ bits is_key.
+              subst (λ own. InArm N bits F (copy x) ((x, equals (constant ty own)) ∷ F)) is_key
+                (with_key x ty (sym (ap (λ types. get_elem? types x) same_types) ∙ found) can);
+        }
+      ]
+
+  abbrev in_arm :
+      {Moves : Local → Type 0} {exits : List Ending} {F : Facts} {b : Operand} {Leads : ℕ → Type 0}
+      {old : Body} (way : Arm F b Leads)
+      → Runs Moves old
+      → AllEnds (Implies F) exits
+      → ((x : Local) → Moves x → AllEnds (Fixed x) exits)
+      → Option (Step Moves exits way.facts old)
+  in_arm {exits} way runs covered fixed =
+      runs exits way.facts way.state way.held
+        (all_kept exits (record { each = λ _ implied _. through way.more implied }) covered fixed)
+        fixed
+
+  abbrev if_skip : (body : Body) → Option (body ≡ skip)
+  if_skip skip = some refl
+  if_skip _ = none
+
+  pub moved : {A B : Local → Type 0} {F F' later : Facts}
+      → ((x : Local) → A x → B x)
+      → Implies F' F
+      → Keeps A F' later
+      → Keeps B F later
+  moved moves more keeps = record {
+    each = λ W implied steady. keeps.each W (through more implied) λ x h. steady x (moves x h);
+  }
+
+  abbrev chosen : {A B : Local → Type 0} {exits : List Ending} {F : Facts} {old whole : Body}
+      → ((x : Local) → A x → B x)
+      → ((new : Body) (last : Ending) → Turns exits F old new last → Turns exits F whole new last)
+      → Step A exits F old
+      → Step B exits F whole
+  chosen moves turns (ends new p) = ends new (turns new none p)
+  chosen moves turns (goes new T later held keeps p) =
+      goes new T later held (moved moves same keeps) (turns new (some later) p)
+
+  mod _ (a : Operand) (t f : Body) {exits : List Ending} {F : Facts} {S : State} (held : Held S F)
+      (b : Operand) (p : Replaced O F a b) (one : Arm F b λ bits. bits ≡ 1)
+      (two : Arm F b λ bits. bits ≡ 0) where
+    abbrev Cond : Type 0
+    Cond = Step (StatementAssigns (Statement.cond a t f)) exits F (Statement.cond a t f ⨾ skip)
+
+    abbrev Neither : Facts
+    Neither = forget f (forget t F)
+
+    abbrev both_go : (t' f' : Body)
+        → Turns exits one.facts t t' (some Neither)
+        → Turns exits two.facts f f' (some Neither)
+        → Option (t' ≡ skip)
+        → Option (f' ≡ skip)
+        → Cond
+    both_go t' f' q r (some none_true) (some none_false) =
+        goes skip (mark f (mark t S)) Neither (held_marked f (held_marked t held))
+          (record {
+            each = λ _ implied steady. lasts_statement (Statement.cond a t f) implied steady;
+          })
+          (of_cond p (one.is_in 1 refl) (two.is_in 0 refl) q r (empty_cond none_true none_false))
+    both_go t' f' q r _ _ =
+        goes (Statement.cond b t' f' ⨾ skip) (mark f (mark t S)) Neither
+          (held_marked f (held_marked t held))
+          (record {
+            each = λ _ implied steady. lasts_statement (Statement.cond a t f) implied steady;
+          })
+          (of_cond p (one.is_in 1 refl) (two.is_in 0 refl) q r written_cond)
+
+    abbrev joined : Step (Assigns t) exits one.facts t → Step (Assigns f) exits two.facts f → Cond
+    joined (ends t' q) (ends f' r) =
+        ends (Statement.cond b t' f' ⨾ skip)
+          (of_cond p (one.is_in 1 refl) (two.is_in 0 refl) q r written_cond)
+    joined (ends t' q) (goes f' T last held' keeps r) =
+        goes (Statement.cond b t' f' ⨾ skip) T last held' (moved (λ _ h. inr h) two.more keeps)
+          (of_cond p (one.is_in 1 refl) (two.is_in 0 refl) (never_there q) r written_cond)
+    joined (goes t' T last held' keeps q) (ends f' r) =
+        goes (Statement.cond b t' f' ⨾ skip) T last held' (moved (λ _ h. inl h) one.more keeps)
+          (of_cond p (one.is_in 1 refl) (two.is_in 0 refl) q (never_there r) written_cond)
+    joined (goes t' _ _ _ keeps q) (goes f' _ _ _ keeps' r) =
+        both_go t' f'
+          (weaker
+            (keeps.each Neither (through one.more (forgets_statement (Statement.cond a t f)))
+              λ x h. fixes_statement (Statement.cond a t f) (inl h))
+            q)
+          (weaker
+            (keeps'.each Neither (through two.more (forgets_statement (Statement.cond a t f)))
+              λ x h. fixes_statement (Statement.cond a t f) (inr h))
+            r)
+          (if_skip t') (if_skip f')
+
+  abbrev run_cond : (a : Operand) (t f : Body)
+      → Runs (Assigns t) t
+      → Runs (Assigns f) f
+      → One (Statement.cond a t f)
+  run_cond a t f on_true on_false exits F S held covered fixed = do
+    b ← operand_of C O count is_count type_at S F held a
+    by_test b.0 b.1
+    where
+      Whole : Type 0
+      Whole = Step (StatementAssigns (Statement.cond a t f)) exits F (Statement.cond a t f ⨾ skip)
+
+      known_to_be : (ty : Ty) (bits : ℕ)
+          → Replaced O F a (constant ty bits)
+          → (test : Bool) → eqb bits 1 ≡ test
+          → Option Whole
+      known_to_be ty bits p true is_one = do
+        it ← on_true exits F S held covered λ x h. fixed x (inl h)
+        some (
+            chosen (λ _ h. inl h)
+              (λ new last q.
+                of_known_cond ty bits p
+                  (subst (λ own. Turns exits F (cond own t f) new last) (sym is_one) q))
+              it)
+      known_to_be ty bits p false is_other = do
+        it ← on_false exits F S held covered λ x h. fixed x (inr h)
+        some (
+            chosen (λ _ h. inr h)
+              (λ new last q.
+                of_known_cond ty bits p
+                  (subst (λ own. Turns exits F (cond own t f) new last) (sym is_other) q))
+              it)
+
+      by_test : (b : Operand) → Replaced O F a b → Option Whole
+      by_test (constant ty bits) p = known_to_be ty bits p (eqb bits 1) refl
+      by_test (copy y) p = do
+        let one = arm_with S F held (copy y) 1
+        let two = arm_with S F held (copy y) 0
+        q ← in_arm one on_true covered λ x h. fixed x (inl h)
+        r ← in_arm two on_false covered λ x h. fixed x (inr h)
+        some (joined a t f held (copy y) p one two q r)
+
+  -- What the arms of a switch come to: the facts in each, and what is known after them. `W` is what
+  -- lasts through all.
+  pub data Outcome (Moves : Local → Type 0) (exits : List Ending) (F W : Facts) (inside : ℕ → Facts)
+      (olds news : Arms) : Type 0 where
+    none_goes :
+        ((bits : ℕ) → Turns exits (inside bits) (arm_for olds bits) (arm_for news bits) none)
+        → Outcome Moves exits F W inside olds news
+    one_goes : (S : State) (last : Facts)
+        → Held S last
+        → Keeps Moves F last
+        → ((bits : ℕ)
+            → Turns exits (inside bits) (arm_for olds bits) (arm_for news bits) (some last))
+        → Outcome Moves exits F W inside olds news
+    many_go :
+        ((bits : ℕ) → Turns exits (inside bits) (arm_for olds bits) (arm_for news bits) (some W))
+        → Outcome Moves exits F W inside olds news
+
+  pub record Branches (exits : List Ending) (F W : Facts) (b : Operand) (olds : Arms) : Type 0 where
+    pub news : Arms
+    pub inside : ℕ → Facts
+    pub are_in : (bits : ℕ) → InArm N bits F b (inside bits)
+    pub outcome : Outcome (ArmsAssign olds) exits F W inside olds news
+
+  abbrev RunsArms : Arms → Type 0
+  RunsArms olds =
+      (exits : List Ending) (F W : Facts) (S : State)
+      → Held S F
+      → AllEnds (Implies F) exits
+      → ((x : Local) → ArmsAssign olds x → AllEnds (Fixed x) exits)
+      → Implies F W
+      → ((x : Local) → ArmsAssign olds x → Fixed x W)
+      → (b : Operand) → Option (Branches exits F W b olds)
+
+  abbrev run_otherwise : (old : Body) → Runs (Assigns old) old → RunsArms (otherwise old)
+  run_otherwise old runs exits F W S held covered fixed _ _ b = do
+    it ← runs exits F S held covered fixed
+    some (done it)
+    where
+      done : Step (Assigns old) exits F old → Branches exits F W b (otherwise old)
+      done (ends new p) = record {
+        news = otherwise new;
+        inside = λ _. F;
+        are_in = λ _. without_key b;
+        outcome = none_goes λ _. p;
+      }
+      done (goes new T last held' keeps p) = record {
+        news = otherwise new;
+        inside = λ _. F;
+        are_in = λ _. without_key b;
+        outcome = one_goes T last held' keeps λ _. p;
+      }
+
+  abbrev leads_to : List ℕ → ℕ → Bool
+  leads_to keys bits = is_some (find (eqb bits) keys)
+
+  pub only_key : (key bits : ℕ) → leads_to [ key ] bits ≡ true → bits ≡ key
+  only_key key bits found = by_test (eqb bits key) refl found
+    where
+      by_test : (test : Bool)
+          → eqb bits key ≡ test
+          → is_some (cond test (some key) none) ≡ true
+          → bits ≡ key
+      by_test true p _ = (eqb-eq-true_iff bits key).0 p
+      by_test false _ never = absurd (false≢true never)
+
+  -- An arm with one key tells which bits led there.
+  abbrev arm_for_keys : (S : State) (F : Facts)
+      → Held S F
+      → (b : Operand) (keys : List ℕ) → Arm F b λ bits. leads_to keys bits ≡ true
+  arm_for_keys S F held b [ key ] =
+      let way = arm_with S F held b key in
+      record {
+        state = way.state;
+        facts = way.facts;
+        held = way.held;
+        more = way.more;
+        is_in = λ bits found. way.is_in bits (only_key key bits found);
+      }
+  arm_for_keys _ _ held _ _ = plain_arm held
+
+  pub either : {exits : List Ending} {A B : Facts} {x x' y y' : Body} {last : Ending} (test : Bool)
+      → Turns exits A x y last
+      → Turns exits B x' y' last
+      → Turns exits (cond test A B) (cond test x x') (cond test y y') last
+  either true p _ = p
+  either false _ q = q
+
+  mod _ (keys : List ℕ) (old : Body) (olds : Arms) {exits : List Ending} {F W : Facts} {S : State}
+      (held : Held S F) (implied : Implies F W)
+      (steady : (x : Local) → ArmsAssign (arm keys old olds) x → Fixed x W) (b : Operand)
+      (way : Arm F b λ bits. leads_to keys bits ≡ true) where
+    abbrev These : Type 0
+    These = Branches exits F W b (arm keys old olds)
+
+    abbrev Inside : (ℕ → Facts) → ℕ → Facts
+    Inside others bits = cond (leads_to keys bits) way.facts (others bits)
+
+    pub are_inside : (others : ℕ → Facts)
+        → ((bits : ℕ) → InArm N bits F b (others bits))
+        → (bits : ℕ) → InArm N bits F b (Inside others bits)
+    are_inside others are_in bits = by_test (leads_to keys bits) refl
+      where
+        by_test : (test : Bool)
+            → leads_to keys bits ≡ test
+            → InArm N bits F b (cond test way.facts (others bits))
+        by_test true found = way.is_in bits found
+        by_test false _ = are_in bits
+
+    abbrev all_arms : Step (Assigns old) exits way.facts old → Branches exits F W b olds → These
+    all_arms it rest = with_first it rest.outcome
+      where
+        these : (new : Body)
+            → Outcome
+                (ArmsAssign (arm keys old olds))
+                exits F W
+                (Inside rest.inside)
+                (arm keys old olds)
+                (arm keys new rest.news)
+            → These
+        these new outcome = record {
+          news = arm keys new rest.news;
+          inside = Inside rest.inside;
+          are_in = are_inside rest.inside rest.are_in;
+          outcome = outcome;
+        }
+
+        lasting : {last : Facts} → Keeps (Assigns old) way.facts last → Implies last W
+        lasting keeps = keeps.each W (through way.more implied) λ x h. steady x (inl h)
+
+        others_last : {last : Facts} → Keeps (ArmsAssign olds) F last → Implies last W
+        others_last keeps = keeps.each W implied λ x h. steady x (inr h)
+
+        with_first :
+            Step (Assigns old) exits way.facts old
+            → Outcome (ArmsAssign olds) exits F W rest.inside olds rest.news
+            → These
+        with_first (ends new p) (none_goes q) =
+            these new (none_goes λ bits. either (leads_to keys bits) p (q bits))
+        with_first (ends new p) (one_goes T last held' keeps q) = these new (
+            one_goes T last held' (moved (λ _ h. inr h) same keeps)
+              λ bits. either (leads_to keys bits) (never_there p) (q bits))
+        with_first (ends new p) (many_go q) =
+            these new (many_go λ bits. either (leads_to keys bits) (never_there p) (q bits))
+        with_first (goes new T last held' keeps p) (none_goes q) = these new (
+            one_goes T last held' (moved (λ _ h. inl h) way.more keeps)
+              λ bits. either (leads_to keys bits) p (never_there (q bits)))
+        with_first (goes new _ _ _ keeps p) (one_goes _ _ _ keeps' q) = these new (
+            many_go λ bits.
+              either (leads_to keys bits) (weaker (lasting keeps) p)
+                (weaker (others_last keeps') (q bits)))
+        with_first (goes new _ _ _ keeps p) (many_go q) =
+            these new
+              (many_go λ bits. either (leads_to keys bits) (weaker (lasting keeps) p) (q bits))
+
+  abbrev run_arm : (keys : List ℕ) (old : Body) (olds : Arms)
+      → Runs (Assigns old) old
+      → RunsArms olds
+      → RunsArms (arm keys old olds)
+  run_arm keys old olds first others exits F W S held covered fixed implied steady b = do
+    let way = arm_for_keys S F held b keys
+    it ← in_arm way first covered λ x h. fixed x (inl h)
+    rest ←
+        others exits F W S held covered (λ x h. fixed x (inr h)) implied (λ x h. steady x (inr h)) b
+    some (all_arms keys old olds held implied steady b way it rest)
+
+  abbrev all_empty : (arms : Arms) → Option ((bits : ℕ) → arm_for arms bits ≡ skip)
+  all_empty (otherwise body) = do p ← if_skip body; some λ _. p
+  all_empty (arm keys body rest) = do
+    p ← if_skip body
+    q ← all_empty rest
+    some λ bits. in_either (leads_to keys bits) p (q bits)
+    where
+      in_either : {x y : Body} (test : Bool) → x ≡ skip → y ≡ skip → cond test x y ≡ skip
+      in_either true p _ = p
+      in_either false _ q = q
+
+  abbrev run_switch : (a : Operand) (olds : Arms)
+      → RunsArms olds
+      → ((bits : ℕ) → Runs (ArmsAssign olds) (arm_for olds bits))
+      → One (switch a olds)
+  run_switch a olds runs on_known exits F S held covered fixed = do
+    b ← operand_of C O count is_count type_at S F held a
+    by_test b.0 b.1
+    where
+      Whole : Type 0
+      Whole = Step (ArmsAssign olds) exits F (switch a olds ⨾ skip)
+
+      W : Facts
+      W = forget_arms olds F
+
+      written : (b : Operand) (news : Arms) → (new : Body) × IsSwitch b news new
+      written b news = elim (all_empty news) [
+        | some empty ↦ (skip, empty_switch empty)
+        | none ↦ (switch b news ⨾ skip, written_switch)
+      ]
+
+      done : (b : Operand) → Replaced O F a b → Branches exits F W b olds → Whole
+      done b p it = by_outcome it.outcome
+        where
+          by_outcome : Outcome (ArmsAssign olds) exits F W it.inside olds it.news → Whole
+          by_outcome (none_goes q) =
+              ends (switch b it.news ⨾ skip) (of_switch it.inside p it.are_in q written_switch)
+          by_outcome (one_goes T last held' keeps q) =
+              let new = written b it.news in
+              goes new.0 T last held' keeps (of_switch it.inside p it.are_in q new.1)
+          by_outcome (many_go q) =
+              let new = written b it.news in
+              goes new.0 (mark_arms olds S) W (held_arms olds held)
+                (record { each = λ _ implied steady. lasts_arms olds implied steady })
+                (of_switch it.inside p it.are_in q new.1)
+
+      by_test : (b : Operand) → Replaced O F a b → Option Whole
+      by_test (constant ty bits) p = do
+        it ← on_known bits exits F S held covered fixed
+        some (chosen (λ _ h. h) (λ new last q. of_known_switch olds ty bits p q) it)
+      by_test (copy y) p = do
+        it ←
+            runs exits F W S held covered fixed (forgets_arms olds) (λ _ h. fixes_arms olds h)
+              (copy y)
+        some (done (copy y) p it)
+
+  -- The arm for these bits.
+  abbrev run_either : {Moves A B : Local → Type 0} {x y : Body} (test : Bool)
+      → ((z : Local) → A z → Moves z)
+      → Runs A x
+      → ((z : Local) → B z → Moves z)
+      → Runs B y
+      → Runs Moves (cond test x y)
+  run_either true moves runs _ _ exits F S held covered fixed = do
+    it ← runs exits F S held covered λ z h. fixed z (moves z h)
+    some (chosen moves (λ _ _ q. q) it)
+  run_either false _ _ moves runs exits F S held covered fixed = do
+    it ← runs exits F S held covered λ z h. fixed z (moves z h)
+    some (chosen moves (λ _ _ q. q) it)
+
+  -- ## Whole bodies
+
+  abbrev mutual
+    pub body_of : (old : Body) → Runs (Assigns old) old
+    body_of skip = run_nothing
+    body_of (s ⨾ rest) = run_next s rest (statement_of s) (body_of rest)
+
+    statement_of : (s : Statement) → One s
+    statement_of (assign x e) = run_assign x e
+    statement_of (store p a) = run_store p a
+    statement_of (call x name olds) = run_call x name olds
+    statement_of (bulk x op olds) = run_bulk x op olds
+    statement_of (vector x op) = run_vector x op
+    statement_of (read_constant x v trait index) = run_constant x v trait index
+    statement_of (with_storage x ty old) = run_storage x ty old (body_of old)
+    statement_of (Statement.cond a t f) = run_cond a t f (body_of t) (body_of f)
+    statement_of (switch a olds) = run_switch a olds (arms_of olds) (arm_of olds)
+    statement_of (block old) = run_block old (body_of old)
+    statement_of (loop old) = run_loop old (body_of old)
+    statement_of (exit depth) = run_exit depth
+    statement_of (return a) = run_return a
+    statement_of (label number) = run_label number
+    statement_of (abort kind) = λ _ _ _ _ _ _. some (ends (abort kind ⨾ skip) (of_abort kind))
+    statement_of unreachable = λ _ _ _ _ _ _. some (ends (unreachable ⨾ skip) of_unreachable)
+    statement_of _ = λ _ _ _ _ _ _. none
+
+    arms_of : (olds : Arms) → RunsArms olds
+    arms_of (arm keys old olds) = run_arm keys old olds (body_of old) (arms_of olds)
+    arms_of (otherwise old) = run_otherwise old (body_of old)
+
+    arm_of : (olds : Arms) (bits : ℕ) → Runs (ArmsAssign olds) (arm_for olds bits)
+    arm_of (arm keys old olds) bits =
+        run_either (leads_to keys bits) (λ _ h. inl h) (body_of old) (λ _ h. inr h)
+          (arm_of olds bits)
+    arm_of (otherwise old) _ = body_of old

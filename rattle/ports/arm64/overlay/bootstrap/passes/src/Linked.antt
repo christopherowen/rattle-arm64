@@ -1,0 +1,78 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- New for ARM64.
+
+-- Indices of some crates' items and of new functions make up an optimized program. Pieces of it meet
+-- what was proved of the crates.
+
+from RattleDenotation.Program use Program
+from RattleGuarantees.Crates use CrateCode, all_code, link, with_id
+from RattleGuarantees.Guarantee use Claim
+from RattleGuarantees.Verified use IsVerified
+from RattleLanguage.Limits use CompilationConfig
+from RattleLanguage.Syntax use Function, FunctionId, StaticId
+from RattleLanguage.Target use aarch64
+from RattleLinux.SystemCalls use linux_calls
+from RattleLinuxInputs.Inputs use Inputs, linux_loader
+from RattleMini.Index use Indices, source_of
+from RattleMini.Linker.Directory use Hints
+from RattleMini.Program use program_of, statics_with
+from RattleMiniPasses.Through use
+    Refines, by_optimizing, optimized_pieces_meet_claim, optimized_pieces_run_well_on_arm
+from RattleMiniProof.Index use Meets, finds, index_of
+from RattleMiniProof.Threads use RunsWell
+from RattleMirOptimizer.Inlined use with_functions
+from RattleMirOptimizer.Optimized use AreDerived
+from std.List use List
+from std.Path use refl, subst, sym, ◌≡◌
+
+mod _ (limits : CompilationConfig) (crates : List CrateCode) (it : Indices) (main : FunctionId)
+    (ids : List StaticId) (functions : List (FunctionId × Function)) where
+  -- Each of these holds by computing.
+  pub record AreNewIndices : Type 0 where
+    pub types : it.types ≡ index_of (all_code crates).types
+    pub impls : it.impls ≡ index_of (all_code crates).impls
+    pub new_functions : it.functions ≡ index_of functions
+    pub thread_locals : it.thread_locals ≡ index_of (all_code crates).thread_locals
+    pub statics : statics_with (source_of limits it main) ids ≡ (all_code crates).statics
+
+  abbrev old : Program
+  old = link aarch64 limits linux_calls crates
+
+  is_optimized :
+      AreNewIndices
+      → program_of (source_of limits it main) ids ≡ with_functions old (with_id functions)
+  is_optimized are i = record (with_functions old (with_id functions)) {
+    declarations.types = finds (all_code crates).types are.types i;
+    declarations.impls = finds (all_code crates).impls are.impls i;
+    declarations.thread_locals = finds (all_code crates).thread_locals are.thread_locals i;
+    functions = finds functions are.new_functions i;
+    statics = are.statics i;
+  }
+
+  pub meets_claim :
+      AreNewIndices
+      → AreDerived old (with_id functions)
+      → (hints : Hints) (claim : Inputs → Claim {0, 0})
+      → IsVerified aarch64 limits linux_calls linux_loader crates main claim
+      → Meets limits crates it main ids hints claim
+  meets_claim are derived hints claim verified pieces =
+      optimized_pieces_meet_claim (source_of limits it main) ids hints limits crates claim pieces
+        refl
+        (subst (Refines main old) (sym (is_optimized are))
+          (by_optimizing limits crates main (with_id functions) derived))
+        verified
+
+  pub runs_well_on_arm :
+      AreNewIndices
+      → AreDerived old (with_id functions)
+      → (hints : Hints) (claim : Inputs → Claim {0, 0})
+      → IsVerified aarch64 limits linux_calls linux_loader crates main claim
+      → RunsWell limits crates it main ids hints claim
+  runs_well_on_arm are derived hints claim verified pieces =
+      optimized_pieces_run_well_on_arm (source_of limits it main) ids hints limits crates claim
+        pieces refl
+        (subst (Refines main old) (sym (is_optimized are))
+          (by_optimizing limits crates main (with_id functions) derived))
+        verified

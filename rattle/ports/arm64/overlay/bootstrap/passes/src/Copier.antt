@@ -1,0 +1,350 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- New for ARM64.
+
+-- Copies types, operands, places and rvalues under a renaming, each with the evidence that the copy
+-- means the same. AnTT's kernel computes the copy, and that is the check.
+
+from Prim.Native.Nat use suc, ℕ
+from RattleDenotation.Tables use late_method
+from RattleLanguage.Options use bind, ◌>>=◌
+from RattleLanguage.Syntax use
+    Arms, Body, FunctionRef, GenericArg, Intrinsic, Local, Operand, Place, Rvalue, Statement,
+    TermIndex, Ty, abort, address_of, align_from, align_of, arm, array, assign, atomic_load,
+    atomic_store, binary, bit_cast, black_box, block, bool, bulk, c_function_pointer, call, cast,
+    choose_bits, compare_exchange, const_value, constant, construct, copy, deref, element_of, exit,
+    extract, fetch, field_of, float, from_table, function, function_pointer, further, generic,
+    indirect, indirect_c, int, intrinsic, is_same, isize, known, label, load, loop, maybe_nan,
+    maybe_uninit, method, mul_add, named, non_null, operand, otherwise, raw_pointer, repeat, return,
+    rounding_cast, saturating_cast, simd, size_from, size_of, skip, static_pointer, store, swap,
+    switch, table_part, table_pointer, thread_local_pointer, transmute, truncating_cast, unaligned,
+    unary, unit, unreachable, usize, variant_at, variant_of, wide, with_storage, ◌⨾◌
+from RattleLanguage.Types use array_of, maybe_uninit_of, simd_of
+from RattleMirOptimizer.Copying use
+    Copies, CopiesArms, CopiesStatement, Guest, Host, Returning, copy_abort, copy_arm, copy_assign,
+    copy_block, copy_bulk, copy_call, copy_cond, copy_exit, copy_label, copy_loop, copy_next,
+    copy_nothing, copy_otherwise, copy_return, copy_store, copy_switch, copy_unreachable,
+    copy_with_storage, drop_assignment, is_pure, names, to_caller
+from RattleMirOptimizer.Matching use
+    Pairs, SameArgument, SameCallee, SameIntrinsic, SamePlace, SameRvalue, names_a_type, next_pair,
+    no_pairs, same_address_of, same_align_from, same_align_of, same_atomic_load, same_atomic_store,
+    same_binary, same_bit_cast, same_black_box, same_c_function_pointer, same_cast,
+    same_choose_bits, same_compare_exchange, same_const_value, same_construct, same_deref,
+    same_element, same_extract, same_fetch, same_field, same_function, same_function_pointer,
+    same_further, same_indirect, same_indirect_c, same_intrinsic, same_is_same, same_known,
+    same_load, same_method, same_mul_add, same_operand, same_part, same_repeat, same_rounding_cast,
+    same_saturating_cast, same_select, same_size_from, same_size_of, same_static_pointer, same_swap,
+    same_table, same_table_pointer, same_thread_local_pointer, same_transmute, same_truncating_cast,
+    same_unaligned, same_unary, same_variant_at, same_variant_of, same_wide, untyped
+from RattleMirOptimizer.Renaming use
+    SameOperand, SameTerm, SameType, matching, old_context, same_constant, same_copy
+from native.Bool use ltb, ltb-eq-true_iff
+from std.Bool use Bool, false, true
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, ◌≡◌
+
+-- ## Tests with evidence
+
+abbrev pub Finding : {A : Type 0} → (A → Type 0) → Type 0
+Finding {A} P = Option ((it : A) × P it)
+
+abbrev pub inspect : {A : Type 0} (it : Option A) → Finding λ a. it ≡ some a
+inspect none = none
+inspect (some a) = some (a, refl)
+
+abbrev pub is_nothing : {A : Type 0} (it : Option A) → Option (it ≡ none)
+is_nothing none = some refl
+is_nothing (some _) = none
+
+abbrev pub holds : (test : Bool) → Option (test ≡ true)
+holds true = some refl
+holds false = none
+
+abbrev fails : (test : Bool) → Option (test ≡ false)
+fails true = none
+fails false = some refl
+
+-- The first component, if there is one.
+abbrev given_as : {A : Type 0} {P : A → Type 0} → Finding P → Option A
+given_as none = none
+given_as (some it) = some it.0
+
+pub from_finding :
+    {A : Type 0} {P : A → Type 0} (it : Finding P) (a : A) → given_as it ≡ some a → P a
+from_finding none a never = absurd (none-ne-some a never)
+from_finding {P} (some it) a p = subst P (some-injective it.0 a p) it.1
+
+mod _ (host : Host) (g : Guest)
+    (terms : (i : TermIndex) → Finding (SameTerm (names host g) i)) where
+  abbrev M : RattleMirOptimizer.Matching.Matching
+  M = matching (names host g)
+
+  abbrev pub type_of : (ty : Ty) → Finding (SameType (names host g) ty)
+  type_of (generic i) = do j ← terms i; some (generic j.0, j.1)
+  type_of (array ty count) = do
+    t ← type_of ty
+    some (array t.0 count, ap (λ it. bind it λ element. some (array_of element count)) t.1)
+  type_of (simd ty count) = do
+    t ← type_of ty
+    some (simd t.0 count, ap (λ it. bind it λ lane. some (simd_of lane count)) t.1)
+  type_of (maybe_uninit ty) = do
+    t ← type_of ty
+    some (maybe_uninit t.0, ap (λ it. bind it λ inner. some (maybe_uninit_of inner)) t.1)
+  type_of unit = some (unit, refl)
+  type_of bool = some (bool, refl)
+  type_of usize = some (usize, refl)
+  type_of isize = some (isize, refl)
+  type_of raw_pointer = some (raw_pointer, refl)
+  type_of non_null = some (non_null, refl)
+  type_of (int it) = some (int it, refl)
+  type_of (float format) = some (float format, refl)
+  type_of (maybe_nan format) = some (maybe_nan format, refl)
+  type_of (named id) = some (named id, refl)
+
+  abbrev pub operand_of : (a : Operand) → Finding (SameOperand (names host g) a)
+  operand_of (copy x) = do y ← inspect ((names host g).local x); some (copy y.0, same_copy y.1)
+  operand_of (constant ty bits) = do t ← type_of ty; some (constant t.0 bits, same_constant t.1)
+
+  abbrev pub operands_of : (all : List Operand) → Finding (Pairs (SameOperand (names host g)) all)
+  operands_of [] = some ([], no_pairs)
+  operands_of (a ∷ rest) = do
+    b ← operand_of a
+    others ← operands_of rest
+    some (b.0 ∷ others.0, next_pair b.1 others.1)
+
+  abbrev pub place_of : (p : Place) → Finding (SamePlace M p)
+  place_of (deref a ty) = do
+    b ← operand_of a
+    t ← type_of ty
+    some (deref b.0 t.0, same_deref b.1 t.1)
+  place_of (field_of p variant index) = do
+    q ← place_of p
+    some (field_of q.0 variant index, same_field q.1)
+  place_of (element_of p a) = do
+    q ← place_of p
+    b ← operand_of a
+    some (element_of q.0 b.0, same_element q.1 b.1)
+  place_of (further p a) = do
+    q ← place_of p
+    b ← operand_of a
+    some (further q.0 b.0, same_further q.1 b.1)
+  place_of (unaligned p) = do q ← place_of p; some (unaligned q.0, same_unaligned q.1)
+
+  abbrev argument_of : (v : GenericArg) → Finding (SameArgument M v)
+  argument_of (known i) = do j ← terms i; some (known j.0, same_known j.1)
+  argument_of (from_table a) = do b ← operand_of a; some (from_table b.0, same_table b.1)
+  argument_of (table_part a index) = do b ← operand_of a; some (table_part b.0 index, same_part b.1)
+
+  abbrev arguments_of : (all : List GenericArg) → Finding (Pairs (SameArgument M) all)
+  arguments_of [] = some ([], no_pairs)
+  arguments_of (v ∷ rest) = do
+    w ← argument_of v
+    others ← arguments_of rest
+    some (w.0 ∷ others.0, next_pair w.1 others.1)
+
+  abbrev pub callee_of : (name : FunctionRef) → Finding (SameCallee M name)
+  callee_of (function id arguments) = do
+    others ← arguments_of arguments
+    some (function id others.0, same_function others.1)
+  callee_of (method v trait index arguments) = do
+    w ← argument_of v
+    others ← arguments_of arguments
+    some (method w.0 trait index others.0, same_method w.1 others.1)
+  callee_of (indirect a) = do b ← operand_of a; some (indirect b.0, same_indirect b.1)
+  callee_of (indirect_c a) = do b ← operand_of a; some (indirect_c b.0, same_indirect_c b.1)
+
+  abbrev without_type : (name : Intrinsic) → Finding (SameIntrinsic M name)
+  without_type name = do p ← fails (names_a_type name); some (name, untyped p)
+
+  abbrev intrinsic_of : (name : Intrinsic) → Finding (SameIntrinsic M name)
+  intrinsic_of (wide op ty) = do t ← type_of ty; some (wide op t.0, same_wide t.1)
+  intrinsic_of (Intrinsic.select ty) = do
+    t ← type_of ty
+    some (Intrinsic.select t.0, same_select t.1)
+  intrinsic_of (repeat ty) = do t ← type_of ty; some (repeat t.0, same_repeat t.1)
+  intrinsic_of (black_box ty) = do t ← type_of ty; some (black_box t.0, same_black_box t.1)
+  intrinsic_of (transmute from to) = do
+    s ← type_of from
+    t ← type_of to
+    some (transmute s.0 t.0, same_transmute s.1 t.1)
+  intrinsic_of (atomic_load order ty) = do
+    t ← type_of ty
+    some (atomic_load order t.0, same_atomic_load t.1)
+  intrinsic_of (atomic_store order ty) = do
+    t ← type_of ty
+    some (atomic_store order t.0, same_atomic_store t.1)
+  intrinsic_of (swap order ty) = do t ← type_of ty; some (swap order t.0, same_swap t.1)
+  intrinsic_of (compare_exchange order ty) = do
+    t ← type_of ty
+    some (compare_exchange order t.0, same_compare_exchange t.1)
+  intrinsic_of (fetch op order ty) = do t ← type_of ty; some (fetch op order t.0, same_fetch t.1)
+  intrinsic_of name = without_type name
+
+  abbrev pub rvalue_of : (e : Rvalue) → Finding (SameRvalue M e)
+  rvalue_of (operand a) = do b ← operand_of a; some (operand b.0, same_operand b.1)
+  rvalue_of (unary op ty a) = do
+    t ← type_of ty
+    b ← operand_of a
+    some (unary op t.0 b.0, same_unary t.1 b.1)
+  rvalue_of (binary op ty a b) = do
+    t ← type_of ty
+    c ← operand_of a
+    d ← operand_of b
+    some (binary op t.0 c.0 d.0, same_binary t.1 c.1 d.1)
+  rvalue_of (mul_add mode ty a b c) = do
+    t ← type_of ty
+    a' ← operand_of a
+    b' ← operand_of b
+    c' ← operand_of c
+    some (mul_add mode t.0 a'.0 b'.0 c'.0, same_mul_add t.1 a'.1 b'.1 c'.1)
+  rvalue_of (cast from to a) = do
+    s ← type_of from
+    t ← type_of to
+    b ← operand_of a
+    some (cast s.0 t.0 b.0, same_cast s.1 t.1 b.1)
+  rvalue_of (truncating_cast from to a) = do
+    s ← type_of from
+    t ← type_of to
+    b ← operand_of a
+    some (truncating_cast s.0 t.0 b.0, same_truncating_cast s.1 t.1 b.1)
+  rvalue_of (saturating_cast from to a) = do
+    s ← type_of from
+    t ← type_of to
+    b ← operand_of a
+    some (saturating_cast s.0 t.0 b.0, same_saturating_cast s.1 t.1 b.1)
+  rvalue_of (bit_cast from to a) = do
+    s ← type_of from
+    t ← type_of to
+    b ← operand_of a
+    some (bit_cast s.0 t.0 b.0, same_bit_cast s.1 t.1 b.1)
+  rvalue_of (rounding_cast mode from to a) = do
+    s ← type_of from
+    t ← type_of to
+    b ← operand_of a
+    some (rounding_cast mode s.0 t.0 b.0, same_rounding_cast s.1 t.1 b.1)
+  rvalue_of (choose_bits format a) = do
+    b ← operand_of a
+    some (choose_bits format b.0, same_choose_bits b.1)
+  rvalue_of (construct ty variant fields) = do
+    t ← type_of ty
+    others ← operands_of fields
+    some (construct t.0 variant others.0, same_construct t.1 others.1)
+  rvalue_of (extract a variant index) = do
+    b ← operand_of a
+    some (extract b.0 variant index, same_extract b.1)
+  rvalue_of (variant_of a) = do b ← operand_of a; some (variant_of b.0, same_variant_of b.1)
+  rvalue_of (load p) = do q ← place_of p; some (load q.0, same_load q.1)
+  rvalue_of (address_of p) = do q ← place_of p; some (address_of q.0, same_address_of q.1)
+  rvalue_of (variant_at p) = do q ← place_of p; some (variant_at q.0, same_variant_at q.1)
+  rvalue_of (size_of ty) = do t ← type_of ty; some (size_of t.0, same_size_of t.1)
+  rvalue_of (align_of ty) = do t ← type_of ty; some (align_of t.0, same_align_of t.1)
+  rvalue_of (size_from v) = do w ← argument_of v; some (size_from w.0, same_size_from w.1)
+  rvalue_of (align_from v) = do w ← argument_of v; some (align_from w.0, same_align_from w.1)
+  rvalue_of (const_value i) = do j ← terms i; some (const_value j.0, same_const_value j.1)
+  rvalue_of (table_pointer i) = do j ← terms i; some (table_pointer j.0, same_table_pointer j.1)
+  rvalue_of (is_same v w) = do
+    v' ← argument_of v
+    w' ← argument_of w
+    some (is_same v'.0 w'.0, same_is_same v'.1 w'.1)
+  rvalue_of (function_pointer name) = do
+    other ← callee_of name
+    some (function_pointer other.0, same_function_pointer other.1)
+  rvalue_of (c_function_pointer id) = some (c_function_pointer id, same_c_function_pointer)
+  rvalue_of (static_pointer id) = some (static_pointer id, same_static_pointer)
+  rvalue_of (thread_local_pointer id) = some (thread_local_pointer id, same_thread_local_pointer)
+  rvalue_of (intrinsic name arguments) = do
+    other ← intrinsic_of name
+    others ← operands_of arguments
+    some (intrinsic other.0 others.0, same_intrinsic other.1 others.1)
+
+  abbrev returns : (how : Returning) → Option (how ≡ to_caller)
+  returns to_caller = some refl
+  returns _ = none
+
+  abbrev assignment : (depth : ℕ) (x : Local) (e : Rvalue) (test : Bool)
+      → g.is_dead x ≡ test
+      → {old : Body} → Finding (Copies host g depth old)
+      → Finding (Copies host g depth (assign x e ⨾ old))
+  assignment _ _ e true dead rest = do
+    new ← rest
+    pure ← holds (is_pure (old_context (names host g)) e)
+    some (new.0, drop_assignment dead pure new.1)
+  assignment _ x e false _ rest = do
+    y ← inspect (g.local x)
+    f ← rvalue_of e
+    new ← rest
+    p ← is_nothing (late_method (assign x e))
+    q ← is_nothing (late_method (assign y.0 f.0))
+    some (assign y.0 f.0 ⨾ new.0, copy_next (p, q) (copy_assign y.1 f.1) new.1)
+
+  abbrev mutual
+    pub body_of : (depth : ℕ) (old : Body) → Finding (Copies host g depth old)
+    body_of _ skip = some (skip, copy_nothing)
+    body_of depth (assign x e ⨾ old) = assignment depth x e (g.is_dead x) refl (body_of depth old)
+    body_of depth (s ⨾ old) = do
+      t ← statement_of depth s
+      rest ← body_of depth old
+      p ← is_nothing (late_method s)
+      q ← is_nothing (late_method t.0)
+      some (t.0 ⨾ rest.0, copy_next (p, q) t.1 rest.1)
+
+    pub statement_of : (depth : ℕ) (s : Statement) → Finding (CopiesStatement host g depth s)
+    statement_of _ (assign x e) = do
+      y ← inspect (g.local x)
+      f ← rvalue_of e
+      some (assign y.0 f.0, copy_assign y.1 f.1)
+    statement_of _ (store p a) = do
+      q ← place_of p
+      b ← operand_of a
+      some (store q.0 b.0, copy_store q.1 b.1)
+    statement_of _ (bulk x op olds) = do
+      y ← inspect (g.local x)
+      news ← operands_of olds
+      some (bulk y.0 op news.0, copy_bulk y.1 news.1)
+    statement_of _ (call x name olds) = do
+      y ← inspect (g.local x)
+      other ← callee_of name
+      news ← operands_of olds
+      some (call y.0 other.0 news.0, copy_call y.1 other.1 news.1)
+    statement_of depth (with_storage x ty old) = do
+      y ← inspect (g.local x)
+      t ← type_of ty
+      new ← body_of depth old
+      some (with_storage y.0 t.0 new.0, copy_with_storage y.1 t.1 new.1)
+    statement_of depth (Statement.cond a old old') = do
+      b ← operand_of a
+      new ← body_of depth old
+      new' ← body_of depth old'
+      some (Statement.cond b.0 new.0 new'.0, copy_cond b.1 new.1 new'.1)
+    statement_of depth (switch a olds) = do
+      b ← operand_of a
+      news ← arms_of depth olds
+      some (switch b.0 news.0, copy_switch b.1 news.1)
+    statement_of depth (block old) = do
+      new ← body_of (suc depth) old
+      some (block new.0, copy_block new.1)
+    statement_of depth (loop old) = do
+      new ← body_of (suc depth) old
+      some (loop new.0, copy_loop new.1)
+    statement_of depth (exit levels) = do
+      early ← holds (ltb levels depth)
+      some (exit levels, copy_exit ((ltb-eq-true_iff levels depth).0 early))
+    statement_of _ (return a) = do
+      how ← returns g.returning
+      b ← operand_of a
+      some (return b.0, copy_return how b.1)
+    statement_of _ (label number) = some (label number, copy_label)
+    statement_of _ (abort kind) = some (abort kind, copy_abort)
+    statement_of _ unreachable = some (unreachable, copy_unreachable)
+    statement_of _ _ = none
+
+    pub arms_of : (depth : ℕ) (olds : Arms) → Finding (CopiesArms host g depth olds)
+    arms_of depth (arm keys old olds) = do
+      new ← body_of depth old
+      news ← arms_of depth olds
+      some (arm keys new.0 news.0, copy_arm new.1 news.1)
+    arms_of depth (otherwise old) = do
+      new ← body_of depth old
+      some (otherwise new.0, copy_otherwise new.1)

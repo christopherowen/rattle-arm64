@@ -1,0 +1,25 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What `recheck.sh` has AnTT's core check for a program. This says it all, and nothing that proves it is imported here:
+-- of what the passes wrote, only the new functions, as they are what is compiled.
+
+from Build.Crates use value as crates
+from Build.NewIndices use value as indices
+from Build.Statics use value as statics
+from Build.Whole use limits, main
+from RattleGuarantees.Guarantee use Claim
+from RattleGuarantees.Verified use IsVerified
+from RattleLanguage.Target use aarch64
+from RattleLinux.SystemCalls use linux_calls
+from RattleLinuxInputs.Inputs use Inputs, linux_loader
+from RattleMini.Linker.Directory use Hints
+from RattleMiniProof.Index use Meets
+from RattleMiniProof.Threads use RunsWell
+
+-- `crates` is what was proved. `indices` is what is compiled, with the new functions.
+abbrev pub Wanted : (Inputs → Claim {0, 0}) → Type 1
+Wanted claim =
+    IsVerified aarch64 limits linux_calls linux_loader crates main claim
+    × ((hints : Hints) → Meets limits crates indices main statics hints claim)
+    × ((hints : Hints) → RunsWell limits crates indices main statics hints claim)

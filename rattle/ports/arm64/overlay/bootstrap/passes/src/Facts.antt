@@ -1,0 +1,68 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- New for ARM64.
+
+-- Which facts about a body's locals outlast an assignment, as a function on the list of them.
+
+from Prim.Native.Nat use suc, zero, ℕ
+from RattleLanguage.Syntax use Local
+from RattleMirOptimizer.Propagate use Assigned, Fact, Facts, Knows, ignores
+from native.Bool use eqb, eqb-eq-true_iff
+from native.List use get_elem?
+from std.Bool use Bool, and-eq-true_iff, cond, false, false≢true, not, true, ◌&&◌
+from std.List use [], ◌∷◌
+from std.Logic use inl, ◌≢◌, ◌⊎◌
+from std.Option use none-ne-some, some, some-injective
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+abbrev pub keeps : Local → Local × Fact → Bool
+keeps x it = not (eqb it.0 x) && ignores x it.1
+
+-- The facts that an assignment to `x` leaves.
+abbrev pub dropping : Local → Facts → Facts
+dropping _ [] = []
+dropping x (it ∷ rest) = cond (keeps x it) (it ∷ dropping x rest) (dropping x rest)
+
+is_another : (x y : Local) → not (eqb y x) ≡ true → y ≢ x
+is_another x y test same = false≢true (sym (ap not ((eqb-eq-true_iff y x).1 same)) ∙ test)
+
+pub was_kept : (x : Local) (facts : Facts) (position : ℕ) (it : Local × Fact)
+    → get_elem? (dropping x facts) position ≡ some it
+    → (keeps x it ≡ true) × Knows facts it.0 it.1
+was_kept _ [] _ it = λ found. absurd (none-ne-some it found)
+was_kept x (first ∷ rest) position it =
+    by_test (λ earlier. was_kept x rest earlier it) (keeps x first) refl position
+  where
+    Kept : Facts → Type 0
+    Kept facts = (keeps x it ≡ true) × Knows facts it.0 it.1
+
+    later : Kept rest → Kept (first ∷ rest)
+    later (kept, known) = (kept, record { position = suc known.position; found = known.found })
+
+    by_test :
+        ((earlier : ℕ) → get_elem? (dropping x rest) earlier ≡ some it → Kept rest)
+        → (test : Bool) → keeps x first ≡ test
+        → (position : ℕ)
+        → get_elem? (cond test (first ∷ dropping x rest) (dropping x rest)) position ≡ some it
+        → Kept (first ∷ rest)
+    by_test _ true kept zero found = (ap (keeps x) (sym (some-injective first it found)) ∙ kept,
+        record { position = 0; found = found })
+    by_test before true _ (suc position) found = later (before position found)
+    by_test before false _ position found = later (before position found)
+
+mod _ {x : Local} {New : Fact → Type 0} {before : Facts} where
+  abbrev Known : Local × Fact → Type 0
+  Known it =
+      (ignores x it.1 ≡ true) × (((it.0 ≢ x) × Knows before it.0 it.1) ⊎ ((it.0 ≡ x) × New it.1))
+
+  old_fact : (position : ℕ) (it : Local × Fact)
+      → get_elem? (dropping x before) position ≡ some it
+      → Known it
+  old_fact position it found =
+      let (kept, known) = was_kept x before position it found in
+      let (another, ignored) = (and-eq-true_iff (not (eqb it.0 x)) (ignores x it.1)).0 kept in
+      (ignored, inl (is_another x it.0 another, known))
+
+  pub learns_nothing : Assigned x New before (dropping x before)
+  learns_nothing = record { each = λ y fact known. old_fact known.position (y, fact) known.found }

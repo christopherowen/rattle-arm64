@@ -8,9 +8,10 @@ program that starts threads there is a second one, about ARM64's own memory. Tha
 ends ("What is proved", below).
 
 It compiles programs written in Rattle: `retarget.sh` has the prover state a program's verdict for ARM64, and
-`bootstrap/recheck` compiles the program and has AnTT's core check the whole claim again. The code isn't optimized,
-because Rattle's optimizing backend is another program, and that one still writes x86-64 only. For what is
-missing, see "What it can't compile".
+`bootstrap/recheck` compiles the program and has AnTT's core check the whole claim again. Before that, passes inline
+functions and leave out what nothing needs, and what they do is a part of what is checked ("The passes over MIR"). The code
+that comes after them still keeps each local in memory, because Rattle's optimizing backend is another program, and that
+one writes x86-64 only. For what is missing, see "What it can't compile".
 
 Nothing outside this folder has changed, so Rattle builds and works on x86-64 as before. `merge.sh`
 writes a second copy of the theories, with the target changed, `overlay/` and `memory/` laid over it, and `apart.patch`
@@ -42,7 +43,7 @@ look at it for another thread's wait. ARM64's memory needs that ("Threads").
 
 **`pieces_run_well_on_arm` is about ARM64's own memory**, however many threads there are. It has the premises of
 `pieces_meet_claim` and no others, and `recheck.sh` states both for the program that it checks (`Wanted`, in
-`overlay/bootstrap/recheck/Result.antt`). In each finite execution that Arm's rules allow, the process keeps to
+`overlay/bootstrap/recheck/Wanted.antt`). In each finite execution that Arm's rules allow, the process keeps to
 `RunsWellOnArm` ("A process on ARM64"). No thread uses memory that it doesn't have, and none traps, but where the
 runtime ends the process: with `brk #0` on an overflow, as when the stack or memory runs out, and with `udf #0` on a
 panic. The claim holds for the trace and the exit status. It always allows an overflow, and a panic if the contract
@@ -72,11 +73,11 @@ process doesn't go there. The proof picks one with each item that the linker put
 | ARM64's memory with several threads, and that an execution does nothing there that the machine of the proofs doesn't | `memory`, `overlay/build/mounts/linux/src/specs/{Effects,Parallel}.antt`, `…/specs/Lemmas` |
 | The theorem about whole programs, with ARM64's pages | Rattle's own `compiler/backend/refinement/threads` |
 
-The seven libraries that `merge.sh` changes have 386 files with 6,523 declarations, and Rattle's library
-about whole programs has 131 files with 2,575. Many of them are Rattle's own, which `merge.sh` and
+The seven libraries that `merge.sh` changes have 386 files with 6,525 declarations, the passes have 21 with
+388, and Rattle's library about whole programs has 131 with 2,575. Many of them are Rattle's own, which `merge.sh` and
 `shared.py` change only in their numbers, target or imports, in a few lines about where a function's frame
-has its locals and what it saves, and for `pieces_never_clash`; 244 files are in `overlay/`. All of them were checked from nothing,
-without AnTT's cache.
+has its locals and what it saves, and for `pieces_never_clash`; 275 files are in `overlay/`. All of them were checked
+from nothing, without AnTT's cache.
 
 The system calls are those of Rattle's standard library that mean the same on both processors:
 
@@ -120,6 +121,15 @@ the model and `tests/threads.c`. All passed. The processors and kernels below ha
 reached through `sp`, and haven't run it since. One program of the newer code has run on an Apple M2 Max, in a virtual
 machine with ARM64 Linux and pages of 4 KiB: parasxos built `tests/programs/Slots.antt` of ec9fd4e37 there, and it printed the
 same 816 bytes as under QEMU ([their record](https://github.com/parasxos/rattle-arm64/tree/main/community/stack/owen)).
+
+With the passes, under QEMU 8.2, and built from cached proofs of the crates:
+
+- `passes`: the same as a C++ program on 2,400 inputs.
+- A server with 8,060 functions, the engine of [ds41-fast-rattle](https://github.com/christopherowen/ds41-fast-rattle). It
+  gave clients what the x86-64 executable gave them, with 1 to 16 streams at once, tool calls and schemas, and with JSON that
+  nests as deep as it takes it.
+
+Neither they nor any other program with the passes has run on an ARM64 processor.
 
 On an Apple M5, in a virtual machine with Linux 6.8 and pages of 4 KiB:
 
@@ -174,7 +184,8 @@ threads or `println!` anywhere.
 
 ## What the code is like
 
-As in Rattle's small backend for x86-64, each local has a home in the frame, and each statement of MIR loads what it needs
+This is what the backend makes of the MIR that the passes leave. As in Rattle's small backend for x86-64, each local has a
+home in the frame, and each statement of MIR loads what it needs
 and stores its result. ARM64 has instructions that make this shorter, and these are used:
 
 - A home is read or written by one `ldr` or `str` through `sp`, if it is at a multiple of the access's size and at most
@@ -215,6 +226,47 @@ buffer around it.
 and words at the last offset in reach from `sp` and from `x29`, and at the first beyond each. `tests/trace_slots.py` runs it in
 QEMU one instruction at a time, compares the whole frame after each, and shows which instruction wrote which word.
 
+## The passes over MIR
+
+`recheck.sh` doesn't compile the MIR that was proved, but MIR that `overlay/bootstrap/passes` makes of it:
+
+- A generic function that gets known arguments becomes a function of its own, so a call of a trait's method goes straight to
+  the code that it means.
+- Small functions, and those that are called in one place, go in where they are called, in up to three rounds.
+- What is known of a local, such as that it's a constant or a copy of another one, is used in its place.
+- What nothing uses goes.
+
+This has two halves. `optimize.sh` chooses. It writes the new functions, and for each of them a recipe: which calls stay, which
+functions go in, and which locals stay. Then AnTT follows the recipe (`made`, in `src/Chain.antt`). That makes the function
+again, together with a proof that it is a version of the old one, by the theorems of Rattle's own passes
+(`compiler/backend/passes`). The two functions have to be the same. `src/Together.antt` puts all of them into one program, and
+`src/Linked.antt` has both theorems of "What is proved" for its pieces, with the claim of the crates that were proved.
+
+**Nobody has to trust any of this.** `Wanted.antt` in `bootstrap/recheck` has the statement. It speaks of the claim, of the old
+crates and of the new functions, and imports nothing that the passes wrote but these. `recheck.sh` takes only files with certain
+names from `optimize.sh`, and stops if the old program has changed. AnTT's core then checks the whole proof, as before.
+
+So a mistake in the passes can't give a program that breaks its claim. This is what a bad choice can do:
+
+- Nothing comes out, because AnTT can't follow the recipe or gets another function.
+- The program is right, but slow or large, or needs more of the stack. The theorems let a process end when its stack runs out,
+  and inlining makes frames larger. `tests/stack.py` lists the largest frames and the deepest chain of calls.
+
+For the server under "What was run", with 8,060 functions:
+
+| | Without the passes | With them |
+|---|---|---|
+| Functions in the executable | 8,060 | 1,017 |
+| Instructions for one step of its work, with 1, 8 and 16 streams | 1.97, 3.84 and 6.77 million | 0.97, 1.83 and 3.23 million |
+| Instructions to read a prompt of 112 KB | 311 million | 122 million |
+| Bytes of the executable | 5.4 million | 6.9 million |
+| The largest frame | 169,104 bytes | 251,632 bytes |
+| The deepest chain of calls, with one round of each recursion | 465,920 bytes | 807,840 bytes |
+| Processor time of `recheck.sh` | 14 minutes | 20 minutes |
+| Memory of its largest process | 4.3 GB | 4.5 GB |
+
+`assemble.sh` alone, as `tests/run_programs.sh` uses it, compiles the MIR that it gets, without passes.
+
 ## What it can't compile
 
 - The operations on floats that Rattle's small backend lacks on x86-64 too, such as square roots, `min` and conversions
@@ -245,6 +297,8 @@ you rely on a program, or have your build fail if that file isn't empty, as `tes
 A mistake in one of these, or in a definition that they use, could make the theorems say less than they seem to.
 
 - The front end, for the step from the source to its MIR. The theorems and `recheck.sh` start from the MIR, as on x86-64.
+- `recheck.sh` and `Wanted.antt` beside it: what AnTT's core is asked, and that the executable is made of the program that it was
+  asked about. The passes, their Python and their evidence aren't trusted.
 - `overlay/build/mounts/assembler/src/specs/Arm64`, with `Running.antt` and `Words.antt` beside it: what each
   instruction does. Compared with a processor as above, one thread at a time, but only the encodings of `br`, `blr`,
   `ret` and `svc`, and of branches further than two words. Every program needs a processor with FEAT_LRCPC, for `ldapr`:
@@ -519,10 +573,12 @@ You need AnTT and the libraries that `bootstrap/mounts/generate.sh` writes. From
 (cd /tmp/rattle-arm64/bootstrap/proof && antt check --no-cache src/)
 (cd /tmp/rattle-arm64/build/mounts/linux && antt check --no-cache src/)
 (cd /tmp/rattle-arm64/ports/arm64/memory && antt check --no-cache src/)
+(cd /tmp/rattle-arm64/bootstrap/passes && antt check --no-cache src/)
 ```
 
-That takes less than a minute. The first check has everything that the theorems rest on. The others have what stands
+That takes about two minutes. The first check has everything that the theorems rest on. The next two have what stands
 beside them: that bad processes are refused and a right one is accepted, and the example and the litmus tests of `memory`.
+The last one has the passes, and the theorems for what they make.
 
 ```bash
 tests/compare_with_arm.py "$(command -v antt)" /tmp/rattle-arm64
@@ -532,6 +588,18 @@ mkdir /tmp/programs && ANTT=$(command -v antt) tests/run_programs.sh /tmp/rattle
 
 These need an ARM64 machine, or `aarch64-linux-gnu-gcc` and `qemu-aarch64`. With the latter, `run_programs.sh` leaves out
 five programs, and names them.
+
+```bash
+ANTT=$(command -v antt) tests/refuse_passes.py WORK
+RATTLE=/tmp/for-arm64/rattle tests/refuse_recheck.sh /tmp/rattle-arm64 /tmp/refused CLAIM CACHE...
+```
+
+These need a program that `recheck.sh` has made ("How to compile a program"); WORK is the folder that it worked in. The first one
+changes one place in what the passes wrote, such as a constant, a call, a local's type or the id of a function, and AnTT has
+to refuse it because two things differ, and for no other reason. It does so in 28 ways, which take a minute for a small program.
+That is AnTT's own check, which comes before its core's.
+The second one runs all of `recheck.sh` with a part of it that does something wrong: passes that change the old program, a core
+that skips its last step, another list of statics for the executable, another function as `main`. It takes about ten minutes and 5 GB.
 
 ```bash
 aarch64-linux-gnu-gcc -static -O1 -o /tmp/threads tests/threads.c && /tmp/threads
@@ -563,6 +631,9 @@ such a crate, write them out as `CLAIM.types/CRATE-types.antt`.
 ```bash
 RATTLE=/tmp/for-arm64/rattle /tmp/rattle-arm64/bootstrap/recheck/recheck.sh CLAIM OUTPUT CACHE...
 ```
+
+`recheck.sh` also needs Python 3, which chooses for the passes. If the variable WORK names a folder, it works there and leaves
+everything there. `tests/stack.py WORK OUTPUT` then says how much stack the program can need.
 
 The compiler also writes an x86-64 executable. Don't use that one: its verdict is about ARM64.
 

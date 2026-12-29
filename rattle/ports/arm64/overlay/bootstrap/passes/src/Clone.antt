@@ -1,0 +1,401 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- New for ARM64.
+
+-- Copies whole bodies with the evidence. What is dead goes, a value that is only passed on goes to
+-- its place at once, and a plan says what becomes of each call.
+
+from Prim.Native.Nat use suc, ℕ
+from RattleDenotation.Tables use late_method
+from RattleLanguage.Options use ◌>>=◌
+from RattleLanguage.Syntax use
+    Arms, Body, FunctionRef, Local, Mask, Operand, Rvalue, Statement, TermIndex, Ty, VectorOp,
+    abort, all_ones_if, arm, assign, block, bulk, call, copy, each_lane, exit, first_lanes, fold,
+    from_array, gather, get_lane, label, lane_indices, loop, masked_load, masked_store, operand,
+    otherwise, reinterpret, return, scatter, set_bits, set_lane, sha256_rounds, sha256_schedule,
+    shuffle, shuffle_by, skip, store, switch, swizzle, to_array, to_bitmask, to_bools, top_bits,
+    true_lanes, unreachable, vector, with_storage, ◌⨾◌
+from RattleLanguage.Types use compare_numbers
+from RattleMiniPasses.Copier use
+    Finding, callee_of, holds, inspect, is_nothing, operand_of, operands_of, place_of, rvalue_of,
+    type_of
+from RattleMiniPasses.Propagator use if_equal
+from RattleMirOptimizer.Copying use
+    AreEarly, Copies, CopiesArms, CopiesStatement, Guest, Host, Returning, are_empty, by_exit,
+    copy_abort, copy_arm, copy_assign, copy_block, copy_bulk, copy_call, copy_cond, copy_exit,
+    copy_loop, copy_next, copy_nothing, copy_otherwise, copy_return, copy_store, copy_switch,
+    copy_unreachable, copy_vector, copy_with_storage, drop_assignment, drop_cond, drop_label,
+    drop_switch, drop_vector, inline_return, is_pure, is_pure_vector, join_assignment, join_call,
+    join_vector, names, to_caller
+from RattleMirOptimizer.Matching use SameRvalue
+from RattleMirOptimizer.Renaming use SameOperand, SameTerm, matching, old_context
+from RattleMirOptimizer.Vectors use
+    SameMask, SameVector, same_all_ones_if, same_each_lane, same_first_lanes, same_fold,
+    same_from_array, same_gather, same_get_lane, same_lane_indices, same_masked_load,
+    same_masked_store, same_reinterpret, same_scatter, same_select, same_set_bits, same_set_lane,
+    same_sha256_rounds, same_sha256_schedule, same_shuffle, same_shuffle_by, same_swizzle,
+    same_to_array, same_to_bitmask, same_to_bools, same_top_bits, same_true_lanes
+from native.Bool use ltb, ltb-eq-true_iff
+from native.List use get_elem?
+from std.Bool use Bool, false, true
+from std.HLevel use Discrete
+from std.List use List
+from std.Option use Option, none, some
+from std.Path use refl, subst, sym, ◌≡◌
+
+abbrev compare_types : Discrete (Option Ty)
+compare_types = hlevel compare_numbers
+
+abbrev if_same_type : (s t : Option Ty) → Option (s ≡ t)
+if_same_type s t = elim (compare_types s t) [ yes same ↦ some same | no _ ↦ none ]
+
+mod _ (host : Host) (g : Guest)
+    (terms : (i : TermIndex) → Finding (SameTerm (names host g) i)) where
+  abbrev Operands : Operand → Operand → Type 0
+  Operands = SameOperand (names host g)
+
+  abbrev Lanes : Rvalue → Rvalue → Type 0
+  Lanes = SameRvalue (matching (names host g))
+
+  abbrev own_operand : (a : Operand) → Finding (Operands a)
+  own_operand = operand_of host g terms
+
+  abbrev mask_of : (m : Mask) → Finding (SameMask Operands m)
+  mask_of (true_lanes a) = do b ← own_operand a; some (true_lanes b.0, same_true_lanes b.1)
+  mask_of (top_bits a) = do b ← own_operand a; some (top_bits b.0, same_top_bits b.1)
+  mask_of (set_bits a) = do b ← own_operand a; some (set_bits b.0, same_set_bits b.1)
+  mask_of (first_lanes a) = do b ← own_operand a; some (first_lanes b.0, same_first_lanes b.1)
+
+  abbrev vector_of : (op : VectorOp) → Finding (SameVector Operands Lanes op)
+  vector_of (each_lane e) = do
+    f ← rvalue_of host g terms e
+    some (each_lane f.0, same_each_lane f.1)
+  vector_of (all_ones_if e) = do
+    f ← rvalue_of host g terms e
+    some (all_ones_if f.0, same_all_ones_if f.1)
+  vector_of lane_indices = some (lane_indices, same_lane_indices)
+  vector_of (VectorOp.select m a a') = do
+    n ← mask_of m
+    b ← own_operand a
+    b' ← own_operand a'
+    some (VectorOp.select n.0 b.0 b'.0, same_select n.1 b.1 b'.1)
+  vector_of (fold op a a') = do
+    b ← own_operand a
+    b' ← own_operand a'
+    some (fold op b.0 b'.0, same_fold b.1 b'.1)
+  vector_of (get_lane a a') = do
+    b ← own_operand a
+    b' ← own_operand a'
+    some (get_lane b.0 b'.0, same_get_lane b.1 b'.1)
+  vector_of (set_lane a a' a'') = do
+    b ← own_operand a
+    b' ← own_operand a'
+    b'' ← own_operand a''
+    some (set_lane b.0 b'.0 b''.0, same_set_lane b.1 b'.1 b''.1)
+  vector_of (shuffle a a' indices) = do
+    b ← own_operand a
+    b' ← own_operand a'
+    some (shuffle b.0 b'.0 indices, same_shuffle b.1 b'.1)
+  vector_of (shuffle_by a a' a'') = do
+    b ← own_operand a
+    b' ← own_operand a'
+    b'' ← own_operand a''
+    some (shuffle_by b.0 b'.0 b''.0, same_shuffle_by b.1 b'.1 b''.1)
+  vector_of (swizzle size a a') = do
+    b ← own_operand a
+    b' ← own_operand a'
+    some (swizzle size b.0 b'.0, same_swizzle b.1 b'.1)
+  vector_of (to_bools m) = do n ← mask_of m; some (to_bools n.0, same_to_bools n.1)
+  vector_of (to_bitmask a) = do b ← own_operand a; some (to_bitmask b.0, same_to_bitmask b.1)
+  vector_of (from_array a) = do b ← own_operand a; some (from_array b.0, same_from_array b.1)
+  vector_of (to_array a) = do b ← own_operand a; some (to_array b.0, same_to_array b.1)
+  vector_of (reinterpret a) = do b ← own_operand a; some (reinterpret b.0, same_reinterpret b.1)
+  vector_of (masked_load m a a') = do
+    n ← mask_of m
+    b ← own_operand a
+    b' ← own_operand a'
+    some (masked_load n.0 b.0 b'.0, same_masked_load n.1 b.1 b'.1)
+  vector_of (gather m a a') = do
+    n ← mask_of m
+    b ← own_operand a
+    b' ← own_operand a'
+    some (gather n.0 b.0 b'.0, same_gather n.1 b.1 b'.1)
+  vector_of (masked_store m a a') = do
+    n ← mask_of m
+    b ← own_operand a
+    b' ← own_operand a'
+    some (masked_store n.0 b.0 b'.0, same_masked_store n.1 b.1 b'.1)
+  vector_of (scatter m a a') = do
+    n ← mask_of m
+    b ← own_operand a
+    b' ← own_operand a'
+    some (scatter n.0 b.0 b'.0, same_scatter n.1 b.1 b'.1)
+  vector_of (sha256_rounds a a') = do
+    b ← own_operand a
+    b' ← own_operand a'
+    some (sha256_rounds b.0 b'.0, same_sha256_rounds b.1 b'.1)
+  vector_of (sha256_schedule a) = do
+    b ← own_operand a
+    some (sha256_schedule b.0, same_sha256_schedule b.1)
+
+  -- What a statement becomes, with the copy of all that follows it.
+  pub record Written (depth : ℕ) (s : Statement) : Type 0 where
+    pub before : Body → Body
+    pub copies :
+        (old new : Body) → Copies host g depth old new → Copies host g depth (s ⨾ old) (before new)
+
+  abbrev pub copying : {depth : ℕ} {s : Statement} (t : Statement)
+      → AreEarly s t
+      → CopiesStatement host g depth s t
+      → Written depth s
+  copying t early p = record {
+    before = λ new. t ⨾ new;
+    copies = λ _ _ rest. copy_next early p rest;
+  }
+
+  abbrev pub are_early : (s t : Statement) → Option (AreEarly s t)
+  are_early s t = do p ← is_nothing (late_method s); q ← is_nothing (late_method t); some (p, q)
+
+  mod _ (Plan : Type 0) where
+    abbrev pub OnCall : Type 0
+    OnCall =
+        (depth : ℕ) (x : Local) (name : FunctionRef) (olds : List Operand)
+        → Plan
+        → Option (Written depth (call x name olds) × Plan)
+
+    -- The call stays, whatever the plan is.
+    abbrev pub keeps_call : OnCall
+    keeps_call depth x name olds plan = do
+      y ← inspect (g.local x)
+      other ← callee_of host g terms name
+      news ← operands_of host g terms olds
+      early ← are_early (call x name olds) (call y.0 other.0 news.0)
+      some (copying (call y.0 other.0 news.0) early (copy_call y.1 other.1 news.1), plan)
+
+    abbrev pub Result : {A : Type 0} → (A → Type 0) → Type 0
+    Result P = Option (((it : _) × P it) × Plan)
+
+    -- What comes next, if it only passes a value on.
+    pub data Next (depth : ℕ) : Body → Type 0 where
+      passes_on : (x t : Local) (later : Body)
+          → (Plan → Result (Copies host g depth later))
+          → Next depth (assign x (operand (copy t)) ⨾ later)
+      another : {old : Body} → Next depth old
+
+    abbrev joined : (depth : ℕ) (s : Statement) {old : Body}
+        → Next depth old
+        → Option (Plan → Result (Copies host g depth (s ⨾ old)))
+    joined depth (assign t e) (passes_on x t' later copies) = do
+      dead ← holds (g.is_dead t)
+      same ← if_equal t' t
+      y ← inspect (g.local x)
+      some λ plan. do
+        f ← rvalue_of host g terms e
+        early ← are_early (assign t e) (assign y.0 f.0)
+        new ← copies plan
+        some ((assign y.0 f.0 ⨾ new.0.0,
+              subst
+                (λ u.
+                  Copies host g depth (assign t e ⨾ assign x (operand (copy u)) ⨾ later)
+                    (assign y.0 f.0 ⨾ new.0.0))
+                (sym same) (join_assignment early dead y.1 f.1 new.0.1)),
+            new.1)
+    joined depth (call t name olds) (passes_on x t' later copies) = do
+      dead ← holds (g.is_dead t)
+      same ← if_equal t' t
+      y ← inspect (g.local x)
+      alike ← if_same_type (get_elem? g.types t) (get_elem? g.types x)
+      some λ plan. do
+        other ← callee_of host g terms name
+        news ← operands_of host g terms olds
+        early ← are_early (call t name olds) (call y.0 other.0 news.0)
+        new ← copies plan
+        some ((call y.0 other.0 news.0 ⨾ new.0.0,
+              subst
+                (λ u.
+                  Copies host g depth (call t name olds ⨾ assign x (operand (copy u)) ⨾ later)
+                    (call y.0 other.0 news.0 ⨾ new.0.0))
+                (sym same) (join_call early dead y.1 alike other.1 news.1 new.0.1)),
+            new.1)
+    joined depth (vector t op) (passes_on x t' later copies) = do
+      dead ← holds (g.is_dead t)
+      same ← if_equal t' t
+      y ← inspect (g.local x)
+      alike ← if_same_type (get_elem? g.types t) (get_elem? g.types x)
+      some λ plan. do
+        other ← vector_of op
+        new ← copies plan
+        some ((vector y.0 other.0 ⨾ new.0.0,
+              subst
+                (λ u.
+                  Copies host g depth (vector t op ⨾ assign x (operand (copy u)) ⨾ later)
+                    (vector y.0 other.0 ⨾ new.0.0))
+                (sym same) (join_vector dead y.1 alike other.1 new.0.1)),
+            new.1)
+    joined _ _ _ = none
+
+    abbrev following : (depth : ℕ) (s : Statement) {old : Body}
+        → (Plan → Option (Written depth s × Plan))
+        → (Plan → Result (Copies host g depth old))
+        → Next depth old
+        → Plan
+        → Result (Copies host g depth (s ⨾ old))
+    following depth s {old} first rest next plan = elim (joined depth s next) [
+      | some whole ↦ whole plan
+      | none ↦ do
+        it ← first plan
+        new ← rest it.1
+        some ((it.0.before new.0.0, it.0.copies old new.0.0 new.0.1), new.1)
+    ]
+
+    abbrev written : (depth : ℕ) (x : Local) (e : Rvalue) (test : Bool)
+        → g.is_dead x ≡ test
+        → Option (Written depth (assign x e))
+    written _ _ e true dead = do
+      pure ← holds (is_pure (old_context (names host g)) e)
+      some (record { before = λ new. new; copies = λ _ _ rest. drop_assignment dead pure rest })
+    written _ x e false _ = do
+      y ← inspect (g.local x)
+      f ← rvalue_of host g terms e
+      early ← are_early (assign x e) (assign y.0 f.0)
+      some (copying (assign y.0 f.0) early (copy_assign y.1 f.1))
+
+    abbrev vectored : (depth : ℕ) (x : Local) (op : VectorOp) (test : Bool)
+        → g.is_dead x ≡ test
+        → Option (Written depth (vector x op))
+    vectored _ _ op true dead = do
+      pure ← holds (is_pure_vector (old_context (names host g)) op)
+      some (record { before = λ new. new; copies = λ _ _ rest. drop_vector dead pure rest })
+    vectored _ x op false _ = do
+      y ← inspect (g.local x)
+      other ← vector_of op
+      some (copying (vector y.0 other.0) (refl, refl) (copy_vector y.1 other.1))
+
+    abbrev returning : (depth : ℕ) (a : Operand) (how : Returning)
+        → g.returning ≡ how
+        → Option (Written depth (return a))
+    returning _ a to_caller p = do
+      b ← own_operand a
+      some (copying (return b.0) (refl, refl) (copy_return p b.1))
+    returning depth a (by_exit y) p = do
+      b ← own_operand a
+      some (record {
+        before = λ _. assign y (operand b.0) ⨾ exit depth ⨾ skip;
+        copies = λ _ _ _. inline_return p b.1;
+      })
+    returning _ _ _ _ = none
+
+    pub data Branches (depth : ℕ) (on_true on_false : Body) : Type 0 where
+      both_empty :
+          Copies host g depth on_true skip
+          → Copies host g depth on_false skip
+          → Branches depth on_true on_false
+      not_empty : Branches depth on_true on_false
+
+    abbrev branches : {depth : ℕ} {on_true on_false : Body} (new new' : Body)
+        → Copies host g depth on_true new
+        → Copies host g depth on_false new'
+        → Branches depth on_true on_false
+    branches skip skip p q = both_empty p q
+    branches _ _ _ _ = not_empty
+
+    abbrev conditional :
+        (depth : ℕ) (a : Operand) (on_true on_false : Body)
+        (it : (new : Body) × Copies host g depth on_true new)
+        (it' : (new : Body) × Copies host g depth on_false new)
+        → Option (Written depth (Statement.cond a on_true on_false))
+    conditional depth a on_true on_false it it' = elim (branches it.0 it'.0 it.1 it'.1) [
+      | both_empty p q ↦
+          some (record { before = λ new. new; copies = λ _ _ rest. drop_cond p q rest })
+      | not_empty ↦ do
+        b ← own_operand a
+        some (copying (Statement.cond b.0 it.0 it'.0) (refl, refl) (copy_cond b.1 it.1 it'.1))
+    ]
+
+    abbrev switched :
+        (depth : ℕ) (a : Operand) (olds : Arms)
+        (it : (news : Arms) × CopiesArms host g depth olds news) (test : Bool)
+        → are_empty it.0 ≡ test
+        → Option (Written depth (switch a olds))
+    switched _ _ _ it true empty =
+        some (record { before = λ new. new; copies = λ _ _ rest. drop_switch it.1 empty rest })
+    switched _ a _ it false _ = do
+      b ← own_operand a
+      some (copying (switch b.0 it.0) (refl, refl) (copy_switch b.1 it.1))
+
+    mod _ (on_call : OnCall) where
+      abbrev mutual
+        pub body_of : (depth : ℕ) (old : Body) → Plan → Result (Copies host g depth old)
+        body_of _ skip plan = some ((skip, copy_nothing), plan)
+        body_of depth (s ⨾ old) plan =
+            following depth s (statement_of depth s) (body_of depth old) (next_of depth old) plan
+
+        next_of : (depth : ℕ) (old : Body) → Next depth old
+        next_of depth (assign x (operand (copy t)) ⨾ later) =
+            passes_on x t later (body_of depth later)
+        next_of _ _ = another
+
+        statement_of : (depth : ℕ) (s : Statement) → Plan → Option (Written depth s × Plan)
+        statement_of depth (assign x e) plan = do
+          it ← written depth x e (g.is_dead x) refl
+          some (it, plan)
+        statement_of _ (store p a) plan = do
+          q ← place_of host g terms p
+          b ← own_operand a
+          some (copying (store q.0 b.0) (refl, refl) (copy_store q.1 b.1), plan)
+        statement_of _ (bulk x op olds) plan = do
+          y ← inspect (g.local x)
+          news ← operands_of host g terms olds
+          some (copying (bulk y.0 op news.0) (refl, refl) (copy_bulk y.1 news.1), plan)
+        statement_of depth (vector x op) plan = do
+          it ← vectored depth x op (g.is_dead x) refl
+          some (it, plan)
+        statement_of depth (call x name olds) plan = on_call depth x name olds plan
+        statement_of depth (with_storage x ty old) plan = do
+          y ← inspect (g.local x)
+          t ← type_of host g terms ty
+          new ← body_of depth old plan
+          some
+              (copying (with_storage y.0 t.0 new.0.0) (refl, refl)
+                  (copy_with_storage y.1 t.1 new.0.1),
+                new.1)
+        statement_of depth (Statement.cond a on_true on_false) plan = do
+          new ← body_of depth on_true plan
+          new' ← body_of depth on_false new.1
+          it ← conditional depth a on_true on_false new.0 new'.0
+          some (it, new'.1)
+        statement_of depth (switch a olds) plan = do
+          news ← arms_of depth olds plan
+          it ← switched depth a olds news.0 (are_empty news.0.0) refl
+          some (it, news.1)
+        statement_of depth (block old) plan = do
+          new ← body_of (suc depth) old plan
+          some (copying (block new.0.0) (refl, refl) (copy_block new.0.1), new.1)
+        statement_of depth (loop old) plan = do
+          new ← body_of (suc depth) old plan
+          some (copying (loop new.0.0) (refl, refl) (copy_loop new.0.1), new.1)
+        statement_of depth (exit levels) plan = do
+          early ← holds (ltb levels depth)
+          some
+              (copying (exit levels) (refl, refl)
+                  (copy_exit ((ltb-eq-true_iff levels depth).0 early)),
+                plan)
+        statement_of depth (return a) plan = do
+          it ← returning depth a g.returning refl
+          some (it, plan)
+        statement_of _ (label _) plan =
+            some (record { before = λ new. new; copies = λ _ _ rest. drop_label rest }, plan)
+        statement_of _ (abort kind) plan = some (copying (abort kind) (refl, refl) copy_abort, plan)
+        statement_of _ unreachable plan =
+            some (copying unreachable (refl, refl) copy_unreachable, plan)
+        statement_of _ _ _ = none
+
+        arms_of : (depth : ℕ) (olds : Arms) → Plan → Result (CopiesArms host g depth olds)
+        arms_of depth (arm keys old olds) plan = do
+          new ← body_of depth old plan
+          news ← arms_of depth olds new.1
+          some ((arm keys new.0.0 news.0.0, copy_arm new.0.1 news.0.1), news.1)
+        arms_of depth (otherwise old) plan = do
+          new ← body_of depth old plan
+          some ((otherwise new.0.0, copy_otherwise new.0.1), new.1)

@@ -1,0 +1,117 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- New for ARM64.
+
+-- Propagation through a whole function.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌/◌
+from RattleDenotation.Context use Context
+from RattleLanguage.Syntax use Function, Ty, local_types
+from RattleMiniPasses.Copier use Finding
+from RattleMiniPasses.Known use held_first, start
+from RattleMiniPasses.Lookup use Tree, at, count, flatten, found, is_sized, leaf, node
+from RattleMiniPasses.Walk use Step, body_of, ends, goes
+from RattleMirOptimizer.Operands use with_body
+from RattleMirOptimizer.Propagate use IsPropagation
+from native.Bool use eqb, eqb-eq-true_iff
+from native.List use get_elem?, length
+from std.Bool use cond, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, ◌∙◌, ◌≡◌
+
+-- ## The locals' types as a tree
+
+mod _ {A : Type 0} where
+  abbrev with_own : Tree A × List A → (List A → Tree A × List A) → Tree A × List A
+  with_own (lower, []) _ = (lower, [])
+  with_own (lower, own ∷ rest) more =
+      let it = more rest in (node lower (count lower) own it.0, it.1)
+
+  -- The first of these items as a tree of so many levels, and the others.
+  abbrev pub grown : (levels : ℕ) (items : List A) → Tree A × List A
+  grown zero items = (leaf, items)
+  grown (suc levels) items = with_own (grown levels items) (grown levels)
+
+  abbrev IsWhole : List A → Tree A × List A → Type 0
+  IsWhole items it = flatten it.0 it.1 ≡ items
+
+  still_whole : (items : List A) (it : Tree A × List A) (more : List A → Tree A × List A)
+      → IsWhole items it
+      → ((rest : List A) → IsWhole rest (more rest))
+      → IsWhole items (with_own it more)
+  still_whole _ (_, []) _ same _ = same
+  still_whole _ (lower, own ∷ rest) _ same others =
+      ap (λ later. flatten lower (own ∷ later)) (others rest) ∙ same
+
+  pub is_grown : (levels : ℕ) (items : List A) → IsWhole items (grown levels items)
+  is_grown zero _ = refl
+  is_grown (suc levels) items =
+      still_whole items (grown levels items) (grown levels) (is_grown levels items)
+        (is_grown levels)
+
+  still_sized : (it : Tree A × List A) (more : List A → Tree A × List A)
+      → is_sized it.0 ≡ true
+      → ((rest : List A) → is_sized (more rest).0 ≡ true)
+      → is_sized (with_own it more).0 ≡ true
+  still_sized (_, []) _ low _ = low
+  still_sized (lower, _ ∷ rest) _ low others =
+      λ i. (eqb-eq-true_iff (count lower) (count lower)).1 refl i && (low i && others rest i)
+
+  pub sized : (levels : ℕ) (items : List A) → is_sized (grown levels items).0 ≡ true
+  sized zero _ = refl
+  sized (suc levels) items =
+      still_sized (grown levels items) (grown levels) (sized levels items) (sized levels)
+
+  -- Finds an item by its place, with the proof.
+  abbrev finder : (levels : ℕ) (items : List A) (x : ℕ) → Finding λ it. get_elem? items x ≡ some it
+  finder levels items = let tree = grown levels items in λ x. at_place (at tree.0 x) refl
+    where
+      at_place : {x : ℕ} (own : Option A)
+          → at (grown levels items).0 x ≡ own
+          → Finding λ it. get_elem? items x ≡ some it
+      at_place none _ = none
+      at_place {x} (some it) p = some (it,
+          subst (λ all. get_elem? all x ≡ some it) (is_grown levels items)
+            (found _ _ (sized levels items) x p))
+
+-- Enough levels for so many items.
+abbrev pub levels_for : ℕ → ℕ
+levels_for count = go 64 count
+  where
+    go : (most rest : ℕ) → ℕ
+    go zero _ = 0
+    go (suc most) rest = cond (eqb rest 0) 0 (suc (go most (rest / 2)))
+
+pub nothing_more : {A : Type 0} (items : List A) → items ≡ items ++ []
+nothing_more [] = refl
+nothing_more (it ∷ rest) = ap (λ later. it ∷ later) (nothing_more rest)
+
+abbrev pub propagated : (context : Context) (f : Function) → Finding (IsPropagation context f [])
+propagated context f = done (
+    body_of context types (local_types (with_body f [] f.body))
+      (ap (λ later. f.parameters ++ later) (nothing_more f.variables)) (length types) refl
+      (finder levels types) f.body [] [] (start levels) (held_first levels) tt λ _ _. tt)
+  where
+    types : List Ty
+    types = local_types f
+
+    levels : ℕ
+    levels = levels_for (length types)
+
+    done :
+        Option (
+          Step context types
+            (local_types (with_body f [] f.body))
+            (ap (λ later. f.parameters ++ later) (nothing_more f.variables))
+            (length types)
+            refl
+            (finder levels types)
+            (RattleMiniPasses.Marks.Assigns f.body)
+            [] [] f.body)
+        → Finding (IsPropagation context f [])
+    done none = none
+    done (some (ends new p)) = some (new, record { has_layouts = refl; ending = none; of_body = p })
+    done (some (goes new _ last _ _ p)) =
+        some (new, record { has_layouts = refl; ending = some last; of_body = p })

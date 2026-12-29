@@ -1,0 +1,153 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- New for ARM64.
+
+-- What is proved of a program holds of the executable that the backend makes of another one, if each
+-- behavior of that one is one of the program's: `RattleMiniProof.Theorem` with optimized MIR in
+-- between.
+
+from Prim.Native.Nat use ℕ
+from Rattle.link.specs.Loading use ProcessImage
+from Rattle.linux.specs.Claim use MeetsClaim, source_of
+from Rattle.linux.specs.Executable use config_at
+from Rattle.linux.specs.Inputs use HasInputs
+from Rattle.linux.specs.Lemmas.Claim use Behaves, behaves, keeps_to_claim, source_is_safe
+from Rattle.linux.specs.Lemmas.OnArm use process_runs_well
+use RattleBehavior.Behavior as Given
+from RattleBehavior.Behavior use Behavior, HangingCalls
+from RattleBehavior.Budget use RuntimeConfig
+from RattleBehavior.Proofs.Locals use HasNoMoreLocals
+from RattleDenotation.Program use Program
+from RattleFunction.Processor use Processor
+from RattleGuarantees.Crates use CrateCode, link
+from RattleGuarantees.Guarantee use Claim, main_call
+from RattleGuarantees.Verified use IsVerified
+from RattleInstances.Behavior use IsSafe
+from RattleInstances.Declaring use plain_source
+from RattleInstances.Proofs.ToMir use was_safe
+from RattleLanguage.Limits use CompilationConfig
+from RattleLanguage.Syntax use FunctionId, StaticId
+from RattleLanguage.Target use aarch64
+from RattleLinux.SystemCalls use linux_calls
+from RattleLinuxInputs.Inputs use Inputs, linux_loader
+from RattleMini.Linker.Directory use Hints
+from RattleMini.Program use program_of, usual_config
+use RattleMini.Source as Compiled
+from RattleMiniProof.Link.Claim use file_from
+from RattleMiniProof.Theorem use AreComputed, RunWellOnArm, pieces_are_compiled, pieces_never_clash
+from RattleMirOptimizer.Inlined use Functions, with_functions
+from RattleMirOptimizer.Optimized use AreDerived
+from RattleMirOptimizer.Proofs.BlockIds.Linux use linux_ignores_ids
+from RattleMirOptimizer.Proofs.Optimized use optimizing_composes
+from RattleThreads.Machine use Host, Process
+from std.Bool use true
+from std.List use List
+from std.Logic use ∥∥₁_map
+from std.Path use refl, ◌≡◌
+
+-- What the theorems of Rattle's passes give, less what only x86-64's claim asks for.
+pub record Refines (main : FunctionId) (old new : Program) : Type 0 where
+  pub adds_no_locals : HasNoMoreLocals new.declarations old.declarations
+  pub replaces : (config : RuntimeConfig)
+      → Given.IsSafe (source_of config old main)
+      → Given.IsSafe (source_of config new main)
+        × ((may_hang : HangingCalls) (behavior : Behavior)
+            → Given.Allows (source_of config new main) may_hang behavior
+            → Given.Allows (source_of config old main) may_hang behavior)
+
+mod _ {κ μ} (source : Compiled.Source) (ids : List StaticId) (hints : Hints)
+    (limits : CompilationConfig) (crates : List CrateCode) (claim : Inputs → Claim {κ, μ})
+    (pieces : List (List ℕ)) (is_for_arm64 : source.declarations.target ≡ aarch64)
+    (refines : Refines source.main (link aarch64 limits linux_calls crates) (program_of source ids))
+    (verified : IsVerified aarch64 limits linux_calls linux_loader crates source.main claim)
+    (computed : AreComputed source ids hints pieces) where
+  abbrev old : Program
+  old = link aarch64 limits linux_calls crates
+
+  mod _ (locals_size : ℕ) {process : ProcessImage} {inputs : Inputs}
+      (has_inputs : HasInputs process inputs) where
+    abbrev given : RuntimeConfig
+    given = config_at inputs locals_size usual_config
+
+    abbrev new_source : Given.Source
+    new_source = source_of given (program_of source ids) source.main
+
+    replaced :
+        Given.IsSafe new_source
+        × ((may_hang : HangingCalls) (behavior : Behavior)
+            → Given.Allows new_source may_hang behavior
+            → Given.Allows (source_of given old source.main) may_hang behavior)
+    replaced =
+        refines.replaces given
+          (source_is_safe usual_config old source.main refl verified.correct locals_size has_inputs)
+
+    new_is_safe : IsSafe (plain_source new_source)
+    new_is_safe = was_safe new_source replaced.0
+
+    behaves_as_old : {processor : Processor} {host : Host processor} {first : Process processor}
+        → Behaves host new_source first
+        → Behaves host (source_of given old source.main) first
+    behaves_as_old own = record {
+      is_sound = own.is_sound;
+      is_shown = λ labels now steps seen looks.
+          ∥∥₁_map (own.is_shown labels now steps seen looks)
+            λ it. (it.0, replaced.1 (λ _ _. true) it.0 it.1, it.2);
+      is_allowed = λ may_hang run behavior begins looks.
+          replaced.1 may_hang behavior (own.is_allowed may_hang run behavior begins looks);
+    }
+
+  -- As `pieces_meet_claim`.
+  pub optimized_pieces_meet_claim : MeetsClaim usual_config old source.main claim (file_from pieces)
+  optimized_pieces_meet_claim =
+      let compiled =
+        (pieces_are_compiled source ids hints pieces is_for_arm64 computed).is_executable in
+      let size = compiled.locals_size in
+      record {
+        is_executable = compiled.is_executable;
+        locals_size = size;
+        locals_need_it = refines.adds_no_locals _ compiled.has_locals;
+        runs = λ process stack_limit inputs loaded has_inputs.
+            let (abi, host, is_host, follows) =
+              compiled.follows process stack_limit inputs loaded has_inputs in
+            let safe = new_is_safe size has_inputs in
+            (abi, host, is_host,
+              λ first is_first.
+                keeps_to_claim usual_config old source.main refl verified.correct size has_inputs
+                  is_first.is_new.is_running
+                  (behaves_as_old size has_inputs
+                    (behaves (new_source size has_inputs) safe (follows first is_first safe))));
+      }
+
+  -- As `pieces_run_well_on_arm`.
+  pub optimized_pieces_run_well_on_arm : RunWellOnArm limits crates source.main claim pieces
+  optimized_pieces_run_well_on_arm =
+      let (size, need, runs) = pieces_never_clash source ids hints pieces is_for_arm64 computed in
+      (size, refines.adds_no_locals _ need,
+        λ process stack_limit inputs loaded has_inputs.
+          let (abi, host, is_host, writable_is_loaded, shows) =
+            runs process stack_limit inputs loaded has_inputs in
+          let safe = new_is_safe size has_inputs in
+          (abi, host, is_host,
+            λ first is_first.
+              let (follows, apart) = shows first is_first safe in
+              process_runs_well usual_config old source.main refl verified.correct has_inputs
+                loaded.are_bytes is_host writable_is_loaded is_first
+                (behaves_as_old size has_inputs (behaves (new_source size has_inputs) safe follows))
+                apart))
+
+-- ## What Rattle's passes over MIR make
+
+mod _ (limits : CompilationConfig) (crates : List CrateCode) (main : FunctionId) where
+  abbrev linked : Program
+  linked = link aarch64 limits linux_calls crates
+
+  pub by_optimizing : (functions : Functions)
+      → AreDerived linked functions
+      → Refines main linked (with_functions linked functions)
+  by_optimizing functions it = record {
+    adds_no_locals = λ _ needed. needed;
+    replaces = λ config.
+        optimizing_composes config linked functions (main_call main) it (λ _. refl)
+          linux_ignores_ids;
+  }

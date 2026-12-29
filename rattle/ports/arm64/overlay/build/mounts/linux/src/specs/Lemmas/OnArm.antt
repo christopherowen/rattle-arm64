@@ -25,7 +25,7 @@ from Rattle.linux.specs.Lemmas.Beside use
     IsAlwaysSound, IsInKernel, IsRight, IsSameTask, IsThere, Shared
 from Rattle.linux.specs.Lemmas.Calls use same_ready
 from Rattle.linux.specs.Lemmas.Carries use Reached, reach
-from Rattle.linux.specs.Lemmas.Claim use keeps_to_claim, starts_safe
+from Rattle.linux.specs.Lemmas.Claim use Behaves, keeps_to_claim
 from Rattle.linux.specs.Lemmas.Fences use IsFineTask, fine
 from Rattle.linux.specs.Lemmas.HandsOver use hands_over
 from Rattle.linux.specs.Lemmas.Kernel use shares_no_service
@@ -43,8 +43,6 @@ from RattleDenotation.Program use Program
 from RattleFunction.Processor use Processor
 from RattleGuarantees.Guarantee use Claim
 from RattleGuarantees.Verified use IsCorrectForAllInputs
-from RattleInstances.Behavior use IsSafe
-from RattleInstances.Declaring use plain_source
 from RattleLanguage.Syntax use FunctionId
 from RattleLinux.SystemCalls use linux_calls
 from RattleLinuxInputs.Inputs use Inputs, linux_loader
@@ -55,7 +53,7 @@ from RattleThreads.Kernel use Kernel, Service
 from RattleThreads.Machine use
     Host, Label, Process, Task, absent, begins, by_user, executing, in_kernel, is_new, ready,
     with_task
-from RattleThreads.Runs use FollowsSource, IsSound, ProcessSteps
+from RattleThreads.Runs use IsSound, ProcessSteps
 from RattleThreads.Start use IsNew
 from native.Decide use ℕ_discrete
 from std.Bool use Bool, false, true
@@ -338,21 +336,16 @@ pub process_runs_well {κ μ} :
     → IsHostOf process stack_limit host
     → ((address : ℕ) → host.is_loaded_writable address ≡ true → host.is_loaded address ≡ true)
     → IsFirst process first
-    → (IsSafe (plain_source (source_of (config_at inputs locals_size config) program main))
-        → FollowsSource host
-            (plain_source (source_of (config_at inputs locals_size config) program main))
-            first
-          × StaysApart host first)
+    → Behaves host (source_of (config_at inputs locals_size config) program main) first
+    → StaysApart host first
     → RunsWellOnArm host
         (source_of (config_at inputs locals_size config) program main)
         (claim inputs)
         first
 process_runs_well config program main {locals_size = size} {abi = abi} {host} {first} on_linux
-      is_correct has_inputs are_bytes is_host writable_is_loaded is_first shows =
-    let (follows, apart) =
-      shows (starts_safe config program main on_linux is_correct size has_inputs) in
+      is_correct has_inputs are_bytes is_host writable_is_loaded is_first does apart =
     let (well, may_show) =
       keeps_to_claim config program main on_linux is_correct size has_inputs
-        is_first.is_new.is_running follows in
+        is_first.is_new.is_running does in
     let right = starts_right is_host is_first are_bytes writable_is_loaded well.is_sound in
     runs_well_on_arm right (only_main is_first.is_new) well.keeps may_show apart

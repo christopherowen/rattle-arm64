@@ -1,0 +1,527 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- New for ARM64.
+
+-- Operands, places and rvalues with what is known put in, each with the proof that it means the
+-- same.
+
+from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleDenotation.Context use Context, concrete, type_layout
+from RattleDenotation.Expressions use needed_align
+from RattleIntegers.Integer use pos
+from RattleLanguage.Options use ◌>>=◌
+from RattleLanguage.Syntax use
+    BinaryOp, FunctionRef, GenericArg, Local, Mask, Operand, Place, Rvalue, Ty, UnaryOp, VectorOp,
+    add, address_of, align_from, align_of, all_ones_if, binary, bit_and, bit_cast, bit_or, bit_xor,
+    bool, c_function_pointer, cast, choose_bits, const_value, constant, construct, copy, deref, div,
+    each_lane, element_of, extract, field_of, first_lanes, fold, from_array, from_table, function,
+    function_pointer, further, gather, get_lane, indirect, indirect_c, int, intrinsic, is_same,
+    known, lane_indices, load, masked_load, masked_store, method, mul, mul_add, neg, operand,
+    reinterpret, rem, rounding_cast, saturating_cast, scatter, set_bits, set_lane, sha256_rounds,
+    sha256_schedule, shl, shr, shuffle, shuffle_by, size_from, size_of, static_pointer, strict, sub,
+    swizzle, table_part, table_pointer, thread_local_pointer, to_array, to_bitmask, to_bools,
+    top_bits, true_lanes, truncating_cast, u32, unaligned, unary, unit, usize, variant_at,
+    variant_of
+from RattleLanguage.Types use Concrete, a_const, compare_concrete, lookup, scalar
+from RattleLanguage.Value use fits, width
+from RattleMiniPasses.Copier use Finding, holds, inspect
+from RattleMiniPasses.Known use AllOf, Held, State, lasts, of
+from RattleMiniPasses.Sizes use align_folds, const_folds, size_folds
+from RattleMirOptimizer.Folding use
+    Computes, IsScalar, Scalar, a_bool, an_int, compared, computes_add, computes_and, computes_div,
+    computes_mul, computes_or, computes_rem, computes_shl, computes_shr, computes_sub, computes_xor,
+    extended, is_identity, may_wrap, rank, scalar_of
+from RattleMirOptimizer.Operands use
+    ArgumentBy, CalleeBy, EachBy, PlaceBy, RvalueBy, both_empty, both_next, in_address_of,
+    in_align_from, in_align_of, in_binary, in_bit_cast, in_c_function_pointer, in_cast,
+    in_choose_bits, in_const_value, in_construct, in_deref, in_element, in_extract, in_field,
+    in_function, in_function_pointer, in_further, in_indirect, in_indirect_c, in_intrinsic,
+    in_is_same, in_known, in_load, in_method, in_mul_add, in_operand, in_part, in_rounding_cast,
+    in_saturating_cast, in_size_from, in_size_of, in_static_pointer, in_table, in_table_pointer,
+    in_thread_local_pointer, in_truncating_cast, in_unaligned, in_unary, in_variant_at,
+    in_variant_of
+from RattleMirOptimizer.Proofs.Locals.Folding use
+    arithmetic_folds, cast_folds, comparison_folds, complement_folds, identity_folds,
+    negation_folds, truncation_folds
+from RattleMirOptimizer.Proofs.Locals.Numbers use word_of
+from RattleMirOptimizer.Propagate use
+    Composed, Fact, Facts, FoldsTo, IsPlaceOf, Knows, Replaced, Simplifies, Yields, by_fact,
+    by_itself, by_unit, composed_address, composed_load, composed_variant, equals, folded,
+    from_address, from_pointer, has_field, has_variant, known_field, known_variant, points_to,
+    stays, then_element, then_field, then_further, then_known_element, then_unaligned,
+    type_of_place, yields_equal, yields_field, yields_pointer, yields_variant
+from RattleMirOptimizer.Vectors use
+    SameMask, SameVector, same_all_ones_if, same_each_lane, same_first_lanes, same_fold,
+    same_from_array, same_gather, same_get_lane, same_lane_indices, same_masked_load,
+    same_masked_store, same_reinterpret, same_scatter, same_select, same_set_bits, same_set_lane,
+    same_sha256_rounds, same_sha256_schedule, same_shuffle, same_shuffle_by, same_swizzle,
+    same_to_array, same_to_bitmask, same_to_bools, same_top_bits, same_true_lanes
+from native.Bool use eqb, eqb-eq-true_iff, leb, leb-eq-true_iff, ltb, ltb-eq-true_iff
+from native.List use get_elem?, length
+from std.Bool use cond, true
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, subst₂, sym, ◌∙◌, ◌≡◌
+
+-- ## Tests
+
+abbrev pub if_equal : (a b : ℕ) → Option (a ≡ b)
+if_equal a b = do p ← holds (eqb a b); some ((eqb-eq-true_iff a b).0 p)
+
+abbrev if_less : (a b : ℕ) → Option (a < b)
+if_less a b = do p ← holds (ltb a b); some ((ltb-eq-true_iff a b).0 p)
+
+abbrev if_most : (a b : ℕ) → Option (a ≤ b)
+if_most a b = do p ← holds (leb a b); some ((leb-eq-true_iff a b).0 p)
+
+abbrev or_as : {A : Type 0} → Option A → A → A
+or_as (some it) _ = it
+or_as none other = other
+
+abbrev or_try : {A : Type 0} → Option A → Option A → Option A
+or_try (some it) _ = some it
+or_try none other = other
+
+-- ## Types and numbers
+
+mod _ (C : Context) where
+  abbrev pub if_alike : (a b : Concrete) → Option (a ≡ b)
+  if_alike a b = elim (compare_concrete a b) [ yes same ↦ some same | no _ ↦ none ]
+
+  abbrev aligned : (place : Place) → Option (needed_align place ≡ λ align. align)
+  aligned (deref _ _) = some refl
+  aligned (field_of place _ _) = aligned place
+  aligned (element_of place _) = aligned place
+  aligned (further place _) = aligned place
+  aligned (unaligned _) = none
+
+  -- The type at this place is that one, so what is there may be read as it.
+  abbrev is_place_of : (place : Place) (ty : Ty) → Option (IsPlaceOf C place ty)
+  is_place_of place ty = do
+    is_aligned ← aligned place
+    inside ← inspect (type_of_place C place)
+    wanted ← inspect (concrete C ty)
+    same ← if_alike inside.0 wanted.0
+    some (record {
+      is_aligned = is_aligned;
+      has_type = λ own found. wanted.1 ∙ ap some (sym same) ∙ sym inside.1 ∙ found;
+    })
+
+  abbrev scalar_of_type : (own : Option Concrete) → Finding (IsScalar own)
+  scalar_of_type (some (scalar Ty.bool)) = some (record { width = 1; count = 2; sign = 0 }, a_bool)
+  scalar_of_type (some (scalar (Ty.int ty))) = do
+    narrow ← if_most (width ty) 64
+    some (scalar_of ty, an_int ty narrow)
+  scalar_of_type _ = none
+
+  abbrev Folded : Rvalue → Type 0
+  Folded e = Option ((a : Operand) × FoldsTo C e a)
+
+  abbrev computed :
+      (it : Scalar) (a b : ℕ) (operator : BinaryOp) → Finding (Computes it a b operator)
+  computed it a b (add mode) = do p ← holds (may_wrap mode); some (_, computes_add mode p)
+  computed it a b (sub mode) = do p ← holds (may_wrap mode); some (_, computes_sub mode p)
+  computed it a b (mul mode) = do p ← holds (may_wrap mode); some (_, computes_mul mode p)
+  computed it a b (shl mode) = do p ← if_less b it.width; some (_, computes_shl mode p)
+  computed it a b (shr mode) = do
+    p ← if_less b it.width
+    q ← if_equal it.sign 0
+    some (_, computes_shr mode p q)
+  computed it a b (div strict) = do q ← if_equal it.sign 0; some (_, computes_div q)
+  computed it a b (rem strict) = do q ← if_equal it.sign 0; some (_, computes_rem q)
+  computed it a b bit_and = some (_, computes_and)
+  computed it a b bit_or = some (_, computes_or)
+  computed it a b bit_xor = some (_, computes_xor)
+  computed _ _ _ _ = none
+
+  abbrev of_two_numbers : (operator : BinaryOp) (ty left right : Ty) (a b : ℕ)
+      → Folded (binary operator ty (constant left a) (constant right b))
+  of_two_numbers operator ty left right a b = do
+    it ← scalar_of_type (concrete C ty)
+    or_try
+        (do
+          truth ← inspect (compared operator (rank it.0 a) (rank it.0 b))
+          some (constant bool (cond truth.0 1 0),
+              comparison_folds C ty it.0 it.1 operator left right a b truth.0 truth.1))
+        do
+          bits ← computed it.0 a b operator
+          small ← if_less bits.0 it.0.count
+          some (constant ty bits.0,
+              arithmetic_folds C ty it.0 it.1 operator left right a b bits.0 bits.1 small)
+
+  abbrev of_identity : (operator : BinaryOp) (ty right : Ty) (a : Operand) (b : ℕ)
+      → Folded (binary operator ty a (constant right b))
+  of_identity operator ty right a b = do
+    p ← holds (is_identity operator b)
+    it ← scalar_of_type (concrete C ty)
+    some (a, identity_folds C ty it.0 it.1 operator a right b p)
+
+  abbrev fold_binary :
+      (operator : BinaryOp) (ty : Ty) (a b : Operand) → Folded (binary operator ty a b)
+  fold_binary operator ty (constant left a) (constant right b) =
+      or_try (of_two_numbers operator ty left right a b)
+        (of_identity operator ty right (constant left a) b)
+  fold_binary operator ty (copy x) (constant right b) = of_identity operator ty right (copy x) b
+  fold_binary _ _ _ _ = none
+
+  -- What needs no fact.
+  abbrev fold_rvalue : (e : Rvalue) → Folded e
+  fold_rvalue (binary operator ty a b) = fold_binary operator ty a b
+  fold_rvalue (unary UnaryOp.not ty (constant own a)) = do
+    it ← scalar_of_type (concrete C ty)
+    some (constant ty (it.0.count - 1 - a), complement_folds C ty it.0 it.1 own a)
+  fold_rvalue (unary neg ty (constant own a)) = do
+    it ← scalar_of_type (concrete C ty)
+    some (constant ty ((it.0.count - a) % it.0.count), negation_folds C ty it.0 it.1 own a)
+  fold_rvalue (size_of ty) = do
+    layout ← inspect (type_layout C ty)
+    small ← holds (fits (word_of C) (pos layout.0.size))
+    some (constant usize layout.0.size, size_folds C ty layout.0 layout.1 small)
+  fold_rvalue (align_of ty) = do
+    layout ← inspect (type_layout C ty)
+    small ← holds (fits (word_of C) (pos layout.0.align))
+    some (constant usize layout.0.align, align_folds C ty layout.0 layout.1 small)
+  fold_rvalue (const_value index) = const_of (lookup C.environment index) refl
+    where
+      const_of :
+          (own : Option Concrete) → lookup C.environment index ≡ own → Folded (const_value index)
+      const_of (some (a_const n)) found = do
+        small ← holds (fits (word_of C) (pos n))
+        some (constant usize n, const_folds C index n found small)
+      const_of _ _ = none
+  fold_rvalue (cast from to (constant own a)) = do
+    s ← scalar_of_type (concrete C from)
+    t ← scalar_of_type (concrete C to)
+    some (constant to (extended s.0 t.0 a), cast_folds C from s.0 s.1 to t.0 t.1 own a)
+  fold_rvalue (truncating_cast from to (constant own a)) = do
+    s ← scalar_of_type (concrete C from)
+    t ← scalar_of_type (concrete C to)
+    some (constant to (extended s.0 t.0 a), truncation_folds C from s.0 s.1 to t.0 t.1 own a)
+  fold_rvalue _ = none
+
+-- ## Operands
+
+mod _ (C : Context) (O : List Ty) (count : ℕ) (is_count : count ≡ length O)
+    (type_at : (x : Local) → Finding λ ty. get_elem? O x ≡ some ty) where
+  mod _ (S : State) (F : Facts) (held : Held S F) where
+    abbrev Told : Local → ℕ × Fact → Type 0
+    Told x it = lasts S x it ≡ true → Knows F x it.1
+
+    abbrev equal_in : (x : Local) (own : List (ℕ × Fact))
+        → AllOf (Told x) own
+        → Option ((a : Operand) × Knows F x (equals a))
+    equal_in _ [] _ = none
+    equal_in x ((time, equals a) ∷ rest) all =
+        or_try (do p ← holds (lasts S x (time, equals a)); some (a, all.0 p))
+          (equal_in x rest all.1)
+    equal_in x (_ ∷ rest) all = equal_in x rest all.1
+
+    abbrev place_in : (x : Local) (own : List (ℕ × Fact))
+        → AllOf (Told x) own
+        → Option ((place : Place) × Knows F x (points_to place))
+    place_in _ [] _ = none
+    place_in x ((time, points_to place) ∷ rest) all =
+        or_try (do p ← holds (lasts S x (time, points_to place)); some (place, all.0 p))
+          (place_in x rest all.1)
+    place_in x (_ ∷ rest) all = place_in x rest all.1
+
+    abbrev variant_in : (x : Local) (own : List (ℕ × Fact))
+        → AllOf (Told x) own
+        → Option ((variant : ℕ) × Knows F x (has_variant variant))
+    variant_in _ [] _ = none
+    variant_in x ((time, has_variant variant) ∷ rest) all =
+        or_try (do p ← holds (lasts S x (time, has_variant variant)); some (variant, all.0 p))
+          (variant_in x rest all.1)
+    variant_in x (_ ∷ rest) all = variant_in x rest all.1
+
+    abbrev field_in : (x : Local) (variant index : ℕ) (own : List (ℕ × Fact))
+        → AllOf (Told x) own
+        → Option ((a : Operand) × Knows F x (has_field variant index a))
+    field_in _ _ _ [] _ = none
+    field_in x variant index ((time, has_field v i a) ∷ rest) all =
+        or_try
+          (do
+            same ← if_equal i index
+            alike ← if_equal v variant
+            p ← holds (lasts S x (time, has_field v i a))
+            some (a, subst₂ (λ v i. Knows F x (has_field v i a)) alike same (all.0 p)))
+          (field_in x variant index rest all.1)
+    field_in x variant index (_ ∷ rest) all = field_in x variant index rest all.1
+
+    abbrev Same : Operand → Operand → Type 0
+    Same = Replaced O F
+
+    abbrev as_unit : (x : Local)
+        → Finding (λ ty. get_elem? O x ≡ some ty)
+        → Option ((b : Operand) × Same (copy x) b)
+    as_unit x (some (Ty.unit, p)) = some (constant unit 0, by_unit x p)
+    as_unit _ _ = none
+
+    abbrev pub operand_of : (a : Operand) → Finding (Same a)
+    operand_of (constant ty bits) = some (constant ty bits, by_itself (constant ty bits) refl)
+    operand_of (copy x) = do
+      p ← holds (ltb x count)
+      let below : x < length O = subst (λ n. x < n) is_count ((ltb-eq-true_iff x count).0 p)
+      some (
+          or_as
+            (or_try
+              (do
+                it ← equal_in x (of S x).facts (held.known x)
+                some (it.0, by_fact x it.0 below it.1))
+              (as_unit x (type_at x)))
+            (copy x, by_itself (copy x) ((ltb-eq-true_iff x (length O)).1 below)))
+
+    abbrev pub operands_of : (all : List Operand) → Finding (EachBy Same all)
+    operands_of [] = some ([], both_empty)
+    operands_of (a ∷ rest) = do
+      b ← operand_of a
+      others ← operands_of rest
+      some (b.0 ∷ others.0, both_next b.1 others.1)
+
+    abbrev pub place_of : (p : Place) → Finding (PlaceBy Same p)
+    place_of (deref a ty) = do b ← operand_of a; some (deref b.0 ty, in_deref ty b.1)
+    place_of (field_of p variant index) = do
+      q ← place_of p
+      some (field_of q.0 variant index, in_field variant index q.1)
+    place_of (element_of p a) = do
+      q ← place_of p
+      b ← operand_of a
+      some (element_of q.0 b.0, in_element q.1 b.1)
+    place_of (further p a) = do
+      q ← place_of p
+      b ← operand_of a
+      some (further q.0 b.0, in_further q.1 b.1)
+    place_of (unaligned p) = do q ← place_of p; some (unaligned q.0, in_unaligned q.1)
+
+    abbrev pub argument_of : (v : GenericArg) → Finding (ArgumentBy Same v)
+    argument_of (known i) = some (known i, in_known i)
+    argument_of (from_table a) = do b ← operand_of a; some (from_table b.0, in_table b.1)
+    argument_of (table_part a index) = do
+      b ← operand_of a
+      some (table_part b.0 index, in_part index b.1)
+
+    abbrev pub arguments_of : (all : List GenericArg) → Finding (EachBy (ArgumentBy Same) all)
+    arguments_of [] = some ([], both_empty)
+    arguments_of (v ∷ rest) = do
+      w ← argument_of v
+      others ← arguments_of rest
+      some (w.0 ∷ others.0, both_next w.1 others.1)
+
+    abbrev pub callee_of : (name : FunctionRef) → Finding (CalleeBy Same name)
+    callee_of (function id arguments) = do
+      others ← arguments_of arguments
+      some (function id others.0, in_function id others.1)
+    callee_of (method v trait index arguments) = do
+      w ← argument_of v
+      others ← arguments_of arguments
+      some (method w.0 trait index others.0, in_method trait index w.1 others.1)
+    callee_of (indirect a) = do b ← operand_of a; some (indirect b.0, in_indirect b.1)
+    callee_of (indirect_c a) = do b ← operand_of a; some (indirect_c b.0, in_indirect_c b.1)
+
+    abbrev pub rvalue_of : (e : Rvalue) → Finding (RvalueBy Same e)
+    rvalue_of (operand a) = do b ← operand_of a; some (operand b.0, in_operand b.1)
+    rvalue_of (unary op ty a) = do b ← operand_of a; some (unary op ty b.0, in_unary op ty b.1)
+    rvalue_of (binary op ty a b) = do
+      c ← operand_of a
+      d ← operand_of b
+      some (binary op ty c.0 d.0, in_binary op ty c.1 d.1)
+    rvalue_of (mul_add mode ty a b c) = do
+      a' ← operand_of a
+      b' ← operand_of b
+      c' ← operand_of c
+      some (mul_add mode ty a'.0 b'.0 c'.0, in_mul_add mode ty a'.1 b'.1 c'.1)
+    rvalue_of (cast from to a) = do b ← operand_of a; some (cast from to b.0, in_cast from to b.1)
+    rvalue_of (truncating_cast from to a) = do
+      b ← operand_of a
+      some (truncating_cast from to b.0, in_truncating_cast from to b.1)
+    rvalue_of (saturating_cast from to a) = do
+      b ← operand_of a
+      some (saturating_cast from to b.0, in_saturating_cast from to b.1)
+    rvalue_of (bit_cast from to a) = do
+      b ← operand_of a
+      some (bit_cast from to b.0, in_bit_cast from to b.1)
+    rvalue_of (rounding_cast mode from to a) = do
+      b ← operand_of a
+      some (rounding_cast mode from to b.0, in_rounding_cast mode from to b.1)
+    rvalue_of (choose_bits format a) = do
+      b ← operand_of a
+      some (choose_bits format b.0, in_choose_bits format b.1)
+    rvalue_of (construct ty variant fields) = do
+      others ← operands_of fields
+      some (construct ty variant others.0, in_construct ty variant others.1)
+    rvalue_of (extract a variant index) = do
+      b ← operand_of a
+      some (extract b.0 variant index, in_extract variant index b.1)
+    rvalue_of (variant_of a) = do b ← operand_of a; some (variant_of b.0, in_variant_of b.1)
+    rvalue_of (load p) = do q ← place_of p; some (load q.0, in_load q.1)
+    rvalue_of (address_of p) = do q ← place_of p; some (address_of q.0, in_address_of q.1)
+    rvalue_of (variant_at p) = do q ← place_of p; some (variant_at q.0, in_variant_at q.1)
+    rvalue_of (size_of ty) = some (size_of ty, in_size_of ty)
+    rvalue_of (align_of ty) = some (align_of ty, in_align_of ty)
+    rvalue_of (size_from v) = do w ← argument_of v; some (size_from w.0, in_size_from w.1)
+    rvalue_of (align_from v) = do w ← argument_of v; some (align_from w.0, in_align_from w.1)
+    rvalue_of (const_value i) = some (const_value i, in_const_value i)
+    rvalue_of (table_pointer i) = some (table_pointer i, in_table_pointer i)
+    rvalue_of (is_same v w) = do
+      v' ← argument_of v
+      w' ← argument_of w
+      some (is_same v'.0 w'.0, in_is_same v'.1 w'.1)
+    rvalue_of (function_pointer name) = do
+      other ← callee_of name
+      some (function_pointer other.0, in_function_pointer other.1)
+    rvalue_of (c_function_pointer id) = some (c_function_pointer id, in_c_function_pointer id)
+    rvalue_of (static_pointer id) = some (static_pointer id, in_static_pointer id)
+    rvalue_of (thread_local_pointer id) = some (thread_local_pointer id, in_thread_local_pointer id)
+    rvalue_of (intrinsic name arguments) = do
+      others ← operands_of arguments
+      some (intrinsic name others.0, in_intrinsic name others.1)
+
+    abbrev mask_of : (m : Mask) → Finding (SameMask Same m)
+    mask_of (true_lanes a) = do b ← operand_of a; some (true_lanes b.0, same_true_lanes b.1)
+    mask_of (top_bits a) = do b ← operand_of a; some (top_bits b.0, same_top_bits b.1)
+    mask_of (set_bits a) = do b ← operand_of a; some (set_bits b.0, same_set_bits b.1)
+    mask_of (first_lanes a) = do b ← operand_of a; some (first_lanes b.0, same_first_lanes b.1)
+
+    abbrev pub vector_of :
+        (operation : VectorOp) → Finding (SameVector Same (RvalueBy Same) operation)
+    vector_of (each_lane e) = do f ← rvalue_of e; some (each_lane f.0, same_each_lane f.1)
+    vector_of (all_ones_if e) = do f ← rvalue_of e; some (all_ones_if f.0, same_all_ones_if f.1)
+    vector_of lane_indices = some (lane_indices, same_lane_indices)
+    vector_of (VectorOp.select m a b) = do
+      n ← mask_of m
+      a' ← operand_of a
+      b' ← operand_of b
+      some (VectorOp.select n.0 a'.0 b'.0, same_select n.1 a'.1 b'.1)
+    vector_of (fold op a b) = do
+      a' ← operand_of a
+      b' ← operand_of b
+      some (fold op a'.0 b'.0, same_fold a'.1 b'.1)
+    vector_of (get_lane a b) = do
+      a' ← operand_of a
+      b' ← operand_of b
+      some (get_lane a'.0 b'.0, same_get_lane a'.1 b'.1)
+    vector_of (set_lane a b c) = do
+      a' ← operand_of a
+      b' ← operand_of b
+      c' ← operand_of c
+      some (set_lane a'.0 b'.0 c'.0, same_set_lane a'.1 b'.1 c'.1)
+    vector_of (shuffle a b indices) = do
+      a' ← operand_of a
+      b' ← operand_of b
+      some (shuffle a'.0 b'.0 indices, same_shuffle a'.1 b'.1)
+    vector_of (shuffle_by a b c) = do
+      a' ← operand_of a
+      b' ← operand_of b
+      c' ← operand_of c
+      some (shuffle_by a'.0 b'.0 c'.0, same_shuffle_by a'.1 b'.1 c'.1)
+    vector_of (swizzle block a b) = do
+      a' ← operand_of a
+      b' ← operand_of b
+      some (swizzle block a'.0 b'.0, same_swizzle a'.1 b'.1)
+    vector_of (to_bools m) = do n ← mask_of m; some (to_bools n.0, same_to_bools n.1)
+    vector_of (to_bitmask a) = do b ← operand_of a; some (to_bitmask b.0, same_to_bitmask b.1)
+    vector_of (from_array a) = do b ← operand_of a; some (from_array b.0, same_from_array b.1)
+    vector_of (to_array a) = do b ← operand_of a; some (to_array b.0, same_to_array b.1)
+    vector_of (reinterpret a) = do b ← operand_of a; some (reinterpret b.0, same_reinterpret b.1)
+    vector_of (masked_load m a b) = do
+      n ← mask_of m
+      a' ← operand_of a
+      b' ← operand_of b
+      some (masked_load n.0 a'.0 b'.0, same_masked_load n.1 a'.1 b'.1)
+    vector_of (gather m a b) = do
+      n ← mask_of m
+      a' ← operand_of a
+      b' ← operand_of b
+      some (gather n.0 a'.0 b'.0, same_gather n.1 a'.1 b'.1)
+    vector_of (masked_store m a b) = do
+      n ← mask_of m
+      a' ← operand_of a
+      b' ← operand_of b
+      some (masked_store n.0 a'.0 b'.0, same_masked_store n.1 a'.1 b'.1)
+    vector_of (scatter m a b) = do
+      n ← mask_of m
+      a' ← operand_of a
+      b' ← operand_of b
+      some (scatter n.0 a'.0 b'.0, same_scatter n.1 a'.1 b'.1)
+    vector_of (sha256_rounds a b) = do
+      a' ← operand_of a
+      b' ← operand_of b
+      some (sha256_rounds a'.0 b'.0, same_sha256_rounds a'.1 b'.1)
+    vector_of (sha256_schedule a) = do
+      b ← operand_of a
+      some (sha256_schedule b.0, same_sha256_schedule b.1)
+
+    -- ## Places and values
+
+    abbrev behind : (a : Operand) (ty : Ty) → Option ((q : Place) × Composed C F (deref a ty) q)
+    behind (copy x) ty = do
+      base ← place_in x (of S x).facts (held.known x)
+      fits_it ← is_place_of C base.0 ty
+      some (base.0, from_address x ty base.0 base.1 fits_it)
+    behind _ _ = none
+
+    abbrev pub compose : (p : Place) → (q : Place) × Composed C F p q
+    compose (deref a ty) = or_as (behind a ty) (deref a ty, from_pointer a ty)
+    compose (field_of p variant index) =
+        let q = compose p in (field_of q.0 variant index, then_field variant index q.1)
+    compose (element_of p (constant usize index)) =
+        let q = compose p in (field_of q.0 0 index, then_known_element index q.1)
+    compose (element_of p a) = let q = compose p in (element_of q.0 a, then_element a q.1)
+    compose (further p a) = let q = compose p in (further q.0 a, then_further a q.1)
+    compose (unaligned p) = let q = compose p in (unaligned q.0, then_unaligned q.1)
+
+    abbrev Simpler : Rvalue → Type 0
+    Simpler e = (f : Rvalue) × Simplifies C F e f
+
+    abbrev by_folding : (e : Rvalue) → Simpler e
+    by_folding e =
+        or_as (do it ← fold_rvalue C e; some (operand it.0, folded e it.0 it.1)) (e, stays e)
+
+    abbrev pub simplify : (e : Rvalue) → Simpler e
+    simplify (extract (copy x) variant index) =
+        or_as
+          (do
+            it ← field_in x variant index (of S x).facts (held.known x)
+            some (operand it.0, known_field x variant index it.0 it.1))
+          (_, stays _)
+    simplify (variant_of (copy x)) =
+        or_as
+          (do
+            it ← variant_in x (of S x).facts (held.known x)
+            small ← if_less it.0 (2 ^ 32)
+            some (operand (constant (int u32) it.0), known_variant x it.0 it.1 small))
+          (_, stays _)
+    simplify (load p) = let q = compose p in (load q.0, composed_load q.1)
+    simplify (address_of p) = let q = compose p in (address_of q.0, composed_address q.1)
+    simplify (variant_at p) = let q = compose p in (variant_at q.0, composed_variant q.1)
+    simplify e = by_folding e
+
+    -- ## What an assignment teaches
+
+    abbrev New : Rvalue → Type 0
+    New e = List ((fact : Fact) × Yields C F e fact)
+
+    -- The fields from this one on.
+    abbrev fields_from :
+        (ty : Ty) (variant : ℕ) (all : List Operand) (index : ℕ) (rest : List Operand)
+        → ((later : ℕ) (a : Operand)
+            → get_elem? rest later ≡ some a
+            → get_elem? all (later + index) ≡ some a)
+        → New (construct ty variant all)
+    fields_from _ _ _ _ [] _ = []
+    fields_from ty variant all index (a ∷ rest) at =
+        (has_field variant index a,
+          yields_field ty variant index all a
+            (subst (λ n. get_elem? all n ≡ some a) omega (at 0 a refl)))
+        ∷ fields_from ty variant all (suc index) rest
+            λ later b found. subst (λ n. get_elem? all n ≡ some b) omega (at (suc later) b found)
+
+    abbrev pub learn : (e : Rvalue) → New e
+    learn (operand a) = [ (equals a, yields_equal a) ]
+    learn (address_of place) = [ (points_to place, yields_pointer place) ]
+    learn (construct ty variant fields) =
+        (has_variant variant, yields_variant ty variant fields)
+        ∷ fields_from ty variant fields 0 fields
+            λ later a found. subst (λ n. get_elem? fields n ≡ some a) omega found
+    learn _ = []

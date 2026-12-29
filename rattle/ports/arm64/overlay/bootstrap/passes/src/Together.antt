@@ -1,0 +1,181 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- New for ARM64.
+
+-- Many finished functions together: the program with them in place of the old ones, where new ids
+-- stand for instances.
+
+from Prim.Native.Nat use ℕ
+from RattleDenotation.Program use Program, no_foreign_code
+from RattleGuarantees.Crates use with_id
+from RattleLanguage.Options use is_some
+from RattleLanguage.Syntax use Function, FunctionId
+from RattleLanguage.Value use Callee
+from RattleMini.Index use Index, empty, find, node
+from RattleMiniPasses.Grow use Finished
+from RattleMiniProof.Index use finds, index_of
+from RattleMirOptimizer.Copying use Instances
+from RattleMirOptimizer.Foreign use IsTame
+from RattleMirOptimizer.Inlined use Functions, origin
+from RattleMirOptimizer.Optimized use AreDerived, Derived
+from RattleTables.Table use IsIn
+from native.Bool use eqb, eqb-eq-true_iff, ltb
+from std.Bool use Bool, and-eq-true_iff, false, false≢true, not, true, ◌&&◌
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use refl, subst, sym, ◌∙◌, ◌≡◌
+
+mod _ {X : Type 0} (test : ℕ → X → Bool) where
+  -- Whether each entry of an index passes a test.
+  abbrev pub every : Index X → Bool
+  every empty = true
+  every (node lower id value higher) = test id (value tt) && (every lower && every higher)
+
+  pub each : (index : Index X)
+      → every index ≡ true
+      → (id : ℕ) (it : X) → find index id ≡ some it
+      → test id it ≡ true
+  unfolding find
+  each empty _ _ it absent = absurd (none-ne-some it absent)
+  each (node lower own value higher) passed id it p =
+      let (here, others) =
+        (and-eq-true_iff (test own (value tt)) (every lower && every higher)).0 passed in
+      let (low, high) = (and-eq-true_iff (every lower) (every higher)).0 others in
+      by_test (each lower low id it) (each higher high id it) here (eqb own id) refl (ltb id own) p
+    where
+      Found : Bool → Bool → Type 0
+      Found same less =
+          (elim same [
+            | true ↦ some (value tt)
+            | false ↦ elim less [ true ↦ find lower id | false ↦ find higher id ]
+          ])
+          ≡ some it
+
+      by_test :
+          (find lower id ≡ some it → test id it ≡ true)
+          → (find higher id ≡ some it → test id it ≡ true)
+          → test own (value tt) ≡ true
+          → (same : Bool) → eqb own id ≡ same
+          → (less : Bool) → Found same less
+          → test id it ≡ true
+      by_test _ _ here true same _ q =
+          sym (λ i. test ((eqb-eq-true_iff own id).0 same i) (some-injective (value tt) it q i))
+          ∙ here
+      by_test in_lower _ _ false _ true q = in_lower q
+      by_test _ in_higher _ false _ false q = in_higher q
+
+mod _ (source : Program) (callees : Index Callee) where
+  abbrev pub instances : Instances
+  instances = find callees
+
+  abbrev pub changed_by : List (Finished source instances) → List (FunctionId × Function)
+  changed_by = map λ (it : Finished source instances). (it.id, it.f)
+
+  -- Each new id is new, and the new program has a function for it.
+  abbrev pub is_new : Index Function → ℕ → Callee → Bool
+  is_new functions id _ = not (is_some (source.functions id)) && is_some (find functions id)
+
+  mod _ (all : List (FunctionId × Function)) (is_all : source.functions ≡ with_id all) where
+    abbrev ids : List (Finished source instances) → List FunctionId
+    ids = map λ (it : Finished source instances). it.id
+
+    abbrev pub Found : Functions → FunctionId → Type 0
+    Found functions id =
+        (f : Function) × (functions id ≡ some f)
+        × Derived source instances (origin (instances id) id) f
+
+    pub found : (items : List (Finished source instances)) (id : FunctionId)
+        → IsIn id (ids items)
+        → Found (with_id (changed_by items ++ all)) id
+    found [] _ absent = absurd absent
+    found (it ∷ rest) id is_in = by_test (found rest id) (eqb it.id id) refl
+      where
+        Here : Bool → Type 0
+        Here test =
+            (f : Function) × ((elim test [
+              | true ↦ some it.f
+              | false ↦ with_id (changed_by rest ++ all) id
+            ])
+              ≡ some f)
+            × Derived source instances (origin (instances id) id) f
+
+        by_test :
+            (IsIn id (ids rest) → Found (with_id (changed_by rest ++ all)) id)
+            → (test : Bool) → eqb it.id id ≡ test
+            → Here test
+        by_test _ true same = (it.f, refl,
+            subst (λ own. Derived source instances (origin (instances own) own) it.f)
+              ((eqb-eq-true_iff it.id id).0 same) it.derived)
+        by_test later false differs = later (elim is_in [
+          | inl p ↦ absurd (false≢true (sym differs ∙ (eqb-eq-true_iff it.id id).1 (sym p)))
+          | inr below ↦ below
+        ])
+
+    pub unchanged : (items : List (Finished source instances)) (id : FunctionId)
+        → IsIn id (ids items) ⊎ (with_id (changed_by items ++ all) id ≡ with_id all id)
+    unchanged [] _ = inr refl
+    unchanged (it ∷ rest) id = by_test (eqb it.id id) refl (unchanged rest id)
+      where
+        by_test : (test : Bool)
+            → eqb it.id id ≡ test
+            → IsIn id (ids rest) ⊎ (with_id (changed_by rest ++ all) id ≡ with_id all id)
+            → IsIn id (ids (it ∷ rest))
+              ⊎ ((elim test [ true ↦ some it.f | false ↦ with_id (changed_by rest ++ all) id ])
+                  ≡ with_id all id)
+        by_test true same _ = inl (inl (sym ((eqb-eq-true_iff it.id id).0 same)))
+        by_test false _ (inl later) = inl (inr later)
+        by_test false _ (inr p) = inr p
+
+    is_nothing : {A : Type 0} (it : Option A) → not (is_some it) ≡ true → it ≡ none
+    is_nothing none _ = refl
+    is_nothing (some _) absent = absurd (false≢true absent)
+
+    is_there : {A : Type 0} (it : Option A) → is_some it ≡ true → it ≡ none → ⊥
+    is_there none absent _ = false≢true absent
+    is_there (some a) _ absent = none-ne-some a (sym absent)
+
+    mod _ (items : List (Finished source instances)) (functions : Index Function)
+        (is_index : functions ≡ index_of (changed_by items ++ all))
+        (are_new : every (is_new functions) callees ≡ true) where
+      about : (id : FunctionId) (callee : Callee)
+          → instances id ≡ some callee
+          → (source.functions id ≡ none) × ((with_id (changed_by items ++ all) id ≡ none) → ⊥)
+      about id callee p =
+          let passed = each (is_new functions) callees are_new id callee p in
+          let (absent, present) =
+            (and-eq-true_iff (not (is_some (source.functions id))) (is_some (find functions id))).0
+              passed in
+          (is_nothing (source.functions id) absent,
+            λ gone.
+              is_there (find functions id) present
+                ((λ i. finds (changed_by items ++ all) is_index i id) ∙ gone))
+
+      is_plain : (id : FunctionId)
+          → with_id (changed_by items ++ all) id ≡ with_id all id
+          → (own : Option Callee) → instances id ≡ own
+          → instances id ≡ none
+      is_plain _ _ none p = p
+      is_plain id same (some callee) p =
+          let (absent, present) = about id callee p in
+          absurd (present (same ∙ (λ i. sym is_all i id) ∙ absent))
+
+      pub all_derived :
+          IsTame source.foreign
+          → ((id : FunctionId) → source.foreign id ≡ no_foreign_code id)
+          → AreDerived source (with_id (changed_by items ++ all))
+      all_derived is_tame no_code = record {
+        instances = instances;
+        are_new = λ id callee p. (about id callee p).0;
+        are_unused = λ id _ _. no_code id;
+        changed = ids items;
+        shared = [];
+        others = λ id. elim (unchanged items id) [
+          | inl is_in ↦ inl is_in
+          | inr same ↦ inr (is_plain id same (instances id) refl, inr (same ∙ λ i. sym is_all i id))
+        ];
+        derived = found items;
+        still_shared = λ _ absent. absurd absent;
+        is_tame = is_tame;
+      }

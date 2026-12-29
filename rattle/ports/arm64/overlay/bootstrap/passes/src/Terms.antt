@@ -1,0 +1,76 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- New for ARM64.
+
+-- Which term of the new function stands for the same as each term of an old one. A list says so,
+-- and each is compared once.
+
+from Prim.Native.Nat use suc, zero, ℕ
+from RattleDenotation.Context use Context
+from RattleLanguage.Types use Concrete, Environment, lookup
+from RattleMiniPasses.Copier use Finding
+from RattleMiniPasses.Lookup use at, found
+from RattleMiniPasses.Propagate use grown, is_grown, levels_for, sized
+from RattleMiniPasses.Propagator use if_alike
+from native.List use get_elem?, length
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, ◌∙◌, ◌≡◌
+
+mod _ (context : Context) where
+  abbrev if_both : (a b : Option Concrete) → Option (a ≡ b)
+  if_both (some a) (some b) = elim (if_alike context a b) [
+    | some same ↦ some (ap some same)
+    | none ↦ none
+  ]
+  if_both _ _ = none
+
+  -- A term's value, and the term that stands for the same here.
+  abbrev Matched : Type 0
+  Matched = (own : Option Concrete) × Finding λ j. own ≡ lookup context.environment j
+
+  abbrev match_with : (own : Option Concrete) (j : ℕ) → Matched
+  match_with own j = (own,
+      elim (if_both own (lookup context.environment j)) [
+        | some same ↦ some (j, same)
+        | none ↦ none
+      ])
+
+  abbrev matched : Environment → List ℕ → List Matched
+  matched (own ∷ rest) (j ∷ others) = match_with own j ∷ matched rest others
+  matched _ _ = []
+
+  own_value : (terms : Environment) (hints : List ℕ) (i : ℕ) (it : Matched)
+      → get_elem? (matched terms hints) i ≡ some it
+      → lookup terms i ≡ it.0
+  own_value [] _ _ it never = absurd (none-ne-some it never)
+  own_value (_ ∷ _) [] _ it never = absurd (none-ne-some it never)
+  own_value (own ∷ _) (j ∷ _) zero it p =
+      ap (λ (own : Matched). own.0) (some-injective (match_with own j) it p)
+  own_value (_ ∷ rest) (_ ∷ others) (suc i) it p = own_value rest others i it p
+
+  pub in_tree : (terms : Environment) (hints : List ℕ) (i : ℕ) (it : Matched)
+      → at (grown (levels_for (length hints)) (matched terms hints)).0 i ≡ some it
+      → lookup terms i ≡ it.0
+  in_tree terms hints i it p =
+      let items = matched terms hints in
+      let levels = levels_for (length hints) in
+      own_value terms hints i it (
+        subst (λ all. get_elem? all i ≡ some it) (is_grown levels items)
+          (found _ _ (sized levels items) i p))
+
+  abbrev SameHere : Environment → ℕ → ℕ → Type 0
+  SameHere terms i j = lookup terms i ≡ lookup context.environment j
+
+  abbrev pub matcher : (terms : Environment) (hints : List ℕ) (i : ℕ) → Finding (SameHere terms i)
+  matcher terms hints =
+      let tree = (grown (levels_for (length hints)) (matched terms hints)).0 in
+      λ i. at_place i (at tree i) (in_tree terms hints i)
+    where
+      at_place : (i : ℕ) (own : Option Matched)
+          → ((it : Matched) → own ≡ some it → lookup terms i ≡ it.0)
+          → Finding (SameHere terms i)
+      at_place _ none _ = none
+      at_place _ (some (_, none)) _ = none
+      at_place _ (some (own, some (j, same))) is_own = some (j, is_own _ refl ∙ same)

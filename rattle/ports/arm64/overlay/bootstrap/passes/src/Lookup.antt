@@ -1,0 +1,93 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- New for ARM64.
+
+-- A long list as a balanced tree, so that finding an element takes few steps.
+
+from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌-◌, ◌<◌
+from native.Bool use eqb, eqb-eq-true_iff, ltb, ltb-eq-true_iff
+from native.List use get_elem?
+from std.Bool use Bool, and-eq-true_iff, cond, false, false≢true, true, ◌&&◌
+from std.List use List, ◌∷◌
+from std.Option use Option, none, none-ne-some, some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+pub data Tree (A : Type 0) : Type 0 where
+  leaf : Tree A
+  node : (lower : Tree A) (size : ℕ) (own : A) (higher : Tree A) → Tree A  -- `size` counts `lower`
+
+mod _ {A : Type 0} where
+  abbrev pub at : Tree A → ℕ → Option A
+  at leaf _ = none
+  at (node lower size own higher) x =
+      cond (ltb x size) (at lower x) (cond (eqb x size) (some own) (at higher (x - suc size)))
+
+  -- Its elements, and then the others.
+  abbrev pub flatten : Tree A → List A → List A
+  flatten leaf rest = rest
+  flatten (node lower _ own higher) rest = flatten lower (own ∷ flatten higher rest)
+
+  abbrev pub count : Tree A → ℕ
+  count leaf = 0
+  count (node lower _ _ higher) = count lower + suc (count higher)
+
+  abbrev pub is_sized : Tree A → Bool
+  is_sized leaf = true
+  is_sized (node lower size _ higher) =
+      eqb size (count lower) && (is_sized lower && is_sized higher)
+
+  past : (tree : Tree A) (rest : List A) (y : ℕ)
+      → get_elem? (flatten tree rest) (count tree + y) ≡ get_elem? rest y
+  past leaf rest y = ap (get_elem? rest) omega
+  past (node lower _ own higher) rest y =
+      ap (get_elem? (flatten lower (own ∷ flatten higher rest))) omega
+      ∙ past lower (own ∷ flatten higher rest) (suc (count higher + y))
+      ∙ past higher rest y
+
+  pub found : (tree : Tree A) (rest : List A)
+      → is_sized tree ≡ true
+      → (x : ℕ) {v : A} → at tree x ≡ some v
+      → get_elem? (flatten tree rest) x ≡ some v
+  found leaf _ _ _ {v} never = absurd (none-ne-some v never)
+  found (node lower size own higher) rest sized x {v} p =
+      let (same, others) = (and-eq-true_iff _ _).0 sized in
+      let is_size : size ≡ count lower = (eqb-eq-true_iff _ _).0 same in
+      let (low, high) = (and-eq-true_iff _ _).0 others in
+      by_test (found lower (own ∷ flatten higher rest) low x)
+        (found higher rest high (x - suc size)) is_size (ltb x size) refl p
+    where
+      at_or_past :
+          (at higher (x - suc size) ≡ some v
+            → get_elem? (flatten higher rest) (x - suc size) ≡ some v)
+          → ((x < size) → ⊥)
+          → (test : Bool) → eqb x size ≡ test
+          → cond test (some own) (at higher (x - suc size)) ≡ some v
+          → get_elem? (own ∷ flatten higher rest) (x - size) ≡ some v
+      at_or_past _ _ true same p =
+          let is_same : x ≡ size = (eqb-eq-true_iff x size).0 same in
+          let none_left : x - size ≡ 0 = omega in
+          ap (get_elem? (own ∷ flatten higher rest)) none_left ∙ p
+      at_or_past in_higher not_before false differs p =
+          let another : (x ≡ size) → ⊥ =
+            λ same. false≢true (sym differs ∙ (eqb-eq-true_iff x size).1 same) in
+          let one_more : x - size ≡ suc (x - suc size) = omega in
+          ap (get_elem? (own ∷ flatten higher rest)) one_more ∙ in_higher p
+
+      by_test :
+          (at lower x ≡ some v → get_elem? (flatten lower (own ∷ flatten higher rest)) x ≡ some v)
+          → (at higher (x - suc size) ≡ some v
+              → get_elem? (flatten higher rest) (x - suc size) ≡ some v)
+          → size ≡ count lower
+          → (test : Bool) → ltb x size ≡ test
+          → cond test (at lower x) (cond (eqb x size) (some own) (at higher (x - suc size)))
+            ≡ some v
+          → get_elem? (flatten lower (own ∷ flatten higher rest)) x ≡ some v
+      by_test in_lower _ _ true _ p = in_lower p
+      by_test _ in_higher is_size false late p =
+          let not_before : (x < size) → ⊥ =
+            λ early. false≢true (sym late ∙ (ltb-eq-true_iff x size).1 early) in
+          let here : x ≡ count lower + (x - size) = omega in
+          ap (get_elem? (flatten lower (own ∷ flatten higher rest))) here
+          ∙ past lower (own ∷ flatten higher rest) (x - size)
+          ∙ at_or_past in_higher not_before (eqb x size) refl p

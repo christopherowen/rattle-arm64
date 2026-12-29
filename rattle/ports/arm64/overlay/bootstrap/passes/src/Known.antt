@@ -1,0 +1,437 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- New for ARM64.
+
+-- What is known of the locals on the way through a body, so that looking a fact up takes few steps.
+--
+-- The rules speak about a list of facts, which nothing ever computes. The state has the same facts
+-- under their locals, each with the time when it was learned. A fact lasts as long as neither its
+-- local nor one that it mentions has been assigned since.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌≤◌
+from RattleLanguage.Syntax use
+    Local, Operand, Place, constant, copy, deref, element_of, field_of, further, unaligned
+from RattleMiniPasses.Facts use dropping, keeps, learns_nothing, was_kept
+from RattleMiniPasses.Table use
+    Table, entry, entry-elsewhere, entry-filled, entry-there, filled, put
+from RattleMirOptimizer.Propagate use
+    Assigned, Fact, Facts, Implies, Knows, equals, has_field, has_variant, ignores, operand_ignores,
+    place_ignores, points_to
+from native.Bool use eqb, eqb-eq-true_iff, leb, leb-eq-true_iff
+from native.List use get_elem?
+from std.Bool use Bool, and-eq-true_iff, cond, false, false≢true, not, true, ◌&&◌
+from std.List use List, [], map, ◌∷◌
+from std.Logic use inr, ◌⊎◌
+from std.Option use none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## Lists
+
+abbrev pub AllOf : {A : Type 0} → (A → Type 0) → List A → Type 0
+AllOf _ [] = Unit
+AllOf P (a ∷ rest) = P a × AllOf P rest
+
+all_of : {A : Type 0} {P Q : A → Type 0} (items : List A)
+    → ((a : A) → P a → Q a)
+    → AllOf P items
+    → AllOf Q items
+all_of [] _ _ = tt
+all_of (a ∷ rest) each all = (each a all.0, all_of rest each all.1)
+
+all_both : {A : Type 0} {P Q : A → Type 0} (items : List A)
+    → AllOf P items
+    → AllOf Q items
+    → AllOf (λ a. P a × Q a) items
+all_both [] _ _ = tt
+all_both (_ ∷ rest) p q = ((p.0, q.0), all_both rest p.1 q.1)
+
+all_mapped : {A B : Type 0} {P : A → Type 0} {Q : B → Type 0} (f : A → B) (items : List A)
+    → ((a : A) → P a → Q (f a))
+    → AllOf P items
+    → AllOf Q (map f items)
+all_mapped _ [] _ _ = tt
+all_mapped f (a ∷ rest) each all = (each a all.0, all_mapped f rest each all.1)
+
+-- ## What a fact mentions
+
+mod _ (test : Local → Bool) where
+  abbrev operand_by : Operand → Bool
+  operand_by (copy y) = test y
+  operand_by (constant _ _) = true
+
+  abbrev place_by : Place → Bool
+  place_by (deref a _) = operand_by a
+  place_by (field_of place _ _) = place_by place
+  place_by (element_of place a) = place_by place && operand_by a
+  place_by (further place a) = place_by place && operand_by a
+  place_by (unaligned place) = place_by place
+
+  -- Other facts are never learned.
+  abbrev pub fact_by : Fact → Bool
+  fact_by (equals a) = operand_by a
+  fact_by (points_to place) = place_by place
+  fact_by (has_variant _) = true
+  fact_by (has_field _ _ a) = operand_by a
+  fact_by _ = false
+
+mod _ (p q : Local → Bool) (each : (y : Local) → p y ≡ true → q y ≡ true) where
+  weaker_operand : (a : Operand) → operand_by p a ≡ true → operand_by q a ≡ true
+  weaker_operand (copy y) h = each y h
+  weaker_operand (constant _ _) _ = refl
+
+  weaker_place : (place : Place) → place_by p place ≡ true → place_by q place ≡ true
+  weaker_place (deref a _) h = weaker_operand a h
+  weaker_place (field_of place _ _) h = weaker_place place h
+  weaker_place (element_of place a) h =
+      let (first, second) = (and-eq-true_iff _ _).0 h in
+      (and-eq-true_iff _ _).1 (weaker_place place first, weaker_operand a second)
+  weaker_place (further place a) h =
+      let (first, second) = (and-eq-true_iff _ _).0 h in
+      (and-eq-true_iff _ _).1 (weaker_place place first, weaker_operand a second)
+  weaker_place (unaligned place) h = weaker_place place h
+
+  weaker : (fact : Fact) → fact_by p fact ≡ true → fact_by q fact ≡ true
+  weaker (equals a) h = weaker_operand a h
+  weaker (points_to place) h = weaker_place place h
+  weaker (has_variant _) _ = refl
+  weaker (has_field _ _ a) h = weaker_operand a h
+  weaker _ never = absurd (false≢true never)
+
+abbrev pub another : Local → Local → Bool
+another x y = not (eqb y x)
+
+mod _ (x : Local) where
+  ignoring_operand : (a : Operand) → operand_by (another x) a ≡ true → operand_ignores x a ≡ true
+  ignoring_operand (copy _) h = h
+  ignoring_operand (constant _ _) _ = refl
+
+  ignoring_place :
+      (place : Place) → place_by (another x) place ≡ true → place_ignores x place ≡ true
+  ignoring_place (deref a _) h = ignoring_operand a h
+  ignoring_place (field_of place _ _) h = ignoring_place place h
+  ignoring_place (element_of place a) h =
+      let (first, second) = (and-eq-true_iff _ _).0 h in
+      (and-eq-true_iff _ _).1 (ignoring_place place first, ignoring_operand a second)
+  ignoring_place (further place a) h =
+      let (first, second) = (and-eq-true_iff _ _).0 h in
+      (and-eq-true_iff _ _).1 (ignoring_place place first, ignoring_operand a second)
+  ignoring_place (unaligned place) h = ignoring_place place h
+
+  pub ignoring : (fact : Fact) → fact_by (another x) fact ≡ true → ignores x fact ≡ true
+  ignoring (equals a) h = ignoring_operand a h
+  ignoring (points_to place) h = ignoring_place place h
+  ignoring (has_variant _) _ = refl
+  ignoring (has_field _ _ a) h = ignoring_operand a h
+  ignoring _ never = absurd (false≢true never)
+
+-- ## Lists of facts
+
+pub later : {facts : Facts} {it : Local × Fact} {y : Local} {fact : Fact}
+    → Knows facts y fact
+    → Knows (it ∷ facts) y fact
+later known = record { position = suc known.position; found = known.found }
+
+pub same : {facts : Facts} → Implies facts facts
+same = record { has = λ _ _ known. known }
+
+pub through : {a b c : Facts} → Implies a b → Implies b c → Implies a c
+through first second = record { has = λ y fact known. first.has y fact (second.has y fact known) }
+
+-- Assigning the local leaves these facts as they are.
+pub record Fixed (x : Local) (facts : Facts) : Type 0 where
+  pub each : (y : Local) (fact : Fact) → Knows facts y fact → keeps x (y, fact) ≡ true
+
+pub still_fixed :
+    {x : Local} {more fewer : Facts} → Implies more fewer → Fixed x more → Fixed x fewer
+still_fixed implied fixed = record {
+  each = λ y fact known. fixed.each y fact (implied.has y fact known);
+}
+
+still : (x : Local) (facts : Facts) (y : Local) (fact : Fact)
+    → keeps x (y, fact) ≡ true
+    → (position : ℕ) → get_elem? facts position ≡ some (y, fact)
+    → Knows (dropping x facts) y fact
+still _ [] y fact _ _ never = absurd (none-ne-some (y, fact) never)
+still x (first ∷ rest) y fact kept position found =
+    by_test (λ earlier. still x rest y fact kept earlier) (keeps x first) refl position found
+  where
+    by_test :
+        ((earlier : ℕ) → get_elem? rest earlier ≡ some (y, fact) → Knows (dropping x rest) y fact)
+        → (test : Bool) → keeps x first ≡ test
+        → (position : ℕ) → get_elem? (first ∷ rest) position ≡ some (y, fact)
+        → Knows (cond test (first ∷ dropping x rest) (dropping x rest)) y fact
+    by_test _ true _ zero found = record { position = 0; found = found }
+    by_test _ false drops zero found =
+        absurd (false≢true (sym drops ∙ ap (keeps x) (some-injective first (y, fact) found) ∙ kept))
+    by_test before true _ (suc earlier) found = later (before earlier found)
+    by_test before false _ (suc earlier) found = before earlier found
+
+pub still_known : {x : Local} {facts : Facts} {y : Local} {fact : Fact}
+    → keeps x (y, fact) ≡ true
+    → Knows facts y fact
+    → Knows (dropping x facts) y fact
+still_known {x} {facts} {y} {fact} kept known = still x facts y fact kept known.position known.found
+
+pub fewer : {x : Local} {facts : Facts} → Implies facts (dropping x facts)
+fewer {x} {facts} = record {
+  has = λ y fact known. (was_kept x facts known.position (y, fact) known.found).1;
+}
+
+pub dropping_fixes : {x : Local} {facts : Facts} → Fixed x (dropping x facts)
+dropping_fixes {x} {facts} = record {
+  each = λ y fact known. (was_kept x facts known.position (y, fact) known.found).0;
+}
+
+-- The facts after an assignment, with what is new about the local.
+abbrev pub told : Local → List Fact → Facts → Facts
+told _ [] facts = facts
+told x (fact ∷ rest) facts = (x, fact) ∷ told x rest facts
+
+pub all_told : {x : Local} (news : List Fact) {facts : Facts} → Implies (told x news facts) facts
+all_told [] = same
+all_told (_ ∷ rest) = record { has = λ y fact known. later ((all_told rest).has y fact known) }
+
+pub assigned : {x : Local} {New : Fact → Type 0} {facts : Facts} (news : List Fact)
+    → AllOf (λ fact. (ignores x fact ≡ true) × New fact) news
+    → Assigned x New facts (told x news (dropping x facts))
+assigned [] _ = learns_nothing
+assigned {x} {New} {facts} (first ∷ rest) all = record {
+  each = λ y fact known. at (assigned rest all.1).each known.position y fact known.found;
+}
+  where
+    Known : Local → Fact → Type 0
+    Known y fact =
+        (ignores x fact ≡ true) × (((y ≡ x → ⊥) × Knows facts y fact) ⊎ ((y ≡ x) × New fact))
+
+    at :
+        ((y : Local) (fact : Fact) → Knows (told x rest (dropping x facts)) y fact → Known y fact)
+        → (position : ℕ) (y : Local) (fact : Fact)
+        → get_elem? ((x, first) ∷ told x rest (dropping x facts)) position ≡ some (y, fact)
+        → Known y fact
+    at _ zero y fact found =
+        subst (λ (it : Local × Fact). Known it.0 it.1) (some-injective (x, first) (y, fact) found)
+          (all.0.0, inr (refl, all.0.1))
+    at others (suc position) y fact found =
+        others y fact (record { position = position; found = found })
+
+-- ## States
+
+pub record Entry : Type 0 where
+  pub last : ℕ  -- when the local was assigned
+  pub facts : List (ℕ × Fact)
+
+abbrev nothing : Entry
+nothing = record { last = 0; facts = [] }
+
+pub record State : Type 0 where
+  now : ℕ
+  pub table : Table Entry
+
+abbrev pub of : State → Local → Entry
+of state = entry nothing state.table
+
+abbrev pub lasts : State → Local → ℕ × Fact → Bool
+lasts state y it = leb (of state y).last it.0 && fact_by (λ z. leb (of state z).last it.0) it.1
+
+pub record Held (state : State) (facts : Facts) : Type 0 where
+  pub known :
+      (y : Local) → AllOf (λ it. lasts state y it ≡ true → Knows facts y it.1) (of state y).facts
+  early : (y : Local)
+      → ((of state y).last ≤ state.now) × AllOf (λ it. it.0 ≤ state.now) (of state y).facts
+
+-- Nothing is known yet.
+abbrev pub start : (levels : ℕ) → State
+start levels = record { now = 0; table = filled nothing levels 0 }
+
+pub held_first : (levels : ℕ) → Held (start levels) []
+held_first levels = record {
+  known = λ y.
+      subst
+        (λ (it : Entry).
+          AllOf (λ (own : ℕ × Fact). lasts (start levels) y own ≡ true → Knows [] y own.1) it.facts)
+        (sym (entry-filled nothing levels 0 y)) tt;
+  early = λ y.
+      subst (λ (it : Entry). (it.last ≤ 0) × AllOf (λ (own : ℕ × Fact). own.0 ≤ 0) it.facts)
+        (sym (entry-filled nothing levels 0 y)) (omega, tt);
+}
+
+abbrev entry_with : ℕ → List Fact → Entry
+entry_with time news = record { last = time; facts = map (λ fact. (time, fact)) news }
+
+abbrev pub after : Local → List Fact → State → State
+after x news state = record {
+  now = suc state.now;
+  table = put x (entry_with (suc state.now) news) state.table;
+}
+
+pub held_after : {x : Local} {state : State} {facts : Facts} (news : List Fact)
+    → Held state facts
+    → Held (after x news state) (told x news (dropping x facts))
+held_after {x} {state} {facts} news held = record {
+  known = λ y. known_at y (eqb x y) refl;
+  early = λ y. early_at y (eqb x y) refl;
+}
+  where
+    here : of (after x news state) x ≡ entry_with (suc state.now) news
+    here = entry-there nothing x (entry_with (suc state.now) news) state.table
+
+    elsewhere : (y : Local) → eqb x y ≡ false → of (after x news state) y ≡ of state y
+    elsewhere y differs =
+        entry-elsewhere nothing x (entry_with (suc state.now) news) state.table y differs
+
+    After : Facts
+    After = told x news (dropping x facts)
+
+    each_new : (own : List Fact) → AllOf (λ fact. Knows (told x own (dropping x facts)) x fact) own
+    each_new [] = tt
+    each_new (first ∷ rest) = (record { position = 0; found = refl },
+        all_of rest (λ _ known. later known) (each_new rest))
+
+    differs_too : (z : Local) (test : Bool) → eqb z x ≡ test → eqb x z ≡ false → another x z ≡ true
+    differs_too z true equal differs = absurd (false≢true
+          (sym differs ∙ (eqb-eq-true_iff x z).1 (sym ((eqb-eq-true_iff z x).0 equal))))
+    differs_too _ false p _ = ap not p
+
+    -- A local that was assigned now is later than any fact from before.
+    not_after : (time : ℕ)
+        → time ≤ state.now
+        → (z : Local) → leb (of (after x news state) z).last time ≡ true
+        → (leb (of state z).last time ≡ true) × (another x z ≡ true)
+    not_after time is_early z is_old = by_test (eqb x z) refl
+      where
+        by_test : (test : Bool)
+            → eqb x z ≡ test
+            → (leb (of state z).last time ≡ true) × (another x z ≡ true)
+        by_test true equal =
+            let is_x : x ≡ z = (eqb-eq-true_iff x z).0 equal in
+            let its : (of (after x news state) z).last ≡ suc state.now =
+              subst (λ own. (of (after x news state) own).last ≡ suc state.now) is_x
+                λ i. (here i).last in
+            let below : (of (after x news state) z).last ≤ time = (leb-eq-true_iff _ _).0 is_old in
+            absurd omega
+        by_test false differs = (sym (λ i. leb (elsewhere z differs i).last time) ∙ is_old,
+            differs_too z (eqb z x) refl differs)
+
+    from_before : (y : Local) (it : ℕ × Fact)
+        → it.0 ≤ state.now
+        → (lasts state y it ≡ true → Knows facts y it.1)
+        → lasts (after x news state) y it ≡ true
+        → Knows After y it.1
+    from_before y (time, fact) is_early was_known still_lasts =
+        let (own, others) = (and-eq-true_iff _ _).0 still_lasts in
+        let (own_before, is_another) = not_after time is_early y own in
+        let old : lasts state y (time, fact) ≡ true =
+          (and-eq-true_iff _ _).1
+            (own_before, weaker _ _ (λ z h. (not_after time is_early z h).0) fact others) in
+        let ignored : ignores x fact ≡ true =
+          ignoring x fact (weaker _ _ (λ z h. (not_after time is_early z h).1) fact others) in
+        (all_told news).has y fact
+          (still_known ((and-eq-true_iff _ _).1 (is_another, ignored)) (was_known old))
+
+    known_at : (y : Local) (test : Bool)
+        → eqb x y ≡ test
+        → AllOf
+            (λ it. lasts (after x news state) y it ≡ true → Knows After y it.1)
+            (of (after x news state) y).facts
+    known_at y true equal =
+        subst
+          (λ own.
+            AllOf (λ it. lasts (after x news state) own it ≡ true → Knows After own it.1)
+              (of (after x news state) own).facts)
+          ((eqb-eq-true_iff x y).0 equal)
+          (subst
+            (λ (own : Entry).
+              AllOf (λ (it : ℕ × Fact). lasts (after x news state) x it ≡ true → Knows After x it.1)
+                own.facts)
+            (sym here) (all_mapped _ news (λ _ known _. known) (each_new news)))
+    known_at y false differs =
+        subst
+          (λ (own : Entry).
+            AllOf (λ (it : ℕ × Fact). lasts (after x news state) y it ≡ true → Knows After y it.1)
+              own.facts)
+          (sym (elsewhere y differs))
+          (all_of _ (λ it p. from_before y it p.0 p.1) (all_both _ (held.early y).1 (held.known y)))
+
+    IsEarly : Entry → Type 0
+    IsEarly own =
+        (own.last ≤ suc state.now) × AllOf (λ (it : ℕ × Fact). it.0 ≤ suc state.now) own.facts
+
+    new_early : (own : List Fact)
+        → AllOf (λ (it : ℕ × Fact). it.0 ≤ suc state.now) (map (λ fact. (suc state.now, fact)) own)
+    new_early [] = tt
+    new_early (_ ∷ rest) = (omega, new_early rest)
+
+    early_at : (y : Local) (test : Bool) → eqb x y ≡ test → IsEarly (of (after x news state) y)
+    early_at y true equal =
+        subst (λ own. IsEarly (of (after x news state) own)) ((eqb-eq-true_iff x y).0 equal)
+          (subst IsEarly (sym here) (omega, new_early news))
+    early_at y false differs =
+        let (own, all) = held.early y in
+        subst IsEarly (sym (elsewhere y differs))
+          (omega only own, all_of _ (λ _ p. omega only p) all)
+
+-- The state with one more fact, of a local that wasn't assigned.
+abbrev pub noting : Local → Fact → State → State
+noting x fact state = record {
+  now = state.now;
+  table =
+      put x (record { last = (of state x).last; facts = (state.now, fact) ∷ (of state x).facts })
+        state.table;
+}
+
+pub held_noted : {x : Local} {fact : Fact} {state : State} {facts : Facts}
+    → Held state facts
+    → Held (noting x fact state) ((x, fact) ∷ facts)
+held_noted {x} {fact} {state} {facts} held = record {
+  known = λ y. known_at y (eqb x y) refl;
+  early = λ y. early_at y (eqb x y) refl;
+}
+  where
+    Own : Entry
+    Own = record { last = (of state x).last; facts = (state.now, fact) ∷ (of state x).facts }
+
+    New : State
+    New = noting x fact state
+
+    here : of New x ≡ Own
+    here = entry-there nothing x Own state.table
+
+    elsewhere : (y : Local) → eqb x y ≡ false → of New y ≡ of state y
+    elsewhere y differs = entry-elsewhere nothing x Own state.table y differs
+
+    same_last : (y : Local) (test : Bool) → eqb x y ≡ test → (of New y).last ≡ (of state y).last
+    same_last y true equal =
+        subst (λ own. (of New own).last ≡ (of state own).last) ((eqb-eq-true_iff x y).0 equal)
+          λ i. (here i).last
+    same_last y false differs = λ i. (elsewhere y differs i).last
+
+    before : (y : Local) (it : ℕ × Fact) → lasts New y it ≡ true → lasts state y it ≡ true
+    before y (time, own) still_lasts =
+        let (first, others) = (and-eq-true_iff _ _).0 still_lasts in
+        (and-eq-true_iff _ _).1 (sym (λ i. leb (same_last y (eqb x y) refl i) time) ∙ first,
+          weaker _ _ (λ z h. sym (λ i. leb (same_last z (eqb x z) refl i) time) ∙ h) own others)
+
+    Good : Local → ℕ × Fact → Type 0
+    Good y it = lasts New y it ≡ true → Knows ((x, fact) ∷ facts) y it.1
+
+    known_at : (y : Local) (test : Bool) → eqb x y ≡ test → AllOf (Good y) (of New y).facts
+    known_at y true equal =
+        subst (λ own. AllOf (Good own) (of New own).facts) ((eqb-eq-true_iff x y).0 equal)
+          (subst (λ (own : Entry). AllOf (Good x) own.facts) (sym here)
+            (λ _. record { position = 0; found = refl },
+              all_of _ (λ it known still_lasts. later (known (before x it still_lasts)))
+                (held.known x)))
+    known_at y false differs =
+        subst (λ (own : Entry). AllOf (Good y) own.facts) (sym (elsewhere y differs))
+          (all_of _ (λ it known still_lasts. later (known (before y it still_lasts)))
+            (held.known y))
+
+    IsEarly : Entry → Type 0
+    IsEarly own = (own.last ≤ state.now) × AllOf (λ (it : ℕ × Fact). it.0 ≤ state.now) own.facts
+
+    early_at : (y : Local) (test : Bool) → eqb x y ≡ test → IsEarly (of New y)
+    early_at y true equal =
+        subst (λ own. IsEarly (of New own)) ((eqb-eq-true_iff x y).0 equal)
+          (subst IsEarly (sym here) ((held.early x).0, (omega, (held.early x).1)))
+    early_at y false differs = subst IsEarly (sym (elsewhere y differs)) (held.early y)

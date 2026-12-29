@@ -1,0 +1,107 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- New for ARM64.
+
+-- The whole way of one function, by a recipe: make it closed, propagate and sweep, and then a few
+-- rounds of inlining, propagating and sweeping. `made` gives the new function with the proof that
+-- it may take the place of its callee.
+
+from Prim.Native.Nat use ℕ
+from RattleDenotation.Program use Program
+from RattleLanguage.Options use all, is_some, ◌>>=◌
+from RattleLanguage.Syntax use Function, FunctionId, Generics, Term, Ty
+from RattleLanguage.Types use Environment, instantiate
+from RattleLanguage.Value use Callee
+from RattleMiniPasses.Copier use Finding, holds, inspect
+from RattleMiniPasses.Grow use Choice, Finished, are_derived, by_id, grown_by
+from RattleMiniPasses.Propagate use nothing_more, propagated
+from RattleMiniPasses.Special use IsVersion, Naming, closed
+from RattleMiniPasses.Sweep use swept
+from RattleMirOptimizer.Copying use Instances, Starts
+from RattleMirOptimizer.Inlined use origin
+from RattleMirOptimizer.Optimized use Derived, after_copying, after_pass, by_propagating, offering
+from std.Bool use Bool
+from std.List use List, [], ◌∷◌
+from std.Option use none, none-ne-some, some
+from std.Path use subst, sym, ◌≡◌
+
+-- What is needed to make one version of a function. Nothing here is trusted: a wrong hint only fails the check.
+pub record Recipe : Type 0 where
+  pub terms : List Term
+  pub same_terms : List ℕ  -- for each term of the source's function, the one here that stands for the same
+  pub calls : List Naming
+  pub first_sweep : List Bool  -- for each variable, whether it stays
+  pub rounds : List (List Choice × List Bool)
+
+mod _ (source : Program) (instances : Instances) (items : List (Finished source instances))
+    (callee : Callee) (terms : Environment) where
+  abbrev Version : Type 0
+  Version = Finding (IsVersion source instances callee terms)
+
+  abbrev propagates : (f : Function) → IsVersion source instances callee terms f → Version
+  propagates f it = do
+    new ← propagated (record { declarations = source.declarations; environment = terms }) f
+    some (record f { body = new.0 },
+        (subst
+          (λ (types : List Ty).
+            Derived source instances callee (record f { variables = types; body = new.0 }))
+          (sym (nothing_more f.variables))
+          (after_pass terms it.0 it.1 (by_propagating [] new.0 new.1)),
+        record { has_terms = it.1.has_terms; has_layouts = it.1.has_layouts }))
+
+  pub nothing_offered : (id : FunctionId) (f : Function)
+      → none ≡ some f
+      → Derived source instances (origin (instances id) id) f
+  nothing_offered _ f absent = absurd (none-ne-some f absent)
+
+  pub nothing_shared : (id : FunctionId) (f : Function)
+      → none ≡ some f
+      → RattleMirOptimizer.Optimized.Shared source instances id f
+  nothing_shared _ f absent = absurd (none-ne-some f absent)
+
+  abbrev sweeps : (f : Function) → IsVersion source instances callee terms f → List Bool → Version
+  sweeps f it bits = do
+    new ← swept (offering source (λ _. none) λ _. none) instances f terms it.1 bits
+    some (new.0, (after_copying (λ _. none) (λ _. none) it.0 nothing_offered nothing_shared new.1.0,
+        new.1.1))
+
+  abbrev grows : (f : Function) → IsVersion source instances callee terms f → List Choice → Version
+  grows f it choices = do
+    new ← grown_by source instances items f terms it.1 choices
+    some (new.0,
+        (after_copying (by_id source instances items) (λ _. none) it.0
+          (are_derived source instances items) nothing_shared new.1.0,
+        new.1.1))
+
+  abbrev cleans : (f : Function) → IsVersion source instances callee terms f → List Bool → Version
+  cleans f it bits = do new ← propagates f it; sweeps new.0 new.1 bits
+
+  abbrev in_rounds : (f : Function)
+      → IsVersion source instances callee terms f
+      → List (List Choice × List Bool)
+      → Version
+  in_rounds f it [] = some (f, it)
+  in_rounds f it ((choices, bits) ∷ rest) = do
+    grown ← grows f it choices
+    clean ← cleans grown.0 grown.1 bits
+    in_rounds clean.0 clean.1 rest
+
+abbrev pub IsReady : (source : Program) (instances : Instances) → FunctionId → Function → Type 0
+IsReady source instances id f =
+    Derived source instances (origin (instances id) id) f
+    × ((terms : Environment) × Starts source.declarations f [] terms)
+
+mod _ (source : Program) (instances : Instances) (items : List (Finished source instances)) where
+  abbrev pub made : (id : FunctionId) → Recipe → Finding (IsReady source instances id)
+  made id recipe = do
+    let callee = origin (instances id) id
+    let generics : Generics = record { parameter_count = 0; terms = recipe.terms }
+    terms ← inspect (instantiate source.declarations generics [])
+    have_values ← holds (all is_some terms.0)
+    first ←
+        closed source instances callee terms.0 generics terms.1 have_values recipe.same_terms
+          recipe.calls
+    clean ← cleans source instances items callee terms.0 first.0 first.1 recipe.first_sweep
+    whole ← in_rounds source instances items callee terms.0 clean.0 clean.1 recipe.rounds
+    some (whole.0, (whole.1.0, (terms.0, whole.1.1)))

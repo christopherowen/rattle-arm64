@@ -1,0 +1,112 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- New for ARM64.
+
+-- Sweeps a whole function: what is dead goes, and the locals that stay get new numbers.
+
+from Prim.Native.Nat use ℕ, ◌-◌
+from RattleDenotation.Context use concrete, type_layout
+from RattleDenotation.Program use Program
+from RattleLanguage.Options use all, bind, is_some, ◌>>=◌
+from RattleLanguage.Syntax use Body, Function, Local, Ty, local_types
+from RattleLanguage.Types use Environment
+from RattleMiniPasses.Clone use body_of, keeps_call
+from RattleMiniPasses.Copier use Finding
+from RattleMiniPasses.Names use
+    after_all, all_back, all_front, all_joined, all_kept, are_apart, is_gone, is_named,
+    keep_numbers, keeps_types, kept, kept_after, namer
+from RattleMirOptimizer.Copying use
+    CopiesAt, Guest, Host, Instances, IsPlaced, Starts, guest_of, host_of, to_caller
+from RattleMirOptimizer.Matching use Pairs, next_pair, no_pairs
+from native.List use get_elem?, length
+from std.Bool use Bool, and-eq-true_iff
+from std.List use List, [], ◌∷◌
+from std.Option use Option, some
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+
+pub all_pairs :
+    {A : Type 0} {R : A → A → Type 0} → ((a : A) → R a a) → (items : List A) → Pairs R items items
+all_pairs _ [] = no_pairs
+all_pairs own (it ∷ rest) = next_pair (own it) (all_pairs own rest)
+
+-- A new function, with what it is to the old one.
+abbrev pub Changed :
+    (program : Program) (instances : Instances) (f : Function) (terms : Environment)
+    → Function
+    → Type 0
+Changed program instances f terms new =
+    CopiesAt program instances f [] new [] × Starts program.declarations new [] terms
+
+mod _ (program : Program) (instances : Instances) (f : Function) (terms : Environment)
+    (starts : Starts program.declarations f [] terms) (bits : List Bool) where
+  abbrev all_bits : List Bool
+  all_bits = after_all f.parameters bits
+
+  abbrev with : Body → Function
+  with body = record f { variables = kept bits f.variables; body = body }
+
+  abbrev host : Host
+  host = host_of program instances (with f.body) terms
+
+  abbrev guest : (Local → Option Local) → Guest
+  guest local = guest_of f terms local (is_gone local) 0 to_caller
+
+  same_place : (y : ℕ) → y - 0 ≡ y
+  same_place _ = omega
+
+  pub is_placed : IsPlaced host (guest (namer all_bits))
+  is_placed = record {
+    in_range = λ _ _ _. omega;
+    apart = λ x x' y p q.
+        are_apart all_bits 0 x x' y (is_named all_bits x y p) (is_named all_bits x' y q);
+    typed = λ x y early p.
+        ap
+          (λ own.
+            bind own
+              (concrete (record { declarations = program.declarations; environment = terms })))
+          (keeps_types all_bits (local_types f) 0 x y early (is_named all_bits x y p)
+            ∙ ap (get_elem? (kept all_bits (local_types f))) (same_place y)
+            ∙ ap (λ types. get_elem? types y) (kept_after f.parameters bits f.variables));
+  }
+
+  pub still_starts : (body : Body) → Starts program.declarations (with body) [] terms
+  still_starts body = record {
+    has_terms = starts.has_terms;
+    has_layouts =
+        let laid_out = λ (types : List Ty).
+          all
+            (λ ty. is_some (
+              type_layout (record { declarations = program.declarations; environment = terms }) ty))
+            types in
+        let (have_values, others) =
+          (and-eq-true_iff (all is_some terms) (laid_out (f.result ∷ local_types f))).0
+            starts.has_layouts in
+        let (has_result, locals) = (and-eq-true_iff _ (laid_out (local_types f))).0 others in
+        (and-eq-true_iff _ _).1 (have_values,
+          (and-eq-true_iff _ _).1 (has_result,
+            all_joined _ f.parameters (kept bits f.variables)
+              (all_front _ f.parameters f.variables locals)
+              (all_kept _ bits f.variables (all_back _ f.parameters f.variables locals))));
+  }
+
+  abbrev pub swept : Finding (Changed program instances f terms)
+  swept = do
+    let local = namer all_bits
+    let own = guest local
+    first ← keep_numbers local (length f.parameters)
+    it ←
+        body_of host own (λ i. some (i, refl)) (List Bool)
+          (keeps_call host own (λ i. some (i, refl)) (List Bool)) 0 f.body []
+    some (with it.0.0,
+        (record {
+          old_terms = terms;
+          new_terms = terms;
+          local = local;
+          is_dead = is_gone local;
+          old_starts = starts;
+          new_starts = still_starts it.0.0;
+          keeps_parameters = first;
+          parts = (all_pairs (λ _. refl) f.parameters, refl, is_placed, it.0.1);
+        },
+        still_starts it.0.0))

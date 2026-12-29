@@ -1,0 +1,513 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- New for ARM64.
+
+-- Inlines calls into a whole function. A list says for each call whether it stays, or which
+-- finished function goes in. Finished functions together make up an optimized program.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌≤◌
+from RattleDenotation.Context use Context, concrete, type_layout
+from RattleDenotation.Coroutine use append
+from RattleDenotation.Program use Program
+from RattleLanguage.Options use all, bind, is_some, ◌>>=◌
+from RattleLanguage.Syntax use
+    Body, Function, FunctionId, FunctionRef, Local, Operand, TermIndex, Ty, assign, call, function,
+    local_types, operand, return, skip, ◌⨾◌
+from RattleLanguage.Types use Environment, instantiate, lookup
+from RattleMiniPasses.Clone use Written, body_of, keeps_call
+from RattleMiniPasses.Copier use Finding, inspect, operand_of, operands_of, type_of
+from RattleMiniPasses.Names use HaveLayouts, all_back, all_front, all_joined, same_layouts
+from RattleMiniPasses.Propagator use if_equal
+from RattleMiniPasses.Sweep use Changed, all_pairs
+from RattleMiniPasses.Terms use matcher
+from RattleMirOptimizer.Copying use
+    Copies, Ends, Guest, Host, Inlining, Instances, IsPlaced, Returning, Starts, by_exit, falls_off,
+    guest_of, host_of, in_block, inline_body, inlined, last_return, local_type, names, never,
+    passing, to_caller
+from RattleMirOptimizer.Inlined use Functions, origin, plain_callee
+from RattleMirOptimizer.Matching use Pairs, next_pair, no_pairs
+from RattleMirOptimizer.Optimized use Derived, offering, or_else
+from RattleMirOptimizer.Renaming use SameTerm
+from native.Bool use eqb, eqb-eq-true_iff
+from native.List use get_elem?, length, length-append
+from std.Bool use Bool, and-eq-true_iff, cond, false, true
+from std.List use List, [], append_assoc, ◌++◌, ◌∷◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## Finished functions
+
+mod _ (source : Program) (instances : Instances) where
+  -- A finished function under its id, with what makes it a version of its callee.
+  pub record Finished : Type 0 where
+    pub id : FunctionId
+    pub f : Function
+    pub derived : Derived source instances (origin (instances id) id) f
+    pub starts : (terms : Environment) × Starts source.declarations f [] terms
+
+  abbrev pub by_id : List Finished → Functions
+  by_id [] _ = none
+  by_id (it ∷ rest) id = cond (eqb it.id id) (some it.f) (by_id rest id)
+
+  abbrev IsGood : FunctionId → Function → Type 0
+  IsGood id f =
+      Derived source instances (origin (instances id) id) f
+      × ((terms : Environment) × Starts source.declarations f [] terms)
+
+  is_good : (items : List Finished) (id : FunctionId) (f : Function)
+      → by_id items id ≡ some f
+      → IsGood id f
+  is_good [] _ f absent = absurd (none-ne-some f absent)
+  is_good (it ∷ rest) id f p = by_test (is_good rest id f) (eqb it.id id) refl p
+    where
+      by_test :
+          (by_id rest id ≡ some f → IsGood id f)
+          → (test : Bool) → eqb it.id id ≡ test
+          → cond test (some it.f) (by_id rest id) ≡ some f
+          → IsGood id f
+      by_test _ true same p = subst (IsGood id) (some-injective it.f f p) (
+          subst (λ own. IsGood own it.f) ((eqb-eq-true_iff it.id id).0 same)
+            (it.derived, it.starts))
+      by_test later false _ p = later p
+
+  pub are_derived : (items : List Finished) (id : FunctionId) (f : Function)
+      → by_id items id ≡ some f
+      → Derived source instances (origin (instances id) id) f
+  are_derived items id f p = (is_good items id f p).0
+
+  pub it_starts : (items : List Finished) (id : FunctionId) (f : Function) (terms : Environment)
+      → by_id items id ≡ some f
+      → instantiate source.declarations f.generics [] ≡ some terms
+      → Starts source.declarations f [] terms
+  it_starts items id f terms p q =
+      let good = (is_good items id f p).1 in
+      subst (Starts source.declarations f [])
+        (some-injective good.0 terms (sym good.1.has_terms ∙ q)) good.1
+
+-- ## Where the new locals are
+
+in_front : {A : Type 0} (front back : List A) (x : ℕ)
+    → x < length front
+    → get_elem? (front ++ back) x ≡ get_elem? front x
+in_front [] _ _ early = absurd omega
+in_front (_ ∷ _) _ zero _ = refl
+in_front (_ ∷ front) back (suc x) early = in_front front back x omega
+
+none_before : (x : ℕ) → 0 + x ≡ x
+none_before _ = omega
+
+one_further : (n x : ℕ) → suc n + x ≡ suc (n + x)
+one_further _ _ = omega
+
+past_front : {A : Type 0} (front back : List A) (x : ℕ)
+    → get_elem? (front ++ back) (length front + x) ≡ get_elem? back x
+past_front [] back x = ap (get_elem? back) (none_before x)
+past_front (it ∷ front) back x =
+    ap (get_elem? (it ∷ (front ++ back))) (one_further (length front) x) ∙ past_front front back x
+
+same_length : {A : Type 0} {R : A → A → Type 0} {olds news : List A}
+    → Pairs R olds news
+    → length olds ≡ length news
+same_length no_pairs = refl
+same_length (next_pair _ rest) = ap suc (same_length rest)
+
+abbrev Alike : (old new : Context) → Ty → Ty → Type 0
+Alike old new s t = concrete old s ≡ concrete new t
+
+pub same_types : (old new : Context) {olds news : List Ty}
+    → Pairs (Alike old new) olds news
+    → (x : ℕ) → x < length olds
+    → local_type old olds x ≡ local_type new news x
+same_types _ _ no_pairs _ early = absurd omega
+same_types _ _ (next_pair same _) zero _ = same
+same_types old new (next_pair _ rest) (suc x) early = same_types old new rest x omega
+
+-- ## What a list says
+
+pub data Choice : Type 0 where
+  stays : Choice
+  -- Which function goes in, whether in a block, and which terms of the caller stand for its terms.
+  goes_in : (id : FunctionId) (has_block : Bool) (terms : List ℕ) → Choice
+
+mod _ (program : Program) (terms : Environment) where
+  abbrev context : Environment → Context
+  context own = record { declarations = program.declarations; environment = own }
+
+  -- A function that goes in, with the types that its locals have in the caller.
+  pub record Site : Type 0 where
+    pub id : FunctionId
+    pub f : Function
+    pub own_terms : Environment
+    pub has_block : Bool
+    pub added : List Ty
+    pub is_defined : program.functions id ≡ some f
+    pub starts : Starts program.declarations f [] own_terms
+    pub its_terms : (i : TermIndex) → Finding λ j. lookup own_terms i ≡ lookup terms j
+    pub are_alike : Pairs (Alike (context own_terms) (context terms)) (local_types f) added
+
+  -- The sites from here on, and the types that they add.
+  pub data Sites : List Ty → Type 0 where
+    no_more : Sites []
+    stay : {more : List Ty} → Sites more → Sites more
+    here : {more : List Ty} (site : Site) → Sites more → Sites (site.added ++ more)
+
+  abbrev pub plain_host : Host
+  plain_host = record { program = program; instances = λ _. none; terms = terms; types = [] }
+
+  abbrev pub plain_guest : Environment → Guest
+  plain_guest own = record {
+    terms = own;
+    types = [];
+    local = λ _. none;
+    is_dead = λ _. false;
+    first = 0;
+    returning = never;
+  }
+
+  abbrev pub types_of : (own : Environment)
+      → ((i : TermIndex) → Finding λ j. lookup own i ≡ lookup terms j)
+      → (types : List Ty) → Finding (Pairs (Alike (context own) (context terms)) types)
+  types_of _ _ [] = some ([], no_pairs)
+  types_of own its_terms (ty ∷ rest) = do
+    t ← type_of plain_host (plain_guest own) its_terms ty
+    others ← types_of own its_terms rest
+    some (t.0 ∷ others.0, next_pair t.1 others.1)
+
+  mod _
+      (starting : (id : FunctionId) (f : Function) (own : Environment)
+        → program.functions id ≡ some f
+        → instantiate program.declarations f.generics [] ≡ some own
+        → Starts program.declarations f [] own) where
+    abbrev pub prepared : List Choice → Option ((more : List Ty) × Sites more)
+    prepared [] = some ([], no_more)
+    prepared (stays ∷ rest) = do others ← prepared rest; some (others.0, stay others.1)
+    prepared (goes_in id has_block hints ∷ rest) = do
+      f ← inspect (program.functions id)
+      own ← inspect (instantiate program.declarations f.0.generics [])
+      let its_terms = matcher (context terms) own.0 hints
+      types ← types_of own.0 its_terms (local_types f.0)
+      others ← prepared rest
+      some (types.0 ++ others.0,
+          here
+            (record {
+              id = id;
+              f = f.0;
+              own_terms = own.0;
+              has_block = has_block;
+              added = types.0;
+              is_defined = f.1;
+              starts = starting id f.0 own.0 f.1 own.1;
+              its_terms = its_terms;
+              are_alike = types.1;
+            })
+            others.1)
+
+  pub have_layouts : {more : List Ty} → Sites more → HaveLayouts (context terms) more
+  have_layouts no_more = refl
+  have_layouts (stay rest) = have_layouts rest
+  have_layouts (here {more} site rest) =
+      let laid_out =
+        λ (types : List Ty). all (λ ty. is_some (type_layout (context site.own_terms) ty)) types in
+      let (_, others) =
+        (and-eq-true_iff (all is_some site.own_terms)
+            (laid_out (site.f.result ∷ local_types site.f))).0
+          site.starts.has_layouts in
+      let (_, locals) = (and-eq-true_iff _ (laid_out (local_types site.f))).0 others in
+      all_joined _ site.added more
+        (same_layouts (names plain_host (plain_guest site.own_terms)) site.are_alike locals)
+        (have_layouts rest)
+
+-- ## A body to go in
+
+-- What a body ends with: nothing, or `return` of this.
+abbrev ending_of : Option Operand → Body
+ending_of none = skip
+ending_of (some a) = return a ⨾ skip
+
+pub record Cut (body : Body) : Type 0 where
+  pub start : Body
+  returned : Option Operand
+  is_whole : body ≡ append start (ending_of returned)
+
+abbrev cut : (body : Body) → Cut body
+cut skip = record { start = skip; returned = none; is_whole = refl }
+cut (return a ⨾ skip) = record { start = skip; returned = some a; is_whole = refl }
+cut (s ⨾ rest) =
+    let it = cut rest in
+    record {
+      start = s ⨾ it.start;
+      returned = it.returned;
+      is_whole = ap (λ later. s ⨾ later) it.is_whole;
+    }
+
+mod _ (host : Host) (g : Guest)
+    (terms : (i : TermIndex) → Finding (SameTerm (names host g) i)) where
+  abbrev last_of :
+      (y : Local) (returned : Option Operand) → Finding (Ends (names host g) y (ending_of returned))
+  last_of _ none = some (skip, falls_off skip)
+  last_of y (some a) = do
+    b ← operand_of host g terms a
+    some (assign y (operand b.0) ⨾ skip, last_return skip b.1)
+
+abbrev if_calls : (name : FunctionRef) (id : FunctionId) → Option (name ≡ function id [])
+if_calls (function own []) id = elim (if_equal own id) [
+  | some same ↦ some (ap (λ it. function it []) same)
+  | none ↦ none
+]
+if_calls _ _ = none
+
+mod _ (host : Host) (base : List Ty) (g : Guest)
+    (its_terms : (i : TermIndex) → Finding (SameTerm (names host g) i)) (is_first : g.first ≡ 0)
+    (has_types : g.types ≡ base) (is_same : (x : Local) → g.local x ≡ some x) where
+  -- How far the list has been used: the types of all locals so far, and the sites still to come.
+  pub record Pending : Type 0 where
+    pub front : List Ty
+    pub more : List Ty
+    pub sites : Sites host.program host.terms more
+    pub next : ℕ
+    pub is_next : next ≡ length front
+    pub is_late : length base ≤ next
+    pub is_whole : host.types ≡ front ++ more
+
+  mod _ (site : Site host.program host.terms) (more : List Ty)
+      (rest : Sites host.program host.terms more) (front : List Ty) (next : ℕ)
+      (is_next : next ≡ length front) (is_late : length base ≤ next)
+      (is_whole : host.types ≡ front ++ (site.added ++ more)) where
+    abbrev pub inlining : Inlining host g (function site.id [])
+    inlining = record {
+      callee = plain_callee site.id;
+      f = site.f;
+      terms = site.own_terms;
+      first = next;
+      has_block = site.has_block;
+      is_named = refl;
+      is_defined = site.is_defined;
+      starts = site.starts;
+      is_later = (omega is_first,
+          λ x y early p.
+            let same = some-injective x y (sym (is_same x) ∙ p) in
+            let bound = subst (λ types. x < length types) has_types early in omega);
+    }
+
+    abbrev pub inner : Local → Guest
+    inner y = inlined inlining y
+
+    abbrev how : Local → Returning
+    how y = cond site.has_block (by_exit y) never
+
+    old_types : (y x : Local)
+        → x < length (local_types site.f)
+        → local_type
+            (record { declarations = host.program.declarations; environment = site.own_terms })
+            (local_types site.f)
+            x
+          ≡ local_type
+              (record { declarations = host.program.declarations; environment = host.terms })
+              host.types
+              (next + x)
+    old_types _ x early =
+        let own : Context = record {
+          declarations = host.program.declarations;
+          environment = host.terms;
+        } in
+        let short = same_length site.are_alike in
+        let old : Context = record {
+          declarations = host.program.declarations;
+          environment = site.own_terms;
+        } in
+        same_types old own site.are_alike x early
+        ∙ ap (λ it. bind it (concrete own))
+            (sym (in_front site.added more x omega)
+              ∙ sym (past_front front (site.added ++ more) x)
+              ∙ ap (λ types. get_elem? types (length front + x)) (sym is_whole)
+              ∙ ap (λ n. get_elem? host.types (n + x)) (sym is_next))
+
+    pub is_placed : (y : Local) → IsPlaced host (inner y)
+    is_placed y = record {
+      in_range = λ x z p. omega (some-injective (next + x) z p);
+      apart = λ x x' z p q. omega (some-injective (next + x) z p, some-injective (next + x') z q);
+      typed = λ x z early p.
+          old_types y x early
+          ∙ ap
+              (local_type
+                (record { declarations = host.program.declarations; environment = host.terms })
+                host.types)
+              (some-injective (next + x) z p);
+    }
+
+    abbrev pub after : Pending
+    after = record {
+      front = front ++ site.added;
+      more = more;
+      sites = rest;
+      next = next + length site.added;
+      is_next = ap (λ n. n + length site.added) is_next ∙ sym (length-append front site.added);
+      is_late = omega;
+      is_whole = is_whole ∙ sym (append_assoc front site.added more);
+    }
+
+    abbrev pub goes_here : (depth : ℕ) (x : Local) (name : FunctionRef) (olds : List Operand)
+        → Option (Written host g its_terms depth (call x name olds) × Pending)
+    goes_here depth x name olds = do
+      is_called ← if_calls name site.id
+      y ← inspect (g.local x)
+      news ← operands_of host g its_terms olds
+      let own = inner y.0
+      let whole = cut site.f.body
+      start ←
+          body_of host own site.its_terms (List ℕ) (keeps_call host own site.its_terms (List ℕ)) 0
+            whole.start []
+      last ← last_of host own site.its_terms y.0 whole.returned
+      some
+          (record {
+            before = λ new.
+                append (passing next news.0 (in_block site.has_block (append start.0.0 last.0)))
+                  new;
+            copies = λ old new rest.
+                subst
+                  (λ own_name. Copies host g depth (call x own_name olds ⨾ old) (
+                    append (passing next news.0 (in_block site.has_block (append start.0.0 last.0)))
+                      new))
+                  (sym is_called)
+                  (inline_body inlining y.1 news.1 (is_placed y.0) whole.is_whole start.0.1 last.1
+                    rest);
+          },
+            after)
+
+  abbrev at_call : (depth : ℕ) (x : Local) (name : FunctionRef) (olds : List Operand)
+      → Pending
+      → Option (Written host g its_terms depth (call x name olds) × Pending)
+  at_call depth x name olds it = by_site it.sites it.front it.next it.is_next it.is_late it.is_whole
+    where
+      by_site : {more : List Ty}
+          → Sites host.program host.terms more
+          → (front : List Ty) (next : ℕ) → next ≡ length front
+          → length base ≤ next
+          → host.types ≡ front ++ more
+          → Option (Written host g its_terms depth (call x name olds) × Pending)
+      by_site no_more front next is_next is_late is_whole =
+          keeps_call host g its_terms Pending depth x name olds (record {
+            front = front;
+            more = [];
+            sites = no_more;
+            next = next;
+            is_next = is_next;
+            is_late = is_late;
+            is_whole = is_whole;
+          })
+      by_site (stay {more} rest) front next is_next is_late is_whole =
+          keeps_call host g its_terms Pending depth x name olds (record {
+            front = front;
+            more = more;
+            sites = rest;
+            next = next;
+            is_next = is_next;
+            is_late = is_late;
+            is_whole = is_whole;
+          })
+      by_site (here {more} site rest) front next is_next is_late is_whole =
+          goes_here site more rest front next is_next is_late is_whole depth x name olds
+
+-- ## Whole functions
+
+mod _ (source : Program) (instances : Instances) (items : List (Finished source instances))
+    (f : Function) (terms : Environment) (starts : Starts source.declarations f [] terms) where
+  abbrev offered : Program
+  offered = offering source (by_id source instances items) λ _. none
+
+  abbrev with : List Ty → Body → Function
+  with more body = record f { variables = f.variables ++ more; body = body }
+
+  abbrev host : List Ty → Host
+  host more = host_of offered instances (with more f.body) terms
+
+  abbrev guest : Guest
+  guest = guest_of f terms (λ x. some x) (λ _. false) 0 to_caller
+
+  abbrev itself : (more : List Ty) (i : TermIndex) → Finding (SameTerm (names (host more) guest) i)
+  itself _ i = some (i, refl)
+
+  pub is_placed_here : (more : List Ty) → IsPlaced (host more) guest
+  is_placed_here more = record {
+    in_range = λ _ _ _. omega;
+    apart = λ x x' y p q. some-injective x x' (p ∙ sym q);
+    typed = λ x y early p.
+        ap
+          (λ own.
+            bind own
+              (concrete (record { declarations = source.declarations; environment = terms })))
+          (sym (in_front (local_types f) more x early)
+            ∙ ap (λ types. get_elem? types x) (append_assoc f.parameters f.variables more)
+            ∙ ap (get_elem? (local_types (with more f.body))) (some-injective x y p));
+  }
+
+  pub still_starts : (more : List Ty)
+      → HaveLayouts (record { declarations = source.declarations; environment = terms }) more
+      → (body : Body) → Starts source.declarations (with more body) [] terms
+  still_starts more more_laid_out body = record {
+    has_terms = starts.has_terms;
+    has_layouts =
+        let laid_out = λ (types : List Ty).
+          all
+            (λ ty.
+              is_some (
+                type_layout (record { declarations = source.declarations; environment = terms })
+                  ty))
+            types in
+        let (have_values, others) =
+          (and-eq-true_iff (all is_some terms) (laid_out (f.result ∷ local_types f))).0
+            starts.has_layouts in
+        let (has_result, locals) = (and-eq-true_iff _ (laid_out (local_types f))).0 others in
+        (and-eq-true_iff _ _).1 (have_values,
+          (and-eq-true_iff _ _).1 (has_result,
+            all_joined _ f.parameters (f.variables ++ more)
+              (all_front _ f.parameters f.variables locals)
+              (all_joined _ f.variables more (all_back _ f.parameters f.variables locals)
+                more_laid_out)));
+  }
+
+  abbrev pub grown_by : List Choice → Finding (Changed offered instances f terms)
+  grown_by choices = do
+    sites ←
+        prepared offered terms
+          (λ id own own_terms p q.
+            it_starts source instances items id own own_terms (from_closed id own p) q)
+          choices
+    let identity = itself sites.0
+    let on_call = at_call (host sites.0) (local_types f) guest identity refl refl λ _. refl
+    it ←
+        body_of (host sites.0) guest identity
+          (Pending (host sites.0) (local_types f) guest identity refl refl λ _. refl) on_call 0
+          f.body
+          (record {
+            front = local_types f;
+            more = sites.0;
+            sites = sites.1;
+            next = length (local_types f);
+            is_next = refl;
+            is_late = omega;
+            is_whole = sym (append_assoc f.parameters f.variables sites.0);
+          })
+    let laid_out = have_layouts offered terms sites.1
+    some (with sites.0 it.0.0,
+        (record {
+          old_terms = terms;
+          new_terms = terms;
+          local = λ x. some x;
+          is_dead = λ _. false;
+          old_starts = starts;
+          new_starts = still_starts sites.0 laid_out it.0.0;
+          keeps_parameters = λ _ _. refl;
+          parts = (all_pairs (λ _. refl) f.parameters, refl, is_placed_here sites.0, it.0.1);
+        },
+        still_starts sites.0 laid_out it.0.0))
+    where
+      from_closed : (id : FunctionId) (own : Function)
+          → offered.functions id ≡ some own
+          → by_id source instances items id ≡ some own
+      from_closed id own p = by_case (by_id source instances items id) p
+        where
+          by_case : (found : Option Function) → or_else found none ≡ some own → found ≡ some own
+          by_case none absent = absurd (none-ne-some own absent)
+          by_case (some _) q = q
