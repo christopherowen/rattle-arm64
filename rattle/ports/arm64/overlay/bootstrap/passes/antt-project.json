@@ -19,8 +19,10 @@
     "RattleMini": "../../bootstrap/backend",
     "RattleMiniProof": "../../bootstrap/proof",
     "RattleMirOptimizer": "../../compiler/backend/passes/common/theory",
+    "RattlePlans": "../../compiler/backend/passes/optimize/plans",
     "RattleTables": "../../compiler/backend/abi/tables/model",
     "RattleThreads": "../../compiler/backend/refinement/threads",
+    "RattleTrees": "../../logic/semantics/trees",
     "native": "../../antt/lib/native",
     "std": "../../antt/lib"
   },

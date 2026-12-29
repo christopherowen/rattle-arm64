@@ -9,8 +9,8 @@ ends ("What is proved", below).
 
 It compiles programs written in Rattle: `retarget.sh` has the prover state a program's verdict for ARM64, and
 `bootstrap/recheck` compiles the program and has AnTT's core check the whole claim again. Before that, passes inline
-functions and leave out what nothing needs, and what they do is a part of what is checked ("The passes over MIR"). The code
-that comes after them still keeps each local in memory, because Rattle's optimizing backend is another program, and that
+functions, keep variables in locals and leave out what nothing needs, and what they do is a part of what is checked ("The
+passes over MIR"). The code that comes after them still keeps each local in memory, because Rattle's optimizing backend is another program, and that
 one writes x86-64 only. For what is missing, see "What it can't compile".
 
 Nothing outside this folder has changed, so Rattle builds and works on x86-64 as before. `merge.sh`
@@ -73,10 +73,10 @@ process doesn't go there. The proof picks one with each item that the linker put
 | ARM64's memory with several threads, and that an execution does nothing there that the machine of the proofs doesn't | `memory`, `overlay/build/mounts/linux/src/specs/{Effects,Parallel}.antt`, `…/specs/Lemmas` |
 | The theorem about whole programs, with ARM64's pages | Rattle's own `compiler/backend/refinement/threads` |
 
-The seven libraries that `merge.sh` changes have 387 files with 6,558 declarations, the passes have 21 with
-388, and Rattle's library about whole programs has 131 with 2,575. Many of them are Rattle's own, which `merge.sh` and
+The seven libraries that `merge.sh` changes have 387 files with 6,558 declarations, the passes have 23 with
+469, and Rattle's library about whole programs has 131 with 2,575. Many of them are Rattle's own, which `merge.sh` and
 `shared.py` change only in their numbers, target or imports, in a few lines about where a function's frame has its locals
-and what it saves, for `pieces_never_clash`, and so that an address keeps the alignment that MIR gives it; 276 files are
+and what it saves, for `pieces_never_clash`, and so that an address keeps the alignment that MIR gives it; 279 files are
 in `overlay/`. All of them were checked from nothing, without AnTT's cache.
 
 The system calls are those of Rattle's standard library that mean the same on both processors:
@@ -245,13 +245,16 @@ QEMU one instruction at a time, compares the whole frame after each, and shows w
   the code that it means.
 - Small functions, and those that are called in one place, go in where they are called, in up to three rounds.
 - What is known of a local, such as that it's a constant or a copy of another one, is used in its place.
+- A variable is kept in locals if its address is used for nothing but to load, store and test whole fields. A struct's or an
+  array's fields then are locals of their own. Its loads and stores become copies, and the rules above see through those.
 - What nothing uses goes.
 
 This has two halves. `optimize.sh` chooses. It writes the new functions, and for each of them a recipe: which calls stay, which
-functions go in, and which locals stay. Then AnTT follows the recipe (`made`, in `src/Chain.antt`). That makes the function
-again, together with a proof that it is a version of the old one, by the theorems of Rattle's own passes
-(`compiler/backend/passes`). The two functions have to be the same. `src/Together.antt` puts all of them into one program, and
-`src/Linked.antt` has both theorems of "What is proved" for its pieces, with the claim of the crates that were proved.
+functions go in, which locals stay, and which variables are kept in locals. Then AnTT follows the recipe (`made`, in
+`src/Chain.antt`). That makes the function again, together with a proof that it is a version of the old one, by the theorems of
+Rattle's own passes (`compiler/backend/passes`). The two functions have to be the same. `src/Together.antt` puts all of them
+into one program, and `src/Linked.antt` has both theorems of "What is proved" for its pieces, with the claim of the crates that
+were proved.
 
 **Nobody has to trust any of this.** `Wanted.antt` in `bootstrap/recheck` has the statement. It speaks of the claim, of the old
 crates and of the new functions, and imports nothing that the passes wrote but these. `recheck.sh` takes only files with certain
@@ -263,18 +266,32 @@ So a mistake in the passes can't give a program that breaks its claim. This is w
 - The program is right, but slow or large, or needs more of the stack. The theorems let a process end when its stack runs out,
   and inlining makes frames larger. `tests/stack.py` lists the largest frames and the deepest chain of calls.
 
+What goes in where it's called depends on three numbers in `optimizer/optimize.py`:
+
+- **40 statements.** A function that has no more goes in at every call. With 20, the server below took 4 % more instructions.
+  With 80 and with 150 it took no fewer, and the executable was 1.5 and 1.8 times as large. This was measured before
+  variables were kept in locals.
+- **1,500 statements.** A function with more than 40, and no more than these, goes in if it has only one call.
+- **4,096 bytes.** But such a function stays by itself if its locals and variables take more than this. One that goes in brings them
+  along into its caller's frame, and there they take room during all of the caller's other calls too.
+
+Without the last limit, the server's deepest chain of calls takes 946,336 bytes of stack, and with it 472,224. The limit keeps
+about 120 functions by themselves, and the server takes no more instructions for it: one call is little beside what a function with
+so many locals does. A lower one gains little. By calculation, the chain would be 4 % shorter with 2,048 bytes, and another 3 %
+with 1,024, but about twice and four times as many functions would stay by themselves.
+
 For the server under "What was run", with 8,060 functions and the code as it is now:
 
 | | Without the passes | With them |
 |---|---|---|
-| Functions in the executable | 8,060 | 1,017 |
-| Instructions for one step of its work, with 1, 8 and 16 streams | 1.84, 3.61 and 6.33 million | 0.86, 1.63 and 2.90 million |
-| Instructions to read a prompt of 112 KB | 292 million | 106 million |
-| Bytes of the executable | 4.6 million | 4.9 million |
-| The largest frame | 169,104 bytes | 251,632 bytes |
-| The deepest chain of calls, with one round of each recursion | 465,920 bytes | 807,840 bytes |
-| Processor time of `recheck.sh` | 18 minutes | 20 minutes |
-| Memory of its largest process | 4.6 GB | 4.7 GB |
+| Functions in the executable | 8,060 | 1,082 |
+| Instructions for one step of its work, with 1, 8 and 16 streams | 1.84, 3.61 and 6.33 million | 0.83, 1.52 and 2.67 million |
+| Instructions to read a prompt of 112 KB | 292 million | 103 million |
+| Bytes of the executable | 4.6 million | 4.5 million |
+| The largest frame | 169,104 bytes | 162,096 bytes |
+| The deepest chain of calls, with one round of each recursion | 465,920 bytes | 472,224 bytes |
+| Processor time of `recheck.sh` | 17 minutes | 17 minutes |
+| Memory of its largest process | 4.5 GB | 4.7 GB |
 
 `assemble.sh` alone, as `tests/run_programs.sh` uses it, compiles the MIR that it gets, without passes.
 
@@ -640,13 +657,23 @@ These need an ARM64 machine, or `aarch64-linux-gnu-gcc` and `qemu-aarch64`. With
 five programs, and names them.
 
 ```bash
+mkdir /tmp/variables && ANTT=$(command -v antt) tests/keep_variables.py /tmp/rattle-arm64 /tmp/variables
+```
+
+This one is about variables that the passes keep in locals. AnTT computes the 28 cases in `tests/Variables.antt`: 5 that it has
+to accept, and 23 that it must not, because the variable's address goes into a call, into memory, into another local or to an
+atomic operation, or because what is said of the new locals is wrong. Then two programs go through the passes and run. In one,
+all loads and stores have to disappear. In the other, every address goes somewhere else, so all variables have to stay. It takes
+less than a minute.
+
+```bash
 ANTT=$(command -v antt) tests/refuse_passes.py WORK
 RATTLE=/tmp/for-arm64/rattle tests/refuse_recheck.sh /tmp/rattle-arm64 /tmp/refused CLAIM CACHE...
 ```
 
 These need a program that `recheck.sh` has made ("How to compile a program"); WORK is the folder that it worked in. The first one
 changes one place in what the passes wrote, such as a constant, a call, a local's type or the id of a function, and AnTT has
-to refuse it because two things differ, and for no other reason. It does so in 28 ways, which take a minute for a small program.
+to refuse it because two things differ, and for no other reason. It does so in 39 ways, which take a minute for a small program.
 That is AnTT's own check, which comes before its core's.
 The second one runs all of `recheck.sh` with a part of it that does something wrong: passes that change the old program, a core
 that skips its last step, another list of statics for the executable, another function as `main`. It takes about ten minutes and 5 GB.

@@ -12,12 +12,16 @@ down.
 import collections
 
 from mir import inner, rebuild, renamed, size, walk, with_bodies
+from promote import Promotion
 from propagate import Propagation
 from sweep import Sweep
 
 SMALL = 40  # A function of at most so many statements goes into its callers,
 ONCE = 1500  # and one of at most so many if there is only one call of it.
 LARGEST = 6000  # Nothing goes into a function that would get larger than this.
+# Unless it's small, a function whose locals take more bytes than this stays by itself. In its
+# caller, they would lie on the stack during the caller's other calls too.
+FRAME = 4096
 ROUNDS = 3  # How often a function's calls are looked at: what goes in may bring others.
 
 
@@ -25,10 +29,13 @@ class Function:
     """A function on its way.
 
     The types of its locals name concrete types by their number in `terms`. The hints are
-      calls   each call of the source: its name, and the instance that it calls if that is known
-      rounds  for each round of inlining and each call: None, or the instance that went in, and
-              whether that needed a block
-      sweeps  for each sweep and each variable: whether it stays
+      calls  each call of the source: its name, and the instance that it calls if that is known
+      steps  what was done then, one after another:
+               ("cleans", for each variable whether it stays)
+               ("grows", for each call None, or the instance that went in, and whether that needed a
+                 block)
+               ("keeps", the first local that only helps, the new locals' types, and the variables,
+                 each with its type and its shape)
     """
 
     def __init__(self, key):
@@ -40,8 +47,7 @@ class Function:
         self.result = None
         self.body = None
         self.calls = []
-        self.rounds = []
-        self.sweeps = []
+        self.steps = []
 
     def term(self, concrete):
         """The number of a concrete type."""
@@ -49,6 +55,10 @@ class Function:
             self.numbers[concrete] = len(self.terms)
             self.terms.append(concrete)
         return self.numbers[concrete]
+
+    def grown(self):
+        """The instances that went in, each with whether it needed a block."""
+        return [it for name, *hint in self.steps if name == "grows" for it in hint[0] if it]
 
 
 class Optimizer:
@@ -93,14 +103,21 @@ class Optimizer:
             self.clean(function)
         self.busy.discard(key)
         function.size = size(function.body)
+        function.frame = self.frame(function)
         function.recurs = any(s[0] == "M.call" and s[2] == ("instance", key)
                               for s in walk(function.body))
         self.done[key] = function
         return function
 
     def clean(self, function):
+        """Propagates and sweeps, and again if variables went to locals."""
+        self.sweep(function)
+        if Promotion(self.program, function).run():
+            self.sweep(function)
+
+    def sweep(self, function):
         Propagation(self.program, function).run()
-        function.sweeps.append(Sweep(function).run())
+        function.steps.append(("cleans", Sweep(function).run()))
 
     def callee(self, name, env):
         """The instance that a name stands for, if that depends on no local."""
@@ -141,12 +158,21 @@ class Optimizer:
         function.body = renamed(source["body"], operand, index, lambda x: x, callee)
         return function
 
+    def frame(self, function):
+        """How many bytes its locals and its variables' storages take."""
+        storages = {s[1]: s[2] for s in walk(function.body) if s[0] == "M.with_storage"}
+        types = [self.program.concrete(ty, function.terms)
+                 for ty in [*function.types, *storages.values()]]
+        layouts = [self.program.layout(ty) for ty in types if ty is not None]
+        return sum(it[0] for it in layouts if it)
+
     def goes_in(self, key, room):
         """The finished function if it should take the place of a call, with so much room left."""
         function = self.optimize(key)
         if function is None or function.recurs or function.size > room:
             return None
-        if function.size <= SMALL or (function.size <= ONCE and self.uses[key] == 1):
+        fits = function.size <= ONCE and function.frame <= FRAME
+        if function.size <= SMALL or (fits and self.uses[key] == 1):
             return function
         return None
 
@@ -175,7 +201,7 @@ class Optimizer:
 
         function.body = within(function.body)
         if any(choices):
-            function.rounds.append(choices)
+            function.steps.append(("grows", choices))
         return any(choices)
 
     def inlined(self, function, callee, result, arguments):

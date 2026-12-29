@@ -84,5 +84,4 @@ class Modules:
         kinds = r"^(types|impls|functions|statics|thread_locals) = (.*)$"
         for kind, index in re.findall(kinds, (self.folder / "Indices.antt").read_text(), re.M):
             found = re.findall(r" (\d+) \(λ _\. (Mir\d+\.item\d+)\)", index)
-            if found:
-                self.ids[kind] = {int(id_): item for id_, item in found}
+            self.ids[kind] = {int(id_): item for id_, item in found}

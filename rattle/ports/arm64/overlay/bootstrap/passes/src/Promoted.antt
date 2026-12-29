@@ -1,0 +1,552 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- New for ARM64.
+
+-- Keeps variables in locals, if their addresses are used for nothing but to load, store and test whole fields. Their storage stays, so
+-- no other address changes. A list says which variables, and how.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌≤◌
+from RattleDenotation.Context use Context, concrete
+from RattleDenotation.Coroutine use append
+from RattleLanguage.Options use any, find, is_some, repeat, ◌>>=◌
+from RattleLanguage.Syntax use
+    Arms, Body, Function, Local, Operand, Place, Rvalue, Statement, Ty, abort, arm, assign, block,
+    constant, copy, deref, exit, field_of, generic, load, local_types, loop, otherwise, return,
+    skip, store, switch, unreachable, variant_at, with_storage, ◌⨾◌
+from RattleLanguage.Types use Concrete
+from RattleMiniPasses.Copier use Finding, fails, holds, inspect
+from RattleMiniPasses.Grow use in_front
+from RattleMiniPasses.Kept use
+    Fields, Kept, Shape, begin, begins, field_in, fits, gather, gathers, goes_up, has_no_place,
+    in_fields, in_local, in_range, is_in_structs, kept_as, no_field, one_field, part_of, scatter,
+    scatters
+from RattleMiniPasses.Propagate use finder, levels_for
+from RattleMiniPasses.Propagator use if_alike, if_equal, if_most
+from RattleMiniPasses.Table use Table, empty, entry, entry-elsewhere, entry-there, put
+from RattleMirOptimizer.Operands use have_layouts, with_body
+from RattleMirOptimizer.Promote use
+    Around, Implies, IsLaidOut, IsPromotion, Known, Names, Promotes, Promotion, Steps, Storage,
+    a_field, are_kept, at_end, is_final, is_kept, is_unrelated, loading, of_part, promoting,
+    reading_variant, same_block, same_cond, same_exit, same_final, same_leaf, same_loop,
+    same_storage, same_switch, storing, the_storage
+use RattleMirOptimizer.Promote.Parts
+from RattleMirOptimizer.Promote.Parts use
+    NewLocals, Part, arm_for, field_type, field_types, is_enum, new_cond, new_switch, split,
+    variant_in
+from native.Bool use eqb, eqb-eq-true_iff, leb, leb-eq-true_iff
+from native.List use get_elem?, get_or, length
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], append_assoc, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- A variable, the term that stands for its type, and how it is kept.
+pub data Variable : Type 0 where
+  variable : (x : Local) (term : ℕ) → Shape → Variable
+
+mod _ (C : Context) (old_types types : List Ty) (scratch : Local) where
+  abbrev frame : NewLocals
+  frame = record { context = C; types = types; scratch = scratch }
+
+  -- ## Which variables
+
+  -- What is known of one that is kept: its type, and which of the new locals it has.
+  pub record Entry : Type 0 where
+    pub type : Concrete
+    pub low : ℕ
+    pub high : ℕ
+    pub first : ℕ
+    pub last : ℕ
+    pub kept : Kept frame type low high first last
+    pub is_late : scratch ≤ first
+    pub is_new : length old_types ≤ low
+
+  abbrev Entries : Type 0
+  Entries = Table (Option Entry)
+
+  abbrev storage_of : Option Entry → Option Storage
+  storage_of (some own) = some (record { type = own.type; part = part_of frame own.kept })
+  storage_of none = none
+
+  abbrev promotion : Entries → Promotion
+  promotion all = record {
+    frame = frame;
+    old_types = old_types;
+    storage = λ x. storage_of (entry none all x);
+  }
+
+  -- The locals before `next` are taken, each by one variable at most.
+  pub record AreApart (all : Entries) (next : ℕ) : Type 0 where
+    pub is_past : length old_types ≤ next
+    pub before : (x : Local) (own : Entry) → entry none all x ≡ some own → own.high ≤ next
+    pub apart : (p q y : Local) (a b : Entry)
+        → entry none all p ≡ some a
+        → entry none all q ≡ some b
+        → a.low ≤ y
+        → y < a.high
+        → b.low ≤ y
+        → y < b.high
+        → p ≡ q
+
+  mod _ (all : Entries) (x : Local) (own : Entry) where
+    after_put : (y : Local) (it : Entry)
+        → entry none (put x (some own) all) y ≡ some it
+        → ((x ≡ y) × (own ≡ it)) ⊎ (entry none all y ≡ some it)
+    after_put y it found = by_test (eqb x y) refl
+      where
+        by_test :
+            (test : Bool) → eqb x y ≡ test → ((x ≡ y) × (own ≡ it)) ⊎ (entry none all y ≡ some it)
+        by_test true is =
+            let same = (eqb-eq-true_iff x y).0 is in
+            inl (same,
+              some-injective own it (
+                sym (entry-there none x (some own) all)
+                ∙ ap (entry none (put x (some own) all)) same
+                ∙ found))
+        by_test false differs = inr (sym (entry-elsewhere none x (some own) all y differs) ∙ found)
+
+    pub still_apart :
+        {next : ℕ} → AreApart all next → own.low ≡ next → AreApart (put x (some own) all) own.high
+    still_apart {next} good is_next = record {
+      is_past =
+          let (rises, _) = goes_up frame own.kept in omega only (rises, is_next, good.is_past);
+      before = λ y it found. elim (after_put y it found) [
+        | inl (_, same) ↦ subst (λ (it : Entry). it.high ≤ own.high) same omega
+        | inr old ↦
+            let (rises, _) = goes_up frame own.kept in
+            omega only (rises, is_next, good.before y it old)
+      ];
+      apart = λ p q y a b found_a found_b from_a to_a from_b to_b.
+          both p q y a b (after_put p a found_a) (after_put q b found_b) from_a to_a from_b to_b;
+    }
+      where
+        both : (p q y : Local) (a b : Entry)
+            → ((x ≡ p) × (own ≡ a)) ⊎ (entry none all p ≡ some a)
+            → ((x ≡ q) × (own ≡ b)) ⊎ (entry none all q ≡ some b)
+            → a.low ≤ y
+            → y < a.high
+            → b.low ≤ y
+            → y < b.high
+            → p ≡ q
+        both _ _ _ _ _ (inl (is_p, _)) (inl (is_q, _)) _ _ _ _ = sym is_p ∙ is_q
+        both _ q _ _ b (inl (_, same)) (inr old) from_a _ _ to_b = absurd (
+            omega only
+              (ap (λ (it : Entry). it.low) same, is_next, from_a, to_b, good.before q b old))
+        both p _ _ a _ (inr old) (inl (_, same)) _ to_a from_b _ = absurd (
+            omega only
+              (ap (λ (it : Entry). it.low) same, is_next, from_b, to_a, good.before p a old))
+        both p q y a b (inr old_a) (inr old_b) from_a to_a from_b to_b =
+            good.apart p q y a b old_a old_b from_a to_a from_b to_b
+
+  pub none_apart : AreApart empty (length old_types)
+  none_apart = record {
+    is_past = omega;
+    before = λ _ own never. absurd (none-ne-some own never);
+    apart = λ _ _ _ a _ never _ _ _ _ _. absurd (none-ne-some a never);
+  }
+
+  mod _ (all : Entries) where
+    in_storage : (x : Local) (own : Storage)
+        → storage_of (entry none all x) ≡ some own
+        → (it : Entry) × (entry none all x ≡ some it)
+          × (record { type = it.type; part = part_of frame it.kept } ≡ own)
+    in_storage x own = go (entry none all x) refl
+      where
+        go : (found : Option Entry)
+            → entry none all x ≡ found
+            → storage_of found ≡ some own
+            → (it : Entry) × (entry none all x ≡ some it)
+              × (record { type = it.type; part = part_of frame it.kept } ≡ own)
+        go none _ never = absurd (none-ne-some own never)
+        go (some it) is same = (it, is, some-injective _ own same)
+
+    pub is_laid_out : {next : ℕ}
+        → AreApart all next
+        → next ≤ scratch
+        → ((x : Local) → x < length old_types → get_elem? types x ≡ get_elem? old_types x)
+        → IsLaidOut (promotion all)
+    is_laid_out good in_time keeps = record {
+      keeps_types = keeps;
+      scratch_is_new = omega only (good.is_past, in_time);
+      fits = λ x own found.
+          let (it, _, same) = in_storage x own found in
+          subst (λ (own : Storage). Parts.Fits frame own.part own.type) same (fits frame it.kept);
+      in_structs = λ x own found.
+          let (it, _, same) = in_storage x own found in
+          subst (λ (own : Storage). Parts.InStructs own.part) same (is_in_structs frame it.kept);
+      parts_are_new = λ x y own found uses.
+          let (it, is, same) = in_storage x own found in
+          let (from, to) =
+            in_range frame it.kept y
+              (subst (λ (own : Storage). Parts.Uses own.part y) (sym same) uses) in
+          (omega only (from, it.is_new), omega only (to, good.before x it is, in_time));
+      apart = λ p q y a b found_a found_b uses_a uses_b.
+          let (it, is, same) = in_storage p a found_a in
+          let (it', is', same') = in_storage q b found_b in
+          let (from, to) =
+            in_range frame it.kept y
+              (subst (λ (own : Storage). Parts.Uses own.part y) (sym same) uses_a) in
+          let (from', to') =
+            in_range frame it'.kept y
+              (subst (λ (own : Storage). Parts.Uses own.part y) (sym same') uses_b) in
+          good.apart p q y it it' is is' from to from' to';
+    }
+
+    -- ## The body
+
+    abbrev it : Promotion
+    it = promotion all
+
+    abbrev nothing : Known
+    nothing = λ _ _ _. false
+
+    abbrev around : List Local → ℕ → Around
+    around pointers depth = record { pointers = pointers; exits = repeat depth nothing }
+
+    abbrev Turns : List Local → ℕ → Body → Body → Type 0
+    Turns pointers depth old new = Promotes it (around pointers depth) nothing old new nothing
+
+    pub leaves : (depth out : ℕ) → Implies nothing (get_or (repeat depth nothing) out nothing)
+    leaves zero _ _ _ _ never = never
+    leaves (suc _) zero _ _ _ never = never
+    leaves (suc depth) (suc out) x steps variant known = leaves depth out x steps variant known
+
+    -- A place that is one of the variables, or a field of one that is kept by itself.
+    pub record Named (pointers : List Local) (p : Place) : Type 0 where
+      pub pointer : Local
+      pub steps : Steps
+      pub type : Concrete
+      pub low : ℕ
+      pub high : ℕ
+      pub first : ℕ
+      pub last : ℕ
+      pub kept : Kept frame type low high first last
+      pub is_late : scratch ≤ first
+      pub names : Names it pointers nothing pointer p steps (part_of frame kept) type
+
+    -- One field of a value that is kept by fields.
+    pub record Field {own : List Concrete} {low high first last : ℕ}
+        (fields : Fields frame own low high first last) (index : ℕ) : Type 0 where
+      pub type : Concrete
+      pub low' : ℕ
+      pub high' : ℕ
+      pub first' : ℕ
+      pub last' : ℕ
+      pub kept : Kept frame type low' high' first' last'
+      pub is_late : first ≤ first'
+      pub has_type : get_elem? own index ≡ some type
+      pub is_it : field_in frame fields 0 index ≡ part_of frame kept
+
+    abbrev field_at :
+        {own : List Concrete} {low high first last : ℕ}
+        (fields : Fields frame own low high first last) (index : ℕ)
+        → Option (Field fields index)
+    field_at no_field _ = none
+    field_at (one_field {ty} _ own _) zero = some (record {
+      type = ty;
+      low' = _;
+      high' = _;
+      first' = _;
+      last' = _;
+      kept = own;
+      is_late = omega;
+      has_type = refl;
+      is_it = refl;
+    })
+    field_at (one_field _ own rest) (suc index) = do
+      found ← field_at rest index
+      some (record {
+        type = found.type;
+        low' = _;
+        high' = _;
+        first' = _;
+        last' = _;
+        kept = found.kept;
+        is_late = let (_, goes) = goes_up frame own in omega only (goes, found.is_late);
+        has_type = found.has_type;
+        is_it = found.is_it;
+      })
+
+    abbrev position_of : (pointers : List Local) (x : Local)
+        → Finding λ position. get_elem? pointers position ≡ some x
+    position_of [] _ = none
+    position_of (first ∷ rest) x = elim (if_equal first x) [
+      | some same ↦ some (0, ap some same)
+      | none ↦ do later ← position_of rest x; some (suc later.0, later.1)
+    ]
+
+    abbrev named : (pointers : List Local) (p : Place) → Option (Named pointers p)
+    named pointers (deref (copy x) ty) = do
+      own ← inspect (entry none all x)
+      position ← position_of pointers x
+      type ← inspect (concrete C ty)
+      same ← if_alike C type.0 own.0.type
+      some (record {
+        pointer = x;
+        steps = [];
+        type = own.0.type;
+        low = _;
+        high = _;
+        first = _;
+        last = _;
+        kept = own.0.kept;
+        is_late = own.0.is_late;
+        names =
+            the_storage ty (record { type = own.0.type; part = part_of frame own.0.kept })
+              position.0 position.1 (ap storage_of own.1) (type.1 ∙ ap some same);
+      })
+    named pointers (field_of p zero index) = do
+      outer ← named pointers p
+      inside outer.kept outer.is_late outer.names
+      where
+        inside :
+            {x : Local} {steps : Steps} {type : Concrete} {low high first last : ℕ}
+            (kept : Kept frame type low high first last)
+            → scratch ≤ first
+            → Names it pointers nothing x p steps (part_of frame kept) type
+            → Option (Named pointers (field_of p zero index))
+        inside (in_local _ _ _ _) _ _ = none
+        inside {x} {steps} (in_fields _ _ _ _ fields) is_late names = do
+          found ← field_at fields index
+          some (record {
+            pointer = x;
+            steps = steps ++ [ (0, index) ];
+            type = found.type;
+            low = _;
+            high = _;
+            first = _;
+            last = _;
+            kept = found.kept;
+            is_late = omega only (is_late, found.is_late);
+            names =
+                subst
+                  (λ part.
+                    Names it pointers nothing x (field_of p 0 index) (steps ++ [ (0, index) ]) part
+                      found.type)
+                  found.is_it (a_field 0 index found.type names refl found.has_type);
+          })
+    named _ _ = none
+
+    -- A statement's new code, to go in front of what follows.
+    pub record Turned (pointers : List Local) (depth : ℕ) (s : Statement) : Type 0 where
+      pub before : Body → Body
+      pub turns : (rest later : Body)
+          → Turns pointers depth rest later
+          → Turns pointers depth (s ⨾ rest) (before later)
+
+    abbrev Whole : List Local → ℕ → Body → Type 0
+    Whole pointers depth old = (new : Body) × Turns pointers depth old new
+
+    abbrev leaf :
+        (pointers : List Local) (depth : ℕ) (s : Statement) → Option (Turned pointers depth s)
+    leaf pointers depth s = do
+      same ← holds (is_unrelated it s)
+      some (record { before = λ later. s ⨾ later; turns = λ _ _ rest. same_leaf s same rest })
+
+    abbrev last_one :
+        (pointers : List Local) (depth : ℕ) (s : Statement) → Option (Turned pointers depth s)
+    last_one pointers depth s = do
+      same ← holds (is_final it s)
+      some (record {
+        before = λ later. s ⨾ later;
+        turns = λ rest later _. same_final _ nothing nothing s rest later same;
+      })
+
+    abbrev loads : {pointers : List Local} {depth : ℕ} {p : Place} (x : Local)
+        → Named pointers p
+        → Option (Turned pointers depth (assign x (load p)))
+    loads x own = do
+      stays ← holds (is_kept it x)
+      some (record {
+        before = λ later. append (gather frame own.kept x) later;
+        turns = λ _ _ rest.
+            loading x (gather frame own.kept x) stays own.names (has_no_place frame own.kept)
+              (gathers frame own.kept scratch x own.is_late) rest refl;
+      })
+
+    abbrev stores : {pointers : List Local} {depth : ℕ} {p : Place} (a : Operand)
+        → Named pointers p
+        → Option (Turned pointers depth (store p a))
+    stores a own = do
+      stays ← holds (are_kept it [ a ])
+      some (record {
+        before = λ later. append (scatter frame own.kept a) later;
+        turns = λ _ _ rest.
+            storing a (scatter frame own.kept a) stays own.names (has_no_place frame own.kept)
+              (scatters frame own.kept scratch a own.is_late) rest refl;
+      })
+
+    abbrev tests : {pointers : List Local} {depth : ℕ} {p : Place} (x : Local)
+        → Named pointers p
+        → Option (Turned pointers depth (assign x (variant_at p)))
+    tests x own = do
+      stays ← holds (is_kept it x && is_enum C.declarations own.type)
+      some (record {
+        before = λ later. assign x (variant_in (part_of frame own.kept)) ⨾ later;
+        turns = λ _ _ rest. reading_variant x stays (of_part own.names) rest refl;
+      })
+
+    abbrev or_leaf : {A : Type 0} {pointers : List Local} {depth : ℕ} (s : Statement)
+        → Option A
+        → (A → Option (Turned pointers depth s))
+        → Option (Turned pointers depth s)
+    or_leaf _ (some own) then = then own
+    or_leaf {pointers} {depth} s none _ = leaf pointers depth s
+
+    abbrev in_storage_of : {pointers : List Local} {depth : ℕ} (x : Local) (ty : Ty) (old : Body)
+        → ((inside : List Local) → Option (Whole inside depth old))
+        → (own : Option Entry) → entry none all x ≡ own
+        → Option (Turned pointers depth (with_storage x ty old))
+    in_storage_of {pointers} x ty old body none _ = do
+      stays ← holds (is_kept it x)
+      new ← body pointers
+      some (record {
+        before = λ later. with_storage x ty new.0 ⨾ later;
+        turns = λ _ _ rest. same_storage x ty stays new.1 rest;
+      })
+    in_storage_of {pointers} x ty old body (some own) is_own = do
+      type ← inspect (concrete C ty)
+      same ← if_alike C type.0 own.type
+      is_first ← fails (any (eqb x) pointers)
+      new ← body (x ∷ pointers)
+      some (record {
+        before = λ later. with_storage x ty (append (begin frame own.kept) new.0) ⨾ later;
+        turns = λ _ _ rest.
+            promoting x ty (record { type = own.type; part = part_of frame own.kept })
+              (begin frame own.kept) (ap storage_of is_own) (inl (type.1 ∙ ap some same)) is_first
+              (begins frame own.kept) new.1 rest;
+      })
+
+    pub by_key : {pointers : List Local} {depth : ℕ} (test : Bool) {a b c d : Body}
+        → Turns pointers depth a b
+        → Turns pointers depth c d
+        → Turns pointers depth (cond test a c) (cond test b d)
+    by_key true here _ = here
+    by_key false _ there = there
+
+    abbrev mutual
+      body_of : (pointers : List Local) (depth : ℕ) (old : Body) → Option (Whole pointers depth old)
+      body_of pointers depth skip = some (skip, at_end _ nothing)
+      body_of pointers depth (s ⨾ rest) = do
+        own ← statement_of pointers depth s
+        later ← body_of pointers depth rest
+        some (own.before later.0, own.turns rest later.0 later.1)
+
+      statement_of :
+          (pointers : List Local) (depth : ℕ) (s : Statement) → Option (Turned pointers depth s)
+      statement_of pointers depth (assign x (load p)) =
+          or_leaf (assign x (load p)) (named pointers p) (loads x)
+      statement_of pointers depth (assign x (variant_at p)) =
+          or_leaf (assign x (variant_at p)) (named pointers p) (tests x)
+      statement_of pointers depth (store p a) = or_leaf (store p a) (named pointers p) (stores a)
+      statement_of pointers depth (with_storage x ty old) =
+          in_storage_of x ty old (λ around. body_of around depth old) (entry none all x) refl
+      statement_of pointers depth (Statement.cond test a b) = do
+        stays ← holds (are_kept it [ test ])
+        c ← body_of pointers depth a
+        d ← body_of pointers depth b
+        some (record {
+          before = λ later. append (new_cond test c.0 d.0) later;
+          turns = λ _ _ rest. same_cond test stays c.1 d.1 rest;
+        })
+      statement_of pointers depth (switch test arms) = do
+        stays ← holds (are_kept it [ test ])
+        new ← arms_of pointers depth arms
+        some (record {
+          before = λ later. append (new_switch test new.0) later;
+          turns = λ _ _ rest. same_switch test arms new.0 stays new.1 rest;
+        })
+      statement_of pointers depth (block old) = do
+        new ← body_of pointers (suc depth) old
+        some (record {
+          before = λ later. block new.0 ⨾ later;
+          turns = λ _ _ rest. same_block new.1 rest;
+        })
+      statement_of pointers depth (loop old) = do
+        new ← body_of pointers (suc depth) old
+        some (record {
+          before = λ later. loop new.0 ⨾ later;
+          turns = λ rest later _. same_loop rest later nothing new.1;
+        })
+      statement_of pointers depth (exit out) = some (record {
+        before = λ later. exit out ⨾ later;
+        turns = λ rest later _. same_exit _ nothing nothing out rest later (leaves depth out);
+      })
+      statement_of pointers depth (return a) = last_one pointers depth (return a)
+      statement_of pointers depth (abort why) = last_one pointers depth (abort why)
+      statement_of pointers depth unreachable = last_one pointers depth unreachable
+      statement_of pointers depth s = leaf pointers depth s
+
+      arms_of : (pointers : List Local) (depth : ℕ) (old : Arms)
+          → Finding λ (new : Arms).
+            (bits : ℕ) → Turns pointers depth (arm_for old bits) (arm_for new bits)
+      arms_of pointers depth (otherwise old) = do
+        new ← body_of pointers depth old
+        some (otherwise new.0, λ _. new.1)
+      arms_of pointers depth (arm keys old rest) = do
+        new ← body_of pointers depth old
+        others ← arms_of pointers depth rest
+        some (arm keys new.0 others.0,
+            λ bits. by_key (is_some (find (eqb bits) keys)) new.1 (others.1 bits))
+
+  -- ## From a list
+
+  -- The variables of a list, and the first local that none of them has.
+  pub record Taken : Type 0 where
+    pub all : Entries
+    pub next : ℕ
+    pub are_apart : AreApart all next
+
+  abbrev table_of : (type_at : (x : Local) → Finding λ name. get_elem? types x ≡ some name)
+      → List Variable
+      → (all : Entries) (next first : ℕ) → AreApart all next
+      → scratch ≤ first
+      → Option Taken
+  table_of _ [] all next _ good _ = some (record { all = all; next = next; are_apart = good })
+  table_of type_at (variable x term shape ∷ rest) all next first good is_late = do
+    type ← inspect (concrete C (generic term))
+    own ← kept_as frame type_at shape type.0 next first
+    let entry : Entry = record {
+      type = type.0;
+      low = next;
+      high = own.0;
+      first = first;
+      last = own.1;
+      kept = own.2;
+      is_late = is_late;
+      is_new = good.is_past;
+    }
+    table_of type_at rest (put x (some entry) all) own.0 own.1 (still_apart all x entry good refl)
+        let (_, goes) = goes_up frame own.2 in omega only (goes, is_late)
+
+mod _ (C : Context) (f : Function) (scratch : Local) (more : List Ty) where
+  abbrev new_types : List Ty
+  new_types = local_types (with_body f more f.body)
+
+  pub keeps_front :
+      (x : Local) → x < length (local_types f) → get_elem? new_types x ≡ get_elem? (local_types f) x
+  keeps_front x early =
+      sym (ap (λ types. get_elem? types x) (append_assoc f.parameters f.variables more))
+      ∙ in_front (local_types f) more x early
+
+  abbrev pub promoted : List Variable → Finding (IsPromotion C f more)
+  promoted variables = do
+    laid_out ← holds (have_layouts C more)
+    let levels = levels_for (length new_types)
+    table ←
+        table_of C (local_types f) new_types scratch (finder levels new_types) variables empty
+          (length (local_types f)) scratch (none_apart C (local_types f) new_types scratch) omega
+    in_time ← if_most table.next scratch
+    new ← body_of C (local_types f) new_types scratch table.all [] 0 f.body
+    some (new.0,
+        record {
+          has_layouts = laid_out;
+          scratch = scratch;
+          storage = (promotion C (local_types f) new_types scratch table.all).storage;
+          rewrite =
+              (is_laid_out C (local_types f) new_types scratch table.all table.are_apart in_time
+                  keeps_front,
+                new.1);
+        })

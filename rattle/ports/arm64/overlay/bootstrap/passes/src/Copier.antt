@@ -62,7 +62,7 @@ abbrev pub holds : (test : Bool) → Option (test ≡ true)
 holds true = some refl
 holds false = none
 
-abbrev fails : (test : Bool) → Option (test ≡ false)
+abbrev pub fails : (test : Bool) → Option (test ≡ false)
 fails true = none
 fails false = some refl
 

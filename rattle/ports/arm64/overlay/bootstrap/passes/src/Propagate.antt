@@ -65,7 +65,8 @@ mod _ {A : Type 0} where
       still_sized (grown levels items) (grown levels) (sized levels items) (sized levels)
 
   -- Finds an item by its place, with the proof.
-  abbrev finder : (levels : ℕ) (items : List A) (x : ℕ) → Finding λ it. get_elem? items x ≡ some it
+  abbrev pub finder :
+      (levels : ℕ) (items : List A) (x : ℕ) → Finding λ it. get_elem? items x ≡ some it
   finder levels items = let tree = grown levels items in λ x. at_place (at tree.0 x) refl
     where
       at_place : {x : ℕ} (own : Option A)

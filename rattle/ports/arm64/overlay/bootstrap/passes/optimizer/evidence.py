@@ -62,9 +62,11 @@ from std.Option use Option
 EVIDENCE = """from Build.Instances use instances
 from Build.Source use source
 from RattleMini.Index use find
-from RattleMiniPasses.Chain use IsReady, Recipe, made
+from RattleMiniPasses.Chain use IsReady, Recipe, cleans, grows, keeps, made
 from RattleMiniPasses.Copier use from_finding
 from RattleMiniPasses.Grow use Finished, goes_in, stays
+from RattleMiniPasses.Kept use by_field, in_one, more, no_more
+from RattleMiniPasses.Promoted use variable
 from RattleMiniPasses.Special use as_instance, as_is, directly
 from std.Path use refl
 """
@@ -154,8 +156,8 @@ class Evidence:
             key = todo.pop()
             if key not in needed and key in done:
                 needed.add(key)
-                inside = [choice[0] for round_ in done[key].rounds for choice in round_ if choice]
-                todo += inside + instances_in(done[key].body)
+                todo += [callee for callee, _ in done[key].grown()]
+                todo += instances_in(done[key].body)
         self.needed = needed
         self.order = [key for key in done if key in needed]
         self.ids = {}
@@ -187,8 +189,8 @@ class Evidence:
             for concrete in function.terms:
                 terms.number(concrete)
             names = [callee for _, callee in function.calls if callee]
-            names += [callee for round_ in function.rounds for choice in round_ if choice
-                      for callee in instances_in(self.done[choice[0]].body)]
+            names += [callee for grown, _ in function.grown()
+                      for callee in instances_in(self.done[grown].body)]
             for name in names:
                 if not self.is_closed(name):
                     for a in name[1]:
@@ -281,14 +283,28 @@ class Evidence:
             own = numbers(self.terms_of(callee).numbers)
             return f"goes_in {self.id_of(callee)} {has_block} {own}"
 
-        rounds = [f"({listed([choice(it) for it in choices])}, {bits(stay)})"
-                  for choices, stay in zip(function.rounds, function.sweeps[1:])]
+        def shape(it):
+            if it is None:
+                return "in_one"
+            shapes = "".join(f"(more {shape(field)} " for field in it[1])
+            return f"(by_field {terms.number(it[0])} {shapes}no_more{')' * len(it[1])})"
+
+        def step(it):
+            if it[0] == "cleans":
+                return f"cleans {bits(it[1])}"
+            if it[0] == "grows":
+                return f"grows {listed(map(choice, it[1]))}"
+            _, helpers, types, variables = it
+            types = [f"(M.generic {terms.number(function.terms[ty[1]])})" for ty in types]
+            variables = [f"variable {x} {terms.number(ty)} {shape(own)}"
+                         for x, ty, own in variables]
+            return f"keeps {helpers} {chain('M.Ty', types)} {listed(variables)}"
+
         return f"""record {{
   terms = {chain('M.Term', terms.items)};
   same_terms = {numbers(self.program.environment(*key))};
   calls = {listed([naming(*it) for it in function.calls])};
-  first_sweep = {bits(function.sweeps[0])};
-  rounds = {listed(rounds)};
+  steps = {listed(map(step, function.steps))};
 }}"""
 
     def concrete(self, it):
@@ -335,7 +351,7 @@ instances = find index
         id_ = self.id_of(key)
         new = f"New{module}.item{item}"
         return f"""
--- `{key[0]}`: {self.done[key].size} statements, {len(self.done[key].rounds)} rounds
+-- `{key[0]}`: {self.done[key].size} statements
 abbrev recipe{item} : Recipe
 recipe{item} = {self.recipe(key)}
 
@@ -468,8 +484,7 @@ def main():
         others = set()
         evidence = []
         for i, key in enumerate(keys):
-            inside = sorted({where[choice[0]] for round_ in it.done[key].rounds
-                             for choice in round_ if choice})
+            inside = sorted({where[callee] for callee, _ in it.done[key].grown()})
             others |= {m for m, _ in inside if m != n}
             names = [f"done{j}" if m == n else f"Evidence{m}.done{j}" for m, j in inside]
             evidence.append(it.evidence(key, n, i, names))

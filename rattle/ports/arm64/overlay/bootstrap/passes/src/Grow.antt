@@ -87,7 +87,7 @@ mod _ (source : Program) (instances : Instances) where
 
 -- ## Where the new locals are
 
-in_front : {A : Type 0} (front back : List A) (x : ℕ)
+pub in_front : {A : Type 0} (front back : List A) (x : ℕ)
     → x < length front
     → get_elem? (front ++ back) x ≡ get_elem? front x
 in_front [] _ _ early = absurd omega

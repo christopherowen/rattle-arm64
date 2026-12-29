@@ -1,0 +1,420 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- New for ARM64.
+
+-- How a value is kept in locals: in one of its own, or, for a struct or an array, each field by itself. With the code that puts the value
+-- together and takes it apart.
+--
+-- The locals that keep a value are numbered one after another, and so are those that the code needs on the way.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌≤◌
+from RattleDenotation.Context use concrete
+from RattleDenotation.Coroutine use append
+from RattleLanguage.Layout use layout_of
+from RattleLanguage.Options use bind, is_some, ◌>>=◌
+from RattleLanguage.Syntax use
+    Body, Local, Operand, Ty, assign, constant, construct, copy, extract, generic, operand, skip,
+    ◌⨾◌
+from RattleLanguage.Types use Concrete, maybe_uninit_of, scalar
+from RattleMiniPasses.Copier use Finding, holds, inspect, is_nothing
+from RattleMiniPasses.Propagator use if_alike, if_equal
+from RattleMirOptimizer.Promote.Parts use
+    Fits, ForEach, ForFields, Gathers, HasNoPlace, HasType, InStructs, Initializes, NewLocals, Part,
+    Scatters, Uses, blank_value, can_split, field_type, field_types, no_part, split, variant_count,
+    whole
+from RattlePlans.Proofs.Fresh use uninit_starts, unit_starts
+from native.List use get_elem?, get_or, length
+from std.Bool use true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, ◌∙◌, ◌≡◌
+
+-- What a hint says: one local, or the fields by themselves, for a type that this term stands for.
+mutual
+  pub data Shape : Type 0 where
+    in_one : Shape
+    by_field : (term : ℕ) → Shapes → Shape
+
+  pub data Shapes : Type 0 where
+    no_more : Shapes
+    more : Shape → Shapes → Shapes
+
+mod _ (frame : NewLocals) where
+  abbrev D : RattleLanguage.Types.Declarations
+  D = frame.context.declarations
+
+  mutual
+    -- It has the locals from `low` to `high`, and the code uses those from `first` to `last`.
+    pub data Kept : Concrete → (low high first last : ℕ) → Type 0 where
+      in_local : {ty : Concrete} {s : ℕ} (x : Local) (start : Body)
+          → HasType frame x ty
+          → Initializes frame (whole x) ty start
+          → Kept ty x (suc x) s s
+      in_fields : {ty : Concrete} {low high first last : ℕ} (name : Ty)
+          → concrete frame.context name ≡ some ty
+          → can_split D ty ≡ true
+          → variant_count D ty ≡ 1
+          → Fields (field_types D ty 0) low high first last
+          → Kept ty low high first last
+
+    pub data Fields : List Concrete → (low high first last : ℕ) → Type 0 where
+      no_field : {n s : ℕ} → Fields [] n n s s
+      one_field : {ty : Concrete} {rest : List Concrete} {low middle high first between last : ℕ}
+          → HasType frame first ty  -- the code has the field's value here
+          → Kept ty low middle (suc first) between
+          → Fields rest middle high between last
+          → Fields (ty ∷ rest) low high first last
+
+  -- ## The part
+
+  abbrev mutual
+    pub part_of : {ty : Concrete} {low high first last : ℕ} → Kept ty low high first last → Part
+    part_of (in_local x _ _ _) = whole x
+    part_of (in_fields _ _ _ _ fields) = split none (field_in fields)
+
+    pub field_in : {types : List Concrete} {low high first last : ℕ}
+        → Fields types low high first last
+        → (variant index : ℕ) → Part
+    field_in no_field _ _ = no_part
+    field_in (one_field _ own rest) zero zero = part_of own
+    field_in (one_field _ own rest) zero (suc index) = field_in rest zero index
+    field_in (one_field _ own rest) (suc _) _ = no_part
+
+  mutual
+    pub goes_up : {ty : Concrete} {low high first last : ℕ}
+        → Kept ty low high first last
+        → (low ≤ high) × (first ≤ last)
+    goes_up (in_local _ _ _ _) = (omega, omega)
+    goes_up (in_fields _ _ _ _ fields) = fields_go_up fields
+
+    fields_go_up : {types : List Concrete} {low high first last : ℕ}
+        → Fields types low high first last
+        → (low ≤ high) × (first ≤ last)
+    fields_go_up no_field = (omega, omega)
+    fields_go_up (one_field _ own rest) =
+        let (a, b) = goes_up own in let (c, d) = fields_go_up rest in (omega, omega)
+
+  mutual
+    pub in_range :
+        {ty : Concrete} {low high first last : ℕ} (it : Kept ty low high first last) (x : Local)
+        → Uses (part_of it) x
+        → (low ≤ x) × (x < high)
+    in_range (in_local y _ _ _) x same = (omega only same, omega only same)
+    in_range (in_fields _ _ _ _ _) x (inl never) = absurd (none-ne-some x never)
+    in_range (in_fields _ _ _ _ fields) x (inr (variant, index, uses)) =
+        field_in_range fields variant index x uses
+
+    field_in_range :
+        {types : List Concrete} {low high first last : ℕ} (it : Fields types low high first last)
+        (variant index : ℕ) (x : Local)
+        → Uses (field_in it variant index) x
+        → (low ≤ x) × (x < high)
+    field_in_range no_field _ _ _ never = absurd never
+    field_in_range (one_field _ own rest) zero zero x uses =
+        let (a, b) = in_range own x uses in let (c, _) = fields_go_up rest in (a, omega only (b, c))
+    field_in_range (one_field _ own rest) zero (suc index) x uses =
+        let (a, b) = field_in_range rest zero index x uses in
+        let (c, _) = goes_up own in (omega only (a, c), b)
+    field_in_range (one_field _ _ _) (suc _) _ _ never = absurd never
+
+  apart :
+      {types : List Concrete} {low high first last : ℕ} (it : Fields types low high first last)
+      (v i w j : ℕ) (x : Local)
+      → Uses (field_in it v i) x
+      → Uses (field_in it w j) x
+      → (v ≡ w) × (i ≡ j)
+  apart no_field _ _ _ _ _ never _ = absurd never
+  apart (one_field _ _ _) (suc _) _ _ _ _ never _ = absurd never
+  apart (one_field _ _ _) zero _ (suc _) _ _ _ never = absurd never
+  apart (one_field _ _ _) zero zero zero zero _ _ _ = (refl, refl)
+  apart (one_field _ own rest) zero zero zero (suc j) x a b =
+      absurd (omega only ((in_range own x a).1, (field_in_range rest zero j x b).0))
+  apart (one_field _ own rest) zero (suc i) zero zero x a b =
+      absurd (omega only ((in_range own x b).1, (field_in_range rest zero i x a).0))
+  apart (one_field _ _ rest) zero (suc i) zero (suc j) x a b =
+      (refl, ap suc (apart rest zero i zero j x a b).1)
+
+  no_other : (ty : Concrete)
+      → variant_count D ty ≡ 1
+      → (variant index : ℕ) (inner : Concrete) → field_type D ty (suc variant) index ≡ some inner
+      → ⊥
+  no_other ty = go (RattleLanguage.Types.variants_of D ty)
+    where
+      go : (found : Option (List (List Concrete)))
+          → elim found [ some variants ↦ length variants | none ↦ 0 ] ≡ 1
+          → (variant index : ℕ) (inner : Concrete)
+          → get_elem?
+              (elim found [ some variants ↦ get_or variants (suc variant) [] | none ↦ [] ])
+              index
+            ≡ some inner
+          → ⊥
+      go none never _ _ _ _ = omega only never
+      go (some []) never _ _ _ _ = omega only never
+      go (some [ _ ]) _ _ _ inner never = none-ne-some inner never
+      go (some (_ ∷ (_ ∷ _))) never _ _ _ _ = omega only never
+
+  by_variant : (ty : Concrete)
+      → variant_count D ty ≡ 1
+      → (parts : ℕ → ℕ → Part)
+      → ((index : ℕ) (inner : Concrete)
+          → get_elem? (field_types D ty 0) index ≡ some inner
+          → Fits frame (parts 0 index) inner)
+      → (variant index : ℕ) (inner : Concrete) → field_type D ty variant index ≡ some inner
+      → Fits frame (parts variant index) inner
+  by_variant _ _ _ first zero index inner found = first index inner found
+  by_variant ty is_struct _ _ (suc variant) index inner found =
+      absurd (no_other ty is_struct variant index inner found)
+
+  mutual
+    pub fits : {ty : Concrete} {low high first last : ℕ} (it : Kept ty low high first last)
+        → Fits frame (part_of it) ty
+    fits (in_local _ _ has_type _) = has_type
+    fits (in_fields {ty} _ _ splits is_struct fields) = record {
+      can_split = splits;
+      tag_fits = is_struct;
+      fields_fit = by_variant ty is_struct (field_in fields) (item_fits fields);
+      tag_is_apart = λ _ _ x _ never. none-ne-some x never;
+      fields_are_apart = apart fields;
+    }
+
+    item_fits :
+        {types : List Concrete} {low high first last : ℕ}
+        (fields : Fields types low high first last) (index : ℕ) (inner : Concrete)
+        → get_elem? types index ≡ some inner
+        → Fits frame (field_in fields zero index) inner
+    item_fits no_field _ inner never = absurd (none-ne-some inner never)
+    item_fits (one_field {ty} _ own _) zero inner same =
+        subst (λ it. Fits frame (part_of own) it) (some-injective ty inner same) (fits own)
+    item_fits (one_field _ _ rest) (suc index) inner found = item_fits rest index inner found
+
+  mutual
+    pub has_no_place : {ty : Concrete} {low high first last : ℕ} (it : Kept ty low high first last)
+        → HasNoPlace (part_of it)
+    has_no_place (in_local _ _ _ _) = tt
+    has_no_place (in_fields _ _ _ _ fields) =
+        λ variant index. fields_have_no_place fields variant index
+
+    fields_have_no_place :
+        {types : List Concrete} {low high first last : ℕ} (it : Fields types low high first last)
+        (variant index : ℕ)
+        → HasNoPlace (field_in it variant index)
+    fields_have_no_place no_field _ _ = tt
+    fields_have_no_place (one_field _ own _) zero zero = has_no_place own
+    fields_have_no_place (one_field _ _ rest) zero (suc index) =
+        fields_have_no_place rest zero index
+    fields_have_no_place (one_field _ _ _) (suc _) _ = tt
+
+  mutual
+    pub is_in_structs : {ty : Concrete} {low high first last : ℕ} (it : Kept ty low high first last)
+        → InStructs (part_of it)
+    is_in_structs (in_local _ _ _ _) = tt
+    is_in_structs (in_fields _ _ _ _ fields) = λ index. fields_are_in_structs fields index
+
+    fields_are_in_structs :
+        {types : List Concrete} {low high first last : ℕ} (it : Fields types low high first last)
+        (index : ℕ)
+        → InStructs (field_in it 0 index)
+    fields_are_in_structs no_field _ = tt
+    fields_are_in_structs (one_field _ own _) zero = is_in_structs own
+    fields_are_in_structs (one_field _ _ rest) (suc index) = fields_are_in_structs rest index
+
+  -- ## The code
+
+  abbrev mutual
+    -- Puts the value together in the target.
+    pub gather : {ty : Concrete} {low high first last : ℕ}
+        → Kept ty low high first last
+        → (target : Local) → Body
+    gather (in_local x _ _ _) target = assign target (operand (copy x)) ⨾ skip
+    gather (in_fields name _ _ _ fields) target =
+        append (gather_fields fields) (assign target (construct name 0 (copies fields)) ⨾ skip)
+
+    pub gather_fields :
+        {types : List Concrete} {low high first last : ℕ} → Fields types low high first last → Body
+    gather_fields no_field = skip
+    gather_fields (one_field {first} _ own rest) = append (gather own first) (gather_fields rest)
+
+    pub copies : {types : List Concrete} {low high first last : ℕ}
+        → Fields types low high first last
+        → List Operand
+    copies no_field = []
+    copies (one_field {first} _ _ rest) = copy first ∷ copies rest
+
+  abbrev mutual
+    -- Takes the source's value apart.
+    pub scatter : {ty : Concrete} {low high first last : ℕ}
+        → Kept ty low high first last
+        → (source : Operand) → Body
+    scatter (in_local x _ _ _) source = assign x (operand source) ⨾ skip
+    scatter (in_fields _ _ _ _ fields) source = scatter_fields fields source 0
+
+    pub scatter_fields : {types : List Concrete} {low high first last : ℕ}
+        → Fields types low high first last
+        → (source : Operand) (index : ℕ) → Body
+    scatter_fields no_field _ _ = skip
+    scatter_fields (one_field {first} _ own rest) source index =
+        append (assign first (extract source 0 index) ⨾ scatter own (copy first))
+          (scatter_fields rest source (suc index))
+
+  abbrev mutual
+    -- Gives a value to whatever can be loaded before anything is stored.
+    pub begin : {ty : Concrete} {low high first last : ℕ} → Kept ty low high first last → Body
+    begin (in_local _ start _ _) = start
+    begin (in_fields _ _ _ _ fields) = begin_fields fields
+
+    pub begin_fields :
+        {types : List Concrete} {low high first last : ℕ} → Fields types low high first last → Body
+    begin_fields no_field = skip
+    begin_fields (one_field _ own rest) = append (begin own) (begin_fields rest)
+
+  abbrev GathersFrom :
+      (parts : ℕ → Part) (index : ℕ) → Concrete → (floor : Local) → Operand → Body → Type 0
+  GathersFrom parts index inner floor result own =
+      (local : Local) × (result ≡ copy local)
+      × (floor ≤ local)
+      × HasType frame local inner
+      × Gathers frame (parts index) inner floor local own
+
+  mutual
+    pub gathers :
+        {ty : Concrete} {low high first last : ℕ} (it : Kept ty low high first last)
+        (floor target : Local)
+        → floor ≤ first
+        → Gathers frame (part_of it) ty floor target (gather it target)
+    gathers (in_local _ _ _ _) _ _ _ = refl
+    gathers (in_fields name named _ _ fields) floor target late = (copies fields,
+        gather_fields fields, name, fields_gather fields (field_in fields 0) floor (λ _. refl) late,
+        named, refl)
+
+    fields_gather :
+        {types : List Concrete} {low high first last : ℕ} (it : Fields types low high first last)
+        (parts : ℕ → Part) (floor : Local)
+        → ((index : ℕ) → field_in it 0 index ≡ parts index)
+        → floor ≤ first
+        → ForFields frame (GathersFrom parts) types floor (copies it) (gather_fields it)
+    fields_gather no_field _ _ _ _ = refl
+    fields_gather (one_field {ty} {first} {between} has_type own rest) parts floor same late =
+        let (_, goes) = goes_up own in
+        (gather own first, gather_fields rest, between, (first, refl, late, has_type,
+            subst (λ part. Gathers frame part ty floor first (gather own first)) (same 0)
+              (gathers own floor first omega)),
+          omega, omega,
+          fields_gather rest (λ index. parts (suc index)) between (λ index. same (suc index)) omega,
+          refl)
+
+  abbrev ScattersTo :
+      (parts : ℕ → Part) (floor : Local) (source : Operand) (place : ℕ → ℕ) (index : ℕ)
+      → Concrete
+      → Body
+      → Type 0
+  ScattersTo parts floor source place index inner own =
+      (local : Local) × (later : Body) × (floor ≤ local)
+      × HasType frame local inner
+      × (own ≡ (assign local (extract source 0 (place index)) ⨾ later))
+      × Scatters frame (parts index) inner (suc local) (copy local) later
+
+  mutual
+    pub scatters :
+        {ty : Concrete} {low high first last : ℕ} (it : Kept ty low high first last) (floor : Local)
+        (source : Operand)
+        → floor ≤ first
+        → Scatters frame (part_of it) ty floor source (scatter it source)
+    scatters (in_local _ _ _ _) _ _ _ = refl
+    scatters (in_fields _ _ _ _ fields) floor source late = (scatter_fields fields source 0, refl,
+        fields_scatter fields (field_in fields 0) floor source 0 (λ index. index) (λ _. refl)
+          (λ _. omega) late)
+
+    fields_scatter :
+        {types : List Concrete} {low high first last : ℕ} (it : Fields types low high first last)
+        (parts : ℕ → Part) (floor : Local) (source : Operand) (from : ℕ) (place : ℕ → ℕ)
+        → ((index : ℕ) → field_in it 0 index ≡ parts index)
+        → ((index : ℕ) → from + index ≡ place index)
+        → floor ≤ first
+        → ForEach (ScattersTo parts floor source place) types (scatter_fields it source from)
+    fields_scatter no_field _ _ _ _ _ _ _ _ = refl
+    fields_scatter (one_field {ty} {first} has_type own rest) parts floor source from place same
+          counts late =
+        let (_, goes) = goes_up own in
+        let here : from ≡ place 0 = omega only (counts 0) in
+        (assign first (extract source 0 from) ⨾ scatter own (copy first),
+          scatter_fields rest source (suc from), (first, scatter own (copy first), late, has_type,
+            ap (λ index. assign first (extract source 0 index) ⨾ scatter own (copy first)) here,
+            subst
+              (λ part. Scatters frame part ty (suc first) (copy first) (scatter own (copy first)))
+              (same 0) (scatters own (suc first) (copy first) omega)),
+          fields_scatter rest (λ index. parts (suc index)) floor source (suc from)
+            (λ index. place (suc index)) (λ index. same (suc index))
+            (λ index. omega only (counts (suc index))) omega,
+          refl)
+
+  mutual
+    pub begins : {ty : Concrete} {low high first last : ℕ} (it : Kept ty low high first last)
+        → Initializes frame (part_of it) ty (begin it)
+    begins (in_local _ _ _ starts) = starts
+    begins (in_fields _ _ _ _ fields) = fields_begin fields (field_in fields 0) λ _. refl
+
+    fields_begin :
+        {types : List Concrete} {low high first last : ℕ} (it : Fields types low high first last)
+        (parts : ℕ → Part)
+        → ((index : ℕ) → field_in it 0 index ≡ parts index)
+        → ForEach (λ index inner. Initializes frame (parts index) inner) types (begin_fields it)
+    fields_begin no_field _ _ = refl
+    fields_begin (one_field {ty} _ own rest) parts same = (begin own, begin_fields rest,
+        subst (λ part. Initializes frame part ty (begin own)) (same 0) (begins own),
+        fields_begin rest (λ index. parts (suc index)) λ index. same (suc index), refl)
+
+  -- ## From a hint
+
+  abbrev start_of : (x : Local) (name : Ty) (ty : Concrete)
+      → concrete frame.context name ≡ some ty
+      → Finding (Initializes frame (whole x) ty)
+  start_of x name (maybe_uninit_of inner) named = do
+    laid ← holds (is_some (layout_of D (maybe_uninit_of inner)))
+    some (assign x (operand (constant name 0)) ⨾ skip,
+        (uninit_starts frame x name inner named).out (maybe_uninit_of inner) named laid)
+  start_of x _ (scalar Ty.unit) _ = do
+    laid ← holds (is_some (layout_of D (scalar Ty.unit)))
+    some (assign x (operand (constant Ty.unit 0)) ⨾ skip,
+        (unit_starts frame x).out (scalar Ty.unit) refl laid)
+  start_of _ _ ty _ = do blank ← is_nothing (blank_value D ty); some (skip, inl (blank, refl))
+
+  mod _ (type_at : (x : Local) → Finding λ name. get_elem? frame.types x ≡ some name) where
+    abbrev named_at : (x : Local) (ty : Concrete)
+        → Option ((name : Ty) × (concrete frame.context name ≡ some ty) × HasType frame x ty)
+    named_at x ty = do
+      name ← type_at x
+      own ← inspect (concrete frame.context name.0)
+      same ← if_alike frame.context own.0 ty
+      let named : concrete frame.context name.0 ≡ some ty = own.1 ∙ ap some same
+      some (name.0, named, ap (λ it. bind it (concrete frame.context)) name.1 ∙ named)
+
+    abbrev mutual
+      pub kept_as :
+          Shape
+          → (ty : Concrete) (low first : ℕ) → Option ((high last : ℕ) × Kept ty low high first last)
+      kept_as in_one ty low first = do
+        name ← named_at low ty
+        start ← start_of low name.0 ty name.1
+        some (suc low, first, in_local low start.0 name.2 start.1)
+      kept_as (by_field term shapes) ty low first = do
+        own ← inspect (concrete frame.context (generic term))
+        same ← if_alike frame.context own.0 ty
+        splits ← holds (can_split D ty)
+        is_struct ← if_equal (variant_count D ty) 1
+        fields ← fields_as shapes (field_types D ty 0) low first
+        some (fields.0, fields.1,
+            in_fields (generic term) (own.1 ∙ ap some same) splits is_struct fields.2)
+
+      fields_as :
+          Shapes
+          → (types : List Concrete) (low first : ℕ)
+          → Option ((high last : ℕ) × Fields types low high first last)
+      fields_as no_more [] low first = some (low, first, no_field)
+      fields_as (more shape shapes) (ty ∷ types) low first = do
+        name ← named_at first ty
+        own ← kept_as shape ty low (suc first)
+        rest ← fields_as shapes types own.0 own.1
+        some (rest.0, rest.1, one_field name.2 own.2 rest.2)
+      fields_as _ _ _ _ = none

@@ -3,36 +3,48 @@
 --
 -- New for ARM64.
 
--- The whole way of one function, by a recipe: make it closed, propagate and sweep, and then a few
--- rounds of inlining, propagating and sweeping. `made` gives the new function with the proof that
--- it may take the place of its callee.
+-- The whole way of one function, by a recipe: make it closed, and then follow a list of steps. Each
+-- step propagates and sweeps, inlines, or keeps variables in locals. `made` gives the new function
+-- with the proof that it may take the place of its callee.
 
 from Prim.Native.Nat use ℕ
 from RattleDenotation.Program use Program
 from RattleLanguage.Options use all, is_some, ◌>>=◌
-from RattleLanguage.Syntax use Function, FunctionId, Generics, Term, Ty
+from RattleLanguage.Syntax use Function, FunctionId, Generics, Local, Term, Ty
 from RattleLanguage.Types use Environment, instantiate
 from RattleLanguage.Value use Callee
 from RattleMiniPasses.Copier use Finding, holds, inspect
-from RattleMiniPasses.Grow use Choice, Finished, are_derived, by_id, grown_by
+from RattleMiniPasses.Grow use Choice, Finished, are_derived, by_id, grown_by, still_starts
+from RattleMiniPasses.Promoted use Variable, promoted
 from RattleMiniPasses.Propagate use nothing_more, propagated
 from RattleMiniPasses.Special use IsVersion, Naming, closed
 from RattleMiniPasses.Sweep use swept
 from RattleMirOptimizer.Copying use Instances, Starts
 from RattleMirOptimizer.Inlined use origin
-from RattleMirOptimizer.Optimized use Derived, after_copying, after_pass, by_propagating, offering
+from RattleMirOptimizer.Operands use with_body
+from RattleMirOptimizer.Optimized use
+    Derived, after_copying, after_pass, by_promoting, by_propagating, offering
 from std.Bool use Bool
 from std.List use List, [], ◌∷◌
 from std.Option use none, none-ne-some, some
 from std.Path use subst, sym, ◌≡◌
+
+-- What is done to a function, once its calls are named.
+pub data Step : Type 0 where
+  -- Propagates, and then sweeps. The list says for each variable whether it stays.
+  cleans : List Bool → Step
+  -- Inlines. The list says for each call what becomes of it.
+  grows : List Choice → Step
+  -- Keeps variables in locals. The new locals have these types. From `helpers` on, they only have a
+  -- field's value for a moment, while a whole value is put together or taken apart.
+  keeps : (helpers : Local) → List Ty → List Variable → Step
 
 -- What is needed to make one version of a function. Nothing here is trusted: a wrong hint only fails the check.
 pub record Recipe : Type 0 where
   pub terms : List Term
   pub same_terms : List ℕ  -- for each term of the source's function, the one here that stands for the same
   pub calls : List Naming
-  pub first_sweep : List Bool  -- for each variable, whether it stays
-  pub rounds : List (List Choice × List Bool)
+  pub steps : List Step
 
 mod _ (source : Program) (instances : Instances) (items : List (Finished source instances))
     (callee : Callee) (terms : Environment) where
@@ -66,26 +78,35 @@ mod _ (source : Program) (instances : Instances) (items : List (Finished source 
     some (new.0, (after_copying (λ _. none) (λ _. none) it.0 nothing_offered nothing_shared new.1.0,
         new.1.1))
 
-  abbrev grows : (f : Function) → IsVersion source instances callee terms f → List Choice → Version
-  grows f it choices = do
+  abbrev inlines :
+      (f : Function) → IsVersion source instances callee terms f → List Choice → Version
+  inlines f it choices = do
     new ← grown_by source instances items f terms it.1 choices
     some (new.0,
         (after_copying (by_id source instances items) (λ _. none) it.0
           (are_derived source instances items) nothing_shared new.1.0,
         new.1.1))
 
-  abbrev cleans : (f : Function) → IsVersion source instances callee terms f → List Bool → Version
-  cleans f it bits = do new ← propagates f it; sweeps new.0 new.1 bits
-
-  abbrev in_rounds : (f : Function)
+  abbrev keeps_some : (f : Function)
       → IsVersion source instances callee terms f
-      → List (List Choice × List Bool)
+      → (helpers : Local) → List Ty
+      → List Variable
       → Version
-  in_rounds f it [] = some (f, it)
-  in_rounds f it ((choices, bits) ∷ rest) = do
-    grown ← grows f it choices
-    clean ← cleans grown.0 grown.1 bits
-    in_rounds clean.0 clean.1 rest
+  keeps_some f it helpers more variables = do
+    new ←
+        promoted (record { declarations = source.declarations; environment = terms }) f helpers more
+          variables
+    some (with_body f more new.0, (after_pass terms it.0 it.1 (by_promoting more new.0 new.1),
+        still_starts source instances items f terms it.1 more new.1.has_layouts new.0))
+
+  abbrev does : (f : Function) → IsVersion source instances callee terms f → Step → Version
+  does f it (cleans bits) = do new ← propagates f it; sweeps new.0 new.1 bits
+  does f it (grows choices) = inlines f it choices
+  does f it (keeps helpers more variables) = keeps_some f it helpers more variables
+
+  abbrev in_turn : (f : Function) → IsVersion source instances callee terms f → List Step → Version
+  in_turn f it [] = some (f, it)
+  in_turn f it (step ∷ rest) = do new ← does f it step; in_turn new.0 new.1 rest
 
 abbrev pub IsReady : (source : Program) (instances : Instances) → FunctionId → Function → Type 0
 IsReady source instances id f =
@@ -102,6 +123,5 @@ mod _ (source : Program) (instances : Instances) (items : List (Finished source 
     first ←
         closed source instances callee terms.0 generics terms.1 have_values recipe.same_terms
           recipe.calls
-    clean ← cleans source instances items callee terms.0 first.0 first.1 recipe.first_sweep
-    whole ← in_rounds source instances items callee terms.0 clean.0 clean.1 recipe.rounds
+    whole ← in_turn source instances items callee terms.0 first.0 first.1 recipe.steps
     some (whole.0, (whole.1.0, (terms.0, whole.1.1)))

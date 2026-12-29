@@ -1,0 +1,212 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- When `promoted` keeps a variable in locals, and when it must not. AnTT computes each case. `keep_variables.py` has it do so.
+
+from Prim.Native.Nat use ℕ
+from RattleDenotation.Context use Context
+from RattleDenotation.Coroutine use append
+from RattleLanguage.Options use is_some
+from RattleLanguage.Syntax use
+    Body, Function, Statement, Ty, TypeDefinition, add, address_of, assign, atomic_load, block, bool, call, cond, copy, default_repr,
+    deref, fetch, field_of, function, further, generic, int, intrinsic, load, loop, operand, raw_pointer, return, seq_cst, skip, store,
+    u64, unit, with_storage, wrapping, ◌⨾◌
+from RattleLanguage.Target use aarch64
+from RattleLanguage.Types use instance_of, no_args, scalar
+from RattleMiniPasses.Kept use Shape, by_field, in_one, more, no_more
+from RattleMiniPasses.Promoted use Variable, promoted, variable
+from native.Bool use eqb
+from std.Bool use Bool, false, true
+from std.List use List, [], ◌∷◌
+from std.Option use none, some
+from std.Path use refl, ◌≡◌
+
+abbrev word : Ty
+word = int u64
+
+abbrev one_type : List (List Ty) → TypeDefinition
+one_type variants = record {
+  generics = record { parameter_count = 0; terms = [] };
+  variants = variants;
+  repr = default_repr;
+  hides_niche = false;
+}
+
+-- Type 1 is a struct of two words, and type 2 has a word or nothing. Terms 1 and 2 stand for them, and term 0 for a word.
+abbrev C : Context
+C = record {
+  declarations = record {
+    target = aarch64;
+    limits = record { max_type_depth = 64 };
+    types = λ id. elim (eqb id 1) [
+      | true ↦ some (one_type [ [ word, word ] ])
+      | false ↦ elim (eqb id 2) [ true ↦ some (one_type [ [ word ], [] ]) | false ↦ none ]
+    ];
+    impls = λ _. none;
+    any_trait = 0;
+    thread_locals = λ _. none;
+  };
+  environment = [ some (scalar word), some (instance_of 1 no_args), some (instance_of 2 no_args) ];
+}
+
+abbrev pair : Ty
+pair = generic 1
+
+abbrev choice : Ty
+choice = generic 2
+
+-- Local 1 will have a variable's address, 0 and 6 have other addresses, and the rest have values. The new locals start at 8.
+abbrev in_function : Body → Function
+in_function body = record {
+  generics = record { parameter_count = 0; terms = [] };
+  parameters = [ raw_pointer ];
+  result = word;
+  variables = [ raw_pointer, pair, word, bool, unit, raw_pointer, choice ];
+  body = body;
+}
+
+-- Stores a pair in a variable, does something else, and gives the second word.
+abbrev pair_around : Body → Body
+pair_around between =
+    with_storage 1 pair
+      (store (deref (copy 1) pair) (copy 2)
+        ⨾ append between (assign 3 (load (field_of (deref (copy 1) pair) 0 1)) ⨾ return (copy 3) ⨾ skip))
+    ⨾ skip
+
+-- The same for the type that has a word or nothing.
+abbrev choice_around : Statement → Body
+choice_around between =
+    with_storage 1 choice (store (deref (copy 1) choice) (copy 7) ⨾ between ⨾ return (copy 3) ⨾ skip) ⨾ skip
+
+abbrev by_words : Shape
+by_words = by_field 1 (more in_one (more in_one no_more))
+
+-- Whether it is kept, with these variables, the first local that only helps, and the new locals' types.
+abbrev keeps : List Variable → (helpers : ℕ) → List Ty → Body → Bool
+keeps variables helpers types body = is_some (promoted C (in_function body) helpers types variables)
+
+-- With what is right for a pair, and for a choice.
+abbrev keeps_pair : Body → Bool
+keeps_pair = keeps [ variable 1 1 by_words ] 10 [ word, word, word, word ]
+
+abbrev keeps_choice : Body → Bool
+keeps_choice = keeps [ variable 1 2 in_one ] 9 [ choice ]
+
+abbrev nothing_else : Body
+nothing_else = pair_around skip
+
+abbrev whole_choice : Body
+whole_choice = choice_around (assign 7 (load (deref (copy 1) choice)))
+
+-- ## It has to
+
+if_nothing_else : keeps_pair nothing_else ≡ true
+if_nothing_else = refl
+
+if_a_field_is_stored : keeps_pair (pair_around (store (field_of (deref (copy 1) pair) 0 1) (copy 3) ⨾ skip)) ≡ true
+if_a_field_is_stored = refl
+
+in_inner_code :
+    keeps_pair
+      (pair_around
+        (block (loop (cond (copy 4) (store (field_of (deref (copy 1) pair) 0 0) (copy 3) ⨾ skip) skip ⨾ skip) ⨾ skip) ⨾ skip))
+    ≡ true
+in_inner_code = refl
+
+beside_other_addresses :
+    keeps_pair (pair_around (call 5 (function 1 []) [ copy 0 ] ⨾ store (deref (copy 0) word) (copy 3) ⨾ skip)) ≡ true
+beside_other_addresses = refl
+
+an_enum_in_one : keeps_choice whole_choice ≡ true
+an_enum_in_one = refl
+
+-- ## It must not, as the address goes elsewhere
+
+into_a_call : keeps_pair (pair_around (call 5 (function 1 []) [ copy 1 ] ⨾ skip)) ≡ false
+into_a_call = refl
+
+into_memory : keeps_pair (pair_around (store (deref (copy 0) raw_pointer) (copy 1) ⨾ skip)) ≡ false
+into_memory = refl
+
+into_a_local : keeps_pair (pair_around (assign 6 (operand (copy 1)) ⨾ skip)) ≡ false
+into_a_local = refl
+
+on_one_of_two_ways :
+    keeps_pair
+      (pair_around
+        (cond (copy 4) (assign 6 (operand (copy 1)) ⨾ skip) (assign 6 (operand (copy 0)) ⨾ skip)
+          ⨾ store (deref (copy 6) word) (copy 3)
+          ⨾ skip))
+    ≡ false
+on_one_of_two_ways = refl
+
+to_an_atomic_load : keeps_pair (pair_around (assign 3 (intrinsic (atomic_load seq_cst word) [ copy 1 ]) ⨾ skip)) ≡ false
+to_an_atomic_load = refl
+
+to_an_atomic_change :
+    keeps_pair (pair_around (assign 3 (intrinsic (fetch (add wrapping) seq_cst word) [ copy 1, copy 3 ]) ⨾ skip)) ≡ false
+to_an_atomic_change = refl
+
+as_a_field's_address : keeps_pair (pair_around (assign 6 (address_of (field_of (deref (copy 1) pair) 0 1)) ⨾ skip)) ≡ false
+as_a_field's_address = refl
+
+out_of_the_function : keeps_pair (with_storage 1 pair (return (copy 1) ⨾ skip) ⨾ skip) ≡ false
+out_of_the_function = refl
+
+-- ## Or as the code does something else there
+
+with_another_type : keeps_pair (pair_around (store (deref (copy 1) word) (copy 3) ⨾ skip)) ≡ false
+with_another_type = refl
+
+at_a_computed_place : keeps_pair (pair_around (store (further (deref (copy 1) pair) (copy 3)) (copy 2) ⨾ skip)) ≡ false
+at_a_computed_place = refl
+
+after_its_end :
+    keeps_pair
+      (with_storage 1 pair (store (deref (copy 1) pair) (copy 2) ⨾ skip)
+        ⨾ assign 3 (load (field_of (deref (copy 1) pair) 0 1))
+        ⨾ return (copy 3)
+        ⨾ skip)
+    ≡ false
+after_its_end = refl
+
+with_another_address : keeps_pair (pair_around (assign 1 (operand (copy 0)) ⨾ skip)) ≡ false
+with_another_address = refl
+
+one_variant_of_an_enum : keeps_choice (choice_around (assign 3 (load (field_of (deref (copy 1) choice) 0 0)))) ≡ false
+one_variant_of_an_enum = refl
+
+-- ## Or as what is said of the locals is wrong
+
+in_one_but_loaded_by_field : keeps [ variable 1 1 in_one ] 9 [ pair ] nothing_else ≡ false
+in_one_but_loaded_by_field = refl
+
+helpers_among_the_kept : keeps [ variable 1 1 by_words ] 9 [ word, word, word, word ] nothing_else ≡ false
+helpers_among_the_kept = refl
+
+too_few_locals : keeps [ variable 1 1 by_words ] 10 [ word, word, word ] nothing_else ≡ false
+too_few_locals = refl
+
+a_kept_field_of_another_type : keeps [ variable 1 1 by_words ] 10 [ word, bool, word, word ] nothing_else ≡ false
+a_kept_field_of_another_type = refl
+
+a_helper_of_another_type : keeps [ variable 1 1 by_words ] 10 [ word, word, bool, word ] nothing_else ≡ false
+a_helper_of_another_type = refl
+
+a_variable_of_another_type : keeps [ variable 1 0 in_one ] 9 [ word ] nothing_else ≡ false
+a_variable_of_another_type = refl
+
+a_type_that_is_not_there : keeps [ variable 1 9 by_words ] 10 [ word, word, word, word ] nothing_else ≡ false
+a_type_that_is_not_there = refl
+
+a_field_left_out : keeps [ variable 1 1 (by_field 1 (more in_one no_more)) ] 10 [ word, word, word, word ] nothing_else ≡ false
+a_field_left_out = refl
+
+a_field_twice :
+    keeps [ variable 1 1 (by_field 1 (more in_one (more in_one (more in_one no_more)))) ] 11 [ word, word, word, word, word, word ]
+      nothing_else
+    ≡ false
+a_field_twice = refl
+
+an_enum_by_fields : keeps [ variable 1 2 (by_field 2 (more in_one no_more)) ] 9 [ word, word ] whole_choice ≡ false
+an_enum_by_fields = refl

@@ -143,6 +143,8 @@ def twins(rng):
 
 
 def strangers(rng):
+    if len(set(instances.values())) < 2:
+        raise Nothing
     one, other = rng.sample(list(instances), 2)
     while instances[one] == instances[other]:
         one, other = rng.sample(list(instances), 2)
@@ -163,6 +165,8 @@ def local_type(rng):
     raise Nothing
 
 
+# Without a variable that is kept by its fields there are no locals that only help, and this number says nothing.
+HELPERS = r"keeps (\d+)(?= [^\[]*\[[^\]]*\(more )"
 first = r"^part1 = \[ Evidence1\.done0, Evidence1\.done1, "
 FUNCTIONS = {
     "another constant": body(rf"\(M\.constant M\.usize {number}\)", lambda m: f"(M.constant M.usize ({int(m[1]) + 1}))"),
@@ -179,8 +183,19 @@ FUNCTIONS = {
     "a call is left out": left_out("call"),
     "two stores change places": exchanged,
     "another type for a local of an instance": local_type,
-    "a value that is used counts as dead": recipe(r"(first_sweep = \[[^\]]*?)true", lambda m: m[1] + "false"),
-    "a value that is dead counts as used": recipe(r"(first_sweep = \[[^\]]*?)false", lambda m: m[1] + "true"),
+    "a value that is used counts as dead": recipe(r"(cleans \[[^\]]*?)true", lambda m: m[1] + "false"),
+    "a value that is dead counts as used": recipe(r"(cleans \[[^\]]*?)false", lambda m: m[1] + "true"),
+    "a variable isn't kept in locals": recipe(r"variable [^,\]]*, ", lambda m: ""),
+    "none is": recipe(r"\[ variable [^\]]*\]", lambda m: "[]"),
+    "another variable is": recipe(r"variable (\d+)", lambda m: f"variable {int(m[1]) + 1}"),
+    "a variable has another type": recipe(r"(variable \d+) (\d+)", lambda m: f"{m[1]} {int(m[2]) + 1}"),
+    "a new local has another type": recipe(r"(keeps \d+ .*?\(M\.generic )(\d+)", lambda m: f"{m[1]}{int(m[2]) + 1}"),
+    "the locals that only help begin too early": recipe(HELPERS, lambda m: f"keeps {int(m[1]) - 1}"),
+    "they begin too late": recipe(HELPERS, lambda m: f"keeps {int(m[1]) + 1}"),
+    "a new local is missing": recipe(r"(keeps \d+ )\(cons M\.Ty \(M\.generic \d+\) (.*?)\)(?= \[)", lambda m: m[1] + m[2]),
+    "a field isn't kept": recipe(r"\(more in_one no_more\)", lambda m: "no_more"),
+    "a field is kept twice": recipe(r"\(more in_one no_more\)", lambda m: "(more in_one (more in_one no_more))"),
+    "a field isn't taken apart": recipe(r"(\(more )\(by_field \d+ (?:\(more in_one )+no_more\)+(?= )", lambda m: m[1] + "in_one"),
     "another function goes in at a call": recipe(r"goes_in (\d+)", lambda m: f"goes_in {next(i for i in place if i != m[1])}"),
     "a call names another instance": recipe(r"as_instance (\d+)", lambda m: f"as_instance {next(i for i in instances if i != m[1])}"),
     "other generic arguments for an instance": whole("Instances.antt", r"(?<=generic_args = \[ )c(\d+)", lambda m: f"c{int(m[1]) + 1 if int(m[1]) == 0 else 0}"),

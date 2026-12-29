@@ -18,6 +18,7 @@ build/mounts/x64_refinement
 compiler/backend/abi/layout/usable
 compiler/backend/abi/tables/model
 compiler/backend/passes/common/theory
+compiler/backend/passes/optimize/plans
 compiler/backend/refinement/behavior
 compiler/backend/refinement/function
 compiler/backend/refinement/instances

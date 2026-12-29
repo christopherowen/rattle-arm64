@@ -6,11 +6,13 @@ pub mod Clone
 pub mod Copier
 pub mod Facts
 pub mod Grow
+pub mod Kept
 pub mod Known
 pub mod Linked
 pub mod Lookup
 pub mod Marks
 pub mod Names
+pub mod Promoted
 pub mod Propagate
 pub mod Propagator
 pub mod Sizes

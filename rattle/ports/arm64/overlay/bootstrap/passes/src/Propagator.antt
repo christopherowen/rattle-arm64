@@ -72,7 +72,7 @@ if_equal a b = do p ← holds (eqb a b); some ((eqb-eq-true_iff a b).0 p)
 abbrev if_less : (a b : ℕ) → Option (a < b)
 if_less a b = do p ← holds (ltb a b); some ((ltb-eq-true_iff a b).0 p)
 
-abbrev if_most : (a b : ℕ) → Option (a ≤ b)
+abbrev pub if_most : (a b : ℕ) → Option (a ≤ b)
 if_most a b = do p ← holds (leb a b); some ((leb-eq-true_iff a b).0 p)
 
 abbrev or_as : {A : Type 0} → Option A → A → A
