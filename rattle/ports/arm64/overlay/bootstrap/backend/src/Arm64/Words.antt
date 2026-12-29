@@ -27,7 +27,8 @@ from RattleMini.Code use Code, given, invalid, mention, nothing, size_of, ◌++�
 from RattleMini.Frames use temporary_bytes
 from RattleMini.Item use Item, Places
 from RattleMini.Words use
-    Binary, Half, Unary, Word, above, add, address_of, and, below, binary, choose, compare_bytes,
+    Binary, Half, Unary, Word, above, add, address_of, aligned, and, below, binary, choose,
+    compare_bytes,
     count_ones, divide, high, is_below, is_equal, is_less, leading_zeros, load, long_quotient,
     long_remainder, low, multiply, multiply_high, number, or, remainder, shift_left, shift_right,
     shift_right_signed, sign_extend_from, subtract, thread_pointer, trailing_zeros, unary, xor,
@@ -229,6 +230,15 @@ comparison_step =
 unfoldable pub comparison : Code
 comparison = emit (add_imm 4 0 0) ++ emit (movz 0 0 0) ++ until_zero 1 comparison_step
 
+-- Whether an access of this width needs no test.
+unfoldable pub is_aligned : Width → Word → Bool
+is_aligned w (aligned known _) = leb (byte_count w) (byte_count known)
+is_aligned _ _ = false
+
+unfoldable pub load_word : (is_aligned : Bool) → Width → Code
+load_word true w = emit (ldapr (size_for w) 0 0)
+load_word false w = load_ordered w
+
 -- ---- Words
 
 -- What an instruction takes as a part of itself.
@@ -248,6 +258,7 @@ is_leaf (number _) = true
 is_leaf (below _) = true
 is_leaf (above _) = true
 is_leaf thread_pointer = true
+is_leaf (aligned _ address) = is_leaf address
 is_leaf (load w address) = is_home (byte_count w) w address
 is_leaf (binary op a b) = is_small op b && is_leaf a
 is_leaf _ = false
@@ -276,6 +287,7 @@ leaf_code _ (number n) r = put r (n % 2 ^ 64)
 leaf_code _ (below offset) r = under_frame r offset
 leaf_code _ (above offset) r = over_frame r offset
 leaf_code _ thread_pointer r = emit (add_imm r thread_register 0)
+leaf_code extent (aligned _ address) r = leaf_code extent address r
 leaf_code extent (load w address) r = elim (is_near extent w address) [
   | true ↦ load_near extent w address r
   | false ↦ leaf_code extent address r ++ emit (A64.load (size_for w) r r 0)
@@ -297,9 +309,10 @@ mod _ (extent : ℕ) (places : Places) where
   into (above offset) _ = leaf_code extent (above offset) 0
   into thread_pointer _ = leaf_code extent thread_pointer 0
   into (address_of item) _ = item_address places item 0
+  into (aligned _ address) depth = into address depth
   into (load w address) depth = elim (is_home (byte_count w) w address) [
     | true ↦ leaf_code extent (load w address) 0
-    | false ↦ into address depth ++ load_ordered w
+    | false ↦ into address depth ++ load_word (is_aligned w address) w
   ]
   into (unary op a) depth = into a depth ++ unary_code op
   into (binary op a b) depth = elim (is_small op b) [

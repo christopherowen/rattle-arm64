@@ -1,0 +1,167 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- New for ARM64.
+
+-- The widths of the moves of a short copy.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.assembler.specs.Instructions use Bits16, Bits32, Bits64, Bits8, Width
+from Rattle.assembler.specs.Words use byte_count
+from RattleFunction.Proofs.Blocks use by_test
+from RattleMini.Arm64.Commands use least, narrower, widest, widest_in
+from RattleMiniProof.Arm64.Streams use IsWhole
+from native.Bool use eqb, leb, ltb
+from std.Bool use false, true
+from std.Logic use ◌⊎◌
+from std.Path use refl, ◌≡◌
+
+pub narrower_is : (a b : Width)
+    → (byte_count (narrower a b) ≤ byte_count a)
+      × (byte_count (narrower a b) ≤ byte_count b)
+      × ((byte_count (narrower a b) ≡ byte_count a) ⊎ (byte_count (narrower a b) ≡ byte_count b))
+unfolding narrower
+narrower_is a b = by_test (leb (byte_count a) (byte_count b))
+    (λ is. rw is (let less : byte_count a ≤ byte_count b = grind_qf only is in omega only less))
+    λ is_not. rw is_not (
+      let more : byte_count b < byte_count a = grind_qf only is_not in omega only more)
+
+-- The widest width that isn't more than this.
+abbrev IsWidest : (left count : ℕ) → Type 0
+IsWidest left count =
+    ((left < 2) × (count ≡ 1))
+    ⊎ ((2 ≤ left) × (left < 4) × (count ≡ 2))
+    ⊎ ((4 ≤ left) × (left < 8) × (count ≡ 4))
+    ⊎ ((8 ≤ left) × (count ≡ 8))
+
+widest_is : (left : ℕ) → IsWidest left (byte_count (widest_in left))
+unfolding widest_in
+widest_is left =
+    by_test (ltb left 4)
+      (λ under_4.
+        let small : left < 4 = grind_qf only under_4 in
+        by_test (ltb left 2)
+          (λ under_2. rw (under_4, under_2) (
+            let tiny : left < 2 = grind_qf only under_2 in omega only tiny))
+          λ from_2. rw (under_4, from_2) (
+            let some_two : 2 ≤ left = grind_qf only from_2 in omega only (small, some_two)))
+      λ from_4.
+        let large : 4 ≤ left = grind_qf only from_4 in
+        by_test (ltb left 8)
+          (λ under_8. rw (from_4, under_8) (
+            let small : left < 8 = grind_qf only under_8 in omega only (small, large)))
+          λ from_8. rw (from_4, from_8) (
+            let larger : 8 ≤ left = grind_qf only from_8 in omega only larger)
+
+pub widest_fits : (most : Width) (left : ℕ) → 0 < left → byte_count (widest most left) ≤ left
+unfolding widest
+widest_fits most left is_some =
+    omega only (narrower_is most (widest_in left), widest_is left, is_some)
+
+pub narrow_byte : (most : Width) (size : ℕ) → size < 2 → byte_count (widest most size) ≤ 1
+unfolding widest
+narrow_byte most size few = omega only (narrower_is most (widest_in size), widest_is size, few)
+
+-- With fewer bytes left the moves are no wider.
+pub widest_shrinks : (most : Width) (less more : ℕ)
+    → less ≤ more
+    → byte_count (widest most less) ≤ byte_count (widest most more)
+unfolding widest
+widest_shrinks most less more order =
+    omega only (narrower_is most (widest_in less), narrower_is most (widest_in more),
+      widest_is less, widest_is more, order)
+
+-- ---- Multiples of a width
+
+pub whole_narrower : (a b : Width) (n : ℕ)
+    → byte_count a ≤ byte_count b
+    → IsWhole b n
+    → IsWhole a n
+whole_narrower Bits8 _ _ _ _ = omega
+whole_narrower Bits16 Bits8 _ never _ = absurd (omega only never)
+whole_narrower Bits16 Bits16 _ _ it = it
+whole_narrower Bits16 Bits32 _ _ it = omega only it
+whole_narrower Bits16 Bits64 _ _ it = omega only it
+whole_narrower Bits32 Bits8 _ never _ = absurd (omega only never)
+whole_narrower Bits32 Bits16 _ never _ = absurd (omega only never)
+whole_narrower Bits32 Bits32 _ _ it = it
+whole_narrower Bits32 Bits64 _ _ it = omega only it
+whole_narrower Bits64 Bits8 _ never _ = absurd (omega only never)
+whole_narrower Bits64 Bits16 _ never _ = absurd (omega only never)
+whole_narrower Bits64 Bits32 _ never _ = absurd (omega only never)
+whole_narrower Bits64 Bits64 _ _ it = it
+
+whole_self : (w : Width) → IsWhole w (byte_count w)
+whole_self Bits8 = refl
+whole_self Bits16 = refl
+whole_self Bits32 = refl
+whole_self Bits64 = refl
+
+pub less_whole : (w : Width) (n less : ℕ) → IsWhole w n → IsWhole w less → IsWhole w (n - less)
+less_whole Bits8 _ _ _ _ = omega
+less_whole Bits16 _ _ one other = omega only (one, other)
+less_whole Bits32 _ _ one other = omega only (one, other)
+less_whole Bits64 _ _ one other = omega only (one, other)
+
+pub in_units : (w : Width) (n : ℕ) → IsWhole w n → byte_count w * (n / byte_count w) ≡ n
+in_units Bits8 _ _ = omega
+in_units Bits16 _ it = omega only it
+in_units Bits32 _ it = omega only it
+in_units Bits64 _ it = omega only it
+
+-- Eight bytes are a multiple of every width.
+pub whole_words : (w : Width) (n : ℕ) → IsWhole Bits64 n → IsWhole w n
+whole_words Bits8 _ _ = omega
+whole_words Bits16 _ it = omega only it
+whole_words Bits32 _ it = omega only it
+whole_words Bits64 _ it = it
+
+-- ---- The last move
+
+least_is : (size : ℕ)
+    → let w : Width = elim (eqb (size % 8) 0) [
+        | true ↦ Bits64
+        | false ↦ elim (eqb (size % 4) 0) [
+          | true ↦ Bits32
+          | false ↦ elim (eqb (size % 2) 0) [ true ↦ Bits16 | false ↦ Bits8 ]
+        ]
+      ] in
+      IsWhole w size
+least_is size = by_test (eqb (size % 8) 0) (λ is. rw is (grind_qf only is))
+    λ is_not. rw is_not (
+      by_test (eqb (size % 4) 0) (λ is. rw is (grind_qf only is))
+        λ is_not. rw is_not (
+          by_test (eqb (size % 2) 0) (λ is. rw is (grind_qf only is)) λ is_not. rw is_not omega))
+
+-- What a copy moves last divides its size, and no move of it is narrower.
+pub least_divides : (most : Width) (size : ℕ)
+    → IsWhole (least most size) size × (byte_count (least most size) ≤ byte_count most)
+unfolding least
+least_divides most size =
+    let (within, no_wider, _) = narrower_is most _ in
+    (whole_narrower _ _ size no_wider (least_is size), within)
+
+fits_widest : (unit : Width) (left count : ℕ)
+    → 0 < left
+    → IsWhole unit left
+    → IsWidest left count
+    → byte_count unit ≤ count
+fits_widest Bits8 _ _ is_some whole it = omega only (is_some, whole, it)
+fits_widest Bits16 _ _ is_some whole it = omega only (is_some, whole, it)
+fits_widest Bits32 _ _ is_some whole it = omega only (is_some, whole, it)
+fits_widest Bits64 _ _ is_some whole it = omega only (is_some, whole, it)
+
+-- The next move is no narrower than the unit, and what is left after it is as many units.
+pub goes_on : (most unit : Width) (left : ℕ)
+    → 0 < left
+    → byte_count unit ≤ byte_count most
+    → IsWhole unit left
+    → let w = widest most left in
+      (byte_count unit ≤ byte_count w) × IsWhole unit (left - byte_count w)
+unfolding widest
+goes_on most unit left is_some within whole =
+    let w = narrower most (widest_in left) in
+    let no_less : byte_count unit ≤ byte_count w =
+      omega only (narrower_is most (widest_in left), within,
+        fits_widest unit left _ is_some whole (widest_is left)) in
+    (no_less, less_whole unit left _ whole (whole_narrower unit w _ no_less (whole_self w)))

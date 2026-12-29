@@ -6,6 +6,7 @@
 -- A word's code computes its value.
 
 from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Instructions use Width
 from Rattle.assembler.specs.Words use byte_count, load as read
 from RattleMini.Arm64.Code use ahead, ahead_if_zero, emit
 from Rattle.assembler.specs.Arm64.Instructions use add_imm
@@ -16,19 +17,21 @@ from RattleMiniProof.Arm64.Jumps use ahead_size, jumps, jumps_if_zero
 from RattleMiniProof.Arm64.Leaves use
     Sets, chain, leaf_runs, put_runs, sets, sets_as, sets_changed, small_runs
 from RattleMiniProof.Arm64.Operators use Gives, binary_runs, unary_runs
-from RattleMiniProof.Arm64.Ordered use loads_ordered
+from RattleMiniProof.Arm64.Ordered use loads_word
 from RattleMiniProof.Arm64.Running use From, Goal, Runs, assume_words, run, same_place
 from RattleMiniProof.Arm64.Station use
     Changed, IsAt, Station, read_same, reloads, set_changed, shallower, slot, spill_fits, spills, still_aside, still_at, then_changed
-from RattleMiniProof.Arm64.Streams use can_read
+from RattleMiniProof.Arm64.Streams use IsWhole, can_read
+from RattleMiniProof.Arm64.Widths use whole_narrower
 from RattleMini.Arm64.Code use image_start
 from RattleMini.Arm64.Words use
-    binary_code, dividing, in_half, into, is_home, is_leaf, is_small, is_working, item_address,
-    leaf_code, load_ordered, comparison, put, reload, spill, with_small
+    binary_code, dividing, in_half, into, is_aligned, is_home, is_leaf, is_small, is_working,
+    item_address,
+    leaf_code, load_word, comparison, put, reload, spill, with_small
 from RattleMini.Code use Code, mention, size_of, ◌++◌
 from RattleMini.Item use Item
 from RattleMini.Words use
-    Binary, Half, Word, above, address_of, below, binary, choose, compare_bytes, high,
+    Binary, Half, Word, above, address_of, aligned, below, binary, choose, compare_bytes, high,
     long_quotient, long_remainder, low, number, thread_pointer, unary
 from RattleMiniProof.Machine.Meaning use
     AllIn, CanApply, CanCompute, address_for, apply, compared, half_of, joined, value
@@ -486,6 +489,15 @@ mod _ {around : Around} (goal : Goal around) (station : Station around) {bytes :
                           }))
         rest
 
+  -- What is known of an address is so wherever it is computed.
+  pub is_multiple : (w : Width) (address : Word)
+      → is_aligned w address ≡ true
+      → CanCompute station.frame station.rights bytes address
+      → IsWhole w (value' address)
+  unfolding is_aligned value CanCompute
+  is_multiple w (aligned known _) is can = whole_narrower w known _ (grind_qf only is) can.1
+  is_multiple _ _ never _ = absurd (cc only never)
+
   pub word_runs : (word : Word) (depth : ℕ)
       → CanCompute station.frame station.rights bytes word
       → Computes (Code' word depth) (value' word) depth
@@ -495,13 +507,14 @@ mod _ {around : Around} (goal : Goal around) (station : Station around) {bytes :
   word_runs (above n) depth can = leaf (above n) depth refl can
   word_runs thread_pointer depth can = leaf thread_pointer depth refl can
   word_runs (address_of item) depth _ = finds_item item depth
+  word_runs (aligned _ address) depth can = word_runs address depth can.0
   word_runs (Word.load w address) depth can =
       by_home (is_home (byte_count w) w address) refl (word_runs address depth can.0)
     where
       Whole : Bool → Code
       Whole test = elim test [
         | true ↦ leaf_code station.extent (Word.load w address) 0
-        | false ↦ Code' address depth ++ load_ordered w
+        | false ↦ Code' address depth ++ load_word (is_aligned w address) w
       ]
       by_home : (test : Bool)
           → is_home (byte_count w) w address ≡ test
@@ -513,8 +526,9 @@ mod _ {around : Around} (goal : Goal around) (station : Station around) {bytes :
             (λ t it after.
               let standing_t = still_at standing it.changed in
               let (_, same) = reads_here (value' address) (byte_count w) t standing_t can.1 in
-              loads_ordered goal w (value' address) t
-                (can_read station (value' address) (byte_count w) can.1) it.has (rest_of at)
+              loads_word goal (is_aligned w address) w (value' address) t
+                (can_read station (value' address) (byte_count w) can.1)
+                (λ is. is_multiple w address is can.0) it.has (rest_of at)
                 λ u last.
                   after u (computed_gives it.changed last (read_same _ _ t.bytes bytes same)))
             rest

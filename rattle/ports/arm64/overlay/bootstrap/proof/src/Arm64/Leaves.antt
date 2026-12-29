@@ -25,8 +25,8 @@ from RattleMini.Arm64.Words use
 from RattleFunction.Proofs.Blocks use by_test
 from RattleMini.Code use Code, nothing, ◌++◌
 from RattleMini.Words use
-    Binary, Word, above, add, address_of, below, binary, choose, compare_bytes, long_quotient,
-    long_remainder, number, subtract, thread_pointer, unary
+    Binary, Word, above, add, address_of, aligned, below, binary, choose, compare_bytes,
+    long_quotient, long_remainder, number, subtract, thread_pointer, unary
 from RattleMiniProof.Machine.Meaning use AllIn, CanCompute, apply, value
 from RattleMiniProof.Machine.Placed use At, first_of, past, past-join, rest_of, size_of-nothing
 from native.Bool use eqb, ltb
@@ -287,6 +287,7 @@ mod _ {around : Around} (goal : Goal around) (station : Station around) {bytes :
   is_own _ _ (number _) never _ = absurd (cc only never)
   is_own _ _ (above _) never _ = absurd (cc only never)
   is_own _ _ thread_pointer never _ = absurd (cc only never)
+  is_own _ _ (aligned _ _) never _ = absurd (cc only never)
   is_own _ _ (Word.load _ _) never _ = absurd (cc only never)
   is_own _ _ (address_of _) never _ = absurd (cc only never)
   is_own _ _ (unary _ _) never _ = absurd (cc only never)
@@ -396,6 +397,8 @@ mod _ {around : Around} (goal : Goal around) (station : Station around) {bytes :
   leaf_runs thread_pointer r {s = s} _ _ _ _ standing at rest = assume_words λ words.
       run (add_imm r 28 0) at refl refl
         (rest _ (sets_as (sets r _ s) (omega only (standing.thread, words 28))))
+  leaf_runs (aligned _ address) r is apart works can standing at rest =
+      leaf_runs address r is apart works can.0 standing at rest
   leaf_runs (Word.load w address) r {from} {s} leaf apart works can standing at rest =
       let (own, is_whole, also_leaf) = is_own (Mini.byte_count w) w address leaf can.0 in
       by_near (is_near station.extent w address) refl own is_whole

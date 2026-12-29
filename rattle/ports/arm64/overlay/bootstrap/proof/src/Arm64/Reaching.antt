@@ -10,19 +10,21 @@
 
 from Prim.Native.Nat use Ordering, compare, suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
 from Rattle.assembler.specs.Arm64.Instructions use
-    Size, add_imm, bits16, bits32, bits64, bits8, encode, fits, ldapr, load, movk, movz, stlr,
+    Size, add_imm, bits16, bits32, bits64, bits8, encode, ldapr, load, movk, movz, stlr,
     store, store_under, sub, sub_imm, three
 from Rattle.assembler.specs.Instructions use Bits16, Bits32, Bits64, Bits8, Width
 from Rattle.assembler.specs.Words use byte_count
 from Rattle.x64_refinement.specs.Convention use word_register
 from RattleMini.Arm64.Code use ahead_if_zero, behind, emit, until_zero
 from RattleMini.Arm64.Commands use
-    Side, are_near, at_home, by_blocks, fetch_at, fetch_from, least, moves, near, next_block, put_at,
-    shared, side_at, side_of, widest
+    Side, are_near, at_home, by_blocks, fetch_at, fetch_from, least, moves, narrower, near,
+    next_block, pointed_side, put_at, shared, side_at, side_of, widest, widest_in
 from RattleMini.Arm64.Words use
     is_home, is_near, load_near, put, put_part, size_for, store_near
 from RattleFunction.Proofs.Blocks use by_test
 from RattleMiniProof.Arm64.Blocks use HasPointer
+from RattleMiniProof.Arm64.Streams use IsWhole
+from RattleMiniProof.Arm64.Widths use goes_on, least_divides, widest_fits
 from RattleMini.Code use
     Code, Parts, ahead_of, before, both, bytes_in, given, is_valid, longest_piece, merged, nothing,
     of_size, parts_of, piece, ◌++◌
@@ -103,108 +105,37 @@ near_is_valid _ _ _ _ never _ = absurd (cc only never)
 
 -- ---- Copies of up to 64 bytes
 
--- What a copy moves last, which is what divides its size.
-data IsUnit (left : ℕ) : ℕ → Type 0 where
-  bytes : IsUnit left 1
-  pairs : left % 2 ≡ 0 → IsUnit left 2
-  fours : left % 4 ≡ 0 → IsUnit left 4
-  words : left % 8 ≡ 0 → IsUnit left 8
-
-least_divides : (size : ℕ) → IsUnit size (least size)
-unfolding least
-least_divides size = by_eight (eqb (size % 8) 0) (eqb (size % 4) 0) (eqb (size % 2) 0) refl refl refl
-  where
-    by_eight : (eight four two : Bool)
-        → eqb (size % 8) 0 ≡ eight
-        → eqb (size % 4) 0 ≡ four
-        → eqb (size % 2) 0 ≡ two
-        → IsUnit size (elim eight [
-            | true ↦ 8
-            | false ↦ elim four [ true ↦ 4 | false ↦ elim two [ true ↦ 2 | false ↦ 1 ] ]
-          ])
-    by_eight true _ _ is _ _ = words (grind_qf only is)
-    by_eight false true _ _ is _ = fours (grind_qf only is)
-    by_eight false false true _ _ is = pairs (grind_qf only is)
-    by_eight false false false _ _ _ = bytes
-
--- `widest`, once its tests are done.
-abbrev Wide : (four two eight : Bool) → Width
-Wide four two eight = elim four [
-  | true ↦ elim two [ true ↦ Bits8 | false ↦ Bits16 ]
-  | false ↦ elim eight [ true ↦ Bits32 | false ↦ Bits64 ]
-]
-
-by_tests : (less unit : ℕ) (four two eight : Bool)
-    → ltb (suc less) 4 ≡ four
-    → ltb (suc less) 2 ≡ two
-    → ltb (suc less) 8 ≡ eight
-    → IsUnit (suc less) unit
-    → let w = byte_count (Wide four two eight) in
-      (0 < unit) × (unit ≤ w) × (w ≤ suc less) × IsUnit (suc less - w) unit
-by_tests less _ true true _ is_4 is_2 _ bytes = (omega, omega, omega, bytes)
-by_tests less _ true true _ is_4 is_2 _ (pairs even) = absurd (grind_qf only (is_2, even))
-by_tests less _ true true _ is_4 is_2 _ (fours even) = absurd (grind_qf only (is_2, even))
-by_tests less _ true true _ is_4 is_2 _ (words even) = absurd (grind_qf only (is_2, even))
-by_tests less _ true false _ is_4 is_2 _ bytes = (omega, omega, grind_qf only is_2, bytes)
-by_tests less _ true false _ is_4 is_2 _ (pairs even) =
-    (omega, omega, grind_qf only is_2, pairs (omega only even))
-by_tests less _ true false _ is_4 is_2 _ (fours even) = absurd (grind_qf only (is_4, even))
-by_tests less _ true false _ is_4 is_2 _ (words even) = absurd (grind_qf only (is_4, even))
-by_tests less _ false _ true is_4 _ is_8 bytes = (omega, omega, grind_qf only is_4, bytes)
-by_tests less _ false _ true is_4 _ is_8 (pairs even) =
-    (omega, omega, grind_qf only is_4, pairs (omega only even))
-by_tests less _ false _ true is_4 _ is_8 (fours even) =
-    (omega, omega, grind_qf only is_4, fours (omega only even))
-by_tests less _ false _ true is_4 _ is_8 (words even) = absurd (grind_qf only (is_8, even))
-by_tests less _ false _ false is_4 _ is_8 bytes = (omega, omega, grind_qf only is_8, bytes)
-by_tests less _ false _ false is_4 _ is_8 (pairs even) =
-    (omega, omega, grind_qf only is_8, pairs (omega only even))
-by_tests less _ false _ false is_4 _ is_8 (fours even) =
-    (omega, omega, grind_qf only is_8, fours (omega only even))
-by_tests less _ false _ false is_4 _ is_8 (words even) =
-    (omega, omega, grind_qf only is_8, words (omega only even))
-
--- The next move is no smaller than the unit, and what is left after it is as many units.
-goes_on : (less unit : ℕ)
-    → IsUnit (suc less) unit
-    → let w = byte_count (widest (suc less)) in
-      (0 < unit) × (unit ≤ w) × (w ≤ suc less) × IsUnit (suc less - w) unit
-unfolding widest
-goes_on less unit is =
-    by_tests less unit (ltb (suc less) 4) (ltb (suc less) 2) (ltb (suc less) 8) refl refl refl is
-
 -- Where a copy that ends here has all its moves in reach.
-abbrev Reaches : Side → (end unit : ℕ) → Type 0
-Reaches shared end _ = end ≤ 64
+abbrev Reaches : Side → (end : ℕ) (unit : Width) → Type 0
+Reaches (shared _) end _ = end ≤ 64
 Reaches at_home end _ = end ≤ 64
-Reaches (near offset) end unit = (offset + end) / unit ≤ 2048
+Reaches (near offset) end unit = (offset + end) / byte_count unit ≤ 2048
 
-abbrev ReachesFrom : Option Side → (end unit : ℕ) → Type 0
+abbrev ReachesFrom : Option Side → (end : ℕ) (unit : Width) → Type 0
 ReachesFrom (some side) end unit = Reaches side end unit
 ReachesFrom none _ _ = Unit
 
-units_below : (offset done : ℕ) {left end unit : ℕ} (w : Width)
-    → IsUnit left unit
-    → unit ≤ byte_count w
+units_below : (offset done : ℕ) {end : ℕ} (w unit : Width)
+    → byte_count unit ≤ byte_count w
     → done + byte_count w ≤ end
-    → (offset + end) / unit ≤ 2048
+    → (offset + end) / byte_count unit ≤ 2048
     → (offset + done) / byte_count w < 2048
-units_below _ _ Bits8 bytes _ inside ends = omega only (inside, ends)
-units_below _ _ Bits16 bytes _ inside ends = omega only (inside, ends)
-units_below _ _ Bits32 bytes _ inside ends = omega only (inside, ends)
-units_below _ _ Bits64 bytes _ inside ends = omega only (inside, ends)
-units_below _ _ Bits8 (pairs _) small _ _ = absurd (omega only small)
-units_below _ _ Bits16 (pairs _) _ inside ends = omega only (inside, ends)
-units_below _ _ Bits32 (pairs _) _ inside ends = omega only (inside, ends)
-units_below _ _ Bits64 (pairs _) _ inside ends = omega only (inside, ends)
-units_below _ _ Bits8 (fours _) small _ _ = absurd (omega only small)
-units_below _ _ Bits16 (fours _) small _ _ = absurd (omega only small)
-units_below _ _ Bits32 (fours _) _ inside ends = omega only (inside, ends)
-units_below _ _ Bits64 (fours _) _ inside ends = omega only (inside, ends)
-units_below _ _ Bits8 (words _) small _ _ = absurd (omega only small)
-units_below _ _ Bits16 (words _) small _ _ = absurd (omega only small)
-units_below _ _ Bits32 (words _) small _ _ = absurd (omega only small)
-units_below _ _ Bits64 (words _) _ inside ends = omega only (inside, ends)
+units_below _ _ Bits8 Bits8 _ inside ends = omega only (inside, ends)
+units_below _ _ Bits8 Bits16 small _ _ = absurd (omega only small)
+units_below _ _ Bits8 Bits32 small _ _ = absurd (omega only small)
+units_below _ _ Bits8 Bits64 small _ _ = absurd (omega only small)
+units_below _ _ Bits16 Bits8 _ inside ends = omega only (inside, ends)
+units_below _ _ Bits16 Bits16 _ inside ends = omega only (inside, ends)
+units_below _ _ Bits16 Bits32 small _ _ = absurd (omega only small)
+units_below _ _ Bits16 Bits64 small _ _ = absurd (omega only small)
+units_below _ _ Bits32 Bits8 _ inside ends = omega only (inside, ends)
+units_below _ _ Bits32 Bits16 _ inside ends = omega only (inside, ends)
+units_below _ _ Bits32 Bits32 _ inside ends = omega only (inside, ends)
+units_below _ _ Bits32 Bits64 small _ _ = absurd (omega only small)
+units_below _ _ Bits64 Bits8 _ inside ends = omega only (inside, ends)
+units_below _ _ Bits64 Bits16 _ inside ends = omega only (inside, ends)
+units_below _ _ Bits64 Bits32 _ inside ends = omega only (inside, ends)
+units_below _ _ Bits64 Bits64 _ inside ends = omega only (inside, ends)
 
 few_units : (w : Width) (done : ℕ) → done ≤ 64 → done / byte_count w < 2048
 few_units Bits8 _ small = omega only small
@@ -229,13 +160,14 @@ ordered_are_valid bits16 = (refl, refl, refl, refl)
 ordered_are_valid bits32 = (refl, refl, refl, refl)
 ordered_are_valid bits64 = (refl, refl, refl, refl)
 
-mod _ {left end unit : ℕ} (w : Width) (done : ℕ) (is : IsUnit left unit)
-    (no_less : unit ≤ byte_count w) (inside : done + byte_count w ≤ end) (short : end ≤ 64) where
+mod _ {end : ℕ} {unit : Width} (w : Width) (done : ℕ)
+    (no_less : byte_count unit ≤ byte_count w) (inside : done + byte_count w ≤ end)
+    (short : end ≤ 64) where
   fetch_is_valid : (from : Side) → Reaches from end unit → is_valid (fetch_at from w done) ≡ true
   unfolding fetch_at
-  fetch_is_valid shared _ = shared_is_valid done (omega only (inside, short))
+  fetch_is_valid (shared it) _ = shared_is_valid done (omega only (inside, short))
     where
-      shared_is_valid : (done : ℕ) → done < 2048 → is_valid (fetch_at shared w done) ≡ true
+      shared_is_valid : (done : ℕ) → done < 2048 → is_valid (fetch_at (shared it) w done) ≡ true
       shared_is_valid zero _ = (ordered_are_valid (size_for w)).0
       shared_is_valid (suc less) small =
           valid_join (emit (add_imm 5 0 (suc less))) (emit (ldapr (size_for w) 3 5))
@@ -243,7 +175,8 @@ mod _ {left end unit : ℕ} (w : Width) (done : ℕ) (is : IsUnit left unit)
   fetch_is_valid at_home _ =
       load_is_valid (size_for w) 3 0 _ omega omega (few_units w done (omega only (inside, short)))
   fetch_is_valid (near offset) ends =
-      load_is_valid (size_for w) 3 31 _ omega omega (units_below offset done w is no_less inside ends)
+      load_is_valid (size_for w) 3 31 _ omega omega
+        (units_below offset done w unit no_less inside ends)
 
   from_is_valid : (from : Option Side)
       → ReachesFrom from end unit → is_valid (fetch_from from w done) ≡ true
@@ -253,9 +186,9 @@ mod _ {left end unit : ℕ} (w : Width) (done : ℕ) (is : IsUnit left unit)
 
   put_is_valid : (to : Side) → Reaches to end unit → is_valid (put_at to w done) ≡ true
   unfolding put_at
-  put_is_valid shared _ = shared_is_valid done (omega only (inside, short))
+  put_is_valid (shared it) _ = shared_is_valid done (omega only (inside, short))
     where
-      shared_is_valid : (done : ℕ) → done < 2048 → is_valid (put_at shared w done) ≡ true
+      shared_is_valid : (done : ℕ) → done < 2048 → is_valid (put_at (shared it) w done) ≡ true
       shared_is_valid zero _ = (ordered_are_valid (size_for w)).2
       shared_is_valid (suc less) small =
           valid_join (emit (add_imm 5 1 (suc less))) (emit (stlr (size_for w) 3 5))
@@ -263,49 +196,59 @@ mod _ {left end unit : ℕ} (w : Width) (done : ℕ) (is : IsUnit left unit)
   put_is_valid at_home _ =
       store_is_valid (size_for w) 3 1 _ omega omega (few_units w done (omega only (inside, short)))
   put_is_valid (near offset) ends =
-      store_is_valid (size_for w) 3 31 _ omega omega (units_below offset done w is no_less inside ends)
+      store_is_valid (size_for w) 3 31 _ omega omega
+        (units_below offset done w unit no_less inside ends)
 
-moves_are_valid : (to : Side) (from : Option Side) (fuel done left : ℕ) {end unit : ℕ}
+moves_are_valid : (most : Width) (to : Side) (from : Option Side) (fuel done left : ℕ) {end : ℕ}
+    (unit : Width)
     → done + left ≡ end
     → end ≤ 64
-    → IsUnit left unit
+    → byte_count unit ≤ byte_count most
+    → IsWhole unit left
     → Reaches to end unit
     → ReachesFrom from end unit
-    → is_valid (moves to from fuel done left) ≡ true
+    → is_valid (moves most to from fuel done left) ≡ true
 unfolding moves nothing is_valid
-moves_are_valid _ _ _ _ zero _ _ _ _ _ = refl
-moves_are_valid _ _ zero _ (suc _) _ _ _ _ _ = refl
-moves_are_valid to from (suc fuel) done (suc less) ends short is to_reaches from_reaches =
-    let w = widest (suc less) in
-    let (_, no_less, fits, next) = goes_on less _ is in
+moves_are_valid _ _ _ _ _ zero _ _ _ _ _ _ _ = refl
+moves_are_valid _ _ _ zero _ (suc _) _ _ _ _ _ _ _ = refl
+moves_are_valid most to from (suc fuel) done (suc less) unit ends short within whole to_reaches
+      from_reaches =
+    let w = widest most (suc less) in
+    let (no_less, next) = goes_on most unit (suc less) omega within whole in
+    let fits = widest_fits most (suc less) omega in
     let inside : done + byte_count w ≤ _ = omega only (ends, fits) in
-    valid_join (fetch_from from w done) (put_at to w done ++ moves to from fuel _ _)
-      (from_is_valid w done is no_less inside short from from_reaches)
-      (valid_join (put_at to w done) (moves to from fuel _ _)
-        (put_is_valid w done is no_less inside short to to_reaches)
-        (moves_are_valid to from fuel (done + byte_count w) (suc less - byte_count w)
-          (omega only (ends, fits)) short next to_reaches from_reaches))
-side_reaches : (extent size : ℕ) (word : Word)
-    → size ≤ 64
-    → Reaches (side_of extent size word) size (least size)
-unfolding side_of side_at are_near is_home
-side_reaches extent size (below offset) short =
-    by_place (are_near extent size (below offset)) (is_home size (widest size) (below offset)) refl
-  where
-    by_place : (near' home : Bool)
-        → are_near extent size (below offset) ≡ near'
-        → Reaches (side_at extent near' home (below offset)) size (least size)
-    by_place true _ is = grind_qf only is
-    by_place false true _ = short
-    by_place false false _ = short
-side_reaches _ _ _ short = short
+    valid_join (fetch_from from w done) (put_at to w done ++ moves most to from fuel _ _)
+      (from_is_valid w done no_less inside short from from_reaches)
+      (valid_join (put_at to w done) (moves most to from fuel _ _)
+        (put_is_valid w done no_less inside short to to_reaches)
+        (moves_are_valid most to from fuel (done + byte_count w) (suc less - byte_count w) unit
+          (omega only (ends, fits)) short within next to_reaches from_reaches))
 
-pub copy_is_valid : (extent size : ℕ) (to from : Word)
+side_reaches : (most : Width) (extent size : ℕ) (word : Word)
     → size ≤ 64
-    → is_valid (moves (side_of extent size to) (some (side_of extent size from)) size 0 size) ≡ true
-copy_is_valid extent size to from short =
-    moves_are_valid (side_of extent size to) (some (side_of extent size from)) size 0 size omega short
-      (least_divides size) (side_reaches extent size to short) (side_reaches extent size from short)
+    → Reaches (side_of most extent size word) size (least most size)
+unfolding side_of side_at are_near pointed_side
+side_reaches most extent size word short = by_place (are_near most extent size word) word refl
+  where
+    by_place : (near' : Bool) (word : Word)
+        → are_near most extent size word ≡ near'
+        → Reaches (side_at most extent size near' word) size (least most size)
+    by_place true (below offset) is = grind_qf only is
+    by_place true _ never = absurd (cc only never)
+    by_place false word _ =
+        by_test (is_home size (widest most size) word) (λ is. rw is short) λ is_not. rw is_not short
+
+pub copy_is_valid : (most : Width) (extent size : ℕ) (to from : Word)
+    → size ≤ 64
+    → is_valid
+        (moves most (side_of most extent size to) (some (side_of most extent size from)) size 0
+          size)
+      ≡ true
+copy_is_valid most extent size to from short =
+    let (whole, within) = least_divides most size in
+    moves_are_valid most (side_of most extent size to) (some (side_of most extent size from)) size 0
+      size (least most size) omega short within whole (side_reaches most extent size to short)
+      (side_reaches most extent size from short)
 
 -- ---- Numbers
 
@@ -341,27 +284,40 @@ PointsFrom none = Unit
 -- The jumps of the loop reach over a turn, and each move of a turn is in reach of its pointers.
 turns_are_valid : (to : Side) (from : Option Side)
     → HasPointer to × PointsFrom from
-    → is_valid (until_zero 4 (moves to from 64 0 64 ++ next_block to from)) ≡ true
-unfolding until_zero ahead_if_zero behind next_block moves widest fetch_from fetch_at put_at nothing is_valid
+    → is_valid (until_zero 4 (moves Bits64 to from 64 0 64 ++ next_block to from)) ≡ true
+unfolding until_zero ahead_if_zero behind next_block moves widest widest_in narrower fetch_from
+    fetch_at put_at nothing is_valid
     ◌++◌ parts_of emit given before ahead_of
-turns_are_valid shared (some shared) _ = refl
-turns_are_valid shared (some at_home) _ = refl
-turns_are_valid at_home (some shared) _ = refl
+turns_are_valid (shared _) (some (shared _)) _ = refl
+turns_are_valid (shared _) (some at_home) _ = refl
+turns_are_valid at_home (some (shared _)) _ = refl
 turns_are_valid at_home (some at_home) _ = refl
-turns_are_valid shared none _ = refl
+turns_are_valid (shared _) none _ = refl
 turns_are_valid at_home none _ = refl
 turns_are_valid (near _) _ (never, _) = absurd never
-turns_are_valid shared (some (near _)) (_, never) = absurd never
+turns_are_valid (shared _) (some (near _)) (_, never) = absurd never
 turns_are_valid at_home (some (near _)) (_, never) = absurd never
 
-reaches_to : (side : Side) (end : ℕ) → HasPointer side → end ≤ 64 → Reaches side end (least end)
-reaches_to shared _ _ short = short
-reaches_to at_home _ _ short = short
-reaches_to (near _) _ never _ = absurd never
+reaches_to : (side : Side) (end : ℕ) (unit : Width)
+    → HasPointer side → end ≤ 64 → Reaches side end unit
+reaches_to (shared _) _ _ _ short = short
+reaches_to at_home _ _ _ short = short
+reaches_to (near _) _ _ never _ = absurd never
 
-reaches_from : (from : Option Side) (end : ℕ) → PointsFrom from → end ≤ 64 → ReachesFrom from end (least end)
-reaches_from (some side) end points short = reaches_to side end points short
-reaches_from none _ _ _ = tt
+reaches_from : (from : Option Side) (end : ℕ) (unit : Width)
+    → PointsFrom from → end ≤ 64 → ReachesFrom from end unit
+reaches_from (some side) end unit points short = reaches_to side end unit points short
+reaches_from none _ _ _ _ = tt
+
+words_are_valid : (to : Side) (from : Option Side) (size : ℕ)
+    → HasPointer to × PointsFrom from
+    → size ≤ 64
+    → is_valid (moves Bits64 to from 64 0 size) ≡ true
+words_are_valid to from size points short =
+    let unit = least Bits64 size in
+    let (whole, within) = least_divides Bits64 size in
+    moves_are_valid Bits64 to from 64 0 size unit omega short within whole
+      (reaches_to to size unit points.0 short) (reaches_from from size unit points.1 short)
 
 pub blocks_are_valid : (to : Side) (from : Option Side) (size : ℕ)
     → HasPointer to × PointsFrom from
@@ -370,18 +326,14 @@ unfolding by_blocks
 blocks_are_valid to from size points = by_test (ltb size 64)
     (λ few.
       let short : size ≤ 64 = grind_qf only few in
-      rw few
-        (moves_are_valid to from 64 0 size omega short (least_divides size)
-          (reaches_to to size points.0 short) (reaches_from from size points.1 short)))
+      rw few (words_are_valid to from size points short))
     λ many.
       let left = size % 64 in
-      let short : left ≤ 64 = omega only in
       rw many
         (valid_join (put 4 (size / 64)) _ (number_is_valid 4 (size / 64) omega) (
-          valid_join (until_zero 4 (moves to from 64 0 64 ++ next_block to from)) _
+          valid_join (until_zero 4 (moves Bits64 to from 64 0 64 ++ next_block to from)) _
             (turns_are_valid to from points)
-            (moves_are_valid to from 64 0 left omega short (least_divides left)
-              (reaches_to to left points.0 short) (reaches_from from left points.1 short))))
+            (words_are_valid to from left points omega)))
 
 -- ---- Entering
 

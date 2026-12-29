@@ -15,7 +15,7 @@ one writes x86-64 only. For what is missing, see "What it can't compile".
 
 Nothing outside this folder has changed, so Rattle builds and works on x86-64 as before. `merge.sh`
 writes a second copy of the theories, with the target changed, `overlay/` and `memory/` laid over it, and `apart.patch`
-applied.
+and `aligned.patch` applied.
 
 ## What is proved
 
@@ -73,11 +73,11 @@ process doesn't go there. The proof picks one with each item that the linker put
 | ARM64's memory with several threads, and that an execution does nothing there that the machine of the proofs doesn't | `memory`, `overlay/build/mounts/linux/src/specs/{Effects,Parallel}.antt`, `…/specs/Lemmas` |
 | The theorem about whole programs, with ARM64's pages | Rattle's own `compiler/backend/refinement/threads` |
 
-The seven libraries that `merge.sh` changes have 386 files with 6,525 declarations, the passes have 21 with
+The seven libraries that `merge.sh` changes have 387 files with 6,557 declarations, the passes have 21 with
 388, and Rattle's library about whole programs has 131 with 2,575. Many of them are Rattle's own, which `merge.sh` and
-`shared.py` change only in their numbers, target or imports, in a few lines about where a function's frame
-has its locals and what it saves, and for `pieces_never_clash`; 275 files are in `overlay/`. All of them were checked
-from nothing, without AnTT's cache.
+`shared.py` change only in their numbers, target or imports, in a few lines about where a function's frame has its locals
+and what it saves, for `pieces_never_clash`, and so that an address keeps the alignment that MIR gives it; 276 files are
+in `overlay/`. All of them were checked from nothing, without AnTT's cache.
 
 The system calls are those of Rattle's standard library that mean the same on both processors:
 
@@ -116,7 +116,7 @@ that Rattle's own compiler makes of the source. `cat` is Rattle's own, `greets`,
 - 9,568 instructions, each on random or extreme operands, against the model: no difference
   (`tests/compare_with_arm.py`).
 
-Under QEMU 8.2, with the code as it is now: the 14 programs that `run_programs.sh` runs there, 6,458 instructions against
+Under QEMU 8.2, with the code as it is now: the 15 programs that `run_programs.sh` runs there, 6,458 instructions against
 the model and `tests/threads.c`. All passed. The processors and kernels below had the code as it was before homes were
 reached through `sp`, and haven't run it since. One program of the newer code has run on an Apple M2 Max, in a virtual
 machine with ARM64 Linux and pages of 4 KiB: parasxos built `tests/programs/Slots.antt` of ec9fd4e37 there, and it printed the
@@ -196,6 +196,11 @@ and stores its result. ARM64 has instructions that make this shorter, and these 
 - Longer copies of a known size move 64 bytes a turn, as eight words, and what is left after the last turn. Arrays that are
   filled with one byte, or with an element whose size is a multiple of 8, go the same way. Homes are always at a multiple of
   8. A pointer to anything else is tested once, and if it isn't at one, all goes byte by byte.
+- MIR reads and writes a value only at a multiple of its type's alignment, unless it says `unaligned`. So the code
+  doesn't test such a pointer if no single move is wider than that. Up to 32 bytes at a multiple of 4 go in moves of at
+  most 4 bytes, and up to 8 bytes at a multiple of 2 in moves of at most 2, so these need no test either. An enum's tag
+  is read and written like this too. Still tested are the addresses of tables of methods, and of arguments and results
+  that go by address, as nothing that the theorem has from the caller promises a multiple there.
 - Numbers below 2,048 are a part of `add` and `sub`.
 - The address of an item is a number, as the executable is loaded at a fixed place. It goes in a register at once, also for
   a call. Rattle's backend for x86-64 adds an offset to the image's address, which each function saves in its frame. Here
@@ -221,6 +226,11 @@ move is a part of the theorem, so a wrong number there is refused. `tests/progra
 sizes at, next to and between the first multiples of 64. They go from and to addresses at a multiple of 8 and others, within
 one buffer where the two ends overlap, and from a home onto itself. After each, `tests/check_moves.py` compares all of the
 buffer around it.
+
+`tests/programs/Known.antt` is about the addresses that aren't tested. It loads and stores arrays of `u8` to `u128` at
+multiples of their alignment and of nothing larger, constants, tags of 2, 4 and 8 bytes, and one that is a pointer's
+null: 540 cases. This and `Moves.antt` run under QEMU as a Neoverse N1, where an `ldapr` or a `stlr` faults at an
+address that isn't a multiple of its size.
 
 `tests/programs/Slots.antt` puts guards around such homes. It writes one of 48 words again, 256 and then 264 bytes below `x29`,
 and words at the last offset in reach from `sp` and from `x29`, and at the first beyond each. `tests/trace_slots.py` runs it in
@@ -488,7 +498,7 @@ to the same function. The theorem takes neither for granted. In a loop it follow
 tell how often the loop turns, from a number that is counted down, and then it looks at the first turn and at the last.
 
 - `ldapr` and `stlr` may fault at other addresses: FEAT_LSE2 allows some, but not every processor has it. So the code
-  tests a pointer first, and goes byte by byte if it has to.
+  tests a pointer first, unless MIR has it at a multiple of the size, and goes byte by byte if it has to.
 - The machine wants an empty buffer when a thread starts another, sleeps, wakes or unmaps, but `svc` is no fence, and some
   calls of Linux 6.8 return without one. So a `dmb ish` goes before each `svc`. One goes after it too, or a later `ldapr`
   could pass what Linux reads and writes for the caller. In `Kernel.antt` a call has a service only if the thread did the
@@ -499,12 +509,12 @@ tell how often the loop turns, from a number that is counted down, and then it l
   programs. The processor of the proofs runs no `casal` without it, so by the theorem it is there.
 - The price, measured before homes were reached through `sp`, on an Apple M5: programs that sort, sieve, follow
   pointers, move structs and call themselves took 0.98 to 1.03 times as long as before. But a loop that only moves a
-  `[u32; 3]` took 4 times as long if that isn't at a multiple of 8, and one with a `[u32; 6]` 8 times, as they go byte
-  by byte. Copies of 32 KiB took 1.7 times as long, and 10 times from or to such an address. A function with 100 loads
-  and additions grew from 6,612 to 13,012 bytes. A move to a higher address that overlaps goes from the end down, so it
-  tests the ends and not the starts: 32,769 bytes up by 8 took 6 to 9 times as long as 32,768. On a DGX Spark, the
-  programs took 0.8 to 1.2 times as long, the copies up to 1.1 times, and those that aren't at a multiple of 8 took 7 to
-  8 times.
+  `[u32; 3]` took 4 times as long if that isn't at a multiple of 8, and one with a `[u32; 6]` 8 times, as they went byte
+  by byte. Now they go in moves of 4 bytes. Copies of 32 KiB took 1.7 times as long, and 10 times from or to such an
+  address. A function with 100 loads and additions grew from 6,612 to 13,012 bytes. A move to a higher address that
+  overlaps goes from the end down, so it tests the ends and not the starts: 32,769 bytes up by 8 took 6 to 9 times as
+  long as 32,768. On a DGX Spark, the programs took 0.8 to 1.2 times as long, the copies up to 1.1 times, and those that
+  aren't at a multiple of 8 took 7 to 8 times.
 
 *Proved, for finite executions:*
 

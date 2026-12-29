@@ -7,10 +7,12 @@
 
 pub mod Steps
 pub mod Stores
-from Prim.Native.Nat use max, min, ℕ, ◌%◌, ◌+◌, ◌<◌, ◌^◌
+from Prim.Native.Nat use max, min, suc, zero, ℕ, ◌%◌, ◌+◌, ◌<◌, ◌^◌
+from Rattle.assembler.specs.Instructions use Bits16, Bits32, Bits64, Bits8, Width
 from Rattle.assembler.specs.Lemmas.Running use Goal, use_memory
 from Rattle.assembler.specs.Loaded use Linked
 from Rattle.assembler.specs.Machine use Core
+from Rattle.assembler.specs.Words use byte_count
 from Rattle.x64_refinement.specs.Lemmas.Values use cond_found
 from RattleBehavior.Locals use layout_of_local
 from RattleDenotation.Constants use Held, by_static, by_table, constant_of
@@ -22,11 +24,14 @@ from RattleDenotation.Expressions use Locals, needed_align
 from RattleDenotation.Intrinsics use intrinsic_action
 from RattleDenotation.Operations use find_thread_local, on_memory, on_world
 from RattleFunction.Operations use finds_exposed, finds_thread_local
+from RattleFunction.Proofs.Blocks use by_test
 from RattleFunction.Proofs.Moves use from_done, public_is_shared
 from RattleIntegers.Integer use pos
 from RattleLanguage.Layout use Layout, shape_of
+from RattleLanguage.Layout.Rules use Arrangement
 from RattleLanguage.Layout.Shapes use Shape, read_variant
 from RattleLanguage.MemoryOp use expose, find_exposed, find_static, load
+from RattleLanguage.Bytes use Range
 from RattleLanguage.Options use bind, traverse
 from RattleLanguage.Proofs.Options use bind_found
 use RattleLanguage.Syntax as Mir
@@ -38,12 +43,14 @@ from RattleMachine.Thread use Computation
 from RattleMemory.Memory use Memory, block_id, mark_exposed
 from RattleMini.Frames use Home
 from RattleMini.Item use local_item, static_item
+from RattleMini.Layouts use arrangement
 from RattleMini.Numbers use Number, literal
-from RattleMini.Objects use get_variant, move, object, set, size
+from RattleMini.Objects use Object, get_variant, move, object, set, size
 from RattleMini.Operands use item_address, local, place, read, read_word
-from RattleMini.Simple use evaluate, run_intrinsic, simple, sized_place
+from RattleMini.Simple use
+    evaluate, run_intrinsic, simple, sized_place, tag_width
 from RattleMini.Statements.Scalars use computed
-from RattleMini.Words use Command, thread_pointer
+from RattleMini.Words use Command, aligned, known_at, thread_pointer, width_of
 from RattleMiniProof.Activation.Accesses use
     afresh, after_loading, go_finding, is_hidden, touched_is_readable
 from RattleMiniProof.Activation.Assigning use
@@ -56,20 +63,21 @@ from RattleMiniProof.Host use runner_of
 from RattleMiniProof.Invariant use Activation, At, Described, HasRegisters, Heap, Scope, entry_core
 from RattleMiniProof.Machine.Meaning use CanCompute, value as value_of
 from RattleMiniProof.Machine.Scene use Is, Scene
-from RattleMiniProof.Objects.Addresses use points_of_is, sum_is
-from RattleMiniProof.Objects.Layouts use size_found
+from RattleMiniProof.Objects.Addresses use aligned_points, points_of_is, sum_is
+from RattleMiniProof.Objects.Layouts use arrangement_found, size_found
 from RattleMiniProof.Objects.Scalars use gives_of_denotes
 from RattleMiniProof.Objects.Variants use variant_has_layout, variant_of_tag
 from RattleMiniProof.Operands.Places use by_option, located, number_value, on_x86, still_points
 from RattleMiniProof.Operands.Reading use item_found, local_found, reads
 from RattleMiniProof.Simple.Claims use Evaluates, IsSimple
 from RattleMiniProof.Simple.Memory.Steps use
-    after_exposing, after_static, as_action, gives_word, layout_found, loads_into, sets_home,
-    touching
+    after_exposing, after_static, as_action, gives_word, known_points, layout_found, loads_into,
+    sets_home, sized_found, touching, width_is
 from RattleMiniProof.Simple.Memory.Stores use stores
 from RattleTrees.Proofs.Tree use bind_assoc, node-bind, pure-bind, trigger-bind
 from RattleTrees.Tree use pure, ◌>>=◌
-from std.Bool use cond
+from native.Bool use eqb
+from std.Bool use cond, false, true
 from std.List use List, [], ◌∷◌
 from std.Logic use inl, inr
 from std.Option use Option, none, some, some-injective
@@ -90,10 +98,8 @@ unfolding evaluate
 evaluates_load from target home command is_home found goal locals h pc s next now rest =
     let (it, is_sized, moves) =
       bind_found (sized_place this.context this.plan this.host.places from) _ found in
-    let (own, is_place, more) =
-      bind_found (place this.context this.plan this.host.places from) _ is_sized in
-    let (room, has_room, same) = bind_found (size this.context.declarations own.type) _ more in
-    let (layout, has_layout, _) = size_found this.context.declarations own.type room has_room in
+    let (own, layout, is_place, has_layout, _, same) = sized_found this from it is_sized in
+    let known = known_at layout.size (needed_align from layout.align) own.address in
     let then = λ (pointer : Pointer) (layout : Layout).
       performs (on_memory (load pointer layout.size (needed_align from layout.align)))
         layout.decode in
@@ -104,11 +110,13 @@ evaluates_load from target home command is_home found goal locals h pc s next no
       | inr (pointer, finds, _, is_public) ↦
           as_action now next
             (finds action ∙ layout_found this.context own.type layout (then pointer) has_layout)
-            (loads_into now home own command pointer own.type layout _ next
-              (home_facts this target home is_home) (rw (some-injective own it same) moves)
-              has_layout is_public
-              (λ touched.
-                still_points (view_of (touching now touched)) from own pointer is_place finds)
+            (loads_into now home (object known own.type) command pointer own.type layout _ next
+              (home_facts this target home is_home) (rw same moves) has_layout is_public
+              (λ touched whole.
+                let later = touching now touched in
+                known_points (scene_at later) from layout.size layout.align own.address
+                  pointer.address (still_points (view_of later) from own pointer is_place finds)
+                  whole)
               rest)
     ]
 
@@ -129,19 +137,90 @@ evaluates_address_of name target home command is_home found goal locals h pc s n
                   (omega only points.has_value)))))
     ]
 
+-- From the tag's address, which is what MIR asks of it, it is as many units back to the value's.
+back : (w : Width) (address start : ℕ)
+    → start % byte_count w ≡ 0
+    → (address + start) % 2 ^ 64 % byte_count w ≡ 0
+    → address % 2 ^ 64 % byte_count w ≡ 0
+back Bits8 _ _ _ _ = omega
+back Bits16 _ _ one other = omega only (one, other)
+back Bits32 _ _ one other = omega only (one, other)
+back Bits64 _ _ one other = omega only (one, other)
+
+tag_is_whole : (name : Place) (ty : Concrete) (shape : Shape) (address : ℕ)
+    → shape_of this.context.declarations ty ≡ some shape
+    → (let chip = this.context.declarations.target in
+      0 < shape.tag.size
+      → (address + shape.tag.start) % 2 ^ 64
+          % needed_align name (max 1 (min (int_align chip shape.tag.size) chip.pointer_align))
+        ≡ 0)
+    → address % 2 ^ 64
+        % byte_count (tag_width this.context this.plan this.host.places name ty)
+      ≡ 0
+unfolding tag_width
+tag_is_whole name ty shape address has_shape whole =
+    by_found (arrangement this.context.declarations ty) refl
+  where
+    declarations : Declarations
+    declarations = this.context.declarations
+
+    needed : (size : ℕ) → ℕ
+    needed size =
+        needed_align name
+          (max 1 (min (int_align declarations.target size) declarations.target.pointer_align))
+
+    From : (start size : ℕ) → Width
+    From start size = elim size [
+      | zero ↦ Bits8
+      | suc n ↦
+          let w = width_of (needed (suc n)) in
+          elim (eqb (start % byte_count w) 0) [ true ↦ w | false ↦ Bits8 ]
+    ]
+
+    by_size : (start size : ℕ)
+        → (0 < size → (address + start) % 2 ^ 64 % needed size ≡ 0)
+        → address % 2 ^ 64 % byte_count (From start size) ≡ 0
+    by_size _ zero _ = omega
+    by_size start (suc n) known =
+        let w = width_of (needed (suc n)) in
+        by_test (eqb (start % byte_count w) 0)
+          (λ is. rw is (
+            back w address start (grind_qf only is) (width_is (needed (suc n)) _ (known omega))))
+          λ is_not. rw is_not omega
+
+    by_found : (found : Option Arrangement)
+        → arrangement declarations ty ≡ found
+        → address % 2 ^ 64
+            % byte_count (elim found [ none ↦ Bits8 | some it ↦ From it.tag.start it.tag.size ])
+          ≡ 0
+    by_found none _ = omega
+    by_found (some it) is =
+        let (own, has_own, same_tag, _, _) = arrangement_found declarations ty it is in
+        let is_own : own ≡ shape = some-injective _ _ (sym has_own ∙ has_shape) in
+        let is_tag : shape.tag ≡ it.tag = ap (λ (s : Shape). s.tag) (sym is_own) ∙ same_tag in
+        by_size it.tag.start it.tag.size (
+          subst
+            (λ (tag : Range).
+              0 < tag.size → (address + tag.start) % 2 ^ 64 % needed tag.size ≡ 0)
+            is_tag whole)
+
 pub evaluates_variant_at : (it : Place) → Evaluates this scope (Mir.variant_at it)
 unfolding evaluate
 evaluates_variant_at name target home command is_home found goal locals h pc s next now rest =
+    let known = λ (it : Object).
+      object
+        (aligned (tag_width this.context this.plan this.host.places name it.type) it.address)
+        it.type in
     let (word, is_word, sets) =
       bind_found
-        (bind (place this.context this.plan this.host.places name)
-          (get_variant this.context.declarations))
+        (bind (place this.context this.plan this.host.places name) λ found.
+          get_variant this.context.declarations (known found))
         _ found in
     let (it, is_place, is_variant) =
       bind_found (place this.context this.plan this.host.places name) _ is_word in
     let described = Described this in
     let (layout, has_layout) =
-      variant_has_layout this.context.declarations (on_x86 this) described h.memory it word
+      variant_has_layout this.context.declarations (on_x86 this) described h.memory (known it) word
         is_variant in
     let chip = this.context.declarations.target in
     let result = λ (shape : Shape) (bytes : _).
@@ -176,9 +255,12 @@ evaluates_variant_at name target home command is_home found goal locals h pc s n
                         has.are_mirs touched has.are_touched in
                     let is =
                       variant_of_tag this.context.declarations (on_x86 this) described h.memory
-                        (scene_at later) it word pointer.address variant shape loaded is_variant
-                        has_shape reads_it
-                        (still_points (view_of later) name it pointer is_place finds)
+                        (scene_at later) (known it) word pointer.address variant shape loaded
+                        is_variant has_shape reads_it
+                        (aligned_points (scene_at later) _ it.address pointer.address
+                          (still_points (view_of later) name it pointer is_place finds)
+                          (tag_is_whole name it.type shape pointer.address has_shape
+                            has.is_aligned))
                         (λ positive. omega only (has.is_low positive))
                         (λ a low high.
                           let is_low = has.is_low (omega only (low, high)) in
@@ -408,7 +490,7 @@ loads_constant ty (by_static id) home command facts found _ _ h _ s next now res
               let same = is_placed ∙ this.host.static_address id address is_at in
               loads_into now home (object word home.type) command pointer own layout layout.align
                 next facts moves is_layout is_public
-                (λ touched.
+                (λ touched _.
                   let scene = scene_at (touching now touched) in
                   points_of_is scene word pointer.address
                     (omega only

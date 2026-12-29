@@ -1,0 +1,427 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- An address may say which multiple it is at. Rattle's backend makes such addresses for MIR's loads and stores,
+-- and for tags that it reads in place, and its proof takes what they say from what MIR asks of each access.
+
+--- a/bootstrap/backend/src/Objects.antt
++++ b/bootstrap/backend/src/Objects.antt
+@@ -5,4 +5,5 @@
+ 
+-from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌/◌, ◌^◌
++from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+ from Rattle.assembler.specs.Instructions use Bits16, Bits32, Bits64, Bits8, Width
++from Rattle.assembler.specs.Words use byte_count
+ from RattleLanguage.Layout.Rules use Arrangement
+@@ -15,3 +16,4 @@
+ from RattleMini.Words use
+-    Command, Word, above, add, below, binary, choose, copy, is_below, load, multiply, number,
++    Command, Word, above, add, aligned, below, binary, choose, copy, is_below, load, multiply,
++    number,
+     shift_right_signed, sign_extend_from, skip, spread, store, store_long, subtract, unary, ◌⨾◌
+@@ -32,2 +34,6 @@
+ plus address zero = address
++plus (aligned w address) offset = elim (eqb (offset % byte_count w) 0) [
++  | true ↦ aligned w (plus address offset)
++  | false ↦ plus address offset
++]
+ plus (below depth) offset = elim (leb offset depth) [
+--- a/bootstrap/backend/src/Simple.antt
++++ b/bootstrap/backend/src/Simple.antt
+@@ -5,4 +5,8 @@
+ 
++from Prim.Native.Nat use max, min, suc, zero, ◌%◌
++from Rattle.assembler.specs.Instructions use Bits8, Width
++from Rattle.assembler.specs.Words use byte_count
+ from RattleDenotation.Constants use by_static, by_table, constant_of
+ from RattleDenotation.Context use Context, concrete
++from RattleDenotation.Expressions use needed_align
+ from RattleLanguage.Options use bind, only_if, traverse, ◌>>=◌
+@@ -15,3 +19,4 @@
+     wide, with_exposed_provenance
+-from RattleLanguage.Types use as_const, lookup
++from RattleLanguage.Target use int_align
++from RattleLanguage.Types use Concrete, as_const, lookup
+ use RattleMini.Arithmetic
+@@ -19,2 +24,3 @@
+ from RattleMini.Item use Places, local_item, static_item
++from RattleMini.Layouts use arrangement
+ from RattleMini.Numbers use literal, of_word
+@@ -28,4 +34,5 @@
+ use RattleMini.Words
+-from RattleMini.Words use Command, Word, branch, move_bytes, skip
++from RattleMini.Words use Command, Word, aligned, branch, known_at, move_bytes, skip, width_of
+ from native.Bool use eqb
++from std.Bool use false, true
+ from std.List use List, [], map, ◌∷◌
+@@ -39,5 +46,21 @@
+ abbrev pub sized_place : Place → Option Object
+-sized_place name =
+-    bind (place context plan places name)
+-      λ it. bind (size context.declarations it.type) λ _. some it
++sized_place name = do
++  it ← place context plan places name
++  bytes ← size context.declarations it.type
++  align ← alignment context.declarations it.type
++  some (object (known_at bytes (needed_align name align) it.address) it.type)
++
++-- What is known of an address whose tag is read. MIR says it of the tag's own address.
++unfoldable pub tag_width : Place → Concrete → Width
++tag_width name ty = elim (arrangement context.declarations ty) [
++  | none ↦ Bits8
++  | some shape ↦ elim shape.tag.size [
++    | zero ↦ Bits8
++    | suc n ↦
++        let target = context.declarations.target in
++        let align = max 1 (min (int_align target (suc n)) target.pointer_align) in
++        let w = width_of (needed_align name align) in
++        elim (eqb (shape.tag.start % byte_count w) 0) [ true ↦ w | false ↦ Bits8 ]
++  ]
++]
+ 
+@@ -85,3 +108,6 @@
+ evaluate _ to (variant_at it) =
+-    place context plan places it >>= get_variant context.declarations >>= set_word to
++    bind (place context plan places it) (λ found.
++      get_variant context.declarations
++        (object (aligned (tag_width it found.type) found.address) found.type))
++    >>= set_word to
+ evaluate _ to (size_of ty) =
+--- a/bootstrap/backend/src/Words.antt
++++ b/bootstrap/backend/src/Words.antt
+@@ -8,5 +8,7 @@
+ 
+-from Prim.Native.Nat use ℕ
+-from Rattle.assembler.specs.Instructions use Width
++from Prim.Native.Nat use suc, zero, ℕ, ◌%◌
++from Rattle.assembler.specs.Instructions use Bits16, Bits32, Bits64, Bits8, Width
+ from RattleMini.Item use Item
++from native.Bool use eqb
++from std.Bool use false, true
+ 
+@@ -30,2 +32,3 @@
+   thread_pointer : Word
++  aligned : Width → (address : Word) → Word  -- the same address, known to be at a multiple of this
+   load : Width → (address : Word) → Word
+@@ -54 +57,16 @@
+ first ⨾ rest = then first rest
++
++-- What an address at a multiple of `align` is known by.
++abbrev pub width_of : (align : ℕ) → Width
++width_of align = elim (eqb (align % 8) 0) [
++  | true ↦ Bits64
++  | false ↦ elim (eqb (align % 4) 0) [
++    | true ↦ Bits32
++    | false ↦ elim (eqb (align % 2) 0) [ true ↦ Bits16 | false ↦ Bits8 ]
++  ]
++]
++
++-- The address of `size` bytes that MIR has at a multiple of `align`. It asks nothing of no bytes.
++abbrev pub known_at : (size align : ℕ) → Word → Word
++known_at zero _ address = address
++known_at (suc _) align address = aligned (width_of align) address
+--- a/bootstrap/proof/src/Machine/Meaning.antt
++++ b/bootstrap/proof/src/Machine/Meaning.antt
+@@ -14,3 +14,4 @@
+ from RattleMini.Words use
+-    Binary, Command, Half, Unary, Word, above, add, address_of, and, below, binary, branch, choose,
++    Binary, Command, Half, Unary, Word, above, add, address_of, aligned, and, below, binary, branch,
++    choose,
+     compare_bytes, copy, count_ones, divide, fill_bytes, high, is_below, is_equal, is_less,
+@@ -99,2 +100,3 @@
+   value _ thread_pointer = frame.thread
++  value bytes (aligned _ address) = value bytes address
+   value bytes (load w address) = read (byte_count w) (value bytes address) bytes
+@@ -131,2 +133,4 @@
+     CanCompute _ (above offset) = frame.pointer + offset < 2 ^ 64
++    CanCompute bytes (aligned w address) =
++        CanCompute bytes address × (value bytes address % byte_count w ≡ 0)
+     CanCompute bytes (load w address) =
+--- a/bootstrap/proof/src/Machine/Words.antt
++++ b/bootstrap/proof/src/Machine/Words.antt
+@@ -16,3 +16,4 @@
+ from RattleMini.Words use
+-    Binary, Command, Half, Unary, Word, above, add, address_of, and, below, binary, branch, choose,
++    Binary, Command, Half, Unary, Word, above, add, address_of, aligned, and, below, binary, branch,
++    choose,
+     compare_bytes, copy, count_ones, divide, fill_bytes, high, is_below, is_equal, is_less,
+@@ -212,2 +213,3 @@
+   value_is_word fits thread_pointer _ = fits.thread
++  value_is_word fits (aligned _ address) can = value_is_word fits address can.0
+   value_is_word _ (load w _) _ = read_is_word w _ _
+@@ -237,2 +239,4 @@
+   same_value _ thread_pointer _ = (refl, tt)
++  same_value same (aligned _ address) can =
++      let (a, can_a) = same_value same address can.0 in (a, (can_a, rw a can.1))
+   same_value same (load w address) can =
+@@ -284,2 +288,3 @@
+   can_compute_more _ thread_pointer _ = tt
++  can_compute_more within (aligned _ address) can = (can_compute_more within address can.0, can.1)
+   can_compute_more within (load _ address) can =
+--- a/bootstrap/proof/src/Objects/Addresses.antt
++++ b/bootstrap/proof/src/Objects/Addresses.antt
+@@ -6,2 +6,4 @@
+ from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
++from Rattle.assembler.specs.Instructions use Bits16, Bits32, Bits64, Bits8, Width
++from Rattle.assembler.specs.Words use byte_count
+ from Rattle.x64_refinement.specs.Convention use Holds, bytes_from
+@@ -19,3 +21,3 @@
+ from RattleMini.Objects use Object, advance, element, field, object, plus, size, times
+-from RattleMini.Words use Word, above, add, below, binary, multiply, number
++from RattleMini.Words use Word, above, add, aligned, below, binary, multiply, number
+ from RattleMiniProof.Encodings.Arrangement use field_has_layout
+@@ -38,2 +40,11 @@
+ 
++still_whole : (w : Width) (address offset : ℕ)
++    → address % 2 ^ 64 % byte_count w ≡ 0
++    → offset % byte_count w ≡ 0
++    → (address + offset) % 2 ^ 64 % byte_count w ≡ 0
++still_whole Bits8 _ _ _ _ = omega
++still_whole Bits16 _ _ one other = omega only (one, other)
++still_whole Bits32 _ _ one other = omega only (one, other)
++still_whole Bits64 _ _ one other = omega only (one, other)
++
+ mod _ (scene : Scene) where
+@@ -107,2 +118,20 @@
+ 
++  pub aligned_points : (w : Width) (word : Word) (address : ℕ)
++      → Points scene word address
++      → address % 2 ^ 64 % byte_count w ≡ 0
++      → Points scene (aligned w word) address
++  unfolding CanCompute value
++  aligned_points _ _ _ points whole = record {
++    can_compute = (points.can_compute, rw points.has_value whole);
++    has_value = points.has_value;
++  }
++
++  without : (w : Width) (word : Word) (address : ℕ)
++      → Points scene (aligned w word) address
++      → Points scene word address × (address % 2 ^ 64 % byte_count w ≡ 0)
++  unfolding CanCompute value
++  without _ _ _ points = (
++      record { can_compute = points.can_compute.0; has_value = points.has_value },
++      rw points.has_value at points.can_compute.1)
++
+   pub plus_points : (word : Word) (address offset : ℕ)
+@@ -112,2 +141,20 @@
+   plus_points word address zero points = subst (Points scene word) omega points
++  plus_points (aligned w word) address (suc offset) points =
++      let (inner, whole) = without w word address points in
++      let there = plus_points word address (suc offset) inner in
++      by_test (eqb (suc offset % byte_count w) 0) refl there whole
++    where
++      by_test : (test : Bool)
++          → eqb (suc offset % byte_count w) 0 ≡ test
++          → Points scene (plus word (suc offset)) (address + suc offset)
++          → address % 2 ^ 64 % byte_count w ≡ 0
++          → Points scene
++              (elim test [
++                | true ↦ aligned w (plus word (suc offset))
++                | false ↦ plus word (suc offset)
++              ])
++              (address + suc offset)
++      by_test true is there whole =
++          aligned_points w _ _ there (still_whole w address (suc offset) whole (grind_qf only is))
++      by_test false _ there _ = there
+   plus_points (below depth) address (suc offset) points = by_test (leb (suc offset) depth) refl
+--- a/bootstrap/proof/src/Simple/Memory/Steps.antt
++++ b/bootstrap/proof/src/Simple/Memory/Steps.antt
+@@ -5,3 +5,3 @@
+ 
+-from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌+◌, ◌^◌
++from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌<◌, ◌^◌
+ from Rattle.assembler.specs.Lemmas.Running use Goal, use_memory
+@@ -9,5 +9,6 @@
+ from Rattle.assembler.specs.Machine use Core
++from Rattle.assembler.specs.Words use byte_count
+ from RattleDenotation.Context use Action, Context, performs, with_layout
+ from RattleDenotation.Denotation use or_fault, run_action
+-from RattleDenotation.Expressions use Locals
++from RattleDenotation.Expressions use Locals, needed_align
+ from RattleDenotation.Operations use on_memory
+@@ -23,3 +24,4 @@
+ from RattleLanguage.Options use only_if
+-from RattleLanguage.Syntax use StaticId
++from RattleLanguage.Proofs.Options use bind_found
++from RattleLanguage.Syntax use Place, StaticId
+ from RattleLanguage.Target use aarch64
+@@ -35,4 +37,6 @@
+ from RattleMini.Numbers use Number, of_word
+-from RattleMini.Objects use Object, move, set as set_object
+-from RattleMini.Words use Command, Word
++from RattleMini.Objects use Object, alignment, move, object, set as set_object, size
++from RattleMini.Operands use place
++from RattleMini.Simple use sized_place
++from RattleMini.Words use Command, Word, known_at, width_of
+ from RattleMiniProof.Activation.Accesses use
+@@ -50,4 +54,6 @@
+ from RattleMiniProof.Machine.Scene use CanComputeIn, Gives, Scene, value_in
++from RattleMiniProof.Objects.Addresses use aligned_points
+ from RattleMiniProof.Objects.Building use move_writes
+ from RattleMiniProof.Objects.Claims use Points, Writes
++from RattleMiniProof.Objects.Layouts use alignment_found, size_found
+ from RattleMiniProof.Objects.Scalars use HasPublicProvenance, number_of, scalar_has_size, set_writes
+@@ -59,3 +65,5 @@
+ from RattleTrees.Tree use node, ◌>>=◌
++from native.Bool use eqb
+ from native.List use get_elem?, set
++from native.Nat use dvd_of_mod-eq-zero, mod-mod_of_dvd, zero-mod
+ from std.Bool use Bool, cond, false, true, ◌&&◌
+@@ -76,2 +84,54 @@
+ }
++
++-- ## What is known of a place
++
++is_multiple : (unit align n : ℕ) → align % unit ≡ 0 → n % align ≡ 0 → n % unit ≡ 0
++is_multiple unit align n divides whole =
++    sym (mod-mod_of_dvd unit n (dvd_of_mod-eq-zero unit divides))
++    ∙ ap (λ m. m % unit) whole
++    ∙ zero-mod unit
++
++pub width_is : (align n : ℕ) → n % align ≡ 0 → n % byte_count (width_of align) ≡ 0
++width_is align n whole =
++    by_test (eqb (align % 8) 0) (λ is. rw is (is_multiple 8 align n (grind_qf only is) whole))
++      λ is_not. rw is_not (
++        by_test (eqb (align % 4) 0) (λ is. rw is (is_multiple 4 align n (grind_qf only is) whole))
++          λ is_not. rw is_not (
++            by_test (eqb (align % 2) 0)
++              (λ is. rw is (is_multiple 2 align n (grind_qf only is) whole))
++              λ is_not. rw is_not omega))
++
++pub known_points :
++    (scene : Scene) (name : Place) (size align : ℕ) (word : Word) (address : ℕ)
++    → Points scene word address
++    → (0 < size → address % 2 ^ 64 % needed_align name align ≡ 0)
++    → Points scene (known_at size (needed_align name align) word) address
++known_points _ _ zero _ _ _ points _ = points
++known_points scene name (suc _) align word address points whole =
++    let needed = needed_align name align in
++    aligned_points scene (width_of needed) word address points (width_is needed _ (whole omega))
++
++-- The place that MIR finds, and what `sized_place` makes of it.
++pub sized_found :
++    {linked : Linked} (this : Activation linked) (name : Place) (it : Object)
++    → sized_place this.context this.plan this.host.places name ≡ some it
++    → (own : Object) × (layout : Layout)
++      × (place this.context this.plan this.host.places name ≡ some own)
++      × (layout_of this.context.declarations own.type ≡ some layout)
++      × (size this.context.declarations own.type ≡ some layout.size)
++      × (object (known_at layout.size (needed_align name layout.align) own.address) own.type ≡ it)
++sized_found this name it found =
++    let declarations = this.context.declarations in
++    let (own, is_place, more) =
++      bind_found (place this.context this.plan this.host.places name) _ found in
++    let (room, has_room, last) = bind_found (size declarations own.type) _ more in
++    let (align, has_align, same) = bind_found (alignment declarations own.type) _ last in
++    let (layout, has_layout, is_room) = size_found declarations own.type room has_room in
++    let (other, has_other, is_align) = alignment_found declarations own.type align has_align in
++    let is_layout : other ≡ layout = some-injective _ _ (sym has_other ∙ has_layout) in
++    let same_align : layout.align ≡ align =
++      ap (λ (l : Layout). l.align) (sym is_layout) ∙ is_align in
++    (own, layout, is_place, has_layout, has_room ∙ ap some (sym is_room),
++      (λ i. object (known_at (is_room i) (needed_align name (same_align i)) own.address) own.type)
++      ∙ some-injective _ _ same)
+ 
+@@ -260,2 +320,3 @@
+         → ((touched : List History.Access)
++            → (0 < layout.size → pointer.address % 2 ^ 64 % align ≡ 0)
+             → Points (scene_at (touching touched)) from.address pointer.address)
+@@ -290,3 +351,3 @@
+                     home facts)
+-                  (points touched) (can_write_home (touching touched) home facts)
++                  (points touched it.is_aligned) (can_write_home (touching touched) home facts)
+                   (rw (← same) (touched_is_readable hidden it.are_mirs touched it.are_touched))
+--- a/bootstrap/proof/src/Simple/Memory/Stores.antt
++++ b/bootstrap/proof/src/Simple/Memory/Stores.antt
+@@ -34,6 +34,6 @@
+ from RattleMemory.Memory use Memory
+-from RattleMini.Objects use Object, size
++from RattleMini.Objects use Object, object, size
+ from RattleMini.Operands use local, place, read, write
+ from RattleMini.Simple use simple, sized_place
+-from RattleMini.Words use Command
++from RattleMini.Words use Command, known_at
+ from RattleMiniProof.Activation.Accesses use HasStored, after_storing, is_aside, mirs_are_apart
+@@ -48,4 +48,3 @@
+ from RattleMiniProof.Objects.Building use copy_copies, move_found
+-from RattleMiniProof.Objects.Claims use Changes, SameOutside
+-from RattleMiniProof.Objects.Layouts use size_found
++from RattleMiniProof.Objects.Claims use Changes, Points, SameOutside
+ from RattleMiniProof.Objects.Typing use is_of_encoded, size_of_value, stands_for
+@@ -54,3 +53,4 @@
+ from RattleMiniProof.Simple.Claims use IsSimple
+-from RattleMiniProof.Simple.Memory.Steps use as_action, layout_found, view_later
++from RattleMiniProof.Simple.Memory.Steps use
++    as_action, known_points, layout_found, sized_found, view_later
+ from RattleTrees.Node use choose, ω, ◌⊕◌
+@@ -180,2 +180,5 @@
+ 
++  abbrev aimed : Object
++  aimed = object (known_at layout.size (needed_align name layout.align) to.address) to.type
++
+   -- With this choice of bits for NaNs, the command stores what MIR does.
+@@ -211,4 +214,21 @@
+ 
++  -- The machine writes there once MIR has, so the address is what MIR asks of it.
++  aims : (encoded : Bytes) (memory : Memory) (touched : List History.Access)
++      (stored : HasStored h s now.frame now.well_formed pointer is_public layout.size
++        (needed_align name layout.align)
++        encoded memory touched)
++      → let view =
++          view_later now
++            (record { memory = memory; touched = touched })
++            stored.grows.0 stored.hidden in
++        Points (scene_in view) aimed.address pointer.address
++  aims _ memory touched stored =
++      let view =
++        view_later now (record { memory = memory; touched = touched }) stored.grows.0
++          stored.hidden in
++      known_points (scene_in view) name layout.size layout.align to.address pointer.address
++        (still_points view name to pointer is_place finds) stored.is_aligned
++
+   stores_operand : (a : Operand)
+-      → write this.context this.plan this.host.places a to ≡ some command
++      → write this.context this.plan this.host.places a aimed ≡ some command
+       → Meaning.read this.context locals a ≡ some value
+@@ -223,3 +243,4 @@
+       let same_home : home ≡ has.home = some-injective _ _ (sym is_home ∙ has.is_home) in
+-      let (room, has_room, is_copy) = move_found this.context.declarations to from command moves in
++      let (room, has_room, is_copy) =
++        move_found this.context.declarations aimed from command moves in
+       let same_room : room ≡ layout.size = some-injective _ _ (sym has_room ∙ has_size) in
+@@ -237,4 +258,4 @@
+           let (changes, copies) =
+-            copy_copies (scene_in view) to.address from.address start (home_address this has.home)
+-              layout.size (still_points view name to pointer is_place finds)
++            copy_copies (scene_in view) aimed.address from.address start
++              (home_address this has.home) layout.size (aims encoded memory touched stored)
+               (rw (is_object, same_home)
+@@ -253,3 +274,3 @@
+         let plain =
+-          has_no_nan this ty bits to command value locals writes is_value
++          has_no_nan this ty bits aimed command value locals writes is_value
+             (own_layout this.context.declarations to.type layout _ value encoded has_layout
+@@ -258,6 +279,6 @@
+         let done =
+-          write_writes view (constant ty bits) to command start layout.size value writes is_value
++          write_writes view (constant ty bits) aimed command start layout.size value writes is_value
+             (is_of_encoded this.context.declarations value to.type layout encoded has_layout
+               at_zero)
+-            has_size (still_points view name to pointer is_place finds) stored.can_write
++            has_size (aims encoded memory touched stored) stored.can_write
+             λ _ _ never. absurd (cc only never) in
+@@ -277,8 +298,3 @@
+       bind_found (sized_place this.context this.plan this.host.places name) _ found in
+-    let (to, is_place, more) =
+-      bind_found (place this.context this.plan this.host.places name) _ is_sized in
+-    let (room, has_room, same) = bind_found (size this.context.declarations to.type) _ more in
+-    let (layout, has_layout, is_room) =
+-      size_found this.context.declarations to.type room has_room in
+-    let has_size = has_room ∙ ap some (sym is_room) in
++    let (to, layout, is_place, has_layout, has_size, same) = sized_found this name it is_sized in
+     let source = Meaning.read this.context locals a in
+@@ -319,3 +335,3 @@
+                   stores_operand now name to is_place command pointer finds is_public layout
+-                    has_layout has_size value a (rw (some-injective to it same) writes) is_value in
++                    has_layout has_size value a (rw same writes) is_value in
+                 let chosen = cond (holds_of source has_nan) nans 0 in

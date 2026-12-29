@@ -21,11 +21,13 @@ from Rattle.assembler.specs.Arm64.Instructions use
     add_imm, bits8, cmp, ldapr, lo, lsr, movz, mul, stlr, sub_imm, three, two, uxtb
 use Rattle.assembler.specs.Arm64.Instructions as A64
 from RattleMini.Arm64.Words use
-    excess, into, is_home, is_leaf, is_near, leaf_code, put, reload, size_for, spill, store_near
-from RattleMini.Code use Code, nothing, size_of, ◌++◌
+    excess, into, is_aligned, is_home, is_leaf, is_near, leaf_code, put, reload, size_for, spill,
+    store_near
+from RattleMini.Code use Code, invalid, nothing, size_of, ◌++◌
 from RattleMini.Item use Places
 from RattleMini.Words use
-    Command, Word, below, branch, copy, fill_bytes, move_bytes, skip, spread, store, store_long, ◌⨾◌
+    Command, Word, aligned, below, branch, copy, fill_bytes, move_bytes, skip, spread, store,
+    store_long, ◌⨾◌
 from native.Bool use eqb, leb, ltb
 from std.Bool use Bool, false, true, ◌&&◌, ◌||◌
 from std.Option use Option, none, some
@@ -77,34 +79,43 @@ all way = way_excess way Bits64 ++ if_zero 4 (by_words way) (each_byte way)
 
 -- ---- Moving bytes
 
-unfoldable pub widest : (left : ℕ) → Width
-widest left = elim (ltb left 4) [
+unfoldable pub narrower : Width → Width → Width
+narrower a b = elim (leb (byte_count a) (byte_count b)) [ true ↦ a | false ↦ b ]
+
+unfoldable pub widest_in : (left : ℕ) → Width
+widest_in left = elim (ltb left 4) [
   | true ↦ elim (ltb left 2) [ true ↦ Bits8 | false ↦ Bits16 ]
   | false ↦ elim (ltb left 8) [ true ↦ Bits32 | false ↦ Bits64 ]
 ]
 
+-- What the next move moves.
+unfoldable pub widest : (most : Width) (left : ℕ) → Width
+widest most left = narrower most (widest_in left)
+
 -- Where one side of a short copy is: at a pointer, to where another thread may reach or to a home,
--- or in a home this far above `sp`.
+-- or in a home this far above `sp`. Of the first it may be known that no move needs a test.
 pub data Side : Type 0 where
-  shared at_home : Side
+  shared : (is_aligned : Bool) → Side
+  at_home : Side
   near : ℕ → Side
 
-unfoldable pub is_private : Side → Bool
-is_private shared = false
-is_private at_home = true
-is_private (near _) = true
+-- A home always is at a multiple of what moves there.
+unfoldable pub is_known : Side → Bool
+is_known (shared is_aligned) = is_aligned
+is_known at_home = true
+is_known (near _) = true
 
 -- To and from `x3`, this far past a side's start. `ldapr` and `stlr` take no distance.
 unfoldable pub fetch_at : Side → Width → (done : ℕ) → Code
-fetch_at shared w zero = emit (ldapr (size_for w) 3 0)
-fetch_at shared w (suc less) = emit (add_imm 5 0 (suc less)) ++ emit (ldapr (size_for w) 3 5)
+fetch_at (shared _) w zero = emit (ldapr (size_for w) 3 0)
+fetch_at (shared _) w (suc less) = emit (add_imm 5 0 (suc less)) ++ emit (ldapr (size_for w) 3 5)
 fetch_at at_home w done = emit (A64.load (size_for w) 3 0 (done / byte_count w))
 fetch_at (near offset) w done =
     emit (A64.load (size_for w) 3 A64.sp ((offset + done) / byte_count w))
 
 unfoldable pub put_at : Side → Width → (done : ℕ) → Code
-put_at shared w zero = emit (stlr (size_for w) 3 1)
-put_at shared w (suc less) = emit (add_imm 5 1 (suc less)) ++ emit (stlr (size_for w) 3 5)
+put_at (shared _) w zero = emit (stlr (size_for w) 3 1)
+put_at (shared _) w (suc less) = emit (add_imm 5 1 (suc less)) ++ emit (stlr (size_for w) 3 5)
 put_at at_home w done = emit (A64.store (size_for w) 3 1 (done / byte_count w))
 put_at (near offset) w done =
     emit (A64.store (size_for w) 3 A64.sp ((offset + done) / byte_count w))
@@ -114,17 +125,18 @@ unfoldable pub fetch_from : Option Side → Width → (done : ℕ) → Code
 fetch_from (some side) w done = fetch_at side w done
 fetch_from none _ _ = nothing
 
-mod _ (to : Side) (from : Option Side) where
+mod _ (most : Width) (to : Side) (from : Option Side) where
   -- Moves `left` bytes from `done` on, in at most that many moves.
   unfoldable pub moves : (fuel done left : ℕ) → Code
   moves _ _ zero = nothing
   moves zero _ _ = nothing
   moves (suc fuel) done (suc less) =
-      let w = widest (suc less) in
+      let w = widest most (suc less) in
       fetch_from from w done
       ++ put_at to w done
       ++ moves fuel (done + byte_count w) (suc less - byte_count w)
 
+mod _ (to : Side) (from : Option Side) where
   unfoldable pub next_block : Code
   next_block =
       elim from [ some _ ↦ emit (add_imm 0 0 64) | none ↦ nothing ]
@@ -134,30 +146,32 @@ mod _ (to : Side) (from : Option Side) where
   -- 64 bytes a turn, and then the few that are left. Neither side is one above `sp`.
   unfoldable pub by_blocks : (size : ℕ) → Code
   by_blocks size = elim (ltb size 64) [
-    | true ↦ moves 64 0 size
+    | true ↦ moves Bits64 to from 64 0 size
     | false ↦
-        put 4 (size / 64) ++ until_zero 4 (moves 64 0 64 ++ next_block) ++ moves 64 0 (size % 64)
+        put 4 (size / 64)
+        ++ until_zero 4 (moves Bits64 to from 64 0 64 ++ next_block)
+        ++ moves Bits64 to from 64 0 (size % 64)
   ]
 
 mod _ (to from : Side) where
-  -- Leaves 0 in `x4` if each pointer is at a multiple of the width. A home always is.
+  -- Leaves 0 in `x4` if each pointer is at a multiple of the width. At least one isn't known to be.
   unfoldable pub sides_excess : Width → Code
-  sides_excess w = elim (is_private to) [
+  sides_excess w = elim (is_known to) [
     | true ↦ excess 4 0 w
-    | false ↦ elim (is_private from) [ true ↦ excess 4 1 w | false ↦ way_excess up w ]
+    | false ↦ elim (is_known from) [ true ↦ excess 4 1 w | false ↦ way_excess up w ]
   ]
 
   -- `points` sets the pointers that only the copy of single bytes needs.
-  unfoldable pub short_copy : (points : Code) (size : ℕ) → Code
-  short_copy points size = elim (ltb size 2 || (is_private to && is_private from)) [
-    | true ↦ moves to (some from) size 0 size
+  unfoldable pub short_copy : (most : Width) (points : Code) (size : ℕ) → Code
+  short_copy most points size = elim (ltb size 2 || (is_known to && is_known from)) [
+    | true ↦ moves most to (some from) size 0 size
     | false ↦
-        sides_excess (widest size)
-        ++ if_zero 4 (moves to (some from) size 0 size) (points ++ put 2 size ++ each_byte up)
+        sides_excess (widest most size)
+        ++ if_zero 4 (moves most to (some from) size 0 size) (points ++ put 2 size ++ each_byte up)
   ]
 
   unfoldable pub long_copy : (size : ℕ) → Code
-  long_copy size = elim (is_private to && is_private from) [
+  long_copy size = elim (is_known to && is_known from) [
     | true ↦ by_blocks to (some from) size
     | false ↦
         sides_excess Bits64 ++ if_zero 4 (by_blocks to (some from) size) (put 2 size ++ each_byte up)
@@ -165,41 +179,49 @@ mod _ (to from : Side) where
 
 -- With one byte in `x0`, and eight times the same in `x3`.
 unfoldable pub long_fill : (to : Side) (size : ℕ) → Code
-long_fill to size = elim (is_private to) [
+long_fill to size = elim (is_known to) [
   | true ↦ by_blocks to none size
   | false ↦
       excess 4 1 Bits64 ++ if_zero 4 (by_blocks to none size) (put 2 size ++ each_byte fill)
 ]
 
+-- The widest move of a short copy. Where narrower ones need no test and are few, they are better.
+unfoldable pub most_for : (size : ℕ) → Word → Width
+most_for size (aligned Bits32 _) = elim (leb size 32) [ true ↦ Bits32 | false ↦ Bits64 ]
+most_for size (aligned Bits16 _) = elim (leb size 8) [ true ↦ Bits16 | false ↦ Bits64 ]
+most_for _ _ = Bits64
+
 -- What the last of `moves` moves, which none moves less than.
-unfoldable pub least : (size : ℕ) → ℕ
-least size = elim (eqb (size % 8) 0) [
-  | true ↦ 8
-  | false ↦ elim (eqb (size % 4) 0) [
-    | true ↦ 4
-    | false ↦ elim (eqb (size % 2) 0) [ true ↦ 2 | false ↦ 1 ]
-  ]
-]
+unfoldable pub least : (most : Width) (size : ℕ) → Width
+least most size =
+    narrower most (elim (eqb (size % 8) 0) [
+      | true ↦ Bits64
+      | false ↦ elim (eqb (size % 4) 0) [
+        | true ↦ Bits32
+        | false ↦ elim (eqb (size % 2) 0) [ true ↦ Bits16 | false ↦ Bits8 ]
+      ]
+    ])
 
--- Whether each move of a copy reaches this home from `sp`.
-unfoldable pub are_near : (extent size : ℕ) → Word → Bool
-are_near extent size (below offset) =
-    is_home size (widest size) (below offset)
-    && (leb offset extent && ltb ((extent - offset + size) / least size) 2049)
-are_near _ _ _ = false
+-- A side that is reached through a pointer.
+unfoldable pub pointed_side : (size : ℕ) → Width → Word → Side
+pointed_side size w word =
+    elim (is_home size w word) [ true ↦ at_home | false ↦ shared (is_aligned w word) ]
 
-unfoldable pub side_at : (extent : ℕ) (is_near is_home : Bool) → Word → Side
-side_at extent true _ (below offset) = near (extent - offset)
-side_at _ _ true _ = at_home
-side_at _ _ false _ = shared
+mod _ (most : Width) (extent size : ℕ) where
+  -- Whether each move of a copy reaches this home from `sp`.
+  unfoldable pub are_near : Word → Bool
+  are_near (below offset) =
+      is_home size (widest most size) (below offset)
+      && (leb offset extent
+        && ltb ((extent - offset + size) / byte_count (least most size)) 2049)
+  are_near _ = false
 
-unfoldable pub side_of : (extent size : ℕ) → Word → Side
-side_of extent size word =
-    side_at extent (are_near extent size word) (is_home size (widest size) word) word
+  unfoldable pub side_at : (is_near : Bool) → Word → Side
+  side_at true (below offset) = near (extent - offset)
+  side_at _ word = pointed_side size (widest most size) word
 
--- A longer copy moves its pointers, so it needs them for homes too.
-unfoldable pub long_side : (size : ℕ) → Word → Side
-long_side size word = elim (is_home size Bits64 word) [ true ↦ at_home | false ↦ shared ]
+  unfoldable pub side_of : Word → Side
+  side_of word = side_at (are_near word) word
 
 unfoldable pub downward : Code
 downward = emit (three A64.add 0 0 2) ++ emit (three A64.add 1 1 2) ++ all down
@@ -255,15 +277,21 @@ unfoldable pub store_ordered : Width → Code
 store_ordered Bits8 = emit (stlr bits8 0 1)
 store_ordered w = excess 4 1 w ++ if_zero 4 (emit (stlr (size_for w) 0 1)) (store_bytes w)
 
-unfoldable pub store_word : (is_private : Bool) → Width → Code
-store_word true w = emit (A64.store (size_for w) 0 1 0)
-store_word false w = store_ordered w
+unfoldable pub store_word : Side → Width → Code
+store_word at_home w = emit (A64.store (size_for w) 0 1 0)
+store_word (shared true) w = emit (stlr (size_for w) 0 1)
+store_word (shared false) w = store_ordered w
+store_word (near _) _ = invalid
 
 -- `x0`, and then `x2`.
-unfoldable pub store_two : (is_private : Bool) → Code
-store_two true = emit (A64.store A64.bits64 0 1 0) ++ emit (A64.store A64.bits64 2 1 1)
-store_two false =
-    store_ordered Bits64 ++ emit (add_imm 1 1 8) ++ emit (add_imm 0 2 0) ++ store_ordered Bits64
+unfoldable pub store_two : Side → Code
+store_two at_home = emit (A64.store A64.bits64 0 1 0) ++ emit (A64.store A64.bits64 2 1 1)
+store_two (shared is_aligned) =
+    store_word (shared is_aligned) Bits64
+    ++ emit (add_imm 1 1 8)
+    ++ emit (add_imm 0 2 0)
+    ++ store_word (shared is_aligned) Bits64
+store_two (near _) = invalid
 
 -- ---- Commands
 
@@ -328,19 +356,22 @@ mod _ (extent : ℕ) (places : Places) where
       ++ second
   command_code (store w to a) = elim (is_near extent w to) [
     | true ↦ into extent places a 0 ++ store_near extent w to
-    | false ↦ two_words to a ++ store_word (is_home (byte_count w) w to) w
+    | false ↦ two_words to a ++ store_word (pointed_side (byte_count w) w to) w
   ]
-  command_code (store_long to a b) = three_words to a b ++ store_two (is_home 16 Bits64 to)
+  command_code (store_long to a b) = three_words to a b ++ store_two (pointed_side 16 Bits64 to)
   command_code (copy size to from) = elim (leb size 64) [
     | true ↦
-        let is_to_near = are_near extent size to in
-        let is_from_near = are_near extent size from in
+        let most = narrower (most_for size to) (most_for size from) in
+        let is_to_near = are_near most extent size to in
+        let is_from_near = are_near most extent size from in
         ends_of is_to_near is_from_near to from
-        ++ short_copy (side_of extent size to) (side_of extent size from)
+        ++ short_copy (side_of most extent size to) (side_of most extent size from) most
           (near_ends is_to_near is_from_near to from) size
-    | false ↦ two_words to from ++ long_copy (long_side size to) (long_side size from) size
+    | false ↦
+        two_words to from
+        ++ long_copy (pointed_side size Bits64 to) (pointed_side size Bits64 from) size
   ]
   command_code (move_bytes to from count) = three_words to from count ++ either_way
   command_code (fill_bytes to byte count) = three_words to byte count ++ filling
   command_code (spread to size count) =
-      into extent places to 0 ++ spreading (long_side (size * count) to) size count
+      into extent places to 0 ++ spreading (pointed_side (size * count) Bits64 to) size count

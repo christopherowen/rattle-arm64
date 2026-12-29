@@ -22,5 +22,6 @@ pub mod Reaching
 pub mod Running
 pub mod Station
 pub mod Streams
+pub mod Widths
 pub mod Words
 pub mod Worlds

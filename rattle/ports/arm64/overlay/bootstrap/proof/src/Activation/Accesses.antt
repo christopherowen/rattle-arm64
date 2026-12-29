@@ -5,7 +5,7 @@
 
 -- MIR's operation on memory goes first, and lets the code touch those bytes.
 
-from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
 from Rattle.assembler.specs.Lemmas.Running use
     From, Goal, assume_valid, state_of, the_processor, use_memory
 from Rattle.assembler.specs.Loaded use Linked
@@ -314,6 +314,7 @@ mod _ {linked : Linked} {this : Activation linked} (h : Heap) (s : Core) {scope 
   -- MIR has loaded these bytes.
   pub record HasLoaded (loaded : Bytes) (touched : List History.Access) : Type 0 where
     pub is_low : 0 < size → wrap pointer.address ≡ pointer.address
+    pub is_aligned : 0 < size → wrap pointer.address % align ≡ 0
     pub are_mirs : AreMirs h.memory (wrap pointer.address) size
     pub are_touched :
         (a : ℕ) → wrap pointer.address ≤ a → a < wrap pointer.address + size → IsTouched touched a
@@ -337,6 +338,11 @@ mod _ {linked : Linked} {this : Activation linked} (h : Heap) (s : Core) {scope 
       } in
       record {
         is_low = is_unwrapped well_formed are_mirs;
+        is_aligned = λ some.
+            by_test (eqb (pointer.address % align) 0)
+              (λ is.
+                ap (λ a. a % align) (is_unwrapped well_formed are_mirs some) ∙ grind_qf only is)
+              λ is_not. absurd (cc only (rw is_not at loads));
         are_mirs = are_mirs_wrapped well_formed are_mirs;
         are_touched = λ a low high.
             let same = is_unwrapped well_formed are_mirs (omega only (low, high)) in
@@ -379,6 +385,7 @@ mod _ {linked : Linked} {this : Activation linked} (h : Heap) (s : Core) {scope 
   -- MIR has stored these bytes, and the code is yet to.
   pub record HasStored (encoded : Bytes) (memory : Memory) (touched : List History.Access)
       : Type 0 where
+    pub is_aligned : 0 < size → wrap pointer.address % align ≡ 0
     pub are_mirs : AreMirs memory (wrap pointer.address) size
     pub hidden : IsHidden scope memory
     pub can_write :
@@ -427,6 +434,10 @@ mod _ {linked : Linked} {this : Activation linked} (h : Heap) (s : Core) {scope 
         each = λ a low high. keeps a ∙ (are_mirs_wrapped well_formed are_mirs).each a low high;
       } in
       record {
+        is_aligned = λ _.
+            by_test (eqb (pointer.address % align) 0)
+              (λ is. ap (λ a. a % align) same ∙ grind_qf only is)
+              λ is_not. absurd (cc only (rw is_not at stores));
         are_mirs = still;
         hidden = hidden;
         can_write = λ a low high.
@@ -477,6 +488,7 @@ mod _ {linked : Linked} {this : Activation linked} (h : Heap) (s : Core) {scope 
               HasStored encoded it (touched_after (access_at pointer size true false) h.touched))
             (stores_nothing encoded memory is_empty stores)
             (record {
+              is_aligned = λ some. absurd (grind_qf only (is_empty, some));
               are_mirs = record {
                 each = λ _ low high. absurd (grind_qf only (is_empty, low, high));
               };

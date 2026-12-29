@@ -75,7 +75,7 @@ pub both_whole : (w : Width) (a b : ℕ) → IsWhole w a → IsWhole w b → IsW
 both_whole Bits8 _ _ _ _ = omega
 both_whole _ _ _ one other = omega only (one, other)
 
-next_whole : (w : Width) (a : ℕ) → IsWhole w a → IsWhole w (a + byte_count w)
+pub next_whole : (w : Width) (a : ℕ) → IsWhole w a → IsWhole w (a + byte_count w)
 next_whole Bits8 _ _ = omega
 next_whole Bits16 _ it = omega only it
 next_whole Bits32 _ it = omega only it

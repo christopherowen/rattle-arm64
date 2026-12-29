@@ -1,0 +1,131 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Loads, stores and tags at each distance from a multiple of 16 that MIR allows for their type.
+-- `tests/run_programs.sh` runs it, and `tests/check_moves.py` has the same list of them.
+
+from Build.Moves use byte, calls, guarded, numbers, room, tried
+from Build.Small use plain, text, with_main, word
+from Prim.Native.Nat use suc, ℕ, ◌*◌
+from RattleIntegers.Integer use pos
+from RattleLanguage.Syntax use
+    Function, IntTy, Ty, TypeDefinition, TypeId, aggregate_constant, array, assign, bulk, constant,
+    copy, copy_nonoverlapping, default_repr, deref, further, int, isize, load, named, non_null,
+    operand, raw_pointer, return, skip, static_pointer, store, u128, u16, u32, u64, u8, unaligned,
+    unit, usize, variant_at, with_storage, ◌⨾◌
+from RattleMini.Source use Source
+from native.List use get_elem?
+from std.Bool use false
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+
+-- From local 2's address to a home, to another one, and to local 0's address.
+abbrev pub direct : (element : IntTy) (count : ℕ) → Function
+direct element count =
+    let type = array (int element) count in
+    guarded type type
+      (assign 6 (load (deref (copy 2) type))
+        ⨾ assign 4 (operand (copy 6))
+        ⨾ store (deref (copy 0) type) (copy 4)
+        ⨾ skip)
+
+abbrev pub puts : (type : IntTy) (bits : ℕ) → Function
+puts type bits =
+    guarded byte byte (store (deref (copy 0) (int type)) (constant (int type) bits) ⨾ skip)
+
+-- Which variant is at local 2's address, as a `u32`.
+abbrev pub tells : TypeId → Function
+tells id =
+    guarded (int u32) byte
+      (assign 4 (variant_at (deref (copy 2) (named id)))
+        ⨾ store (unaligned (deref (copy 0) (int u32))) (copy 4)
+        ⨾ skip)
+
+-- The same of local 0's, whose tag is the second word: before that is 0, and with it.
+abbrev pub tells_null : TypeId → Function
+tells_null id =
+    guarded (int u32) byte
+      (assign 4 (variant_at (deref (copy 0) (named id)))
+        ⨾ store (deref (copy 0) (int u32)) (copy 4)
+        ⨾ store (further (deref (copy 0) word) (constant isize 1)) (constant word 0)
+        ⨾ assign 4 (variant_at (deref (copy 0) (named id)))
+        ⨾ store (further (deref (copy 0) (int u32)) (constant isize 1)) (copy 4)
+        ⨾ skip)
+
+-- Its variants are what the numbers have at 0, 1, 2 and 5 times the tag's size.
+abbrev pub tagged : IntTy → (first second third fourth : ℕ) → TypeDefinition
+tagged tag first second third fourth = record {
+  generics = record { parameter_count = 0; terms = [] };
+  variants = [ [], [], [], [] ];
+  repr = record default_repr {
+    tag = some tag;
+    discriminants = [ pos first, pos second, pos third, pos fourth ];
+  };
+  hides_niche = false;
+}
+
+abbrev pub types : TypeId → Option TypeDefinition
+types id = get_elem?
+  [
+    tagged u16 0x0100 0x0302 0x0504 0x0b0a,
+    tagged u32 0x03020100 0x07060504 0x0b0a0908 0x17161514,
+    tagged u64 0x0706050403020100 0x0f0e0d0c0b0a0908 0x1716151413121110 0x2f2e2d2c2b2a2928,
+    record {
+      generics = record { parameter_count = 0; terms = [] };
+      variants = [ [ word, non_null ], [] ];
+      repr = default_repr;
+      hides_niche = false;
+    }
+  ]
+  id
+
+-- Each with the alignment that it asks for.
+abbrev pub all : List (ℕ × Function)
+all =
+    map (λ count. (1, direct u8 count)) [ 1, 2, 3, 8, 9, 17, 33 ]
+    ++ map (λ count. (2, direct u16 count)) [ 1, 2, 3, 4, 5, 8, 15, 16, 17, 31, 32, 33 ]
+    ++ map (λ count. (4, direct u32 count)) [ 1, 2, 3, 4, 7, 8, 9, 15, 16, 17 ]
+    ++ map (λ count. (8, direct u64 count)) [ 1, 2, 3, 4, 7, 8, 9, 16, 17, 25 ]
+    ++ map (λ count. (16, direct u128 count)) [ 1, 2, 3, 4, 5, 8 ]
+    ++ [
+      (1, puts u8 0xf1), (2, puts u16 0xf1e2), (4, puts u32 0xf1e2d3c4),
+      (8, puts u64 0xf1e2d3c4b5a69788), (16, puts u128 0xf1e2d3c4b5a69788796a5b4c3d2e1f10),
+      (2, tells 0), (4, tells 1), (8, tells 2), (8, tells_null 3)
+    ]
+
+-- Where a case writes and where it reads, by the alignment.
+abbrev pub distances : (align : ℕ) → List (List ℕ)
+distances align =
+    [ [ 0, 0 ], [ align, 0 ], [ 0, align ], [ 3 * align, 5 * align ], [ 5 * align, 2 * align ] ]
+
+abbrev pub testers : (id : ℕ) → List (ℕ × Function) → List Function
+testers _ [] = []
+testers id ((align, _) ∷ rest) =
+    tried (distances align) (distances align) id ∷ testers (suc id) rest
+
+abbrev pub buffer : Ty
+buffer = array (int u128) 40
+
+abbrev pub known : Source
+known = record (with_main skip) {
+  declarations.types = types;
+  statics = λ id. some (record {
+    id = id;
+    terms = [];
+    type = array byte room;
+    initial = aggregate_constant (array byte room) 0 (text (numbers room 0));
+    writable = false;
+  });
+  functions = λ id. get_elem?
+    ([ plain [] [ raw_pointer, raw_pointer, raw_pointer, byte, unit ] byte
+         (with_storage 0 buffer
+             (with_storage 1 buffer
+                 (assign 2 (static_pointer 5)
+                   ⨾ bulk 4 copy_nonoverlapping [ copy 0, copy 2, constant usize room ]
+                   ⨾ calls 55 54)
+               ⨾ skip)
+           ⨾ return (constant byte 0)
+           ⨾ skip) ]
+      ++ map (λ (it : ℕ × Function). it.1) all ++ testers 1 all)
+    id;
+}

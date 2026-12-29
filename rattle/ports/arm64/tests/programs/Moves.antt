@@ -108,8 +108,8 @@ blank = bulk 4 fill_bytes [ copy 1, constant byte 0xee, constant usize room ]
 abbrev pub numbered : Statement
 numbered = bulk 4 copy_nonoverlapping [ copy 1, copy 0, constant usize room ]
 
-abbrev pub tried : (overlaps : List (List ℕ)) (id : ℕ) → Function
-tried overlaps id =
+abbrev pub tried : (distances overlaps : List (List ℕ)) (id : ℕ) → Function
+tried distances overlaps id =
     plain [ raw_pointer, raw_pointer ] [ raw_pointer, raw_pointer, unit, byte, isize ] byte
       (block (cases id 0 blank distances)
         ⨾ block (cases id 1 numbered overlaps)
@@ -146,6 +146,7 @@ blocks = record (with_main skip) {
                ⨾ skip)
            ⨾ return (constant byte 0)
            ⨾ skip) ]
-      ++ all_moves ++ all_fills ++ from 1 15 (tried overlaps) ++ from 16 34 (tried []))
+      ++ all_moves ++ all_fills ++ from 1 15 (tried distances overlaps)
+        ++ from 16 34 (tried distances []))
     id;
 }
