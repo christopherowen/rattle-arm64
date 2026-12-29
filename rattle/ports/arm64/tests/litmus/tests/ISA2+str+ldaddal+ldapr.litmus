@@ -1,0 +1,10 @@
+AArch64 ISA2+str+ldaddal+ldapr
+{ 0:X20=x; 0:X21=y; 1:X21=y; 1:X22=z; 2:X20=x; 2:X22=z; }
+ P0                  | P1                  | P2             ;
+ MOV W1,#1           | LDAPR W0,[X21]      | LDAPR W0,[X22] ;
+ STR W1,[X20]        | CBZ W0,E1           | CBZ W0,E2      ;
+ MOV W3,#1           | MOV W5,#1           | LDAPR W4,[X20] ;
+ LDADDAL W3,W2,[X21] | LDADDAL W5,W4,[X22] | E2:            ;
+                     | E1:                 |                ;
+locations [0:X2; 1:X0; 1:X4; 2:X0; 2:X4; x; y; z;]
+exists (2:X0=1 /\ 2:X4=0)

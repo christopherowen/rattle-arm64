@@ -10,8 +10,9 @@
 -- temporaries below `sp`: no signal handler runs, so nothing else writes there.
 --
 -- Another thread can reach any memory but the locals' homes and what a function keeps beside them.
--- So all else is read with `ldapr` and written with `stlr`. Both want a multiple of the access's size,
--- so it goes byte by byte where the address isn't one.
+-- So all else is read with `ldapr`, but what MIR stores plainly goes with `str`, as MIR lets no other
+-- thread touch it meanwhile. An `ldapr` wants a multiple of the access's size, and the proof asks the
+-- same of an `str`, so either goes byte by byte where the address isn't known or found to be one.
 
 from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
 from Rattle.assembler.specs.Instructions use Bits16, Bits32, Bits64, Bits8, Width

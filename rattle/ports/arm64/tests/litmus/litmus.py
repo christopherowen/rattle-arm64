@@ -10,9 +10,10 @@ A program is a list of threads, and a thread a list of operations:
     ('swap', PLACE, N)            swpal
     ('add', PLACE, N)             ldaddal
     ('cas', PLACE, OLD, N)        casal
+    ('leave', N)                  cbz: the thread ends if its operation N read 0
 
-Everything but a store and a fence reads a value, into a register of its own. A result is what all of those read, in
-the order of the program, and what the places hold in the end.
+A load, a swap, an addition and a comparison read a value, into a register of its own. A result is what all of those
+read, in the order of the program, and what the places hold in the end. What a thread didn't get to read counts as 0.
 
 usage: litmus.py    writes the tests of `NAMED` to the folder `tests`
 """
@@ -57,7 +58,8 @@ def arm(name, program, exists=()):
             if op[0] == 'swap': code += [f'MOV {b},#{op[2]}', f'SWPAL {b},{a},[{base[op[1]]}]']
             if op[0] == 'add': code += [f'MOV {b},#{op[2]}', f'LDADDAL {b},{a},[{base[op[1]]}]']
             if op[0] == 'cas': code += [f'MOV {a},#{op[2]}', f'MOV {b},#{op[3]}', f'CASAL {a},{b},[{base[op[1]]}]']
-        columns.append(code)
+            if op[0] == 'leave': code += [f'CBZ W{2 * op[1]},E{t}']
+        columns.append(code + [f'E{t}:'] * any(op[0] == 'leave' for op in thread))
     return finish(name, 'AArch64', start, columns, program, exists)
 
 def x86(name, program, exists=()):
@@ -132,7 +134,8 @@ def buffered(program):
             if counters[t] == len(thread): continue
             op = thread[counters[t]]; on = counters[:t] + (counters[t] + 1,) + counters[t + 1:]
             keep = lambda n: tuple(sorted(got + (((t, counters[t]), n),)))
-            if op[0] == 'store': following.append((on, put(queue + ((op[2], op[3]),)), memory, got))
+            if op[0] == 'leave': following.append((on if dict(got)[t, op[1]] else counters[:t] + (len(thread),) + counters[t + 1:], queues, memory, got))
+            elif op[0] == 'store': following.append((on, put(queue + ((op[2], op[3]),)), memory, got))
             elif op[0] == 'load':
                 own = [n for p, n in queue if p == op[2]]
                 following.append((on, queues, memory, keep(own[-1] if own else memory[where.index(op[2])])))
@@ -141,7 +144,7 @@ def buffered(program):
                 at = where.index(op[1]); old = memory[at]
                 new = dict(swap=op[2], add=old + op[2], cas=op[-1] if old == op[2] else old)[op[0]]
                 following.append((on, queues, memory[:at] + (new,) + memory[at + 1:], keep(old)))
-        if not following: results.add(tuple(dict(got)[it] for it in every) + memory)
+        if not following: results.add(tuple(dict(got).get(it, 0) for it in every) + memory)
         for it in following:
             if it not in seen: seen.add(it); todo.append(it)
     return results
@@ -166,6 +169,9 @@ SHAPES = dict(  # what each thread does, and the result that a sequential machin
     CoRR=([[(W, 'x', 1)], [(R, 'x'), (R, 'x')]], [('r', 1), ('r', 0)]),
 )
 MIXES = [('ldr', 'str'), ('ldapr', 'stlr'), ('ldar', 'stlr'), ('ldapr', 'swpal')]
+GIVES = dict(  # how a thread says that something of its own is ready for another
+    stlr=lambda p: [('store', 'stlr', p, 1)], swpal=lambda p: [('swap', p, 1)], ldaddal=lambda p: [('add', p, 1)],
+    casal=lambda p: [('cas', p, 0, 1)], dmb=lambda p: [('fence',), ('store', 'str', p, 1)])
 BETWEEN = ['dmb', 'casal_fails', 'casal', 'swpal', 'ldaddal']  # the last four on a place that no other thread uses
 
 def build(shape, load, store, between=None):
@@ -202,6 +208,13 @@ def named():
     own = lambda load, store: ([[('store', store, 'x', 1), ('load', load, 'x'), ('load', load, 'y')],
                                 [('store', store, 'y', 1), ('load', load, 'y'), ('load', load, 'x')]], [(0, 1), (1, 0), (2, 1), (3, 0)])
     out['SB+own+ldapr+stlr'], out['SB+own+ldar+stlr'] = own('ldapr', 'stlr'), own('ldar', 'stlr')
+    # `x` is stored with `str` and handed over: another thread uses it only once it has found out that it may.
+    for by in GIVES:
+        give = lambda p: GIVES[by](p)
+        out[f'MP+str+{by}+ldapr'] = [[('store', 'str', 'x', 1), *give('y')], [('load', 'ldapr', 'y'), ('leave', 0), ('load', 'ldapr', 'x')]], [(len(reads([give('y')])), 1), (len(reads([give('y')])) + 1, 0)]
+        out[f'MP+str+{by}+casal'] = [[('store', 'str', 'x', 1), *give('y')], [('cas', 'y', 1, 2), ('leave', 0), ('load', 'ldapr', 'x')]], [(len(reads([give('y')])), 1), (len(reads([give('y')])) + 1, 0)]
+        out[f'S+str+{by}+ldapr'] = [[('store', 'str', 'x', 2), *give('y')], [('load', 'ldapr', 'y'), ('leave', 0), ('store', 'str', 'x', 1)]], [(len(reads([give('y')])), 1), ('x', 2)]
+        out[f'ISA2+str+{by}+ldapr'] = [[('store', 'str', 'x', 1), *give('y')], [('load', 'ldapr', 'y'), ('leave', 0), *give('z')], [('load', 'ldapr', 'z'), ('leave', 0), ('load', 'ldapr', 'x')]], [(2 * len(reads([give('y')])) + 1, 1), (2 * len(reads([give('y')])) + 2, 0)]
     return out
 
 if __name__ == '__main__':

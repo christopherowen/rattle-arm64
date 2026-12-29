@@ -24,8 +24,8 @@ from RattleMiniProof.Arm64.Leaves use apart, chain, put_runs, read_word, runs_no
 from RattleMiniProof.Arm64.Numbers use tests_below
 from RattleMiniProof.Arm64.Running use Goal, Runs, assume_words, run, same_place
 from RattleMiniProof.Arm64.Streams use
-    CanTouch, Finds, IsWhole, both_whole, go_load, go_load_at, go_store, go_store_at, next_whole,
-    run_all, run_each, runs_excess, runs_way_excess, starts, width_range
+    CanTouch, Finds, IsWhole, both_whole, go_load, go_load_at, go_store_at, next_whole, run_all,
+    run_each, runs_excess, runs_way_excess, starts, width_range
 from RattleMiniProof.Arm64.Widths use
     in_units, narrow_byte, whole_narrower, whole_words, widest_fits, widest_shrinks
 from RattleMini.Arm64.Words use excess, is_working, put
@@ -405,17 +405,9 @@ mod _ {around : Around} (goal : Goal around) where
               (subst (IsWhole w) (omega only) is_whole)
             ∙ omega only)
           (rest _ (record { others = λ _ _. refl; bytes = refl }))
-    puts (shared _) w base zero (is_whole, fits, _) is_there at rest =
-        go_store w 3 1 (base + 0) at can_write is_whole fits (omega only is_there)
-          (rest _ (record { others = λ _ _. refl; bytes = refl }))
-    puts (shared _) w base (suc less) {from} (is_whole, fits, _) is_there at rest =
-        let done = suc less in
-        let low = can_write.is_low (omega only (fits, width_range w)) in
-        run (add_imm 5 1 done) (first_of at) refl refl (
-          go_store w 3 5 (base + done) (rest_of at) can_write is_whole fits
-            (omega only (is_there, low, fits))
-            (same_place (past-join _ _ from)
-              (rest _ (record { others = λ r differs. rw differs refl; bytes = refl }))))
+    puts (shared _) w base done (is_whole, fits, units) is_there at rest =
+        go_store_at w 3 1 (done / byte_count w) (base + done) refl at can_write is_whole fits
+          (omega only (is_there, units)) (rest _ (record { others = λ _ _. refl; bytes = refl }))
 
     -- Each start is at a multiple of the next move's width, and so of those after it.
     pub run_rest : (most : Width) (base total fuel done left : ℕ) {from : ℕ} (start s : Core)

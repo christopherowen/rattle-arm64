@@ -10,8 +10,8 @@
 
 from Prim.Native.Nat use Ordering, compare, suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
 from Rattle.assembler.specs.Arm64.Instructions use
-    Size, add_imm, bits16, bits32, bits64, bits8, encode, ldapr, load, movk, movz, stlr,
-    store, store_under, sub, sub_imm, three
+    Size, add_imm, bits16, bits32, bits64, bits8, encode, ldapr, load, movk, movz, store,
+    store_under, sub, sub_imm, three
 from Rattle.assembler.specs.Instructions use Bits16, Bits32, Bits64, Bits8, Width
 from Rattle.assembler.specs.Words use byte_count
 from Rattle.x64_refinement.specs.Convention use word_register
@@ -152,13 +152,11 @@ add_is_valid rn imm n small =
 ordered_are_valid : (size : Size)
     → (is_valid (emit (ldapr size 3 0)) ≡ true)
       × (is_valid (emit (ldapr size 3 5)) ≡ true)
-      × (is_valid (emit (stlr size 3 1)) ≡ true)
-      × (is_valid (emit (stlr size 3 5)) ≡ true)
 unfolding emit given is_valid
-ordered_are_valid bits8 = (refl, refl, refl, refl)
-ordered_are_valid bits16 = (refl, refl, refl, refl)
-ordered_are_valid bits32 = (refl, refl, refl, refl)
-ordered_are_valid bits64 = (refl, refl, refl, refl)
+ordered_are_valid bits8 = (refl, refl)
+ordered_are_valid bits16 = (refl, refl)
+ordered_are_valid bits32 = (refl, refl)
+ordered_are_valid bits64 = (refl, refl)
 
 mod _ {end : ℕ} {unit : Width} (w : Width) (done : ℕ)
     (no_less : byte_count unit ≤ byte_count w) (inside : done + byte_count w ≤ end)
@@ -186,13 +184,8 @@ mod _ {end : ℕ} {unit : Width} (w : Width) (done : ℕ)
 
   put_is_valid : (to : Side) → Reaches to end unit → is_valid (put_at to w done) ≡ true
   unfolding put_at
-  put_is_valid (shared it) _ = shared_is_valid done (omega only (inside, short))
-    where
-      shared_is_valid : (done : ℕ) → done < 2048 → is_valid (put_at (shared it) w done) ≡ true
-      shared_is_valid zero _ = (ordered_are_valid (size_for w)).2
-      shared_is_valid (suc less) small =
-          valid_join (emit (add_imm 5 1 (suc less))) (emit (stlr (size_for w) 3 5))
-            (add_is_valid 1 (suc less) omega small) (ordered_are_valid (size_for w)).3
+  put_is_valid (shared _) _ =
+      store_is_valid (size_for w) 3 1 _ omega omega (few_units w done (omega only (inside, short)))
   put_is_valid at_home _ =
       store_is_valid (size_for w) 3 1 _ omega omega (few_units w done (omega only (inside, short)))
   put_is_valid (near offset) ends =

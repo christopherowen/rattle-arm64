@@ -23,7 +23,51 @@ def loop(depth, turns, step=64, body='str x3, [x1, #56]; ', count='sub x4, x4, #
     return f'sub x1, x29, #{depth}; {turns}; 1: cbz x4, 2f; {body}add x1, x1, #{step}; {count}b 1b; 2: {rest}'
 FAR = '0xf9001c23'  # str x3, [x1, #56]
 THREE, UNKNOWN = 'movz x4, #3', 'ldar x4, [x4]'
-CASES = [  # the code, and what the one line has that says why it fails, or None if it should pass
+def far(turns): return 'add x1, x9, #0; ' + loop(0, turns, body='str x3, [x1, #56]; str x3, [x1]; ').split('; ', 1)[1]
+# The code, and what the one line has that says why it fails, or None if it should pass. If all of it is of functions:
+MIRS = [
+    ('str x0, [x1]; str w0, [x1]; strh w0, [x1]; strb w0, [x1]', None),
+    ('str x0, [x1]; str x2, [x1, #8]; strb w0, [x5]', None),
+    ('str x3, [x1]; str x3, [x1, #56]; str w3, [x1, #60]; strb w3, [x1, #63]', None),
+    ('str x3, [x1, #64]', '0xf9002023'),  # too far
+    ('strb w3, [x1, #64]', '0x39010023'),
+    ('str x0, [x1, #8]', '0xf9000420'),
+    ('str w0, [x1, #8]', '0xb9000820'),
+    ('str x2, [x1]', '0xf9000022'),
+    ('str x2, [x1, #16]', '0xf9000822'),
+    ('strh w0, [x5]', '0x790000a0'),
+    ('strb w0, [x5, #1]', '0x390004a0'),
+    ('str x3, [x5]', '0xf90000a3'),  # other registers
+    ('str x4, [x1]', '0xf9000024'),
+    ('str x1, [x0]', '0xf9000001'),
+    ('str x0, [x0]', '0xf9000000'),
+    ('stur x0, [x1]', '0xf8000020'),  # another instruction
+    ('ldr x0, [x1]', '0xf9400020'),
+    ('ldr x3, [x1, #8]', '0xf9400423'),
+    ('ldrb w0, [x5]', '0x394000a0'),
+    ('ldrsw x0, [x1]', '0xb9800020'),
+    ('str d3, [x1]', '0xfd000023'),
+    ('stp x0, x3, [x1]', '0xa9000c20'),
+    ('str x0, [x1], #8', '0xf8008420'),
+    ('stxr w4, x0, [x1]', '0xc8047c20'),
+    ('movz x1, #0x40, lsl #16; str x0, [x1]', None),  # a static
+    ('ldar x1, [x4]; add x1, x1, x2; str x0, [x1]', None),
+    ('sub x1, x29, #64; add x1, x1, x2; str x0, [x1]', None),  # an element of a local
+    ('sub x1, x29, #64; str x0, [x1]', None),
+    ('sub x1, x29, #4; str x0, [x1]', '0xf9000020'),  # half of it is above `x29`
+    ('add x1, x29, #16; str x0, [x1]', '0xf9000020'),
+    ('add x1, sp, #0; str x0, [x1]', '0xf9000020'),
+    (loop(191, 'movz x4, #3'), FAR),
+    (far('movz x4, #3'), None),
+    (far('ldar x4, [x4]'), None),
+    (LINK + 'str x0, [sp]', None),
+    ('str x0, [sp]', '0xf90003e0'),
+    (LINK + 'ldr x0, [x1]', '0xf9400020'),
+]
+CASES = [  # and if it is all of routines
+    ('str x0, [x1]', '0xf9000020'),
+    ('str x3, [x1, #8]', '0xf9000423'),
+    ('strb w0, [x5]', '0x390000a0'),
     ('ldr x0, [x9]', LOAD),
     (SPILL + 'stur x0, [sp, #-24]' + RELOAD, None),
     (SPILL + 'stur w0, [sp, #-16]' + RELOAD, LOAD),  # half of the spilled address is another now
@@ -101,14 +145,21 @@ CASES = [  # the code, and what the one line has that says why it fails, or None
 ]
 
 failed = False
+ENTER = 'sub x16, sp, #32; '
+TWO = ENTER + 'str x0, [x1]; ret; ' + ENTER + 'str x3, [x1]'
+PIECES = [(ENTER + code, wanted, f'4 {4 * (code.count(";") + 3)}') for code, wanted in MIRS] + [(*it, '') for it in CASES] + [
+    (TWO, None, '4 12\n16 12'), (TWO, '0xf9000023', '4 12'), (TWO, '0xf9000020', '16 12'),
+    (ENTER + 'nop', None, '4 12'), (ENTER + 'nop', 'is no function', '0 16'),
+    (ENTER + 'nop', 'is no function', '4 16'), (ENTER + 'nop', 'is no function', '6 8')]
 with tempfile.TemporaryDirectory() as folder:
-    for code, wanted in CASES:
+    for code, wanted, functions in PIECES:
         gcc = 'gcc' if platform.machine() == 'aarch64' else 'aarch64-linux-gnu-gcc'
         subprocess.run([gcc, '-nostdlib', '-static', '-Wl,--build-id=none,-z,separate-code', '-x', 'assembler', '-', '-o', f'{folder}/program'],
                        input=f'.arch armv8.1-a; .globl _start; _start: nop; {code}; ret\n', text=True, check=True)
-        run = subprocess.run([f'{HERE}/plain_accesses.py', f'{folder}/program'], capture_output=True, text=True)
+        with open(f'{folder}/functions', 'w') as file: file.write(functions)
+        run = subprocess.run([f'{HERE}/plain_accesses.py', f'{folder}/program', f'{folder}/functions'], capture_output=True, text=True)
         found = [line for line in run.stdout.splitlines() if 'FAILED' in line]
         good = run.returncode == 1 and len(found) == 1 and wanted in found[0] if wanted else run.returncode == 0 and not found
         if not good: failed = True; print(f'WRONG: {code}: {found or "passes"} {run.stderr}')
-print('FAIL' if failed else f'PASS: {len(CASES)} pieces of code')
+print('FAIL' if failed else f'PASS: {len(PIECES)} pieces of code')
 sys.exit(failed)

@@ -63,9 +63,12 @@ cp -R "$rattle/bootstrap/recheck" "$out.new/bootstrap/recheck"
 # The scripts that run the backend, and check its theorem for each program.
 cp "$rattle"/bootstrap/{modules.sh,imports,assemble.sh} "$out.new/bootstrap/"
 sed -i 's/4096/65536/g; s/x86_64/aarch64/g' "$out.new/bootstrap/assemble.sh"
-# Then a look at where the finished program has a plain `ldr` or `str`.
+# Then a look at where the finished program has a plain `ldr` or `str`. It needs to know which code is of functions of
+# MIR, so the layout writes where it puts each and how large it is.
 cp "$here/tests/plain_accesses.py" "$out.new/bootstrap/"
-echo '"$here/plain_accesses.py" "$output" >&2 || { rm "$output"; exit 1; }' >> "$out.new/bootstrap/assemble.sh"
+sed -i 's/^\( *\)key\[++n\] = w\[2\]; offset\[n\] = .*/&\n\1if (w[1] == "code" \&\& w[6] == "function_item") print offset[n] - text, w[3] > "functions"/' \
+  "$out.new/bootstrap/assemble.sh"
+echo '"$here/plain_accesses.py" "$output" functions >&2 || { rm "$output"; exit 1; }' >> "$out.new/bootstrap/assemble.sh"
 python3 -I "$here/shared.py" "$rattle" "$out.new"
 cp -R "$here/overlay/." "$out.new/"
 # The model of ARM64's memory, which is a library of its own.

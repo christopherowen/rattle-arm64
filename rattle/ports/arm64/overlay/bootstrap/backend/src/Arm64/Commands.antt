@@ -18,7 +18,7 @@ from Rattle.assembler.specs.Instructions use Bits16, Bits32, Bits64, Bits8, Widt
 from Rattle.assembler.specs.Words use byte_count
 from RattleMini.Arm64.Code use ahead, ahead_if, ahead_if_zero, emit, if_zero, until_zero
 from Rattle.assembler.specs.Arm64.Instructions use
-    add_imm, bits8, cmp, ldapr, lo, lsr, movz, mul, stlr, sub_imm, three, two, uxtb
+    add_imm, bits8, cmp, ldapr, lo, lsr, movz, mul, sub_imm, three, two, uxtb
 use Rattle.assembler.specs.Arm64.Instructions as A64
 from RattleMini.Arm64.Words use
     excess, into, is_aligned, is_home, is_leaf, is_near, leaf_code, put, reload, size_for, spill,
@@ -41,7 +41,7 @@ pub data Way : Type 0 where
 abbrev pub turn : Way → Width → (counter : ℕ) → Code
 turn up w counter =
     emit (ldapr (size_for w) 3 0)
-    ++ emit (stlr (size_for w) 3 1)
+    ++ emit (A64.store (size_for w) 3 1 0)
     ++ emit (add_imm 0 0 (byte_count w))
     ++ emit (add_imm 1 1 (byte_count w))
     ++ emit (sub_imm counter counter 1)
@@ -49,10 +49,10 @@ turn down w counter =
     emit (sub_imm 0 0 (byte_count w))
     ++ emit (sub_imm 1 1 (byte_count w))
     ++ emit (ldapr (size_for w) 3 0)
-    ++ emit (stlr (size_for w) 3 1)
+    ++ emit (A64.store (size_for w) 3 1 0)
     ++ emit (sub_imm counter counter 1)
 turn fill w counter =
-    emit (stlr (size_for w) 0 1)
+    emit (A64.store (size_for w) 0 1 0)
     ++ emit (add_imm 1 1 (byte_count w))
     ++ emit (sub_imm counter counter 1)
 
@@ -105,7 +105,7 @@ is_known (shared is_aligned) = is_aligned
 is_known at_home = true
 is_known (near _) = true
 
--- To and from `x3`, this far past a side's start. `ldapr` and `stlr` take no distance.
+-- To and from `x3`, this far past a side's start. `ldapr` takes no distance.
 unfoldable pub fetch_at : Side → Width → (done : ℕ) → Code
 fetch_at (shared _) w zero = emit (ldapr (size_for w) 3 0)
 fetch_at (shared _) w (suc less) = emit (add_imm 5 0 (suc less)) ++ emit (ldapr (size_for w) 3 5)
@@ -114,11 +114,9 @@ fetch_at (near offset) w done =
     emit (A64.load (size_for w) 3 A64.sp ((offset + done) / byte_count w))
 
 unfoldable pub put_at : Side → Width → (done : ℕ) → Code
-put_at (shared _) w zero = emit (stlr (size_for w) 3 1)
-put_at (shared _) w (suc less) = emit (add_imm 5 1 (suc less)) ++ emit (stlr (size_for w) 3 5)
-put_at at_home w done = emit (A64.store (size_for w) 3 1 (done / byte_count w))
 put_at (near offset) w done =
     emit (A64.store (size_for w) 3 A64.sp ((offset + done) / byte_count w))
+put_at _ w done = emit (A64.store (size_for w) 3 1 (done / byte_count w))
 
 -- A fill fetches nothing, as `x3` has the same bytes for every place.
 unfoldable pub fetch_from : Option Side → Width → (done : ℕ) → Code
@@ -263,7 +261,10 @@ spreading side size count = elim (eqb size 1) [
 -- Writes the low byte of `x0` at `x5`.
 abbrev pub store_byte : Code
 store_byte =
-    emit (stlr bits8 0 5) ++ emit (three lsr 0 0 3) ++ emit (add_imm 5 5 1) ++ emit (sub_imm 4 4 1)
+    emit (A64.store bits8 0 5 0)
+    ++ emit (three lsr 0 0 3)
+    ++ emit (add_imm 5 5 1)
+    ++ emit (sub_imm 4 4 1)
 
 unfoldable pub store_bytes : Width → Code
 store_bytes w =
@@ -273,25 +274,24 @@ store_bytes w =
     ++ until_zero 4 store_byte
 
 -- Writes `x0` at `x1`, and leaves `x1` and `x2`.
-unfoldable pub store_ordered : Width → Code
-store_ordered Bits8 = emit (stlr bits8 0 1)
-store_ordered w = excess 4 1 w ++ if_zero 4 (emit (stlr (size_for w) 0 1)) (store_bytes w)
+unfoldable pub store_anywhere : Width → Code
+store_anywhere Bits8 = emit (A64.store bits8 0 1 0)
+store_anywhere w = excess 4 1 w ++ if_zero 4 (emit (A64.store (size_for w) 0 1 0)) (store_bytes w)
 
 unfoldable pub store_word : Side → Width → Code
-store_word at_home w = emit (A64.store (size_for w) 0 1 0)
-store_word (shared true) w = emit (stlr (size_for w) 0 1)
-store_word (shared false) w = store_ordered w
 store_word (near _) _ = invalid
+store_word (shared false) w = store_anywhere w
+store_word _ w = emit (A64.store (size_for w) 0 1 0)
 
 -- `x0`, and then `x2`.
 unfoldable pub store_two : Side → Code
-store_two at_home = emit (A64.store A64.bits64 0 1 0) ++ emit (A64.store A64.bits64 2 1 1)
-store_two (shared is_aligned) =
-    store_word (shared is_aligned) Bits64
+store_two (near _) = invalid
+store_two (shared false) =
+    store_anywhere Bits64
     ++ emit (add_imm 1 1 8)
     ++ emit (add_imm 0 2 0)
-    ++ store_word (shared is_aligned) Bits64
-store_two (near _) = invalid
+    ++ store_anywhere Bits64
+store_two _ = emit (A64.store A64.bits64 0 1 0) ++ emit (A64.store A64.bits64 2 1 1)
 
 -- ---- Commands
 

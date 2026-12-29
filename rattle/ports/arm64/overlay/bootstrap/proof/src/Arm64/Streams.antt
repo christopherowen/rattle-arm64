@@ -15,7 +15,7 @@ from RattleLemmas.Proofs.Tests use eqb_self
 from RattleMini.Arm64.Code use emit, until_zero
 from RattleMini.Arm64.Commands use Way, all, by_words, down, each_byte, fill, turn, up, way_excess
 from Rattle.assembler.specs.Arm64.Instructions use
-    add_imm, ldapr, load, lsr, movz, stlr, store, sub_imm, three
+    add_imm, ldapr, load, lsr, movz, store, sub_imm, three
 use Rattle.assembler.specs.Arm64.Instructions as A64
 from Rattle.assembler.specs.Arm64.Machine use Around, Core, all_from
 use Rattle.assembler.specs.Arm64.Machine as Arm
@@ -146,7 +146,7 @@ mod _ {around : Around} {goal : Goal around} where
         (rw (is_base, there, same_count w, whole, may) refl) refl
         (rw (there, same_count w) rest)
 
-  -- `ldapr rt, [rn]` and `stlr rt, [rn]`, within a place that code may touch.
+  -- `ldapr rt, [rn]` and `str rt, [rn]`, within a place that code may touch.
   pub go_load : (w : Width) (rt rn : ℕ) {from start size : ℕ} {s : Core} (more : ℕ)
       → At around.text (emit (ldapr (size_for w) rt rn)) from
       → CanTouch around.may_read start size
@@ -166,22 +166,18 @@ mod _ {around : Around} {goal : Goal around} where
         (rw (there, same_count w) rest)
 
   pub go_store : (w : Width) (rt rn : ℕ) {from start size : ℕ} {s : Core} (more : ℕ)
-      → At around.text (emit (stlr (size_for w) rt rn)) from
+      → IsBase rn s
+      → At around.text (emit (store (size_for w) rt rn 0)) from
       → CanTouch around.may_write start size
       → IsWhole w (start + more)
       → more + byte_count w ≤ size
       → s.register rn ≡ start + more
       → From goal
-          (past (emit (stlr (size_for w) rt rn)) from)
+          (past (emit (store (size_for w) rt rn 0)) from)
           (Arm.set_bytes (byte_count w) (start + more) (s.register rt) s)
       → From goal from s
-  go_store w rt rn {start = start} more at can is_whole fits there rest =
-      let may : all_from around.may_write (byte_count w) (start + more) ≡ true =
-        all_allowed around.may_write (byte_count w) (start + more)
-          λ a above below. can.each a (omega only above) (omega only (below, fits)) in
-      let whole = is_multiple (byte_count w) (start + more) is_whole in
-      run (stlr (size_for w) rt rn) at (rw (there, same_count w, whole, may) refl) refl
-        (rw (there, same_count w) rest)
+  go_store w rt rn more is_base at can is_whole fits there rest =
+      go_store_at w rt rn 0 more is_base at can is_whole fits (omega only there) rest
 
   -- What an address is past a multiple of the width.
   pub runs_excess : (r rn : ℕ) (w : Width) {from : ℕ} {s : Core}
@@ -347,7 +343,7 @@ mod _ {around : Around} (goal : Goal around) (first : Core) (target size source 
         let new_target : wrap (s.register 1 + more) ≡ target + count + more =
           omega only (it.at_target, low_target, fits) in
         go_load w 3 0 count (first_of at) can_read from_whole fits it.has_source (
-          go_store w 3 1 count (first_of second) can_write to_whole fits it.at_target (
+          go_store w 3 1 count refl (first_of second) can_write to_whole fits it.at_target (
             run (add_imm 0 0 more) (first_of third) refl refl (
               run (add_imm 1 1 more) (first_of fourth) refl refl (
                 run (sub_imm counter counter 1) (rest_of fourth) refl refl (
@@ -393,7 +389,8 @@ mod _ {around : Around} (goal : Goal around) (first : Core) (target size source 
         run (sub_imm 0 0 more) (first_of at) refl refl (
           run (sub_imm 1 1 more) (first_of second) refl refl (
             go_load w 3 0 start (first_of third) can_read from_whole (omega only fits) new_source (
-              go_store w 3 1 start (first_of fourth) can_write to_whole (omega only fits) new_target (
+              go_store w 3 1 start refl (first_of fourth) can_write to_whole (omega only fits)
+                new_target (
                 run (sub_imm counter counter 1) (rest_of fourth) refl refl (
                   same_place ends (
                     rest _ (
@@ -425,7 +422,7 @@ mod _ {around : Around} (goal : Goal around) (first : Core) (target size source 
         let to_whole = subst (IsWhole w) it.at_target whole in
         let new_target : wrap (s.register 1 + more) ≡ target + count + more =
           omega only (it.at_target, low_target, fits) in
-        go_store w 0 1 count (first_of at) can_write to_whole fits it.at_target (
+        go_store w 0 1 count refl (first_of at) can_write to_whole fits it.at_target (
           run (add_imm 1 1 more) (first_of second) refl refl (
             run (sub_imm counter counter 1) (rest_of second) refl refl (
               same_place ends (

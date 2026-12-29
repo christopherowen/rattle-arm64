@@ -1,0 +1,11 @@
+AArch64 MP+str+dmb+casal
+{ 0:X20=x; 0:X21=y; 1:X20=x; 1:X21=y; }
+ P0           | P1                ;
+ MOV W1,#1    | MOV W0,#1         ;
+ STR W1,[X20] | MOV W1,#2         ;
+ DMB ISH      | CASAL W0,W1,[X21] ;
+ MOV W5,#1    | CBZ W0,E1         ;
+ STR W5,[X21] | LDAPR W4,[X20]    ;
+              | E1:               ;
+locations [1:X0; 1:X4; x; y;]
+exists (1:X0=1 /\ 1:X4=0)

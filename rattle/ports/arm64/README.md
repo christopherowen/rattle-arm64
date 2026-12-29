@@ -73,7 +73,7 @@ process doesn't go there. The proof picks one with each item that the linker put
 | ARM64's memory with several threads, and that an execution does nothing there that the machine of the proofs doesn't | `memory`, `overlay/build/mounts/linux/src/specs/{Effects,Parallel}.antt`, `…/specs/Lemmas` |
 | The theorem about whole programs, with ARM64's pages | Rattle's own `compiler/backend/refinement/threads` |
 
-The seven libraries that `merge.sh` changes have 387 files with 6,557 declarations, the passes have 21 with
+The seven libraries that `merge.sh` changes have 387 files with 6,558 declarations, the passes have 21 with
 388, and Rattle's library about whole programs has 131 with 2,575. Many of them are Rattle's own, which `merge.sh` and
 `shared.py` change only in their numbers, target or imports, in a few lines about where a function's frame has its locals
 and what it saves, for `pieces_never_clash`, and so that an address keeps the alignment that MIR gives it; 276 files are
@@ -212,7 +212,8 @@ and stores its result. ARM64 has instructions that make this shorter, and these 
 - Of two operands, one is put aside below `sp` only if neither fits in one register while the other is computed.
 
 A home is a place in the frame that MIR has no address of (`is_home` in `overlay/bootstrap/backend/src/Arm64/Words.antt`),
-so no other thread reaches it. All else is read and written as before, with the ordered accesses that are described below.
+so no other thread reaches it. All else is read with ordered accesses, and what MIR stores plainly goes with `str`
+("Threads", below).
 
 The theorem would allow a wrong limit here: a function whose offsets don't fit in the instructions would only be left out, as
 described next. So `overlay/bootstrap/proof/src/Arm64/Reaching.antt` proves that they do fit, for each size and for copies, and
@@ -229,8 +230,8 @@ buffer around it.
 
 `tests/programs/Known.antt` is about the addresses that aren't tested. It loads and stores arrays of `u8` to `u128` at
 multiples of their alignment and of nothing larger, constants, tags of 2, 4 and 8 bytes, and one that is a pointer's
-null: 540 cases. This and `Moves.antt` run under QEMU as a Neoverse N1, where an `ldapr` or a `stlr` faults at an
-address that isn't a multiple of its size.
+null: 540 cases. This and `Moves.antt` run under QEMU as a Neoverse N1, where an `ldapr` faults at an address that isn't
+a multiple of its size. An `str` doesn't, so only the proof finds a store that lacks its test.
 
 `tests/programs/Slots.antt` puts guards around such homes. It writes one of 48 words again, 256 and then 264 bytes below `x29`,
 and words at the last offset in reach from `sp` and from `x29`, and at the first beyond each. `tests/trace_slots.py` runs it in
@@ -262,18 +263,18 @@ So a mistake in the passes can't give a program that breaks its claim. This is w
 - The program is right, but slow or large, or needs more of the stack. The theorems let a process end when its stack runs out,
   and inlining makes frames larger. `tests/stack.py` lists the largest frames and the deepest chain of calls.
 
-For the server under "What was run", with 8,060 functions:
+For the server under "What was run", with 8,060 functions and the code as it is now:
 
 | | Without the passes | With them |
 |---|---|---|
 | Functions in the executable | 8,060 | 1,017 |
-| Instructions for one step of its work, with 1, 8 and 16 streams | 1.97, 3.84 and 6.77 million | 0.97, 1.83 and 3.23 million |
-| Instructions to read a prompt of 112 KB | 311 million | 122 million |
-| Bytes of the executable | 5.4 million | 6.9 million |
+| Instructions for one step of its work, with 1, 8 and 16 streams | 1.84, 3.61 and 6.33 million | 0.86, 1.63 and 2.90 million |
+| Instructions to read a prompt of 112 KB | 292 million | 106 million |
+| Bytes of the executable | 4.6 million | 4.9 million |
 | The largest frame | 169,104 bytes | 251,632 bytes |
 | The deepest chain of calls, with one round of each recursion | 465,920 bytes | 807,840 bytes |
-| Processor time of `recheck.sh` | 14 minutes | 20 minutes |
-| Memory of its largest process | 4.3 GB | 4.5 GB |
+| Processor time of `recheck.sh` | 18 minutes | 20 minutes |
+| Memory of its largest process | 4.6 GB | 4.7 GB |
 
 `assemble.sh` alone, as `tests/run_programs.sh` uses it, compiles the MIR that it gets, without passes.
 
@@ -476,12 +477,40 @@ System calls, and accesses that aren't aligned, weren't run in it.
 a load may pass an older store. ARM64 lets other pairs pass each other too, even a store an older load ("load
 buffering"). So a theorem about that machine alone says nothing certain about a program with threads on ARM64.
 
-**Stage 1, ordered accesses.** Any memory that another thread can reach is read with `ldapr` (or `ldar`) and written
-with `stlr`, `swpal`, `ldaddal` or `casal`; the fence is `dmb ish`. `ldr` and `str` stay only for places in the frame
-that MIR has no address of. Then a load may pass an older store and nothing else, as on x86-64, so the machine and its
-proofs can stay: 41,356 lines in `threads/src/Proofs`. [`memory`](memory/README.md) proves that for accesses, and
-`pieces_run_well_on_arm` for whole programs. With `ldar`, not even that load may pass, so `ldapr` is the weaker of the
-two.
+**Stage 1, ordered loads and atomics.** Any memory that another thread can reach is read with `ldapr` (or `ldar`), and
+MIR's atomics are `ldar`, `swpal`, `ldaddal` and `casal`; the fence is `dmb ish`. `ldr` stays only for places in the
+frame that MIR has no address of. `str` is for these too, and for all that MIR stores plainly. What the runtime
+stores outside its own stack goes with `stlr`. Then no thread can tell that anything but a load passed an older
+store, as on x86-64, so the machine and its proofs can stay: 41,356 lines in `threads/src/Proofs`.
+[`memory`](memory/README.md) proves that for accesses, and `pieces_run_well_on_arm` for whole programs. With `ldar`, not
+even that load may pass, so `ldapr` is the weaker of the two.
+
+**Why `str` is enough for MIR's plain stores.** ARM64 lets two `str` pass each other, and lets one pass an older `stlr`.
+So another thread could see the later of two stores and not the earlier one. For that it has to look at one of them
+while nothing says that it may, and then MIR has a race, which Rattle's verdict on the MIR excludes. The proof has this
+in four steps, and they were all there before, for the stores to homes:
+
+1. The processor of the proofs runs an `str` only where the thread may write (`may_write` in `Machine.antt`): on its
+   private stack, or where its own MIR has stored since it last synchronized (`is_writable`). It asks the same of a
+   `stlr`. MIR's store comes first and its code after, so the bytes of a plain store are in that list when the code
+   runs.
+2. An atomic of MIR, or a call of the runtime, empties the list (`by_atomic` and `by_routine` in
+   `RattleFunction.Simulation`). For the atomic itself, the code has to do an atomic step of the processor, and only
+   `ldar`, `swpal`, `ldaddal` and `casal` are one. So the proof about a function fails if an `str` does an atomic store.
+3. By `pieces_never_clash`, no other thread is about to touch a byte while it is in that list, in any state of the
+   program on store buffers. This is where the race is excluded.
+4. So by `is_settled`, an ordered access or a fence comes, in Arm's order, between each `str` and each access of another
+   thread that meets it, in every finite execution on ARM64. That one carries the order which the other thread relies
+   on: a `swpal`, an `ldaddal` or a `casal` comes after all that its thread did before, and so does the `dmb ish` of a
+   call. The `str` itself carries none.
+
+The only older loads that an `str` can pass are those with `ldr`, from the frame, where no other thread stores. An
+`ldapr` holds back all that comes after it. Nothing that is trusted had to change for this: `IsSettled` speaks of every
+`str`, wherever it goes. MIR's plain loads are another matter. A thread may load what another one stored and handed
+over, and there it has no right to write, which the processor of the proofs wants for an `ldr`. So they stay `ldapr`.
+Rattle has no volatile accesses, whose order would matter by itself. No other process or device sees the stores:
+`Kernel.antt` maps only private memory, and Linux uses it only in a call, between two `dmb ish` ("A process on ARM64",
+above).
 
 *Done:* the compiled code and the routines are like this. The check `may_run` wants each access at a multiple of its
 size, and `ldr` and `str` only where the thread has the right to write. `RattleThreads.Runs` gives that right for any
@@ -489,16 +518,25 @@ byte that is mapped, writable, and in no use by another thread's system call, an
 claim would allow `ldr` and `str` at all of these. The proof about each function keeps them to its thread's
 private stack, and to what its MIR wrote since it last synchronized (`is_writable` in `RattleFunction.Operations`). That
 may be on the heap too. `pieces_never_clash` follows from it for the whole program. The proof about each routine keeps
-them below the stack pointer. So `assemble.sh` also runs `tests/plain_accesses.py`, which looks where each `ldr` and
-`str` of the finished program gets its address, and fails if that isn't the frame. Inside the frame, only the proof
-about each function keeps them out of storage that MIR hasn't written since then. The script is a second look, and no
-part of the proof. For homes above `sp` it learns from a function's first instructions how far `sp` is below `x29`, and it
-takes for granted that a call leaves both as they were, and that code after a jump, where it sees nothing go to, belongs
-to the same function. The theorem takes neither for granted. In a loop it follows an address only if it can
-tell how often the loop turns, from a number that is counted down, and then it looks at the first turn and at the last.
+them below the stack pointer.
+
+`assemble.sh` also runs `tests/plain_accesses.py`, which looks where each `ldr` and `str` of the finished program gets
+its address. It fails unless that is the frame, or the access can be a store of MIR's. For the latter it has to be all
+of these: an `str` and no load; in the code of a function of MIR, by the program's layout, and in no routine (what the
+layout lists has to start as a function does); with one of the four pairs of registers, and the distances for each, that
+the code for MIR's stores has; and through an address that isn't known to be `x29` or `sp` and a number, because one
+that is has to be right for the frame. The script can't tell a plain store of MIR's from an atomic one that wrongly goes
+with `str`, or from one that MIR doesn't have. For that there is only the proof about each function, in the steps above.
+Inside the frame, too, only that proof keeps the accesses out of storage that MIR hasn't written since it last
+synchronized. The script is a second look, and no part of the proof. For homes above `sp` it learns from a function's
+first instructions how far `sp` is below `x29`, and it takes for granted that a call leaves both as they were, and that
+code after a jump, where it sees nothing go to, belongs to the same function. The theorem takes neither for granted. In
+a loop it follows an address only if it can tell how often the loop turns, from a number that is counted down, and then
+it looks at the first turn and at the last.
 
 - `ldapr` and `stlr` may fault at other addresses: FEAT_LSE2 allows some, but not every processor has it. So the code
-  tests a pointer first, unless MIR has it at a multiple of the size, and goes byte by byte if it has to.
+  tests a pointer first, unless MIR has it at a multiple of the size, and goes byte by byte if it has to. An `str`
+  wouldn't fault, but the model takes it for one access only at a multiple of its size, so the code tests for these too.
 - The machine wants an empty buffer when a thread starts another, sleeps, wakes or unmaps, but `svc` is no fence, and some
   calls of Linux 6.8 return without one. So a `dmb ish` goes before each `svc`. One goes after it too, or a later `ldapr`
   could pass what Linux reads and writes for the caller. In `Kernel.antt` a call has a service only if the thread did the
@@ -507,14 +545,14 @@ tell how often the loop turns, from a number that is counted down, and then it l
 - A `casal` that fails lets a later `str` pass the `ldr` of its expected value, which no store buffer does. So a `cbz`
   on that value goes right before it, to the next instruction. herd7 shows both, but `tests/litmus` doesn't have these
   programs. The processor of the proofs runs no `casal` without it, so by the theorem it is there.
-- The price, measured before homes were reached through `sp`, on an Apple M5: programs that sort, sieve, follow
-  pointers, move structs and call themselves took 0.98 to 1.03 times as long as before. But a loop that only moves a
-  `[u32; 3]` took 4 times as long if that isn't at a multiple of 8, and one with a `[u32; 6]` 8 times, as they went byte
-  by byte. Now they go in moves of 4 bytes. Copies of 32 KiB took 1.7 times as long, and 10 times from or to such an
-  address. A function with 100 loads and additions grew from 6,612 to 13,012 bytes. A move to a higher address that
-  overlaps goes from the end down, so it tests the ends and not the starts: 32,769 bytes up by 8 took 6 to 9 times as
-  long as 32,768. On a DGX Spark, the programs took 0.8 to 1.2 times as long, the copies up to 1.1 times, and those that
-  aren't at a multiple of 8 took 7 to 8 times.
+- The price, measured before homes were reached through `sp` and with a `stlr` for each of MIR's stores, on an Apple M5:
+  programs that sort, sieve, follow pointers, move structs and call themselves took 0.98 to 1.03 times as long as
+  before. But a loop that only moves a `[u32; 3]` took 4 times as long if that isn't at a multiple of 8, and one with a
+  `[u32; 6]` 8 times, as they went byte by byte. Now they go in moves of 4 bytes. Copies of 32 KiB took 1.7 times as
+  long, and 10 times from or to such an address. A function with 100 loads and additions grew from 6,612 to 13,012
+  bytes. A move to a higher address that overlaps goes from the end down, so it tests the ends and not the starts:
+  32,769 bytes up by 8 took 6 to 9 times as long as 32,768. On a DGX Spark, the programs took 0.8 to 1.2 times as long,
+  the copies up to 1.1 times, and those that aren't at a multiple of 8 took 7 to 8 times.
 
 *Proved, for finite executions:*
 
@@ -539,11 +577,12 @@ tell how often the loop turns, from a number that is counted down, and then it l
 
 *Not proved:* anything of executions that never end, and so not that a process with threads ends.
 
-A `casal` that fails needs no fence after it in stage 1. It changes nothing, but it still reads with acquire, and such a
-read waits for an older `stlr`: SB and R are forbidden with it. After a plain `str` they are allowed. Stage 2 needs no
-`dmb ish` for that either: if no two threads clash, none can tell (`is_settled` with `is_buffered`).
+A `casal` that fails needs no fence after it. It changes nothing, but it still reads with acquire, and such a read waits
+for an older `stlr`: SB and R are forbidden with it. After an `str` they are allowed, and so a later load can pass one
+of MIR's stores there, which it can't on x86-64. But if no two threads clash, none can tell (`is_settled` with
+`is_buffered`).
 
-**Stage 2, faster code.** Plain `ldr` and `str` for MIR's plain accesses, because MIR without races can't tell. This
+**Stage 2, faster code.** Plain `ldr` for MIR's plain loads as well, because MIR without races can't tell. This
 replaces `Buffers.antt` and the program's steps in `Machine.antt`, and most of `Landing` (6,220 lines), `Sharing`
 (13,985) and `Steps` (11,214) has to be proved again. Do it only if stage 1 is measured to be too slow.
 
@@ -561,7 +600,8 @@ them: they let other threads write before each step.
 1. *Litmus tests against Arm's published model*, in `tests/litmus`. `run.py` has MP, SB, LB, S, R, 2+2W, WRC, IRIW, ISA2
    and CoRR with plain and ordered accesses, and SB and R with each fence and atomic in between: 73 tests, all as
    `expected.txt` said before they were run. With `ldapr` and `stlr`, only SB and R are allowed. With `ldr` and `str`, all
-   but CoRR are, LB too. `compare.py` ran 17,768 more
+   but CoRR are, LB too. In 20 more tests a thread stores with `str` and hands that over, by `stlr`, `swpal`, `ldaddal`,
+   `casal` or `dmb ish`, and all of them are forbidden. `compare.py` ran 17,768 more
    programs of stage 1's instructions, with two to four threads, and compared every result with what store buffers give.
    ARM64 had no other result in any of them, and the same results in all but 36, where it had fewer. The same with `ldr`
    and `str` does find differences. A trusted model has to pass these tests too. The 73 ran on two processors,

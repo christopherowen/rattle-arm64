@@ -3,18 +3,19 @@
 --
 -- New for ARM64.
 
--- One word, to and from memory that another thread may reach: whole if its address is a multiple of
--- its size, and else byte by byte.
+-- One word, to and from memory that isn't known to be the function's own: whole if its address is a
+-- multiple of its size, and else byte by byte.
 
 from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
 use Rattle.assembler.specs.Arm64.Instructions as A64
-from Rattle.assembler.specs.Arm64.Instructions use add_imm, ldapr, lsr, movz, stlr, sub_imm, three
+from Rattle.assembler.specs.Arm64.Instructions use add_imm, ldapr, lsr, movz, store, sub_imm, three
 from Rattle.assembler.specs.Arm64.Machine use Around, Core
 from Rattle.assembler.specs.Instructions use Bits16, Bits32, Bits64, Bits8, Width
 from Rattle.assembler.specs.Words use byte_count, load as read, wrap
 from Rattle.x64_refinement.specs.Convention use word_bytes
 from RattleMini.Arm64.Code use emit, if_zero
-from RattleMini.Arm64.Commands use shared, store_byte, store_bytes, store_ordered, store_word
+from RattleMini.Arm64.Commands use
+    shared, store_anywhere, store_byte, store_bytes, store_word
 from RattleMini.Arm64.Words use
     excess, is_working, load_byte, load_bytes, load_ordered, load_word, size_for
 from RattleMini.Code use ◌++◌
@@ -259,7 +260,7 @@ mod _ {around : Around} (goal : Goal around) where
       let halved : word / 256 ^ it.done / 256 ≡ word / 256 ^ suc it.done =
         div-div-eq-div-mul word (256 ^ it.done) 256
         ∙ ap (word /◌) (omega only (pow-succ' 256 it.done)) in
-      go_store Bits8 0 5 it.done (first_of at) can omega inside it.pointer (
+      go_store Bits8 0 5 it.done refl (first_of at) can omega inside it.pointer (
         run (three lsr 0 0 3) (first_of second) refl refl (
           run (add_imm 5 5 1) (first_of third) refl refl (
             run (sub_imm 4 4 1) (rest_of third) refl refl (
@@ -328,15 +329,16 @@ mod _ {around : Around} (goal : Goal around) where
       → CanTouch around.may_write address (byte_count w)
       → IsWhole w address
       → s.register 1 ≡ address
-      → At around.text (emit (stlr (size_for w) 0 1)) from
+      → At around.text (emit (store (size_for w) 0 1 0)) from
       → Runs goal
-          (emit (stlr (size_for w) 0 1))
+          (emit (store (size_for w) 0 1 0))
           from s
           (Stores address (byte_count w) (s.register 0) s)
   stores_whole w address s can is_whole has at rest =
       let same : address + 0 ≡ address = omega in
       let word = s.register 0 in
-      go_store w 0 1 0 at can (ap (λ a. a % byte_count w) same ∙ is_whole) omega (has ∙ sym same) (
+      go_store w 0 1 0 refl at can (ap (λ a. a % byte_count w) same ∙ is_whole) omega
+        (has ∙ sym same) (
         rest _ (record {
           others = λ _ _. refl;
           written =
@@ -344,21 +346,21 @@ mod _ {around : Around} (goal : Goal around) where
                 (byte_count w) word 0 (byte_count w) omega λ i _. ap (word_bytes word) omega;
         }))
 
-  stores_ordered : (w : Width) (address : ℕ) {from : ℕ} (s : Core)
+  stores_anywhere : (w : Width) (address : ℕ) {from : ℕ} (s : Core)
       → CanTouch around.may_write address (byte_count w)
       → s.register 1 ≡ address
-      → At around.text (store_ordered w) from
-      → Runs goal (store_ordered w) from s (Stores address (byte_count w) (s.register 0) s)
-  unfolding store_ordered
-  stores_ordered w address {from} s can has at = by_width w can at
+      → At around.text (store_anywhere w) from
+      → Runs goal (store_anywhere w) from s (Stores address (byte_count w) (s.register 0) s)
+  unfolding store_anywhere
+  stores_anywhere w address {from} s can has at = by_width w can at
     where
       tests : (w : Width)
           → CanTouch around.may_write address (byte_count w)
           → At around.text
-              (excess 4 1 w ++ if_zero 4 (emit (stlr (size_for w) 0 1)) (store_bytes w))
+              (excess 4 1 w ++ if_zero 4 (emit (store (size_for w) 0 1 0)) (store_bytes w))
               from
           → Runs goal
-              (excess 4 1 w ++ if_zero 4 (emit (stlr (size_for w) 0 1)) (store_bytes w))
+              (excess 4 1 w ++ if_zero 4 (emit (store (size_for w) 0 1 0)) (store_bytes w))
               from s
               (Stores address (byte_count w) (s.register 0) s)
       tests w can at = chain goal (runs_excess 4 1 w refl (first_of at)) λ t tested.
@@ -384,8 +386,8 @@ mod _ {around : Around} (goal : Goal around) where
 
       by_width : (w : Width)
           → CanTouch around.may_write address (byte_count w)
-          → At around.text (store_ordered w) from
-          → Runs goal (store_ordered w) from s (Stores address (byte_count w) (s.register 0) s)
+          → At around.text (store_anywhere w) from
+          → Runs goal (store_anywhere w) from s (Stores address (byte_count w) (s.register 0) s)
       by_width Bits8 can at = stores_whole Bits8 address s can omega has at
       by_width Bits16 can at = tests Bits16 can at
       by_width Bits32 can at = tests Bits32 can at
@@ -402,4 +404,4 @@ mod _ {around : Around} (goal : Goal around) where
           (Stores address (byte_count w) (s.register 0) s)
   unfolding store_word
   stores_word true w address s can whole has at = stores_whole w address s can (whole refl) has at
-  stores_word false w address s can _ has at = stores_ordered w address s can has at
+  stores_word false w address s can _ has at = stores_anywhere w address s can has at

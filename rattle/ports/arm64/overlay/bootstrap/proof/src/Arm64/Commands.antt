@@ -505,21 +505,18 @@ mod _ {around : Around} (goal : Goal around) (station : Station around) where
             rest
 
   -- And `x2` goes behind it.
-  stores_two : (side : Side) (target : ℕ) {from : ℕ} (s : Core)
+  stores_both : (target : ℕ) {from : ℕ} (s : Core)
       → CanTouch around.may_write target 16
-      → HasPointer side
-      → (is_known side ≡ true → IsWhole Bits64 target)
+      → IsWhole Bits64 target
       → s.register 1 ≡ target
-      → At around.text (store_two side) from
+      → At around.text (store_two at_home) from
       → Runs goal
-          (store_two side)
+          (store_two at_home)
           from s
           (Writes target 16 (word_bytes (joined (s.register 0) (s.register 2))) s)
-  unfolding store_two is_known
-  stores_two (near _) _ _ _ never _ _ _ _ = absurd never
-  stores_two at_home target s can _ is_whole has at rest = assume_words λ words.
+  unfolding store_two
+  stores_both target s can whole has at rest = assume_words λ words.
       let both = joined (s.register 0) (s.register 2) in
-      let whole = is_whole refl in
       go_store_at Bits64 0 1 0 0 refl (first_of at) can (omega only whole) omega (omega only has) (
         go_store_at Bits64 2 1 1 8 refl (rest_of at) can (omega only whole) omega (omega only has) (
           same_place (past-join _ _ _) (
@@ -532,7 +529,24 @@ mod _ {around : Around} (goal : Goal around) (station : Station around) where
                     8 8 (s.register 2) 0 16 omega
                     λ i _. high_bytes (s.register 0) (s.register 2) i (words 0);
             }))))
-  stores_two (shared it) target {from} s can _ is_whole has at rest = assume_words λ words.
+
+  stores_two : (side : Side) (target : ℕ) {from : ℕ} (s : Core)
+      → CanTouch around.may_write target 16
+      → HasPointer side
+      → (is_known side ≡ true → IsWhole Bits64 target)
+      → s.register 1 ≡ target
+      → At around.text (store_two side) from
+      → Runs goal
+          (store_two side)
+          from s
+          (Writes target 16 (word_bytes (joined (s.register 0) (s.register 2))) s)
+  unfolding store_two store_word is_known
+  stores_two (near _) _ _ _ never _ _ _ _ = absurd never
+  stores_two at_home target s can _ is_whole has at rest =
+      stores_both target s can (is_whole refl) has at rest
+  stores_two (shared true) target s can _ is_whole has at rest =
+      stores_both target s can (is_whole refl) has at rest
+  stores_two (shared false) target {from} s can _ is_whole has at rest = assume_words λ words.
       let low_word = s.register 0 in
       let high_word = s.register 2 in
       let low = can.is_low omega in
@@ -543,10 +557,10 @@ mod _ {around : Around} (goal : Goal around) (station : Station around) where
       let second = rest_of at in
       let third = rest_of second in
       let ends = past-join _ _ from ∙ past-join _ _ _ ∙ past-join _ _ _ in
-      stores_word goal it Bits64 target s can_low is_whole has (first_of at) λ t one.
+      stores_word goal false Bits64 target s can_low is_whole has (first_of at) λ t one.
         run (add_imm 1 1 8) (first_of second) refl refl (
           run (add_imm 0 2 0) (first_of third) refl refl (
-            stores_word goal it Bits64 (target + 8) _ (part_of 8 8 can omega)
+            stores_word goal false Bits64 (target + 8) _ (part_of 8 8 can omega)
               (λ is. omega only (is_whole is))
               (omega only (one.others 1 (refl, refl, refl, refl), has, low)) (rest_of third)
               λ u other. same_place ends (

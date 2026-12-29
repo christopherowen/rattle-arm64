@@ -1,12 +1,17 @@
 # Litmus tests for ARM64's memory
 
-`run.py` runs 73 small programs in herd7 with Arm's model, `aarch64.cat`, and compares the results with `expected.txt`,
+`run.py` runs 93 small programs in herd7 with Arm's model, `aarch64.cat`, and compares the results with `expected.txt`,
 which was written before herd7 was run. It also runs each on store buffers, as x86-64 has them.
 
 `compare.py` goes further: it writes many programs of stage 1's instructions (`ldapr`, `ldar`, `stlr`, `swpal`,
 `ldaddal`, `casal` and `dmb ish`), and compares all their results in herd7 with all that store buffers give. It fails if
 ARM64 has a result that store buffers don't have. The simulator of store buffers is itself compared with
 herd7's model of x86-64. This is a test of small programs and no proof.
+
+MIR's plain stores go with `str`, which ARM64 orders less than store buffers do. So 20 of the 93 programs hand over what an
+`str` stored, by each instruction that can. The last set of `compare.py` has random programs of this kind, and there only
+those count that `is_settled` of the port's statement lets pass, by its rule in `fields.cat`. The port proves that rule for
+what it compiles. As a check, some of the others must have a result that store buffers don't have.
 
 `compare_orders.py` is about system calls. Linux uses the bytes of a call in another order than the port's statement has
 them, and "A process on ARM64" in [the port's README](../../README.md) argues why that doesn't matter. The script runs
@@ -22,14 +27,15 @@ JOBS=6 ./compare.py           # at most 1,000 programs of each larger set, chose
 JOBS=6 ./compare_orders.py    # 1,000 programs of each of its two sets, with seed 1, some minutes
 ```
 
-`run_on_arm.py` runs the 73 programs on a real processor instead, with litmus7, which herdtools7 has too. It needs
+`run_on_arm.py` runs the 93 programs on a real processor instead, with litmus7, which herdtools7 has too. It needs
 Linux, gcc, and 4 processors of ARMv8.3 or later.
 
 ```bash
 ./run_on_arm.py          # each program 10 million times, some 5 minutes
 ```
 
-On an Apple M5 Max, in a virtual machine with Linux 6.8, each program ran 100 million times:
+These runs had 73 programs, all but those that hand over an `str`. On an Apple M5 Max, in a virtual machine with Linux
+6.8, each ran 100 million times:
 
 - None of the 57 results that `expected.txt` forbids showed.
 - With plain `ldr` and `str`, 8 of the 9 results that it allows showed, from 87,233 times (WRC) to 9,049,373 (SB). LB's
@@ -52,5 +58,6 @@ times on the Cortex-X925 and on the Cortex-A725 cores alone:
 `litmus.py` has the programs. Run alone, it writes `tests/` again.
 
 A test's name has the shape, the load, the store, and what is in between: `SB+ldapr+stlr+casal_fails` stores with
-`stlr`, does a `casal` that fails, and loads with `ldapr`. All accesses have 4 aligned bytes. Accesses of mixed sizes,
-and those that aren't aligned, aren't tested.
+`stlr`, does a `casal` that fails, and loads with `ldapr`. In `MP+str+swpal+ldapr`, a thread stores with `str` and says so
+with `swpal`, and the other looks for that with `ldapr`, and goes on only if it is there. All accesses have 4 aligned
+bytes. Accesses of mixed sizes, and those that aren't aligned, aren't tested.
